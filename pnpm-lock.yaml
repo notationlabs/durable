@@ -215,6 +215,15 @@ importers:
         specifier: ^4.1.12
         version: 4.1.12(@types/node@22.20.5)(vite@8.3.5(@types/node@22.20.5)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
 
+  packages/runtime-load:
+    dependencies:
+      '@durable/core':
+        specifier: workspace:*
+        version: link:../core
+      '@durable/sdk':
+        specifier: workspace:*
+        version: link:../sdk
+
   packages/sdk:
     dependencies:
       '@durable/core':
@@ -321,6 +330,9 @@ importers:
       '@durable/runtime-conformance':
         specifier: workspace:*
         version: link:../packages/runtime-conformance
+      '@durable/runtime-load':
+        specifier: workspace:*
+        version: link:../packages/runtime-load
       '@durable/sdk':
         specifier: workspace:*
         version: link:../packages/sdk
