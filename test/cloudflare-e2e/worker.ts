@@ -103,6 +103,40 @@ const tagObject = (binding: Binding): MiddlewareFunction => async (req, event, n
   return next();
 };
 
+// Returns `ctx` with an SQL handle that adds each cursor's `rowsWritten` to
+// `counter`. The runtime reads every cursor to the end with `toArray`, after
+// which the cursor's `rowsWritten` is final.
+function countRows(ctx: State, counter: { rows: number }): State {
+  const { storage } = ctx;
+  return {
+    storage: {
+      sql: {
+        exec: (query, ...bindings) => {
+          const cursor = storage.sql.exec(query, ...bindings);
+          return {
+            toArray: () => {
+              const rows = cursor.toArray();
+              counter.rows += cursor.rowsWritten ?? 0;
+              return rows;
+            },
+          };
+        },
+        get databaseSize() {
+          return storage.sql.databaseSize;
+        },
+      },
+      transactionSync: (closure) => storage.transactionSync(closure),
+      setAlarm: (at) => storage.setAlarm(at),
+      deleteAlarm: () => storage.deleteAlarm(),
+      getAlarm: () => storage.getAlarm(),
+      sync: () => storage.sync(),
+    },
+    waitUntil: (promise) => ctx.waitUntil(promise),
+    abort: (reason) => ctx.abort(reason),
+    id: ctx.id,
+  };
+}
+
 function createClass(binding: Binding, limits: { maxExpiredDeliveries?: number } = {}) {
   const deliveries = DELIVERIES[binding as keyof typeof DELIVERIES];
   const Base = DispatcherObject({
@@ -119,9 +153,18 @@ function createClass(binding: Binding, limits: { maxExpiredDeliveries?: number }
     private constructedAt = Date.now();
     private alarms = 0;
     private ready = false;
+    // The object's own state. The e2e tables are written here, and their rows
+    // are not counted.
+    private readonly state: State;
+    private readonly written = { rows: 0 };
 
-    private get state() {
-      return this.ctx as unknown as State;
+    constructor(ctx: State, env: unknown) {
+      super(ctx, env);
+      this.state = ctx;
+      // workerd's base class accepts only the real state, so the copy that
+      // counts the rows that the runtime writes replaces `ctx` afterwards.
+      // The host reads `ctx` when it is first used, after this.
+      Object.defineProperty(this, "ctx", { value: countRows(ctx, this.written) });
     }
 
     private enter<R>(fn: () => R): R {
@@ -188,6 +231,7 @@ function createClass(binding: Binding, limits: { maxExpiredDeliveries?: number }
             alarm: await storage.getAlarm(),
             nextClaimAt: this.durable.runtime.executions.nextClaimAt(),
             databaseSize: storage.sql.databaseSize,
+            rowsWritten: this.written.rows,
             live,
           });
         case "/debug/sql": {

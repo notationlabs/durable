@@ -8,6 +8,7 @@ import {
   workflow,
   type StandardSchemaV1,
 } from "../../packages/durable/dist/index.js";
+import { loadRouter } from "../../packages/runtime-load/src/router";
 
 type Sql = { exec(query: string, ...bindings: unknown[]): { toArray(): any[] } };
 export type Scope = {
@@ -307,6 +308,7 @@ export const router = createWorkflowRouter({
   spinSteps,
   where,
   soak,
+  ...loadRouter,
 });
 
 export type Router = typeof router;
