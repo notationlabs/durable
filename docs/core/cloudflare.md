@@ -139,7 +139,8 @@ Worker ── fetch ──▶ Workflows "default"            runtime, routes, al
 ### What it costs
 
 - **A call for each write** – A step result is one call from the instance to the object, which answers when the write is durable. In tests on a deployed Worker, the next step started 12 to 21 ms after a step function returned, against under 1 ms with deliveries in the object. Reading a finished step costs no call: the object sends the execution's step records with each delivery.
-- **Durable Object duration** – Cloudflare bills each instance as a Durable Object while it runs a delivery, in addition to the object that claimed it.
+- **Two calls after a delay** – When a delay ends, the object calls the instance once its claim is durable, and the instance records that the delay has passed before it runs the next step. In tests on a deployed Worker, the next step started 20 to 50 ms after the delay ended, depending on where Cloudflare ran the instance, against 8 to 11 ms with deliveries in the object.
+- **Durable Object duration** – Cloudflare bills each instance as a Durable Object while it runs a delivery, in addition to the object that claimed it, which waits for the delivery. So a step that waits 30 seconds for another service is billed 60 seconds of duration.
 
 ### Running deliveries in the object
 
