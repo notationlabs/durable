@@ -154,6 +154,15 @@ export {
 export {
   readJoinTarget,
 } from "./lib/join-state";
+export type { DeliveryReport } from "./lib/delivery-lease";
+export {
+  ABANDONED,
+  abandonAfterAbort,
+  emitExecutionEnd,
+  renewWhileRunning,
+  settleDelivery,
+  warnLeaseLost,
+} from "./lib/delivery-lease";
 export type { DispatcherOptions } from "./lib/execution-dispatcher";
 export {
   DEFAULT_ABORT_GRACE_PERIOD,

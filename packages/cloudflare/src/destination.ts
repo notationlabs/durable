@@ -1,15 +1,16 @@
 import type { Logger } from "pino";
 import {
+  ABANDONED,
   DEFAULT_ABORT_GRACE_PERIOD,
-  LeaseLostError,
   WorkflowRunner,
+  abandonAfterAbort,
+  renewWhileRunning,
+  type DeliveryReport,
   type ExecutionCancellation,
   type ExecutionLease,
   type ExecutionRenewResult,
   type WorkflowEvent,
-  type WorkflowInvoker,
   type WorkflowRouter,
-  type WorkflowRunOutcome,
 } from "@durable/core";
 import type { SqliteRuntime } from "@durable/sqlite-runtime";
 import type { DurableObjectStateLike } from "./storage";
@@ -22,15 +23,7 @@ export type Delivery = {
   cancellation?: ExecutionCancellation;
 };
 
-/**
- * How a delivery ended. `outcome` is acknowledged. `error` is not an outcome:
- * with a `WorkerExitedError` the dispatcher leaves the lease to expire, and
- * with any other error it releases the lease, so the execution is delivered
- * again after the redelivery delay.
- */
-export type DeliveryReport =
-  | { status: "outcome"; outcome: WorkflowRunOutcome }
-  | { status: "error"; error: unknown };
+export type { DeliveryReport };
 
 /** What the dispatcher gives a destination when it connects it. */
 export interface DispatcherContext {
@@ -120,7 +113,11 @@ export type DestinationLimits = {
 
 /** Where the deliveries of some workflows run, and the limits of those deliveries. */
 export interface WorkflowDestination<Router extends WorkflowRouter = WorkflowRouter> {
-  /** The workflows that run in the dispatcher's script, when they run there. */
+  /**
+   * The workflows that run in the dispatcher's script, when they run there.
+   * The type checks of the `workflows` map read it: without it, a map entry
+   * could hold a router that does not have the entry's workflow.
+   */
   readonly router?: Router;
   /**
    * The limits that the user passed, with this destination's own defaults
@@ -146,49 +143,15 @@ export type WorkflowDestinations<Router extends WorkflowRouter = WorkflowRouter>
   | WorkflowDestination<Router>
   | { [K in keyof Router & string]: WorkflowDestination<Pick<Router, K>> };
 
-type Deliver = WorkflowInvoker["deliver"];
-
-const ABANDONED = Symbol("abandoned");
-
-/**
- * Returns a destination that runs each delivery with `deliver` and waits for
- * it, so the dispatcher stays in memory until the delivery settles.
- *
- * While the delivery runs, the destination renews the lease every third of
- * the lease duration. When a renewal returns `lost`, the delivery's signal
- * aborts. A delivery that has not settled `DEFAULT_ABORT_GRACE_PERIOD` after
- * that is abandoned: its late outcome is logged and not reported.
- */
-export function waitForDeliveries(dispatcher: DispatcherContext, deliver: Deliver): Destination {
-  const { logger } = dispatcher;
-  return {
-    async start({ event, lease, cancellation }) {
-      const renewal = renewWhileRunning(dispatcher, lease);
-      let report: DeliveryReport;
-      try {
-        const outcome = await abandonAfterAbort(
-          deliver(event, { lease, signal: renewal.signal, ...(cancellation ? { cancellation } : {}) }),
-          lease,
-          renewal.signal,
-          logger
-        );
-        if (outcome === ABANDONED) return;
-        report = { status: "outcome", outcome };
-      } catch (error) {
-        report = { status: "error", error };
-      } finally {
-        await renewal.stop();
-      }
-      // A lost lease has freed the slot already, and there is nothing to report.
-      const current = renewal.current();
-      if (current) await dispatcher.settle(current, report);
-    },
-  };
-}
-
 /**
  * Runs every delivery in the dispatcher's own isolate. One step that exceeds
  * the CPU limit resets the dispatcher and every delivery in it.
+ *
+ * The dispatcher stays in memory until each delivery settles, and renews
+ * the delivery's lease every third of the lease duration. When a renewal
+ * returns `lost`, the delivery's signal aborts. A delivery that has not
+ * settled `DEFAULT_ABORT_GRACE_PERIOD` after that is abandoned: its late
+ * outcome is logged and not reported.
  *
  * ```ts
  * export class Dispatcher extends DispatcherObject({ workflows: inDispatcher(router) }) {}
@@ -202,108 +165,44 @@ export function inDispatcher<Router extends WorkflowRouter>(
     router,
     limits,
     connect(dispatcher) {
+      const { logger } = dispatcher;
       const { storage } = dispatcher.ctx;
-      const runner = new WorkflowRunner(dispatcher.runtime, {
-        router,
-        logger: dispatcher.logger,
-      });
-      return waitForDeliveries(dispatcher, async (event, options) => {
-        // A step that computes without awaiting can run until Cloudflare
-        // resets the object, and a reset discards the writes that are not yet
-        // flushed. The claim must not be one of them: without it the reset
-        // would not count as an expired delivery, and the execution would be
-        // delivered again whatever `maxExpiredDeliveries` is.
-        await storage.sync?.();
-        return runner.run(event, options);
-      });
-    },
-  };
-}
-
-// Renews `lease` until stopped. `signal` aborts with a `LeaseLostError` once
-// a renewal returns `lost`. `stop` waits for a renewal in flight. `current`
-// is the latest lease, or undefined once it is lost.
-function renewWhileRunning(dispatcher: DispatcherContext, lease: ExecutionLease) {
-  const controller = new AbortController();
-  let current: ExecutionLease | undefined = lease;
-  let pending: Promise<void> | undefined;
-
-  const timer = setInterval(() => {
-    if (pending || !current) return;
-    pending = dispatcher
-      .renew(current)
-      .then(
-        (result) => {
-          if (result.status === "lost") {
-            current = undefined;
-            clearInterval(timer);
-            controller.abort(new LeaseLostError(lease.executionId));
-          } else if (current) {
-            current = result.lease;
+      const runner = new WorkflowRunner(dispatcher.runtime, { router, logger });
+      return {
+        async start({ event, lease, cancellation }) {
+          const renewal = renewWhileRunning(lease, {
+            renew: dispatcher.renew,
+            interval: dispatcher.leaseDuration / 3,
+            logger,
+          });
+          let report: DeliveryReport;
+          try {
+            // A step that computes without awaiting can run until Cloudflare
+            // resets the object, and a reset discards the writes that are not
+            // yet flushed. The claim must not be one of them: without it the
+            // reset would not count as an expired delivery, and the execution
+            // would be delivered again whatever `maxExpiredDeliveries` is.
+            await storage.sync?.();
+            const outcome = await abandonAfterAbort(
+              runner.run(event, {
+                lease,
+                signal: renewal.signal,
+                ...(cancellation ? { cancellation } : {}),
+              }),
+              lease,
+              renewal.signal,
+              { logger, gracePeriod: DEFAULT_ABORT_GRACE_PERIOD }
+            );
+            if (outcome === ABANDONED) return;
+            report = { status: "outcome", outcome };
+          } catch (error) {
+            report = { status: "error", error };
           }
+          // A lost lease has freed the slot already, and there is nothing to report.
+          const current = await renewal.stop();
+          if (current) await dispatcher.settle(current, report);
         },
-        (err) => {
-          // Keep trying: the lease stays current until another claim issues
-          // a higher token, even after it expires.
-          dispatcher.logger.error({ executionId: lease.executionId, err }, "Failed to renew lease");
-        }
-      )
-      .finally(() => {
-        pending = undefined;
-      });
-  }, dispatcher.leaseDuration / 3);
-
-  return {
-    signal: controller.signal,
-    current: () => current,
-    async stop() {
-      clearInterval(timer);
-      await pending;
+      };
     },
   };
-}
-
-// Settles with `delivery`, or with `ABANDONED` once the grace period has
-// passed since `signal` aborted. An abandoned delivery's late outcome or
-// rejection is logged, and never surfaces as an unhandled rejection.
-function abandonAfterAbort<T>(
-  delivery: Promise<T>,
-  lease: ExecutionLease,
-  signal: AbortSignal,
-  logger: Logger
-): Promise<T | typeof ABANDONED> {
-  return new Promise((resolve, reject) => {
-    let abandoned = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const context = { executionId: lease.executionId, token: lease.token };
-    const onAbort = () => {
-      timer = setTimeout(() => {
-        abandoned = true;
-        logger.warn(
-          context,
-          "Delivery did not stop within the abort grace period after its lease was lost; abandoning it"
-        );
-        resolve(ABANDONED);
-      }, DEFAULT_ABORT_GRACE_PERIOD);
-    };
-    const done = () => {
-      clearTimeout(timer);
-      signal.removeEventListener("abort", onAbort);
-    };
-    if (signal.aborted) onAbort();
-    else signal.addEventListener("abort", onAbort, { once: true });
-
-    delivery.then(
-      (value) => {
-        done();
-        if (abandoned) logger.warn(context, "Abandoned delivery settled late; its outcome is ignored");
-        else resolve(value);
-      },
-      (err) => {
-        done();
-        if (abandoned) logger.warn({ ...context, err }, "Abandoned delivery rejected late; ignored");
-        else reject(err);
-      }
-    );
-  });
 }
