@@ -20,6 +20,12 @@ export {
   type DispatcherContext,
   type WorkflowDestination,
 } from "./destination";
+export {
+  toQueue,
+  workflowQueueConsumer,
+  type DeliveryMessage,
+  type QueueLike,
+} from "./queue";
 export type {
   DurableObjectNamespaceLike,
   DurableObjectStateLike,

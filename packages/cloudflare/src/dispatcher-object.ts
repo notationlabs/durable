@@ -5,6 +5,7 @@ import {
   DEFAULT_DISPATCHER_CONCURRENCY,
   DEFAULT_LEASE_DURATION,
   REDELIVERY_DELAY_BASE,
+  type ExecutionLease,
   type MiddlewareFunction,
   type WorkflowInvoker,
   type WorkflowRouter,
@@ -22,10 +23,13 @@ import {
   type DeliveryReply,
   type DeliveryRequest,
   type DeliveryRunner,
+  type RuntimeCall,
 } from "./delivery";
 import { createClaimLoop } from "./claim-loop";
 import { inDispatcher, waitForDeliveries, type WorkflowDestination } from "./destination";
 import { DurableObjectSqliteDriver } from "./do-sqlite-driver";
+import { consoleLogger } from "./logger";
+import type { DeliveryCalls, DeliveryCallsHost } from "./queue-calls";
 import type { DurableObjectNamespaceLike, DurableObjectStateLike } from "./storage";
 
 export type DispatcherObjectOptions<Router extends WorkflowRouter> = {
@@ -82,12 +86,6 @@ const ALARM_MARGIN = 1_000;
  */
 const ALARM_RETRY_DELAY = 500;
 const MAX_ALARM_RETRY_DELAY = 60_000;
-
-const consoleLogger = {
-  info: (...args: unknown[]) => console.log(...args),
-  warn: (...args: unknown[]) => console.warn(...args),
-  error: (...args: unknown[]) => console.error(...args),
-} as unknown as Logger;
 
 /**
  * Runs workflows inside one Durable Object, the dispatcher. The object's
@@ -347,6 +345,8 @@ function createHost<Router extends WorkflowRouter>(
   return {
     runtime,
     invoker,
+    /** The calls that deliveries in other isolates make, when the destination takes them. */
+    calls: loop.calls,
 
     /** Serves the trigger, poll, wait, list, events and cancel routes. */
     async fetch(request: Request): Promise<Response> {
@@ -517,7 +517,7 @@ export function DispatcherObject<Router extends WorkflowRouter>(
 ): DispatcherObjectClass<Router> {
   const logger = options.logger ?? consoleLogger;
 
-  class DispatcherObject extends DurableObject implements DeliveryRunner {
+  class DispatcherObject extends DurableObject implements DeliveryRunner, DeliveryCallsHost {
     #host: ReturnType<typeof createDispatcherObject<Router>> | undefined;
     #delivering = false;
 
@@ -556,6 +556,28 @@ export function DispatcherObject<Router extends WorkflowRouter>(
 
     async durableStopDelivery() {
       if (this.#delivering) this.ctx.abort?.(DELIVERY_STOPPED);
+    }
+
+    get #calls(): DeliveryCalls {
+      const { calls } = this.durable;
+      if (!calls) throw new Error("This DispatcherObject's destination takes no calls from deliveries");
+      return calls;
+    }
+
+    durableBeginDelivery(lease: ExecutionLease) {
+      return this.#calls.begin(lease);
+    }
+
+    durableRuntimeCall(...args: Parameters<RuntimeCall>) {
+      return this.#calls.call(...args);
+    }
+
+    durableRenewDelivery(lease: ExecutionLease) {
+      return this.#calls.renew(lease);
+    }
+
+    durableSettleDelivery(lease: ExecutionLease, reply: DeliveryReply) {
+      return this.#calls.settle(lease, reply);
     }
   }
 
