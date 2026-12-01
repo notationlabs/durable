@@ -108,6 +108,8 @@ export type ExecutionLease = {
 export type ExecutionClaimFilter = {
   /** Claims only executions whose ID is in this list. An empty list claims nothing. */
   executionIds?: readonly string[];
+  /** Claims only executions of the workflows in this list. An empty list claims nothing. */
+  workflowIds?: readonly string[];
 };
 
 /**

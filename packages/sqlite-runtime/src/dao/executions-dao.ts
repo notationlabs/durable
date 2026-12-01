@@ -153,20 +153,23 @@ export class ExecutionsDao {
 
   /**
    * Up to `limit` claimable execution IDs, earliest due first. `now` is a
-   * millisecond Unix timestamp from the runtime clock. When `executionIds` is
-   * given, only those executions are considered.
+   * millisecond Unix timestamp from the runtime clock. When `executionIds` or
+   * `workflowIds` is given, only the executions that match are considered.
    */
   getClaimableIds(
     now: number,
     limit: number,
-    executionIds?: readonly string[]
+    filter: { executionIds?: readonly string[]; workflowIds?: readonly string[] } = {}
   ) {
+    const { executionIds, workflowIds } = filter;
     return this.db
       .query<ExecutionIdRow>(
         `SELECT execution_id FROM executions
          WHERE next_claim_at IS NOT NULL AND next_claim_at <= $now
            AND ($executionIds IS NULL
              OR execution_id IN (SELECT value FROM json_each($executionIds)))
+           AND ($workflowIds IS NULL
+             OR +workflow_id IN (SELECT value FROM json_each($workflowIds)))
          ORDER BY next_claim_at, execution_id
          LIMIT $limit`
       )
@@ -174,6 +177,7 @@ export class ExecutionsDao {
         $now: now,
         $limit: limit,
         $executionIds: executionIds ? JSON.stringify(executionIds) : null,
+        $workflowIds: workflowIds ? JSON.stringify(workflowIds) : null,
       })
       .map((row) => row.execution_id);
   }
@@ -217,14 +221,30 @@ export class ExecutionsDao {
     return Number(changes) > 0;
   }
 
-  /** The earliest `next_claim_at` of any execution, or null when none is waiting to be claimed. */
-  getEarliestClaimAt(): number | null {
-    const row = this.db
-      .query<{ next_claim_at: number | null }>(
-        `SELECT MIN(next_claim_at) AS next_claim_at FROM executions
-         WHERE next_claim_at IS NOT NULL`
-      )
-      .get();
+  /**
+   * The earliest `next_claim_at` of any execution, or of the executions of
+   * `workflowIds`, or null when none is waiting to be claimed. With
+   * `workflowIds`, the read walks the `next_claim_at` index and skips the
+   * executions of other workflows. The `+` keeps SQLite from reading the
+   * `workflow_id` index instead, which holds finished executions too.
+   */
+  getEarliestClaimAt(workflowIds?: readonly string[]): number | null {
+    const row = workflowIds
+      ? this.db
+          .query<{ next_claim_at: number | null }>(
+            `SELECT next_claim_at FROM executions
+             WHERE next_claim_at IS NOT NULL
+               AND +workflow_id IN (SELECT value FROM json_each($workflowIds))
+             ORDER BY next_claim_at
+             LIMIT 1`
+          )
+          .get({ $workflowIds: JSON.stringify(workflowIds) })
+      : this.db
+          .query<{ next_claim_at: number | null }>(
+            `SELECT MIN(next_claim_at) AS next_claim_at FROM executions
+             WHERE next_claim_at IS NOT NULL`
+          )
+          .get();
     return row?.next_claim_at == null ? null : Number(row.next_claim_at);
   }
 

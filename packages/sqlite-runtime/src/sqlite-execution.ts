@@ -234,8 +234,8 @@ export class SqliteExecutionClient implements ExecutionClient {
     maxExpiredDeliveries?: number;
     onDeliveryLimit?: (event: { executionId: string; deliveries: number }) => void;
   }): Promise<ExecutionLease[]> {
-    const executionIds = request.filter?.executionIds;
-    if (request.limit <= 0 || executionIds?.length === 0) return [];
+    const { executionIds, workflowIds } = request.filter ?? {};
+    if (request.limit <= 0 || executionIds?.length === 0 || workflowIds?.length === 0) return [];
     const failed: { executionId: string; deliveries: number }[] = [];
     // The IMMEDIATE transaction holds the write lock, so concurrent claims from
     // any process sharing the file see each other's leases.
@@ -246,7 +246,7 @@ export class SqliteExecutionClient implements ExecutionClient {
       for (const executionId of this.executionsDao.getClaimableIds(
         now,
         request.limit,
-        executionIds
+        request.filter
       )) {
         const state = this.executionsDao.getState(executionId);
         if (!state || !isExecutionClaimable(state, now)) continue;
@@ -311,9 +311,12 @@ export class SqliteExecutionClient implements ExecutionClient {
    * be in the past. For an execution with a live lease it is the time the
    * lease expires plus the redelivery delay. A host that claims on a timer
    * instead of polling, such as a Durable Object alarm, sets the timer to it.
+   * With `workflowIds`, only the executions of those workflows count, and an
+   * empty list returns null.
    */
-  nextClaimAt(): number | null {
-    return this.executionsDao.getEarliestClaimAt();
+  nextClaimAt(filter?: { workflowIds?: readonly string[] }): number | null {
+    if (filter?.workflowIds?.length === 0) return null;
+    return this.executionsDao.getEarliestClaimAt(filter?.workflowIds);
   }
 
   /**

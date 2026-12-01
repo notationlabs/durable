@@ -1224,6 +1224,21 @@ export function registerExecutionClientConformance({
         expect(await claimedIds(runtime)).toEqual(["a", "c"]);
       });
 
+      it("claims only the executions of the requested workflows", async ({ runtime }) => {
+        await admit(runtime, "a", "send-email");
+        await admit(runtime, "b", "render-video");
+        await admit(runtime, "c", "send-email");
+        await admit(runtime, "d", "ping");
+        const claimWorkflows = (workflowIds: string[]) =>
+          runtime.executions.claimDue({ limit: 100, duration: LEASE, filter: { workflowIds } });
+
+        expect(await claimWorkflows([])).toEqual([]);
+        const leases = await claimWorkflows(["send-email", "ping", "unknown"]);
+        expect(leases.map((lease) => lease.executionId).sort()).toEqual(["a", "c", "d"]);
+        expect(await runtime.executions.get("b")).toMatchObject({ status: "admitted" });
+        expect(await claimedIds(runtime)).toEqual(["b"]);
+      });
+
       it("marks a claimed execution running", async ({ runtime }) => {
         await admit(runtime, "running");
         expect(await runtime.executions.get("running")).toMatchObject({ status: "admitted" });

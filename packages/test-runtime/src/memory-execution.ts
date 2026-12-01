@@ -272,10 +272,12 @@ export class MemoryExecutionClient implements ExecutionClient {
   }): Promise<ExecutionLease[]> {
     const now = this.clock();
     const ids = request.filter?.executionIds && new Set(request.filter.executionIds);
+    const workflowIds = request.filter?.workflowIds && new Set(request.filter.workflowIds);
     const claimable = [...this.executions.values()]
       .filter(
         (state) =>
           (!ids || ids.has(state.executionId)) &&
+          (!workflowIds || workflowIds.has(state.workflowId)) &&
           isExecutionClaimable(state, now)
       )
       .map((state) => ({ state, at: nextClaimAt(state)! }))
