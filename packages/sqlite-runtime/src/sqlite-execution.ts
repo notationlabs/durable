@@ -317,6 +317,15 @@ export class SqliteExecutionClient implements ExecutionClient {
   }
 
   /**
+   * The leases that have not expired, with the workflow of each execution. A
+   * host that counts the deliveries in flight reads them when it starts, to
+   * count the leases that an earlier instance handed out.
+   */
+  liveLeases(): (ExecutionLease & { workflowId: string })[] {
+    return this.executionsDao.getLiveLeases(this.clock());
+  }
+
+  /**
    * Applies a fenced transition in one transaction. The transition checks the
    * lease against the stored token, so the check and the write are atomic.
    */

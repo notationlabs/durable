@@ -177,6 +177,29 @@ export class ExecutionsDao {
       .map((row) => row.execution_id);
   }
 
+  /**
+   * The leases that have not expired at `now`. An execution with a lease has
+   * a `next_claim_at` until it is terminal, so the read uses that index.
+   */
+  getLiveLeases(now: number) {
+    return this.db
+      .query<
+        Pick<ExecutionRow, "execution_id" | "workflow_id" | "lease_token"> & {
+          lease_expires_at: number;
+        }
+      >(
+        `SELECT execution_id, workflow_id, lease_token, lease_expires_at FROM executions
+         WHERE next_claim_at IS NOT NULL AND lease_expires_at > $now`
+      )
+      .all({ $now: now })
+      .map((row) => ({
+        executionId: row.execution_id,
+        workflowId: row.workflow_id,
+        token: Number(row.lease_token),
+        expiresAt: Number(row.lease_expires_at),
+      }));
+  }
+
   /** The earliest `next_claim_at` of any execution, or null when none is waiting to be claimed. */
   getEarliestClaimAt(): number | null {
     const row = this.db

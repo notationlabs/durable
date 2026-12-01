@@ -104,3 +104,22 @@ test("a delivery that never reports is started again after its lease expires", a
     result: "on time",
   });
 }, 10_000);
+
+test("a new instance counts the leases that an earlier instance handed out", async () => {
+  const remote = createRemote();
+  const { object, sdk } = createDispatcher(remote.destination, { concurrency: 1 });
+
+  await sdk.trigger({ workflowId: "workflow", executionId: "before" });
+  await expect.poll(() => remote.started.length).toBe(1);
+  object.restart();
+  await sdk.trigger({ workflowId: "workflow", executionId: "after" });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(remote.started.map((d) => d.event.executionId)).toEqual(["before"]);
+
+  // The delivery reports to the new instance, which frees the slot.
+  await remote.settle(remote.started[0], "settled");
+  await expect.poll(() => remote.started.map((d) => d.event.executionId)).toEqual([
+    "before",
+    "after",
+  ]);
+});
