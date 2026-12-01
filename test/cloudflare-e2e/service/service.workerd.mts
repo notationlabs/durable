@@ -81,3 +81,12 @@ test("deliveries that wait run at the same time, up to the concurrency", async (
   // The default concurrency is 10, so the ten steps wait at the same time.
   expect(Date.now() - started).toBeLessThan(2_500);
 });
+
+test("a delivery hands over after handOverAfter, and the next delivery carries on", async () => {
+  const sdk = createDispatcher();
+
+  const execution = await sdk.trigger({ workflowId: "steps" });
+
+  // handOverAfter is 1 s, so each delivery runs three steps of 400 ms.
+  expect(await execution.waitForResult()).toBe(2);
+});

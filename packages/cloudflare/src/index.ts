@@ -28,7 +28,9 @@ export {
   type WorkflowServiceClass,
   type WorkflowServiceOptions,
 } from "./service";
+export type { LeaseStatus } from "./claim-loop";
 export type {
+  DeliveryCallReply,
   DeliveryStarter,
   DispatcherDeliveryMethods,
   StartDeliveryRequest,

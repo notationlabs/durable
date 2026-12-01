@@ -44,5 +44,21 @@ const hold = createWorkflow(async function* (step, event: { params: { ms: number
   });
 });
 
-export const router = { double, delayed, child, parent, failing, hold };
+// Each step returns a value drawn when the delivery replays the workflow, so
+// the steps that ran in one delivery return the same value.
+const steps = createWorkflow(async function* (step) {
+  const delivery = Math.random();
+  const marks: number[] = [];
+  for (const name of ["a", "b", "c", "d"]) {
+    marks.push(
+      yield* step.run(name, async () => {
+        await sleep(400);
+        return delivery;
+      })
+    );
+  }
+  return new Set(marks).size;
+});
+
+export const router = { double, delayed, child, parent, failing, hold, steps };
 export type Router = typeof router;

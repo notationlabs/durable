@@ -27,11 +27,24 @@ export const SERVICE_LEASE_DURATION = 35_000;
 export const SERVICE_MAX_EXPIRED_DELIVERIES = 3;
 
 /**
+ * The default `handOverAfter` of `WorkflowService`. A delivery that has run
+ * for 15 s hands over before it starts another step, so every step has at
+ * least 15 s before Cloudflare stops the delivery at 30 s.
+ */
+export const SERVICE_HAND_OVER_AFTER = 15_000;
+
+/** Why the execution of a service delivery reaches `maxExpiredDeliveries`. */
+const SERVICE_DELIVERY_LIMIT_HINT =
+  "Cloudflare stops a service delivery after 30 s, so a step that runs for longer never " +
+  "finishes. Give the workflow another destination, such as toQueue or toDurableObject";
+
+/**
  * Runs each delivery in a stateless Worker, through a service binding to a
  * `WorkflowService` entrypoint. The dispatcher calls the entrypoint once to
  * start the delivery and does not wait for it. A delivery runs for at most
  * 30 s, and its lease lasts 35 s and is not renewed. `maxExpiredDeliveries`
- * is 3 by default.
+ * is 3 by default, and the `DeliveryLimitError` of an execution that
+ * reaches it names the 30 s limit.
  *
  * ```ts
  * export class Dispatcher extends DispatcherObject<Router>({
@@ -50,6 +63,7 @@ export function toService<Router extends WorkflowRouter>(
       ...limits,
       leaseDuration: SERVICE_LEASE_DURATION,
     },
+    deliveryLimitHint: SERVICE_DELIVERY_LIMIT_HINT,
     connect(dispatcher) {
       const dispatcherId = dispatcher.ctx.id?.toString();
       if (!dispatcherId) throw new Error("toService needs the ID of the dispatcher's Durable Object");
@@ -75,6 +89,15 @@ export type WorkflowServiceOptions<Router extends WorkflowRouter> = {
    * Worker's `env`. The binding names the dispatcher's script with `script_name`.
    */
   dispatcher: (env: any) => DurableObjectNamespaceLike;
+  /**
+   * How long a delivery runs before it hands over, in milliseconds. At the
+   * next step boundary after this time, the delivery ends as suspended until
+   * now, and the dispatcher starts another delivery that carries on.
+   * Cloudflare stops a delivery after 30 s, so a step that starts before
+   * this time has at least 30 s minus `handOverAfter` to finish.
+   * @default 15_000
+   */
+  handOverAfter?: number;
   /** @default a logger that writes to `console` */
   logger?: Logger;
 };
@@ -96,12 +119,14 @@ export type WorkflowServiceClass = new (ctx: any, env: any) => WorkerEntrypoint 
  * Each delivery runs after the call that started it has returned, so
  * Cloudflare stops it after 30 s. A delivery that is stopped reports
  * nothing, and the dispatcher starts the execution again when its lease
- * expires.
+ * expires. To run past 30 s, a delivery hands over after `handOverAfter`.
  */
 export function WorkflowService<Router extends WorkflowRouter>(
   options: WorkflowServiceOptions<Router>
 ): WorkflowServiceClass {
   const logger = options.logger ?? consoleLogger;
+  const handOverAfter = options.handOverAfter ?? SERVICE_HAND_OVER_AFTER;
+  if (!(handOverAfter >= 0)) throw new RangeError("handOverAfter must not be negative");
 
   class WorkflowService extends WorkerEntrypoint implements DeliveryStarter {
     async durableStartDelivery(request: StartDeliveryRequest) {
@@ -110,6 +135,7 @@ export function WorkflowService<Router extends WorkflowRouter>(
         runRemoteDelivery(request, {
           router: options.router,
           logger,
+          handOverAfter,
           dispatcher: () =>
             namespace.get(namespace.idFromString(request.dispatcherId)) as DispatcherDeliveryMethods,
         })

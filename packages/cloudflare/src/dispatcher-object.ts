@@ -547,8 +547,8 @@ export function DispatcherObject<Router extends WorkflowRouter>(
       return this.durable.deliveries.durableBeginDelivery(lease);
     }
 
-    durableDeliveryCall(...args: Parameters<RuntimeCall>) {
-      return this.durable.deliveries.durableDeliveryCall(...args);
+    durableDeliveryCall(lease: ExecutionLease, ...args: Parameters<RuntimeCall>) {
+      return this.durable.deliveries.durableDeliveryCall(lease, ...args);
     }
 
     durableRenewDelivery(lease: ExecutionLease) {

@@ -6,6 +6,7 @@ import {
   executionNotFound,
   expiredDeliveryCountAt,
   isExecutionClaimable,
+  isLeaseCurrent,
   isTerminalExecutionStatus,
   matchExecutionAdmission,
   matchStartRequest,
@@ -233,6 +234,7 @@ export class SqliteExecutionClient implements ExecutionClient {
     filter?: ExecutionClaimFilter;
     maxExpiredDeliveries?: number;
     onDeliveryLimit?: (event: { executionId: string; deliveries: number }) => void;
+    deliveryLimitHint?: string;
   }): Promise<ExecutionLease[]> {
     const { executionIds, workflowIds } = request.filter ?? {};
     if (request.limit <= 0 || executionIds?.length === 0 || workflowIds?.length === 0) return [];
@@ -255,6 +257,7 @@ export class SqliteExecutionClient implements ExecutionClient {
           now,
           duration: request.duration,
           maxExpiredDeliveries: request.maxExpiredDeliveries,
+          deliveryLimitHint: request.deliveryLimitHint,
         });
         this.executionsDao.updateState(state, claimed.state);
         if (claimed.lease === null) {
@@ -336,6 +339,19 @@ export class SqliteExecutionClient implements ExecutionClient {
    */
   beginDelivery(lease: ExecutionLease): boolean {
     return this.executionsDao.markBegun(lease.executionId, lease.token);
+  }
+
+  /**
+   * Whether `lease` is still the execution's current lease. `lost` means that
+   * another claim holds the execution or that the lease has ended. `cancelled`
+   * means that the execution is cancelled, as a forced cancel ends the lease.
+   * A host whose deliveries run elsewhere sends this with its replies, so that
+   * a delivery stops once its lease is not current.
+   */
+  leaseStatus(lease: ExecutionLease): "current" | "lost" | "cancelled" {
+    const state = this.executionsDao.getState(lease.executionId);
+    if (state && isLeaseCurrent(state, lease)) return "current";
+    return state?.status === "cancelled" ? "cancelled" : "lost";
   }
 
   /**

@@ -111,6 +111,12 @@ export interface WorkflowDestination<Router extends WorkflowRouter = WorkflowRou
    * applied. The dispatcher applies the common defaults to the rest.
    */
   readonly limits?: DestinationLimits;
+  /**
+   * Added to the message of the `DeliveryLimitError` of an execution that
+   * reaches `maxExpiredDeliveries`, such as why this destination's deliveries
+   * end and what to change.
+   */
+  readonly deliveryLimitHint?: string;
   /** Called once for each instance of the dispatcher, before its first claim. */
   connect(dispatcher: DispatcherContext): Destination;
 }

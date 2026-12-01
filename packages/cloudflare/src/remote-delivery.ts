@@ -1,5 +1,6 @@
 import type { Logger } from "pino";
 import {
+  InfrastructureError,
   LeaseLostError,
   WorkflowRunner,
   decodeExecutionEvent,
@@ -11,7 +12,7 @@ import {
   type WorkflowRouter,
 } from "@durable/core";
 import type { SqliteRuntime } from "@durable/sqlite-runtime";
-import type { ClaimLoop } from "./claim-loop";
+import type { ClaimLoop, LeaseStatus } from "./claim-loop";
 import type { Delivery, DeliveryReport } from "./destination";
 import type { DeliveryReply, DeliveryRequest } from "./delivery";
 import {
@@ -52,7 +53,19 @@ export interface DeliveryStarter {
   durableStartDelivery(request: StartDeliveryRequest): Promise<void>;
 }
 
-/** The methods that the dispatcher serves to a delivery that runs elsewhere. */
+/**
+ * The dispatcher's reply to one call of a delivery. `lease` says whether the
+ * delivery's lease is still current. When it is not, the dispatcher has not
+ * run the call, and the delivery must run no more workflow code.
+ */
+export type DeliveryCallReply = RuntimeReply & { lease: LeaseStatus };
+
+/**
+ * The methods that the dispatcher serves to a delivery that runs elsewhere.
+ * The replies to the calls that a delivery makes while it runs say whether
+ * its lease is still current, so that a delivery that the dispatcher cannot
+ * stop, such as one in a stateless Worker, stops itself.
+ */
 export interface DispatcherDeliveryMethods {
   /**
    * Begins the delivery under `lease`, for a destination that sends only the
@@ -63,13 +76,19 @@ export interface DispatcherDeliveryMethods {
   durableBeginDelivery(
     lease: ExecutionLease
   ): Promise<Omit<StartDeliveryRequest, "dispatcherId"> | null>;
-  /** Runs one call of the delivery on the dispatcher's runtime, such as a step write. */
-  durableDeliveryCall(...args: Parameters<RuntimeCall>): Promise<RuntimeReply>;
   /**
-   * Extends `lease` by its destination's lease duration. Resolves with false
-   * when the lease is lost: the delivery must then run no more workflow code.
+   * Runs one call of the delivery under `lease` on the dispatcher's runtime,
+   * such as a step write, if the lease is current.
    */
-  durableRenewDelivery(lease: ExecutionLease): Promise<boolean>;
+  durableDeliveryCall(
+    lease: ExecutionLease,
+    ...args: Parameters<RuntimeCall>
+  ): Promise<DeliveryCallReply>;
+  /**
+   * Extends `lease` by its destination's lease duration. Resolves with
+   * `current` when it did, and otherwise with why the lease is not current.
+   */
+  durableRenewDelivery(lease: ExecutionLease): Promise<LeaseStatus>;
   /** Reports how the delivery under `lease` ended. */
   durableReportDelivery(lease: ExecutionLease, reply: DeliveryReply): Promise<void>;
 }
@@ -111,8 +130,9 @@ export function createStartRequest(
 /** Returns the dispatcher's side of the methods in `DispatcherDeliveryMethods`. */
 export function serveDeliveries(
   runtime: SqliteRuntime,
-  loop: Pick<ClaimLoop, "begin" | "renew" | "settle">
+  loop: Pick<ClaimLoop, "begin" | "renew" | "settle" | "leaseStatus">
 ): DispatcherDeliveryMethods {
+  const call = serveRuntime(runtime);
   return {
     async durableBeginDelivery(lease) {
       const begun = await loop.begin(lease);
@@ -122,10 +142,19 @@ export function serveDeliveries(
         renewEvery: begun.leaseDuration / 3,
       };
     },
-    durableDeliveryCall: serveRuntime(runtime),
+    async durableDeliveryCall(lease, client, method, args) {
+      const status = loop.leaseStatus(lease);
+      if (status !== "current") {
+        const error = new InfrastructureError(new LeaseLostError(lease.executionId));
+        return { ok: false, ...encodeError(error), lease: status };
+      }
+      return { ...(await call(client, method, args)), lease: status };
+    },
     async durableRenewDelivery(lease) {
       const result = await loop.renew(lease);
-      return result.status !== "lost";
+      if (result.status !== "lost") return "current";
+      const status = loop.leaseStatus(lease);
+      return status === "current" ? "lost" : status;
     },
     async durableReportDelivery(lease, reply) {
       let report: DeliveryReport;
@@ -147,9 +176,17 @@ export function serveDeliveries(
  * dispatcher. Every read and write of the execution's records is a call to
  * the dispatcher.
  *
+ * The delivery stops itself, as the dispatcher cannot stop it:
+ *
+ * - With `handOverAfter`, a delivery that has run that long ends at its next
+ *   step boundary as suspended until now. The dispatcher then claims the
+ *   execution again at once, and starts a new delivery that replays the
+ *   recorded steps and carries on.
+ * - When the reply to a call or a renewal says that the lease is lost, or
+ *   that the execution was cancelled, the delivery's signal aborts, so the
+ *   workflow code stops at its next step, and the delivery reports nothing.
+ *
  * With `request.renewEvery`, the delivery renews its lease on that interval.
- * When a renewal finds the lease lost, the delivery's signal aborts, so the
- * workflow code stops at its next step, and the delivery reports nothing.
  *
  * `dispatcher` returns a stub for the dispatcher's object. It is called for
  * each call, because a stub stays broken after its object is reset.
@@ -163,26 +200,44 @@ export async function runRemoteDelivery(
     router: WorkflowRouter;
     dispatcher: () => DispatcherDeliveryMethods;
     logger: Logger;
+    /**
+     * How long the delivery runs before it hands over, in milliseconds.
+     * @default the delivery does not hand over
+     */
+    handOverAfter?: number;
     /** The clock the delivery reads, such as for the end of a delay. @default Date.now */
     clock?: () => number;
   }
 ): Promise<void> {
   const { event, lease, cancellation } = request;
-  const { dispatcher, logger } = options;
-  const call: RuntimeCall = (client, method, args) =>
-    dispatcher().durableDeliveryCall(client, method, args);
-  const steps = request.steps && { executionId: event.executionId, records: request.steps };
-  const runtime = new RemoteRuntime(call, { steps, clock: options.clock });
-  const runner = new WorkflowRunner(runtime, { router: options.router, logger });
+  const { dispatcher, logger, handOverAfter } = options;
+  const clock = options.clock ?? Date.now;
+  const deadline = handOverAfter === undefined ? undefined : clock() + handOverAfter;
   const controller = new AbortController();
+  const stopUnlessCurrent = (status: LeaseStatus) => {
+    if (status === "current" || controller.signal.aborted) return;
+    logger.warn(
+      { executionId: lease.executionId, token: lease.token },
+      status === "cancelled"
+        ? "The execution was cancelled; this delivery stops without an outcome"
+        : "Lease was lost; this delivery stops without an outcome"
+    );
+    controller.abort(new LeaseLostError(lease.executionId));
+  };
+  const call: RuntimeCall = async (client, method, args) => {
+    const reply = await dispatcher().durableDeliveryCall(lease, client, method, args);
+    stopUnlessCurrent(reply.lease);
+    return reply;
+  };
+  const steps = request.steps && { executionId: event.executionId, records: request.steps };
+  const runtime = new RemoteRuntime(call, { steps, clock });
+  const runner = new WorkflowRunner(runtime, { router: options.router, logger });
   let renewing = false;
   const renew = async () => {
     if (renewing || controller.signal.aborted) return;
     renewing = true;
     try {
-      if (!(await dispatcher().durableRenewDelivery(lease))) {
-        controller.abort(new LeaseLostError(lease.executionId));
-      }
+      stopUnlessCurrent(await dispatcher().durableRenewDelivery(lease));
     } catch (err) {
       // The lease stays current until another claim takes the execution, so
       // the next renewal tries again.
@@ -196,7 +251,12 @@ export async function runRemoteDelivery(
   try {
     const outcome = await runner.run(
       { ...event, ...decodeExecutionEvent(event) },
-      { lease, signal: controller.signal, ...(cancellation ? { cancellation } : {}) }
+      {
+        lease,
+        signal: controller.signal,
+        ...(cancellation ? { cancellation } : {}),
+        ...(deadline !== undefined ? { deadline } : {}),
+      }
     );
     reply = { status: "outcome", outcome: encodeWorkflowRunOutcome(outcome) };
   } catch (error) {
@@ -204,7 +264,8 @@ export async function runRemoteDelivery(
   } finally {
     clearInterval(timer);
   }
-  // The dispatcher freed the slot of a lost lease, and would refuse the report.
+  // The dispatcher has freed the slot of a lease that is not current, and
+  // would refuse the report.
   if (controller.signal.aborted) return;
   try {
     await dispatcher().durableReportDelivery(lease, reply);

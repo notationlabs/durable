@@ -12,6 +12,12 @@ export type DeliveryMessage = {
   lease: ExecutionLease;
 };
 
+/**
+ * The default `handOverAfter` of `workflowQueueConsumer`. Cloudflare stops a
+ * consumer's invocation after 15 minutes.
+ */
+export const QUEUE_HAND_OVER_AFTER = 10 * 60_000;
+
 /** The part of a Queue binding that the dispatcher uses. */
 export interface QueueLike {
   send(message: DeliveryMessage): Promise<unknown>;
@@ -93,16 +99,28 @@ export function workflowQueueConsumer<Env = any>(options: {
   router: WorkflowRouter;
   /** Returns the namespace of the dispatcher's class from the Worker's `env`. */
   dispatcher: (env: Env) => unknown;
+  /**
+   * How long a delivery runs before it hands over, in milliseconds. At the
+   * next step boundary after this time, the delivery ends as suspended until
+   * now, and the dispatcher sends another delivery that carries on.
+   * Cloudflare stops an invocation after 15 minutes.
+   * @default 600_000
+   */
+  handOverAfter?: number;
   /** @default a logger that writes to `console` */
   logger?: Logger;
 }) {
   const logger = options.logger ?? consoleLogger;
+  const handOverAfter = options.handOverAfter ?? QUEUE_HAND_OVER_AFTER;
+  if (!(handOverAfter >= 0)) throw new RangeError("handOverAfter must not be negative");
 
   const run = async (body: DeliveryMessage, namespace: DurableObjectNamespaceLike) => {
     const dispatcher = () =>
       namespace.get(namespace.idFromString(body.dispatcher)) as DispatcherDeliveryMethods;
     const request = await dispatcher().durableBeginDelivery(body.lease);
-    if (request) await runRemoteDelivery(request, { router: options.router, logger, dispatcher });
+    if (request) {
+      await runRemoteDelivery(request, { router: options.router, logger, handOverAfter, dispatcher });
+    }
   };
 
   return async (batch: { messages: readonly QueueMessageLike[] }, env: Env): Promise<void> => {

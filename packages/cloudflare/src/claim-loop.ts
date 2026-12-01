@@ -22,6 +22,13 @@ import type {
 } from "./destination";
 import type { DurableObjectStateLike } from "./storage";
 
+/**
+ * Whether a delivery's lease is still held. `lost`: another claim holds the
+ * execution, or the lease has ended. `cancelled`: the execution was
+ * cancelled, which ended the lease.
+ */
+export type LeaseStatus = "current" | "lost" | "cancelled";
+
 /** The lease of a destination that does not set its own. */
 export const DEFAULT_DESTINATION_LEASE_DURATION = 60_000;
 
@@ -32,6 +39,7 @@ export type Route = {
   concurrency: number;
   leaseDuration: number;
   maxExpiredDeliveries?: number;
+  deliveryLimitHint?: string;
   /** The workflows whose deliveries this route starts. @default every workflow */
   workflowIds?: readonly string[];
 };
@@ -85,6 +93,7 @@ function toRoute(destination: WorkflowDestination<any>, workflowIds?: string[]):
     concurrency,
     leaseDuration,
     ...(maxExpiredDeliveries !== undefined ? { maxExpiredDeliveries } : {}),
+    ...(destination.deliveryLimitHint ? { deliveryLimitHint: destination.deliveryLimitHint } : {}),
     ...(workflowIds ? { workflowIds } : {}),
   };
 }
@@ -164,11 +173,14 @@ export function createClaimLoop(params: {
       "Lease was lost to another claim; this delivery stops without an outcome"
     );
 
-  const onDeliveryLimit = (event: { executionId: string; deliveries: number }) => {
+  const onDeliveryLimit = (
+    event: { executionId: string; deliveries: number },
+    hint: string | undefined
+  ) => {
     logger.error(event, "Execution failed: its deliveries reached the limit of expired leases");
     // The claim has committed, so a throw here would lose the other leases it took.
     try {
-      emitter.emit(event.executionId, new DeliveryLimitError(event.deliveries));
+      emitter.emit(event.executionId, new DeliveryLimitError(event.deliveries, hint));
     } catch (err) {
       logger.error({ err, executionId: event.executionId }, "A workflowEndEmitter listener threw");
     }
@@ -315,7 +327,8 @@ export function createClaimLoop(params: {
         duration: route.leaseDuration,
         filter: route.workflowIds && { workflowIds: route.workflowIds },
         maxExpiredDeliveries: route.maxExpiredDeliveries,
-        onDeliveryLimit,
+        deliveryLimitHint: route.deliveryLimitHint,
+        onDeliveryLimit: (event) => onDeliveryLimit(event, route.deliveryLimitHint),
       });
     } finally {
       route.claiming -= slots;
@@ -378,6 +391,17 @@ export function createClaimLoop(params: {
       const renewed = await renewOn(route, lease);
       if (renewed.status === "lost") return undefined;
       return { delivery: toDelivery(record, renewed.lease), leaseDuration: route.leaseDuration };
+    },
+
+    /**
+     * Whether `lease` is still the execution's current lease, for a delivery
+     * that runs elsewhere. A lease that is not current stops counting
+     * against its route's `concurrency`.
+     */
+    leaseStatus(lease: ExecutionLease): LeaseStatus {
+      const status = executions.leaseStatus(lease);
+      if (status !== "current" && forget(lease)) onSlotFreed();
+      return status;
     },
 
     /** The leases handed out that have not settled, expired or been lost. */

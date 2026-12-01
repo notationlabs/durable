@@ -9,6 +9,8 @@ const silent = { info() {}, warn() {}, error() {} } as unknown as Logger;
 export class Workflows extends WorkflowService({
   router,
   dispatcher: (env) => env.DISPATCHER,
+  // Short, so that a test sees a delivery hand over.
+  handOverAfter: 1_000,
   logger: silent,
 }) {}
 

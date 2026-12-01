@@ -269,6 +269,7 @@ export class MemoryExecutionClient implements ExecutionClient {
     filter?: ExecutionClaimFilter;
     maxExpiredDeliveries?: number;
     onDeliveryLimit?: (event: { executionId: string; deliveries: number }) => void;
+    deliveryLimitHint?: string;
   }): Promise<ExecutionLease[]> {
     const now = this.clock();
     const ids = request.filter?.executionIds && new Set(request.filter.executionIds);
@@ -295,6 +296,7 @@ export class MemoryExecutionClient implements ExecutionClient {
         now,
         duration: request.duration,
         maxExpiredDeliveries: request.maxExpiredDeliveries,
+        deliveryLimitHint: request.deliveryLimitHint,
       });
       this.executions.set(state.executionId, claimed.state);
       if (claimed.lease === null) {
