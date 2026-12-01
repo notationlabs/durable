@@ -4,7 +4,7 @@ import type { ExecutionLease, WorkflowRouter } from "@durable/core";
 import type { DestinationLimits, WorkflowDestination } from "./destination";
 import { consoleLogger } from "./logger";
 import { createStartRequest, runRemoteDelivery, type StartDeliveryRequest } from "./remote-delivery";
-import type { DurableObjectNamespaceLike } from "./storage";
+import { requireBinding, type DurableObjectNamespaceLike } from "./storage";
 
 /** The reason a `WorkflowObject` instance aborts with when the dispatcher stops its delivery. */
 export const DELIVERY_STOPPED = "The delivery was stopped";
@@ -52,7 +52,11 @@ export function toDurableObject<Router extends WorkflowRouter = WorkflowRouter>(
     connect(dispatcher) {
       const { id } = dispatcher.ctx;
       const dispatcherId = id.toString();
-      let namespace = binding(dispatcher.env);
+      let namespace = requireBinding(
+        binding(dispatcher.env),
+        "idFromName",
+        "The Durable Object namespace of toDurableObject"
+      );
       // A dispatcher in a jurisdiction runs its deliveries in the same one.
       if (id.jurisdiction && namespace.jurisdiction) {
         namespace = namespace.jurisdiction(id.jurisdiction);
@@ -122,7 +126,11 @@ export function WorkflowObject<Router extends WorkflowRouter>(
       this.ctx.waitUntil(
         runRemoteDelivery(request, {
           router: options.router,
-          namespace: options.dispatcher(this.env),
+          namespace: requireBinding(
+            options.dispatcher(this.env),
+            "idFromString",
+            "The dispatcher namespace of WorkflowObject"
+          ),
           logger,
           onStopped: () => this.ctx.abort?.(DELIVERY_STOPPED),
         })

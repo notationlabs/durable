@@ -9,7 +9,7 @@ import {
   type DeliveryStarter,
   type StartDeliveryRequest,
 } from "./remote-delivery";
-import type { DurableObjectNamespaceLike } from "./storage";
+import { requireBinding, type DurableObjectNamespaceLike } from "./storage";
 
 /**
  * The lease of a service delivery. Cloudflare stops a Worker 30 s after the
@@ -65,7 +65,11 @@ export function toService<Router extends WorkflowRouter = WorkflowRouter>(
     deliveryLimitHint: SERVICE_DELIVERY_LIMIT_HINT,
     connect(dispatcher) {
       const dispatcherId = dispatcher.ctx.id.toString();
-      const service = binding(dispatcher.env);
+      const service = requireBinding(
+        binding(dispatcher.env),
+        "durableStartDelivery",
+        "The service binding of toService"
+      );
       return {
         outlivesDispatcher: true,
         async start(delivery) {
@@ -136,7 +140,11 @@ export function WorkflowService<Router extends WorkflowRouter>(
       this.ctx.waitUntil(
         runRemoteDelivery(request, {
           router: options.router,
-          namespace: options.dispatcher(this.env),
+          namespace: requireBinding(
+            options.dispatcher(this.env),
+            "idFromString",
+            "The dispatcher namespace of WorkflowService"
+          ),
           logger,
           handOverAfter,
         })

@@ -31,3 +31,19 @@ export interface DurableObjectNamespaceLike {
   get(id: unknown): unknown;
   jurisdiction?(jurisdiction: string): DurableObjectNamespaceLike;
 }
+
+/**
+ * Returns `binding`, or throws a `TypeError` when it is missing or has no
+ * method `method`, such as when the function that reads it from `env` names
+ * a binding that the Worker does not have. Without this check, every
+ * delivery would fail and be retried, and only the logs would show why.
+ */
+export function requireBinding<T>(binding: T, method: string, description: string): T {
+  if (typeof (binding as Record<string, unknown> | undefined)?.[method] !== "function") {
+    throw new TypeError(
+      `${description} is missing or has no ${method} method. ` +
+        "Check the binding name that is read from env, and the bindings in the Wrangler config."
+    );
+  }
+  return binding;
+}

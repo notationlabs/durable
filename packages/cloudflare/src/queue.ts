@@ -3,7 +3,7 @@ import type { ExecutionLease, WorkflowRouter } from "@durable/core";
 import type { DestinationLimits, WorkflowDestination } from "./destination";
 import { consoleLogger } from "./logger";
 import { runRemoteDelivery, type DispatcherDeliveryMethods } from "./remote-delivery";
-import type { DurableObjectNamespaceLike } from "./storage";
+import { requireBinding, type DurableObjectNamespaceLike } from "./storage";
 
 /** The body of a message that asks the queue's consumer to run one delivery. */
 export type DeliveryMessage = {
@@ -47,7 +47,7 @@ export function toQueue<Router extends WorkflowRouter = WorkflowRouter>(
     limits,
     connect(dispatcher) {
       const dispatcherId = dispatcher.ctx.id.toString();
-      const binding = queue(dispatcher.env);
+      const binding = requireBinding(queue(dispatcher.env), "send", "The Queue binding of toQueue");
       return {
         outlivesDispatcher: true,
         async start({ lease }) {
@@ -94,7 +94,8 @@ export function workflowQueueConsumer<Env = any>(options: {
    * How long a delivery runs before it hands over, in milliseconds. At the
    * next step boundary after this time, the delivery ends as suspended until
    * now, and the dispatcher sends another delivery that carries on.
-   * Cloudflare stops an invocation after 15 minutes.
+   * Cloudflare stops an invocation after 15 minutes. Must be less than
+   * 900_000.
    * @default 600_000
    */
   handOverAfter?: number;
@@ -104,6 +105,11 @@ export function workflowQueueConsumer<Env = any>(options: {
   const logger = options.logger ?? consoleLogger;
   const handOverAfter = options.handOverAfter ?? QUEUE_HAND_OVER_AFTER;
   if (!(handOverAfter >= 0)) throw new RangeError("handOverAfter must not be negative");
+  if (handOverAfter >= 15 * 60_000) {
+    throw new RangeError(
+      "handOverAfter must be less than 900_000: Cloudflare stops a consumer's invocation after 15 minutes"
+    );
+  }
 
   const run = async (body: DeliveryMessage, namespace: DurableObjectNamespaceLike) => {
     const dispatcher = namespace.get(
@@ -116,7 +122,11 @@ export function workflowQueueConsumer<Env = any>(options: {
   };
 
   return async (batch: { messages: readonly QueueMessageLike[] }, env: Env): Promise<void> => {
-    const namespace = options.dispatcher(env);
+    const namespace = requireBinding(
+      options.dispatcher(env),
+      "idFromString",
+      "The dispatcher namespace of workflowQueueConsumer"
+    );
     await Promise.all(
       batch.messages.map(async (message) => {
         try {

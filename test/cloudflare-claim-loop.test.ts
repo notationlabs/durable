@@ -3,8 +3,11 @@ import { afterEach, expect, test } from "vitest";
 import {
   DispatcherObject,
   inDispatcher,
+  toDurableObject,
   toQueue,
   toService,
+  workflowQueueConsumer,
+  WorkflowObject,
   WorkflowService,
   type DestinationLimits,
   type WorkflowDestination,
@@ -316,6 +319,43 @@ test("WorkflowService rejects a handOverAfter of 30 s or more", () => {
   expect(() => WorkflowService({ ...options, handOverAfter: 29_999 })).not.toThrow();
   expect(() => WorkflowService({ ...options, handOverAfter: 30_000 })).toThrow(RangeError);
   expect(() => WorkflowService({ ...options, handOverAfter: -1 })).toThrow(RangeError);
+});
+
+test("workflowQueueConsumer rejects a handOverAfter of 15 minutes or more", () => {
+  const options = { router: { workflow }, dispatcher: () => ({}) as never };
+  expect(() => workflowQueueConsumer({ ...options, handOverAfter: 15 * 60_000 - 1 })).not.toThrow();
+  expect(() => workflowQueueConsumer({ ...options, handOverAfter: 15 * 60_000 })).toThrow(RangeError);
+  expect(() => workflowQueueConsumer({ ...options, handOverAfter: -1 })).toThrow(RangeError);
+});
+
+test("a destination throws a TypeError when its binding is missing or has no method", () => {
+  const context = {
+    ctx: { id: { toString: () => "dispatcher" } },
+    env: { WRONG: {} },
+  } as unknown as DispatcherContext;
+  const missing = (env: any) => env.MISSING;
+  const wrong = (env: any) => env.WRONG;
+  for (const destination of [toService, toQueue, toDurableObject]) {
+    expect(() => destination(missing).connect(context)).toThrow(TypeError);
+    expect(() => destination(wrong).connect(context)).toThrow(TypeError);
+  }
+  expect(() => toQueue(wrong).connect(context)).toThrow(
+    "The Queue binding of toQueue is missing or has no send method"
+  );
+});
+
+test("a delivery class throws a TypeError when the dispatcher namespace is missing", async () => {
+  const request = {} as never;
+  const ctx = { waitUntil() {} };
+  const options = { router: { workflow }, dispatcher: (env: any) => env.MISSING };
+  const Service = WorkflowService(options);
+  await expect(new Service(ctx, {}).durableStartDelivery(request)).rejects.toThrow(TypeError);
+  const Workflows = WorkflowObject(options);
+  await expect(new Workflows(ctx, {}).durableStartDelivery(request)).rejects.toThrow(TypeError);
+  const consume = workflowQueueConsumer(options);
+  await expect(consume({ messages: [] }, {})).rejects.toThrow(
+    "The dispatcher namespace of workflowQueueConsumer is missing or has no idFromString method"
+  );
 });
 
 test("the map needs an entry for every workflow of the router, of that workflow", () => {
