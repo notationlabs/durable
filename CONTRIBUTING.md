@@ -124,7 +124,7 @@ pnpm exec wrangler delete
 | `E2E_MODE` | Deliveries run | `maxExpiredDeliveries` |
 | :--- | :--- | :--- |
 | `isolated` (default) | In other instances of the class | none |
-| `inline` | In the object that claims them (`isolateDeliveries: false`) | none |
+| `inline` | In the object that claims them (`workflows: inDispatcher(router)`) | none |
 | `isolated-limit` | In other instances of the class | 3 |
 | `inline-limit` | In the object that claims them | 3 |
 

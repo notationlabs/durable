@@ -17,17 +17,17 @@ The third row behaves like worker processes do. A step that fails, waits or uses
 
 ## Setup
 
-`WorkflowObject` from `@notation/durable/cloudflare` returns a Durable Object class. The class builds the runtime, the dispatcher and the HTTP routes from the object's `ctx`, serves the routes from `fetch`, and resumes executions from `alarm`. The Worker forwards requests to one instance of it:
+`DispatcherObject` from `@notation/durable/cloudflare` returns a Durable Object class. The class builds the runtime, the dispatcher and the HTTP routes from the object's `ctx`, serves the routes from `fetch`, and resumes executions from `alarm`. The Worker forwards requests to one instance of it:
 
 ::code-group
 
 ```ts [src/worker.ts]
-import { WorkflowObject } from "@notation/durable/cloudflare";
+import { DispatcherObject, inOtherInstances } from "@notation/durable/cloudflare";
 import { ownExecutionsOnly, requireUser } from "./auth";
 import { router } from "./workflows/router";
 
-export class Workflows extends WorkflowObject({
-  router,
+export class Workflows extends DispatcherObject({
+  workflows: inOtherInstances(router),
   basePath: "/durable",
   middleware: [requireUser], // runs on /trigger
   observationMiddleware: [ownExecutionsOnly], // runs on /poll, /wait, /list, /events and /cancel
@@ -56,6 +56,7 @@ export default {
 
 What each setting is for:
 
+- **`workflows`** – This chooses where deliveries run. `inOtherInstances(router)` runs each one in another instance of the class. See [Running deliveries in the object](#running-deliveries-in-the-object) for `inDispatcher(router)`.
 - **`middleware` and `observationMiddleware`** – These decide who may call the routes. The Worker forwards every request to the object, so without them anyone who can reach the Worker's URL can start workflows, read every execution's params and results with `/list`, and cancel executions. `requireUser` and `ownExecutionsOnly` are the functions from [HTTP Server](./http-server.md#auth-and-execution-privacy).
 - **`maxExpiredDeliveries`** – This ends an execution as `failed` when its deliveries keep being interrupted, instead of delivering it again forever. It is optional. See [Limiting redelivery](#limiting-redelivery).
 - **`nodejs_compat`** – The SDK imports `node:events` and `node:crypto`.
@@ -92,7 +93,10 @@ The class extends `DurableObject` from `cloudflare:workers`, so a subclass can a
 ```ts [src/worker.ts]
 import { createLocalSdk } from "@notation/durable";
 
-export class Workflows extends WorkflowObject({ router, basePath: "/durable" }) {
+export class Workflows extends DispatcherObject({
+  workflows: inOtherInstances(router),
+  basePath: "/durable",
+}) {
   startOnboarding(email: string) {
     const sdk = createLocalSdk<Router>(this.durable.runtime, { invoker: this.durable.invoker });
     return sdk.trigger({ workflowId: "onboarding", params: { email } });
@@ -144,10 +148,10 @@ Worker ── fetch ──▶ Workflows "default"            runtime, routes, al
 
 ### Running deliveries in the object
 
-`isolateDeliveries: false` runs every delivery in the object's own isolate, with no other instances:
+`inDispatcher(router)` runs every delivery in the object's own isolate, with no other instances:
 
 ```ts [src/worker.ts]
-export class Workflows extends WorkflowObject({ router, isolateDeliveries: false }) {}
+export class Workflows extends DispatcherObject({ workflows: inDispatcher(router) }) {}
 ```
 
 Steps that await I/O take turns in one isolate, so this works for workflows whose steps only wait on other services. It removes the call for each write and the second object's duration. In exchange, the deliveries share one CPU limit, and the object cannot stop one of them:
@@ -243,7 +247,10 @@ The default does not help a step that passes the CPU limit on every attempt. Tha
 `maxExpiredDeliveries` sets how many consecutive deliveries of one execution may end with an expired lease:
 
 ```ts [src/worker.ts]
-export class Workflows extends WorkflowObject({ router, maxExpiredDeliveries: 10 }) {}
+export class Workflows extends DispatcherObject({
+  workflows: inOtherInstances(router),
+  maxExpiredDeliveries: 10,
+}) {}
 ```
 
 The claim that would reach the limit records the execution `failed` with a `DeliveryLimitError`, and no workflow code runs. A completed step or a suspension resets the count, so only an execution that makes no progress reaches the limit.

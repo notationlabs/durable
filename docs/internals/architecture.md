@@ -58,7 +58,7 @@ The `@notation/durable` package compiles ten ESM entrypoints with code splitting
 | `@notation/durable/sqlite` | `SqliteRuntime` and SQLite client implementations for custom drivers |
 | `@notation/durable/sqlite/bun` | SQLite runtime and `createSqliteDb` backed by `bun:sqlite` |
 | `@notation/durable/sqlite/node` | SQLite runtime and `createSqliteDb` backed by `node:sqlite` |
-| `@notation/durable/cloudflare` | `createWorkflowObject` and the SQLite driver for Durable Object storage |
+| `@notation/durable/cloudflare` | `DispatcherObject`, `createDispatcherObject` and the SQLite driver for Durable Object storage |
 | `@notation/durable/testing` | `MemoryRuntime`, in-process invoker, and `createTestSdk` |
 | `@notation/durable-conformance` | Published Vitest runtime conformance suites |
 
