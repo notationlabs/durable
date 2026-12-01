@@ -242,37 +242,41 @@ function createHost(
   const pump = () => {
     requested = true;
     nudge?.();
-    pumping ??= run().finally(() => {
-      pumping = undefined;
-    });
-    return pumping;
+    return (pumping ??= run());
   };
 
   const run = async () => {
-    // Other writes may be mid-turn when a commit starts the pump.
+    // Other writes may be mid-turn when a commit starts the pump. This await
+    // also makes `pump` assign `pumping` before the `finally` below clears it.
     await Promise.resolve();
-    while (requested || loop.waiting > 0) {
-      requested = false;
-      await loop.tick();
-      // The tick has claimed what it could, so nothing is about to claim an
-      // execution that is still due, unless a write has asked for another.
-      arm(!requested);
-      if (requested || loop.waiting === 0) continue;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      await new Promise<void>((resolve) => {
-        nudge = resolve;
-        void loop.returned().then(resolve);
-        // A route with every slot busy claims when a delivery returns or settles.
-        const at = loop.claimTimes().free;
-        if (at !== null) {
-          timer = setTimeout(resolve, Math.max(MIN_CLAIM_DELAY, at - Date.now()));
-        }
-      });
-      clearTimeout(timer);
-      nudge = undefined;
-      // Claim again after every wait. A delivery that settles frees a slot,
-      // and an execution that was due with every slot busy is still due.
-      requested = true;
+    try {
+      while (requested || loop.waiting > 0) {
+        requested = false;
+        await loop.tick();
+        // The tick has claimed what it could, so nothing is about to claim an
+        // execution that is still due, unless a write has asked for another.
+        arm(!requested);
+        if (requested || loop.waiting === 0) continue;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await new Promise<void>((resolve) => {
+          nudge = resolve;
+          void loop.returned().then(resolve);
+          // A route with every slot busy claims when a delivery returns or settles.
+          const at = loop.claimTimes().free;
+          if (at !== null) {
+            timer = setTimeout(resolve, Math.max(MIN_CLAIM_DELAY, at - Date.now()));
+          }
+        });
+        clearTimeout(timer);
+        nudge = undefined;
+        // Claim again after every wait. A delivery that settles frees a slot,
+        // and an execution that was due with every slot busy is still due.
+        requested = true;
+      }
+    } finally {
+      // Cleared in the same turn as the last check of `requested`, so that a
+      // `pump` after that check starts a new run instead of joining this one.
+      pumping = undefined;
     }
   };
 

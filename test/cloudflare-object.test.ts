@@ -422,3 +422,40 @@ test("a delivery in the object starts after the claim is flushed", async () => {
   expect(order).toEqual(["sync with lease 1", "step"]);
   fake.close();
 });
+
+// The pump ends a few microtasks after its last claim. A write in that gap
+// must start a new pump. The test makes the write at each depth of microtasks
+// after the last claim resolves, so that one of them falls in the gap.
+test("a write just as the pump ends starts the pump again", async () => {
+  const workflow = createWorkflow(async function* (step) {
+    return yield* step.run(() => "done");
+  });
+  for (let depth = 0; depth < 12; depth++) {
+    const fake = createFakeStorage();
+    // No alarm fires here, so only the pump can claim the execution.
+    const host = createDispatcherObject(
+      { id: { toString: () => "dispatcher" }, storage: fake.storage, waitUntil() {} },
+      { router: { workflow }, logger }
+    );
+    const local = createLocalSdk<{ workflow: typeof workflow }>(host.runtime);
+    const { executions } = host.runtime;
+    const claimDue = executions.claimDue.bind(executions);
+    let triggered: Promise<{ executionId: string }> | undefined;
+    executions.claimDue = async (request) => {
+      const leases = await claimDue(request);
+      if (!triggered) {
+        let delay = Promise.resolve();
+        for (let i = 0; i < depth; i++) delay = delay.then();
+        triggered = delay.then(() => local.trigger({ workflowId: "workflow" }));
+      }
+      return leases;
+    };
+
+    await host.alarm();
+    const { executionId } = await triggered!;
+    await expect
+      .poll(async () => (await local.poll(executionId))?.status, { timeout: 1_000 })
+      .toBe("completed");
+    fake.close();
+  }
+});
