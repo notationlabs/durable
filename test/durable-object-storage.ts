@@ -84,7 +84,9 @@ export function createFakeStorage() {
     },
     async setAlarm(scheduledTime) {
       const at = Number(scheduledTime);
-      if (at > Date.now()) alarmAt = at;
+      // The handler may have read the clock a millisecond before this call.
+      // A time after the scheduled time is on time, as on Cloudflare.
+      if (at > Date.now() || (handler && at > handler.scheduled)) alarmAt = at;
       else alarmAt = handler && !handler.clockMoved ? handler.scheduled : Date.now();
       slow = alarmAt === handler?.scheduled;
       onAlarmChange();
