@@ -29,7 +29,12 @@ export {
   type WorkflowObjectClass,
   type WorkflowObjectOptions,
 } from "./workflow-object";
-export { toQueue, workflowQueueConsumer } from "./queue";
+export {
+  toQueue,
+  workflowQueueConsumer,
+  type DeliveryMessage,
+  type QueueLike,
+} from "./queue";
 export type {
   DurableObjectNamespaceLike,
   DurableObjectStateLike,
