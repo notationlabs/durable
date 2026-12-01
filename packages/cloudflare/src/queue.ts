@@ -1,6 +1,6 @@
 import type { Logger } from "pino";
 import type { ExecutionLease, WorkflowRouter } from "@durable/core";
-import type { WorkflowDestination } from "./destination";
+import type { DestinationLimits, WorkflowDestination } from "./destination";
 import { consoleLogger } from "./logger";
 import { runRemoteDelivery, type DispatcherDeliveryMethods } from "./remote-delivery";
 import type { DurableObjectNamespaceLike } from "./storage";
@@ -34,9 +34,11 @@ export interface QueueLike {
  */
 export function toQueue<Router extends WorkflowRouter = WorkflowRouter>(
   /** Returns the Queue's producer binding from the dispatcher's `env`. */
-  queue: (env: any) => QueueLike
+  queue: (env: any) => QueueLike,
+  limits?: DestinationLimits
 ): WorkflowDestination<Router> {
   return {
+    limits,
     connect(dispatcher) {
       const id = dispatcher.ctx.id?.toString();
       if (!id) throw new Error("toQueue needs the ID of the dispatcher's Durable Object");

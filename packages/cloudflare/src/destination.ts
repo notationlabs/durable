@@ -77,19 +77,52 @@ export interface Destination {
   start(delivery: Delivery): Promise<void>;
 }
 
-/** The value of the `workflows` option: where the deliveries of the workflows run. */
+/**
+ * The limits of the deliveries of one destination. Each destination takes
+ * them as its last argument, such as `toQueue(binding, { concurrency: 50 })`.
+ */
+export type DestinationLimits = {
+  /**
+   * The most deliveries of this destination that hold a lease at once.
+   * @default 10
+   */
+  concurrency?: number;
+  /**
+   * How long a lease lasts unless renewed, in milliseconds.
+   * @default 60_000
+   */
+  leaseDuration?: number;
+  /**
+   * The number of consecutive deliveries of one execution that may end with
+   * an expired lease, such as after an eviction or a CPU limit reset. The
+   * claim that would reach it records the execution `failed` with a
+   * `DeliveryLimitError` instead of delivering it again.
+   * @default no limit
+   */
+  maxExpiredDeliveries?: number;
+};
+
+/** Where the deliveries of some workflows run, and the limits of those deliveries. */
 export interface WorkflowDestination<Router extends WorkflowRouter = WorkflowRouter> {
   /** The workflows that run in the dispatcher's script, when they run there. */
   readonly router?: Router;
   /**
-   * The lease of every delivery of this destination, in milliseconds. It
-   * replaces the dispatcher's `leaseDuration`.
-   * @default the dispatcher's `leaseDuration`
+   * The limits that the user passed, with this destination's own defaults
+   * applied. The dispatcher applies the common defaults to the rest.
    */
-  readonly leaseDuration?: number;
+  readonly limits?: DestinationLimits;
   /** Called once for each instance of the dispatcher, before its first claim. */
   connect(dispatcher: DispatcherContext): Destination;
 }
+
+/**
+ * The value of the `workflows` option: one destination for every workflow,
+ * or a map with one destination for each workflow of `Router`. Entries that
+ * hold the same destination object share its limits.
+ */
+export type WorkflowDestinations<Router extends WorkflowRouter = WorkflowRouter> =
+  | WorkflowDestination<Router>
+  | { [K in keyof Router & string]: WorkflowDestination<Pick<Router, K>> };
 
 type Deliver = WorkflowInvoker["deliver"];
 
@@ -140,10 +173,12 @@ export function waitForDeliveries(dispatcher: DispatcherContext, deliver: Delive
  * ```
  */
 export function inDispatcher<Router extends WorkflowRouter>(
-  router: Router
+  router: Router,
+  limits?: DestinationLimits
 ): WorkflowDestination<Router> {
   return {
     router,
+    limits,
     connect(dispatcher) {
       const { storage } = dispatcher.ctx;
       const runner = new WorkflowRunner(dispatcher.runtime, {

@@ -183,10 +183,9 @@ export const isolated = { constructed: 0 };
 // Runs each delivery in another instance of the class. The lease is short, so
 // the object learns of a lost lease at a renewal a test can wait for.
 export class IsolatedWorkflows extends DispatcherObject({
-  workflows: inOtherInstances(router),
+  workflows: inOtherInstances(router, { leaseDuration: SHORT_LEASE }),
   logger: silent,
   basePath: "/durable",
-  leaseDuration: SHORT_LEASE,
 }) {
   constructor(ctx: DurableObjectStateLike, env: unknown) {
     super(ctx, env);
@@ -212,14 +211,13 @@ export class IsolatedWorkflows extends DispatcherObject({
 const queued = {
   logger: silent,
   basePath: "/durable",
-  concurrency: CONCURRENCY,
-  leaseDuration: SHORT_LEASE,
 } as const;
+const queueLimits = { concurrency: CONCURRENCY, leaseDuration: SHORT_LEASE };
 
 // Sends each delivery to the queue that this Worker consumes.
 export class QueuedWorkflows extends DispatcherObject<Router>({
   ...queued,
-  workflows: toQueue((env: { DELIVERIES: QueueLike }) => env.DELIVERIES),
+  workflows: toQueue((env: { DELIVERIES: QueueLike }) => env.DELIVERIES, queueLimits),
 }) {}
 
 // Keeps each message, for a test to hand to the consumer or to drop.
@@ -227,11 +225,14 @@ export const captured: DeliveryMessage[] = [];
 
 export class CapturedWorkflows extends DispatcherObject<Router>({
   ...queued,
-  workflows: toQueue(() => ({
-    async send(message) {
-      captured.push(message);
-    },
-  })),
+  workflows: toQueue(
+    () => ({
+      async send(message) {
+        captured.push(message);
+      },
+    }),
+    queueLimits
+  ),
 }) {
   alarms = 0;
 

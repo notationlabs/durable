@@ -94,14 +94,13 @@ const tagObject = (binding: Binding): MiddlewareFunction => async (req, event, n
 };
 
 function createClass(binding: Binding, options: { isolateDeliveries: boolean; maxExpiredDeliveries?: number }) {
-  const { isolateDeliveries, ...rest } = options;
+  const { isolateDeliveries, ...limits } = options;
   const Base = DispatcherObject({
-    workflows: isolateDeliveries ? inOtherInstances(router) : inDispatcher(router),
+    workflows: isolateDeliveries ? inOtherInstances(router, limits) : inDispatcher(router, limits),
     basePath: "/durable",
     logger: logger as never,
     middleware: [tagObject(binding)],
     observationMiddleware: [],
-    ...rest,
   });
   // Not part of the class's published type.
   const runDelivery = (Base.prototype as any).durableRunDelivery as (...args: unknown[]) => Promise<unknown>;

@@ -32,7 +32,7 @@ function createObject(binding: "WORKFLOWS" | "SHORT_LEASE" = "WORKFLOWS") {
       alarms: instance.alarms,
     }));
   // The alarm that covers a lease is this far ahead of the claim.
-  const lease = (binding === "WORKFLOWS" ? 30_000 : SHORT_LEASE) + 1_000;
+  const lease = (binding === "WORKFLOWS" ? 60_000 : SHORT_LEASE) + 1_000;
   // Whether nothing is left to claim and no alarm is set further ahead than a
   // lease. The object leaves a nearer alarm to fire, and deletes any other.
   const settled = async () => {

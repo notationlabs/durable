@@ -2,8 +2,6 @@ import { EventEmitter } from "node:events";
 import { DurableObject } from "cloudflare:workers";
 import type { Logger } from "pino";
 import {
-  DEFAULT_DISPATCHER_CONCURRENCY,
-  DEFAULT_LEASE_DURATION,
   REDELIVERY_DELAY_BASE,
   type ExecutionLease,
   type MiddlewareFunction,
@@ -24,17 +22,28 @@ import {
   type DeliveryRequest,
   type DeliveryRunner,
 } from "./delivery";
-import { createClaimLoop } from "./claim-loop";
+import { createClaimLoop, toRoutes, type Route } from "./claim-loop";
 import { serveDeliveries, type DispatcherDeliveryMethods } from "./remote-delivery";
 import type { RuntimeCall } from "./remote-runtime";
-import { inDispatcher, waitForDeliveries, type WorkflowDestination } from "./destination";
+import {
+  inDispatcher,
+  waitForDeliveries,
+  type DestinationLimits,
+  type WorkflowDestination,
+  type WorkflowDestinations,
+} from "./destination";
 import { DurableObjectSqliteDriver } from "./do-sqlite-driver";
 import { consoleLogger } from "./logger";
 import type { DurableObjectNamespaceLike, DurableObjectStateLike } from "./storage";
 
 export type DispatcherObjectOptions<Router extends WorkflowRouter> = {
-  /** Where the deliveries of the workflows run, such as `inDispatcher(router)`. */
-  workflows: WorkflowDestination<Router>;
+  /**
+   * Where the deliveries of the workflows run: one destination, such as
+   * `inDispatcher(router)`, or a map with one destination for each workflow
+   * of `Router`. With a map, a trigger of a workflow that has no entry is
+   * rejected. The limits of the deliveries are options of each destination.
+   */
+  workflows: WorkflowDestinations<Router>;
   /** @default a logger that writes to `console` */
   logger?: Logger;
   /** The path prefix of the HTTP routes, such as `/durable`. @default "" */
@@ -45,28 +54,17 @@ export type DispatcherObjectOptions<Router extends WorkflowRouter> = {
   observationMiddleware?: ObservationMiddlewareFunction[];
   /** The longest the object holds a `/wait` request open, in milliseconds. @default 8000 */
   maxWait?: number;
-  /** The maximum number of deliveries the object runs at once. @default 10 */
-  concurrency?: number;
-  /**
-   * How long each lease lasts unless renewed, in milliseconds. `toService`
-   * sets its own lease. @default 30_000
-   */
-  leaseDuration?: number;
-  /**
-   * The number of consecutive deliveries of one execution that may end with
-   * an expired lease, such as after an eviction or a CPU limit reset. The
-   * claim that would reach it records the execution `failed` with a
-   * `DeliveryLimitError` instead of delivering it again.
-   * @default no limit
-   */
-  maxExpiredDeliveries?: number;
 };
 
-/** `createDispatcherObject` runs every delivery of `router` in the object's own isolate. */
+/**
+ * `createDispatcherObject` runs every delivery of `router` in the object's
+ * own isolate, with the limits of `inDispatcher`.
+ */
 export type DispatcherHostOptions<Router extends WorkflowRouter> = Omit<
   DispatcherObjectOptions<Router>,
   "workflows"
-> & { router: Router };
+> &
+  DestinationLimits & { router: Router };
 
 /** The shortest wait before claiming again while deliveries are in flight. */
 const MIN_CLAIM_DELAY = 10;
@@ -122,47 +120,30 @@ export function createDispatcherObject<Router extends WorkflowRouter>(
   ctx: DurableObjectStateLike,
   options: DispatcherHostOptions<Router>
 ) {
-  const { router, ...rest } = options;
-  return createHost(ctx, undefined, { ...rest, workflows: inDispatcher(router) });
+  const { router, concurrency, leaseDuration, maxExpiredDeliveries, ...rest } = options;
+  const workflows = inDispatcher(router, { concurrency, leaseDuration, maxExpiredDeliveries });
+  return createHost(ctx, undefined, rest, toRoutes(workflows));
 }
 
-function validate(options: {
-  concurrency: number;
-  leaseDuration: number;
-  maxExpiredDeliveries?: number;
-}) {
-  const { concurrency, leaseDuration, maxExpiredDeliveries } = options;
-  if (!Number.isInteger(concurrency) || concurrency < 1) {
-    throw new RangeError("concurrency must be a positive integer");
-  }
-  if (!(leaseDuration > 0)) {
-    throw new RangeError("leaseDuration must be positive");
-  }
-  if (
-    maxExpiredDeliveries !== undefined &&
-    !(Number.isInteger(maxExpiredDeliveries) && maxExpiredDeliveries >= 1)
-  ) {
-    throw new RangeError("maxExpiredDeliveries must be a positive integer");
-  }
-}
-
-function createHost<Router extends WorkflowRouter>(
+function createHost(
   ctx: DurableObjectStateLike,
   env: unknown,
-  options: DispatcherObjectOptions<Router>
+  options: Omit<DispatcherObjectOptions<any>, "workflows">,
+  routes: Route[]
 ) {
   const logger = options.logger ?? consoleLogger;
-  const concurrency = options.concurrency ?? DEFAULT_DISPATCHER_CONCURRENCY;
-  const leaseDuration =
-    options.workflows.leaseDuration ?? options.leaseDuration ?? DEFAULT_LEASE_DURATION;
-  validate({ concurrency, leaseDuration, maxExpiredDeliveries: options.maxExpiredDeliveries });
-  // The alarm that covers a lease is set this far ahead: when the lease
-  // expires, plus the redelivery delay.
-  const linger = leaseDuration + REDELIVERY_DELAY_BASE;
+  const leaseDurations = routes.map((route) => route.leaseDuration);
+  // An alarm this far ahead is at or before the end of the lease of a
+  // delivery that any route is about to start.
+  const shortestLease = Math.min(...leaseDurations);
+  // The alarm that covers a lease is set at most this far ahead: when the
+  // longest lease expires, plus the redelivery delay.
+  const linger = Math.max(...leaseDurations) + REDELIVERY_DELAY_BASE;
   const { storage } = ctx;
 
   const db = new DurableObjectSqliteDriver(storage);
   const runtime = new SqliteRuntime(db);
+  rejectWorkflowsWithoutDestination(runtime, routes);
   const invoker: Pick<WorkflowInvoker, "workflowEndEmitter"> = {
     workflowEndEmitter: new EventEmitter(),
   };
@@ -172,19 +153,12 @@ function createHost<Router extends WorkflowRouter>(
     runtime,
     logger,
     emitter: invoker.workflowEndEmitter,
-    routes: [
-      {
-        destination: options.workflows,
-        concurrency,
-        leaseDuration,
-        maxExpiredDeliveries: options.maxExpiredDeliveries,
-      },
-    ],
+    routes,
     // A delivery that settles frees a slot, which no write to the runtime
     // reports when the settle fails.
     onSlotFreed: () => start(),
   });
-  const routes = createRoutes({
+  const httpRoutes = createRoutes({
     basePath: options.basePath,
     runtime,
     invoker,
@@ -219,8 +193,14 @@ function createHost<Router extends WorkflowRouter>(
   //   claim, needs the alarm only in case the instance stops first. Any alarm
   //   within a lease of the clock covers it. A claim then moves the claim
   //   time to about the same time, the end of the lease, so the admission and
-  //   the claim share one write. With `strict`, or with every slot busy,
-  //   nothing here is about to claim and the alarm is set to the clock.
+  //   the claim share one write. With `strict`, or when the execution's
+  //   route has no free slot, nothing here is about to claim and the alarm
+  //   is set to the clock. The alarm handler then waits in the pump for the
+  //   deliveries in this isolate.
+  // - A route whose deliveries run outside the dispatcher and that holds
+  //   every slot cannot claim before one of its leases ends, so its claim
+  //   time is the end of its earliest lease. A delivery that settles before
+  //   then claims again through `onSlotFreed`.
   // - With nothing to claim, an alarm that fires within `linger` is left to
   //   fire and find nothing: that costs a request, which is less than the
   //   write that deletes it, and it covers the next execution to arrive.
@@ -230,7 +210,7 @@ function createHost<Router extends WorkflowRouter>(
   // a minute late, and the clock in the handler often reads that time. One
   // millisecond later fires on time.
   const arm = (strict = false) => {
-    const at = runtime.executions.nextClaimAt();
+    const { next: at, free } = loop.claimTimes();
     const changed = at !== claimAt;
     claimAt = at;
     const now = Date.now();
@@ -240,13 +220,9 @@ function createHost<Router extends WorkflowRouter>(
     }
     const due = at <= now;
     const claiming =
-      due && !strict && (changed || pumping !== undefined) && loop.hasFreeSlot();
-    // With every slot taken and no delivery in this isolate, nothing here
-    // waits for a slot: the delivery that settles claims again, and the alarm
-    // covers a delivery whose lease expires without a report.
-    const parked = due && loop.waiting === 0 && !loop.hasFreeSlot();
+      due && !strict && (changed || pumping !== undefined) && free !== null && free <= now;
     const target = Math.max(
-      due ? now + (claiming || parked ? leaseDuration : 1) : at,
+      due ? now + (claiming ? shortestLease : 1) : at,
       now + 1,
       retryAt
     );
@@ -293,9 +269,8 @@ function createHost<Router extends WorkflowRouter>(
       await new Promise<void>((resolve) => {
         nudge = resolve;
         void loop.returned().then(resolve);
-        // With every slot busy, nothing can be claimed until a delivery settles.
-        if (!loop.hasFreeSlot()) return;
-        const at = runtime.executions.nextClaimAt();
+        // A route with every slot busy claims when a delivery returns or settles.
+        const at = loop.claimTimes().free;
         if (at !== null) {
           timer = setTimeout(resolve, Math.max(MIN_CLAIM_DELAY, at - Date.now()));
         }
@@ -355,7 +330,7 @@ function createHost<Router extends WorkflowRouter>(
 
     /** Serves the trigger, poll, wait, list, events and cancel routes. */
     async fetch(request: Request): Promise<Response> {
-      const route = routes[new URL(request.url).pathname];
+      const route = httpRoutes[new URL(request.url).pathname];
       if (!route) return new Response("Not found", { status: 404 });
       if (request.method !== "POST") {
         return new Response("Method not allowed", {
@@ -402,6 +377,27 @@ function createHost<Router extends WorkflowRouter>(
         clearTimeout(timer);
       }
     },
+  };
+}
+
+/**
+ * Makes `admit` reject a workflow that no route takes, when every route has
+ * a list of workflows. No claim would ever take its executions.
+ */
+function rejectWorkflowsWithoutDestination(runtime: SqliteRuntime, routes: Route[]) {
+  if (!routes.every((route) => route.workflowIds)) return;
+  const workflowIds = new Set(routes.flatMap((route) => route.workflowIds!));
+  const { executions } = runtime;
+  const admit = executions.admit.bind(executions);
+  executions.admit = async (request) => {
+    if (workflowIds.has(request.workflowId)) return admit(request);
+    return {
+      status: "rejected",
+      code: "INVALID_EXECUTION_EVENT",
+      message:
+        `Workflow "${request.workflowId}" has no destination. ` +
+        "Add it to the workflows option of DispatcherObject.",
+    };
   };
 }
 
@@ -455,10 +451,12 @@ function findOwnNamespace(
  * their own that the dispatcher does not wait for.
  */
 export function inOtherInstances<Router extends WorkflowRouter>(
-  router: Router
+  router: Router,
+  limits?: DestinationLimits
 ): WorkflowDestination<Router> {
   return {
     router,
+    limits,
     connect(dispatcher) {
       const { ctx, runtime } = dispatcher;
       const namespace = findOwnNamespace(ctx, dispatcher.env);
@@ -521,6 +519,8 @@ export function DispatcherObject<Router extends WorkflowRouter>(
   options: DispatcherObjectOptions<Router>
 ): DispatcherObjectClass<Router> {
   const logger = options.logger ?? consoleLogger;
+  // Built here, so that a limit out of range throws where the class is defined.
+  const routes = toRoutes(options.workflows);
 
   class DispatcherObject
     extends DurableObject
@@ -532,7 +532,7 @@ export function DispatcherObject<Router extends WorkflowRouter>(
     // Created on first use, so that an instance that only runs a delivery
     // never creates the runtime's tables.
     get durable() {
-      return (this.#host ??= createHost(this.ctx, this.env, options));
+      return (this.#host ??= createHost(this.ctx, this.env, options, routes));
     }
 
     fetch(request: Request) {
@@ -564,8 +564,10 @@ export function DispatcherObject<Router extends WorkflowRouter>(
       request: DeliveryRequest,
       host: DeliveryHost
     ): Promise<DeliveryReply> {
-      const { router } = options.workflows;
-      if (!router) throw new Error("This DispatcherObject has no workflows to run here");
+      const { workflowId } = request.event;
+      const router = routes.find((route) => route.workflowIds?.includes(workflowId) ?? true)
+        ?.destination.router;
+      if (!router) throw new Error(`This DispatcherObject does not run workflow "${workflowId}" here`);
       this.#delivering = true;
       try {
         return await runDelivery(request, host, {

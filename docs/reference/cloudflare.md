@@ -21,31 +21,29 @@ export function DispatcherObject<Router extends WorkflowRouter>(
 };
 
 export type DispatcherObjectOptions<Router extends WorkflowRouter> = {
-  workflows: WorkflowDestination<Router>;
+  workflows: WorkflowDestinations<Router>;
   logger?: Logger;
   basePath?: `/${string}`;
   middleware?: MiddlewareFunction[];
   observationMiddleware?: ObservationMiddlewareFunction[];
   maxWait?: number;
-  concurrency?: number;
-  leaseDuration?: number;
-  maxExpiredDeliveries?: number;
 };
+
+export type WorkflowDestinations<Router extends WorkflowRouter> =
+  | WorkflowDestination<Router>
+  | { [K in keyof Router & string]: WorkflowDestination<Pick<Router, K>> };
 ```
 
 Returns a Durable Object class that extends `DurableObject` from `cloudflare:workers`. Export the class, or a class that extends it, under the `class_name` in `wrangler.jsonc`.
 
 | Option | Default | Purpose |
 | :--- | :--- | :--- |
-| `workflows` | required | Where the deliveries run: [`inDispatcher(router)`](#indispatcher) or [`inOtherInstances(router)`](#inotherinstances) |
+| `workflows` | required | Where the deliveries run: one destination, such as [`inDispatcher(router)`](#indispatcher), or a map with one destination for each workflow of `Router`. With a map, `/trigger` and the local SDK reject a workflow that has no entry with `400 INVALID_EXECUTION_EVENT`. Entries that hold the same destination object share its limits |
 | `logger` | writes to `console` | A pino-compatible logger |
 | `basePath` | `""` | Path prefix of the HTTP routes |
 | `middleware` | `[]` | Runs before admission on `/trigger` |
 | `observationMiddleware` | `[]` | Runs before `/poll`, `/wait`, `/list`, `/events` and `/cancel` |
 | `maxWait` | `8000` | Longest a `/wait` request stays open, in milliseconds |
-| `concurrency` | `10` | Most deliveries that hold a lease at once |
-| `leaseDuration` | `30_000` | Lease length in milliseconds |
-| `maxExpiredDeliveries` | no limit | Consecutive deliveries of one execution that may end with an expired lease before the execution is recorded `failed` |
 
 | Member | Behavior |
 | :--- | :--- |
@@ -53,10 +51,31 @@ Returns a Durable Object class that extends `DurableObject` from `cloudflare:wor
 | `fetch` | Serves the [HTTP routes](./http.md). Responds `404` to other paths and `405` to methods other than `POST`. A subclass can override it to serve other paths, and call `super.fetch` for the routes |
 | `alarm` | Claims due executions, and resolves when no delivery in the object's isolate is in flight or after five minutes. If claiming fails, it sets the alarm to run again; it rejects only when it cannot set the alarm |
 
+## Destination limits
+
+Each destination takes its limits as its last argument, such as `toQueue(binding, { concurrency: 50 })`.
+
+```ts [@notation/durable/cloudflare]
+export type DestinationLimits = {
+  concurrency?: number;
+  leaseDuration?: number;
+  maxExpiredDeliveries?: number;
+};
+```
+
+| Option | Default | Purpose |
+| :--- | :--- | :--- |
+| `concurrency` | `10` | Most deliveries of this destination that hold a lease at once |
+| `leaseDuration` | `60_000`. `toService`: `35_000`, which it does not take as an option | Lease length in milliseconds |
+| `maxExpiredDeliveries` | `toService`: `3`. Others: no limit | Consecutive deliveries of one execution that may end with an expired lease before the execution is recorded `failed` |
+
 ## inDispatcher
 
 ```ts [@notation/durable/cloudflare]
-export function inDispatcher<Router extends WorkflowRouter>(router: Router): WorkflowDestination<Router>;
+export function inDispatcher<Router extends WorkflowRouter>(
+  router: Router,
+  limits?: DestinationLimits
+): WorkflowDestination<Router>;
 ```
 
 Runs every delivery in the dispatcher's own isolate. One step that exceeds the CPU limit resets the dispatcher and every delivery in it. A delivery starts after `ctx.storage.sync()`, so a reset during a CPU-bound step still counts as an expired delivery.
@@ -64,7 +83,10 @@ Runs every delivery in the dispatcher's own isolate. One step that exceeds the C
 ## inOtherInstances
 
 ```ts [@notation/durable/cloudflare]
-export function inOtherInstances<Router extends WorkflowRouter>(router: Router): WorkflowDestination<Router>;
+export function inOtherInstances<Router extends WorkflowRouter>(
+  router: Router,
+  limits?: DestinationLimits
+): WorkflowDestination<Router>;
 ```
 
 Runs each delivery in another instance of the dispatcher's class, and the dispatcher waits for it. It is temporary: `toDurableObject` replaces it.
@@ -89,7 +111,7 @@ Builds the host inside `DispatcherObject`, and runs every delivery in the isolat
 ```ts [@notation/durable/cloudflare]
 export function createDispatcherObject<Router extends WorkflowRouter>(
   ctx: DurableObjectStateLike,
-  options: Omit<DispatcherObjectOptions<Router>, "workflows"> & { router: Router }
+  options: Omit<DispatcherObjectOptions<Router>, "workflows"> & DestinationLimits & { router: Router }
 ): {
   runtime: SqliteRuntime;
   invoker: Pick<WorkflowInvoker, "workflowEndEmitter">;
@@ -104,6 +126,8 @@ export function createDispatcherObject<Router extends WorkflowRouter>(
 | `invoker` | The object's notifier of outcomes; pass it to `createLocalSdk` so `wait` returns as soon as an outcome is recorded |
 | `fetch` | As on the class |
 | `alarm` | As on the class |
+
+`concurrency`, `leaseDuration` and `maxExpiredDeliveries` are the [limits](#destination-limits) of `inDispatcher`.
 
 `createDispatcherObject` creates the runtime's tables when it is called, so call it in the Durable Object's constructor or a field initializer.
 

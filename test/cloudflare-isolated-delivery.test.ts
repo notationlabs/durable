@@ -128,10 +128,9 @@ function createObject<W extends WorkflowRouter>(
   options?: { leaseDuration?: number; maxExpiredDeliveries?: number }
 ) {
   const Workflows = DispatcherObject({
-    workflows: inOtherInstances(router),
+    workflows: inOtherInstances(router, options),
     logger,
     basePath: "/durable",
-    ...options,
   });
   const namespace = new DurableObjectNamespace("workflows", (ctx, env) => new Workflows(ctx, env));
   const object = createFakeObject(

@@ -17,8 +17,10 @@ export {
   type Delivery,
   type DeliveryReport,
   type Destination,
+  type DestinationLimits,
   type DispatcherContext,
   type WorkflowDestination,
+  type WorkflowDestinations,
 } from "./destination";
 export {
   WorkflowService,

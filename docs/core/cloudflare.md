@@ -27,11 +27,10 @@ import { ownExecutionsOnly, requireUser } from "./auth";
 import { router } from "./workflows/router";
 
 export class Workflows extends DispatcherObject({
-  workflows: inOtherInstances(router),
+  workflows: inOtherInstances(router, { maxExpiredDeliveries: 10 }),
   basePath: "/durable",
   middleware: [requireUser], // runs on /trigger
   observationMiddleware: [ownExecutionsOnly], // runs on /poll, /wait, /list, /events and /cancel
-  maxExpiredDeliveries: 10,
 }) {}
 
 export default {
@@ -116,7 +115,7 @@ The object does not poll. It claims executions at three moments:
 
 Cloudflare bills each alarm write as a row written, so the object writes the alarm only when it has to:
 
-- **An execution that is due now** – The object claims it at once, and the alarm is needed only if the object stops first. The object sets the alarm one lease ahead (`leaseDuration`, 30 seconds by default), which is also where the alarm must be while the delivery runs. If every delivery slot is busy, it sets the alarm to the current time instead.
+- **An execution that is due now** – The object claims it at once, and the alarm is needed only if the object stops first. The object sets the alarm one lease ahead (`leaseDuration`, 60 seconds by default), which is also where the alarm must be while the delivery runs. If every delivery slot is busy, it sets the alarm to the current time instead.
 - **An execution that is due later** – The object sets the alarm to that time.
 - **Nothing left to claim** – The object leaves an alarm that is at most a lease ahead. It fires once, finds nothing, and sets no other alarm. That call to `alarm` costs less than the write that would delete the alarm, and an execution that arrives before it fires needs no alarm write. The object deletes an alarm that is further ahead.
 
@@ -244,12 +243,11 @@ By default the object delivers an execution again every time its lease expires. 
 
 The default does not help a step that passes the CPU limit on every attempt. That step is delivered again about every five minutes for as long as the execution exists.
 
-`maxExpiredDeliveries` sets how many consecutive deliveries of one execution may end with an expired lease:
+`maxExpiredDeliveries` sets how many consecutive deliveries of one execution may end with an expired lease. It is an option of the destination:
 
 ```ts [src/worker.ts]
 export class Workflows extends DispatcherObject({
-  workflows: inOtherInstances(router),
-  maxExpiredDeliveries: 10,
+  workflows: inOtherInstances(router, { maxExpiredDeliveries: 10 }),
 }) {}
 ```
 
@@ -263,7 +261,7 @@ One object holds every execution in one database, and claims every delivery:
 
 | Limit | Value |
 | :--- | :--- |
-| Deliveries at once | `concurrency`, 10 by default. Each one runs in its own instance |
+| Deliveries at once | `concurrency` of the destination, 10 by default. Each one runs in its own instance |
 | Throughput | A three-minute test on a deployed Worker kept up with 50 triggers per second: executions finished a median of 0.4 seconds and at most 4.6 seconds behind schedule. At 100 per second it fell behind, with a median of 13 seconds. With [deliveries in the object](#running-deliveries-in-the-object), a two-minute test kept up with 100 per second, a median of 25 ms behind |
 | Storage | Cloudflare limits a SQLite-backed object to 10 GB. Finished executions stay in the database. A one-hour test stored about 1.3 KB per execution |
 

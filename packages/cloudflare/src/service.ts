@@ -1,7 +1,7 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import type { Logger } from "pino";
 import type { WorkflowRouter } from "@durable/core";
-import type { WorkflowDestination } from "./destination";
+import type { DestinationLimits, WorkflowDestination } from "./destination";
 import { consoleLogger } from "./logger";
 import {
   createStartRequest,
@@ -20,10 +20,18 @@ import type { DurableObjectNamespaceLike } from "./storage";
 export const SERVICE_LEASE_DURATION = 35_000;
 
 /**
+ * The default `maxExpiredDeliveries` of a service delivery. A step that runs
+ * past 30 s is stopped on every delivery, so the execution fails instead of
+ * being delivered again forever.
+ */
+export const SERVICE_MAX_EXPIRED_DELIVERIES = 3;
+
+/**
  * Runs each delivery in a stateless Worker, through a service binding to a
  * `WorkflowService` entrypoint. The dispatcher calls the entrypoint once to
  * start the delivery and does not wait for it. A delivery runs for at most
- * 30 s, and its lease lasts 35 s and is not renewed.
+ * 30 s, and its lease lasts 35 s and is not renewed. `maxExpiredDeliveries`
+ * is 3 by default.
  *
  * ```ts
  * export class Dispatcher extends DispatcherObject<Router>({
@@ -33,10 +41,15 @@ export const SERVICE_LEASE_DURATION = 35_000;
  */
 export function toService<Router extends WorkflowRouter>(
   // Returns the service binding from the dispatcher's `env`.
-  binding: (env: any) => DeliveryStarter
+  binding: (env: any) => DeliveryStarter,
+  limits?: Omit<DestinationLimits, "leaseDuration">
 ): WorkflowDestination<Router> {
   return {
-    leaseDuration: SERVICE_LEASE_DURATION,
+    limits: {
+      maxExpiredDeliveries: SERVICE_MAX_EXPIRED_DELIVERIES,
+      ...limits,
+      leaseDuration: SERVICE_LEASE_DURATION,
+    },
     connect(dispatcher) {
       const dispatcherId = dispatcher.ctx.id?.toString();
       if (!dispatcherId) throw new Error("toService needs the ID of the dispatcher's Durable Object");

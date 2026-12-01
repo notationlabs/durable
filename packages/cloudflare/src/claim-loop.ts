@@ -1,12 +1,12 @@
 import type { EventEmitter } from "node:events";
 import type { Logger } from "pino";
 import {
+  DEFAULT_DISPATCHER_CONCURRENCY,
   DeliveryLimitError,
   WorkerExitedError,
   WorkflowCancelledError,
   isTerminalExecutionStatus,
   type ExecutionAcknowledgeResult,
-  type ExecutionClaimFilter,
   type ExecutionLease,
   type ExecutionRecord,
   type ExecutionRenewResult,
@@ -18,8 +18,12 @@ import type {
   DispatcherContext,
   DeliveryReport,
   WorkflowDestination,
+  WorkflowDestinations,
 } from "./destination";
 import type { DurableObjectStateLike } from "./storage";
+
+/** The lease of a destination that does not set its own. */
+export const DEFAULT_DESTINATION_LEASE_DURATION = 60_000;
 
 /** One destination, and the limits of its deliveries. */
 export type Route = {
@@ -28,11 +32,62 @@ export type Route = {
   concurrency: number;
   leaseDuration: number;
   maxExpiredDeliveries?: number;
-  /** Claims only the executions of this destination. @default every execution */
-  filter?: ExecutionClaimFilter;
   /** The workflows whose deliveries this route starts. @default every workflow */
   workflowIds?: readonly string[];
 };
+
+/**
+ * Turns the `workflows` option into routes, with the defaults applied to
+ * each destination's limits. A map has one route for each destination
+ * object, so entries that hold the same object share one `concurrency`.
+ * Throws a `RangeError` for a limit that is out of range.
+ */
+export function toRoutes(workflows: WorkflowDestinations<any>): Route[] {
+  if (isDestination(workflows)) return [toRoute(workflows)];
+  const workflowIds = new Map<WorkflowDestination<any>, string[]>();
+  for (const [workflowId, destination] of Object.entries(workflows)) {
+    if (!isDestination(destination)) {
+      throw new TypeError(`The destination of workflow "${workflowId}" has no connect method`);
+    }
+    const ids = workflowIds.get(destination) ?? [];
+    ids.push(workflowId);
+    workflowIds.set(destination, ids);
+  }
+  return [...workflowIds].map(([destination, ids]) => toRoute(destination, ids));
+}
+
+// A map is told apart from a destination by `connect`: a map's values are
+// destinations, never functions.
+function isDestination(value: unknown): value is WorkflowDestination<any> {
+  return typeof (value as WorkflowDestination | undefined)?.connect === "function";
+}
+
+function toRoute(destination: WorkflowDestination<any>, workflowIds?: string[]): Route {
+  const {
+    concurrency = DEFAULT_DISPATCHER_CONCURRENCY,
+    leaseDuration = DEFAULT_DESTINATION_LEASE_DURATION,
+    maxExpiredDeliveries,
+  } = destination.limits ?? {};
+  if (!Number.isInteger(concurrency) || concurrency < 1) {
+    throw new RangeError("concurrency must be a positive integer");
+  }
+  if (!(leaseDuration > 0)) {
+    throw new RangeError("leaseDuration must be positive");
+  }
+  if (
+    maxExpiredDeliveries !== undefined &&
+    !(Number.isInteger(maxExpiredDeliveries) && maxExpiredDeliveries >= 1)
+  ) {
+    throw new RangeError("maxExpiredDeliveries must be a positive integer");
+  }
+  return {
+    destination,
+    concurrency,
+    leaseDuration,
+    ...(maxExpiredDeliveries !== undefined ? { maxExpiredDeliveries } : {}),
+    ...(workflowIds ? { workflowIds } : {}),
+  };
+}
 
 type ConnectedRoute = Route & { started: Destination; claiming: number };
 
@@ -195,6 +250,14 @@ export function createClaimLoop(params: {
     if (route?.started.outlivesDispatcher) held.set(lease.executionId, { token: lease.token, expiresAt: lease.expiresAt, route });
   }
 
+  // The earliest claim time of the executions of `selected`. Either one
+  // route takes every workflow, or each route has its list.
+  const claimTimeOf = (selected: ConnectedRoute[]) => {
+    if (selected.length === 0) return null;
+    if (selected.some((route) => !route.workflowIds)) return executions.nextClaimAt();
+    return executions.nextClaimAt({ workflowIds: selected.flatMap((route) => route.workflowIds!) });
+  };
+
   const toDelivery = (record: ExecutionRecord, lease: ExecutionLease): Delivery => ({
     event: {
       workflowId: record.workflowId,
@@ -250,7 +313,7 @@ export function createClaimLoop(params: {
       leases = await executions.claimDue({
         limit: slots,
         duration: route.leaseDuration,
-        filter: route.filter,
+        filter: route.workflowIds && { workflowIds: route.workflowIds },
         maxExpiredDeliveries: route.maxExpiredDeliveries,
         onDeliveryLimit,
       });
@@ -320,8 +383,44 @@ export function createClaimLoop(params: {
     /** The leases handed out that have not settled, expired or been lost. */
     leased: () => leasedBy(),
 
-    /** Whether any route can claim another execution. */
-    hasFreeSlot: () => routes.some((route) => freeSlots(route) > 0),
+    /**
+     * The claim times that the dispatcher's alarm and pump wait for. Each may
+     * be in the past, and is null when nothing waits.
+     *
+     * - `free` is the earliest claim time of the executions of the routes
+     *   with a free slot: when a tick can claim next.
+     * - `next` adds the routes whose slots are all held. A route whose
+     *   deliveries run in the dispatcher's isolate adds the claim times of
+     *   its executions, as the pump waits for those deliveries anyway. A
+     *   route whose deliveries outlive the dispatcher adds the earliest end
+     *   of the leases it holds instead, since no write reports a slot that
+     *   frees when a lease expires, and an execution that is due cannot be
+     *   claimed before then.
+     */
+    claimTimes(): { next: number | null; free: number | null } {
+      const free: ConnectedRoute[] = [];
+      const queried: ConnectedRoute[] = [];
+      let expiry: number | null = null;
+      for (const route of routes) {
+        if (freeSlots(route) > 0) free.push(route);
+        if (leasedBy(route) < route.concurrency || !route.started.outlivesDispatcher) {
+          queried.push(route);
+          continue;
+        }
+        for (const entry of held.values()) {
+          if (entry.route === route && (expiry === null || entry.expiresAt < expiry)) {
+            expiry = entry.expiresAt;
+          }
+        }
+      }
+      const freeAt = claimTimeOf(free);
+      const queriedAt = queried.length === free.length ? freeAt : claimTimeOf(queried);
+      const next = [queriedAt, expiry].reduce<number | null>(
+        (min, at) => (at !== null && (min === null || at < min) ? at : min),
+        null
+      );
+      return { next, free: freeAt };
+    },
 
     /** The deliveries that the dispatcher stays in memory for. */
     get waiting() {
