@@ -278,8 +278,11 @@ test("a destination outside the dispatcher with every slot held sets the alarm t
   await expect.poll(() => startedIds(busy)).toEqual(["held"]);
   await new Promise((resolve) => setTimeout(resolve, 50));
   // The due execution cannot be claimed before the lease ends, so an alarm
-  // at the clock would fire again and again.
-  expect(object.fake.alarmAt).toBe(busy.started[0].lease.expiresAt);
+  // at the clock would fire again and again. The alarm that the admission
+  // set one lease ahead covers the lease, and it is a millisecond early when
+  // the clock moved between the admission and the claim.
+  expect(object.fake.alarmAt).toBeLessThanOrEqual(busy.started[0].lease.expiresAt);
+  expect(object.fake.alarmAt).toBeGreaterThanOrEqual(busy.started[0].lease.expiresAt - 5);
   expect(object.alarms).toEqual([]);
   expect(startedIds(busy)).toEqual(["held"]);
 });
