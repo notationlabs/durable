@@ -89,7 +89,7 @@ type QueueMessageLike = {
 export function workflowQueueConsumer<Env = any>(options: {
   router: WorkflowRouter;
   /** Returns the namespace of the dispatcher's class from the Worker's `env`. */
-  dispatcher: (env: Env) => unknown;
+  dispatcher: (env: Env) => DurableObjectNamespaceLike;
   /**
    * How long a delivery runs before it hands over, in milliseconds. At the
    * next step boundary after this time, the delivery ends as suspended until
@@ -116,15 +116,18 @@ export function workflowQueueConsumer<Env = any>(options: {
   };
 
   return async (batch: { messages: readonly QueueMessageLike[] }, env: Env): Promise<void> => {
-    const namespace = options.dispatcher(env) as DurableObjectNamespaceLike;
+    const namespace = options.dispatcher(env);
     await Promise.all(
       batch.messages.map(async (message) => {
         try {
           await run(message.body as DeliveryMessage, namespace);
           message.ack();
         } catch (err) {
-          // Only the call that begins the delivery rejects here, and the
-          // dispatcher refuses to begin the same lease twice.
+          // Only the call that begins the delivery rejects here. The
+          // dispatcher begins each lease once, so a retry runs nothing if the
+          // first call began the delivery and only its reply was lost. In that
+          // case the execution waits for its lease to expire, and the expired
+          // lease counts towards `maxExpiredDeliveries`.
           logger.error({ err }, "Failed to begin a queued delivery; the queue will retry it");
           message.retry();
         }
