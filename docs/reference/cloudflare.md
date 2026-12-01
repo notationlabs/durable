@@ -80,29 +80,37 @@ export function inDispatcher<Router extends WorkflowRouter>(
 
 Runs every delivery in the dispatcher's own isolate. One step that exceeds the CPU limit resets the dispatcher and every delivery in it. A delivery starts after `ctx.storage.sync()`, so a reset during a CPU-bound step still counts as an expired delivery.
 
-## inOtherInstances
+## toDurableObject
 
 ```ts [@notation/durable/cloudflare]
-export function inOtherInstances<Router extends WorkflowRouter>(
-  router: Router,
+export function toDurableObject<Router extends WorkflowRouter>(
+  binding: (env: any) => DurableObjectNamespaceLike,
   limits?: DestinationLimits
 ): WorkflowDestination<Router>;
 ```
 
-Runs each delivery in another instance of the dispatcher's class, and the dispatcher waits for it. It is temporary: `toDurableObject` replaces it.
+Runs each delivery in an instance of a [`WorkflowObject`](#workflowobject) class. `binding` returns the namespace of that class from the dispatcher's `env`. The dispatcher calls the instance once to start the delivery and does not wait for it.
 
-- **Names** – The dispatcher finds the namespace of its own class in `ctx.exports` or `env`, and gets each instance with `idFromName` from its own ID and a slot number. A dispatcher in a jurisdiction creates its instances in the same one.
-- **Pool** – A slot runs one delivery at a time, and the dispatcher uses the lowest free slot. So the number of instances is the most deliveries that have run at once, which `concurrency` limits.
-- **Storage** – An instance that runs a delivery reads and writes nothing in its own storage. Every runtime call goes to the dispatcher.
-- **Stopping** – The dispatcher aborts the instance when the delivery loses its lease. The instance aborts itself when the dispatcher has stopped, which it learns from a call it makes every third of the lease duration.
+- **Names** – The dispatcher gets each instance with `idFromName` from its own ID and a slot number. A dispatcher in a jurisdiction creates its instances in the same one.
+- **Pool** – An instance runs one delivery at a time, and the dispatcher uses the lowest free slot. An instance that still runs a delivery refuses a new one, and the dispatcher tries the next slot. This happens after the dispatcher restarts, because a new instance of the dispatcher does not know which slots are busy.
+- **Lease** – The delivery renews its lease every third of `leaseDuration`. These calls also keep the instance running while a step waits.
+- **Stopping** – When a reply from the dispatcher says that the lease is lost or that the execution was cancelled, the instance aborts itself. The dispatcher also aborts the instance of a delivery whose lease it finds lost, cancelled or expired, before it uses the slot again.
 - **Step records** – The dispatcher sends the execution's step records with each delivery, up to one million characters of them, so the instance replays finished steps without a call. It reads the records beyond that from the dispatcher, one call each.
-- **A failed call** – When the call to an instance fails, the dispatcher logs the error. After an error that Cloudflare marks `retryable`, it stops the instance and releases the lease, so the execution is delivered again after the redelivery delay. After any other error, such as a CPU reset, it leaves the lease to expire, which counts towards `maxExpiredDeliveries`.
+- **A reset** – When Cloudflare resets an instance, such as after a CPU limit, its delivery reports nothing. The lease expires, which counts towards `maxExpiredDeliveries`.
 
-The class has two more methods, `durableRunDelivery` and `durableStopDelivery`, which the dispatcher calls on these instances. A subclass must not define methods with these names.
+## WorkflowObject
 
-A subclass's constructor and field initializers run in every instance, the ones that run deliveries included. Code there that writes to `this.ctx.storage` creates that storage in each of them.
+```ts [@notation/durable/cloudflare]
+export function WorkflowObject<Router extends WorkflowRouter>(options: {
+  router: Router;
+  dispatcher: (env: any) => DurableObjectNamespaceLike;
+  logger?: Logger;
+}): new (ctx: any, env: any) => DurableObject & WorkflowObjectMethods;
+```
 
-When the dispatcher cannot find the namespace of its own class, the first request fails with an error that says so. Every class in `durable_objects.bindings` of the Worker that exports it is found.
+Returns the Durable Object class that runs the deliveries of `toDurableObject`. `router` holds the workflows that it runs, and `dispatcher` returns the namespace of the dispatcher's class from this class's `env`. An instance stores nothing: every step result goes to the dispatcher. The delivery runs under `ctx.waitUntil` after the call that started it has returned.
+
+The class has two methods, `durableStartDelivery` and `durableStopDelivery`, which the dispatcher calls. A subclass must not define methods with these names.
 
 ## createDispatcherObject
 
@@ -172,9 +180,8 @@ export interface DurableObjectStorageLike {
 export interface DurableObjectStateLike {
   storage: DurableObjectStorageLike;
   waitUntil(promise: Promise<unknown>): void;
-  // The three below are used only to run deliveries in other instances.
+  // Used by destinations outside the dispatcher and by WorkflowObject.
   id?: { toString(): string; jurisdiction?: string };
-  exports?: object;
   abort?(reason?: string): void;
 }
 ```

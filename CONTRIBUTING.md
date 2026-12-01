@@ -123,9 +123,9 @@ pnpm exec wrangler delete
 
 | `E2E_MODE` | Deliveries run | `maxExpiredDeliveries` |
 | :--- | :--- | :--- |
-| `isolated` (default) | In other instances of the class | none |
+| `isolated` (default) | In instances of a `WorkflowObject` class (`workflows: toDurableObject(binding)`) | none |
 | `inline` | In the object that claims them (`workflows: inDispatcher(router)`) | none |
-| `isolated-limit` | In other instances of the class | 3 |
+| `isolated-limit` | In instances of a `WorkflowObject` class | 3 |
 | `inline-limit` | In the object that claims them | 3 |
 
 A step function may run in another instance than the object that admitted its execution. So the test workflows send their counters and log rows to that object, which the trigger middleware records in the execution's context, and the debug routes read them there.
@@ -145,7 +145,7 @@ node ./node_modules/vitest/vitest.mjs run --root test/cloudflare-e2e/service
 
 `test/cloudflare-e2e/service` runs a dispatcher with `toService` and a second Worker script with a `WorkflowService` entrypoint. The plugin runs a second script only as JavaScript, so `vitest.config.mts` bundles `deliveries.ts` with esbuild before the suite starts.
 
-`pok test isolated` runs the whole suite again with `DURABLE_TEST_DELIVERIES=isolated`. `vitest.config.ts` then replaces `@durable/test-invoker` with `test/isolated-test-invoker.ts`, which runs each delivery as a Cloudflare object runs it in another instance: the request and the reply are encoded, and the workflow reaches the runtime through the remote runtime. A test that depends on a delivery running in the dispatcher's process is skipped in this mode with `test.skipIf(ISOLATED_DELIVERIES)`, and a comment says why.
+`pok test isolated` runs the whole suite again with `DURABLE_TEST_DELIVERIES=isolated`. `vitest.config.ts` then replaces `@durable/test-invoker` with `test/isolated-test-invoker.ts`, which runs each delivery as a delivery outside the Cloudflare dispatcher runs: the request, each call and the report are encoded, and the workflow reaches the runtime through the remote runtime. A test that depends on a delivery running in the dispatcher's process is skipped in this mode with `test.skipIf(ISOLATED_DELIVERIES)`, and a comment says why.
 
 `test/cloudflare-arm-invariant.test.ts` is part of `pok test`. It runs random sequences of triggers, cancellations, alarms and evictions against the workflow object over the fake storage, and checks that the alarm covers the earliest claim time. A failure prints its seed. `ARM_SEED=<seed>` runs that sequence again, and `ARM_RUNS` sets how many sequences run from that seed.
 

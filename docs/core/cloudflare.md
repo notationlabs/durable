@@ -1,16 +1,16 @@
 # Cloudflare Workers
 
-Notation Durable runs on Cloudflare in Durable Objects of one class. One object holds the runtime in its SQLite storage, serves the routes, and claims executions when its alarm fires. It runs each delivery in another instance of the same class, so every delivery has an isolate and a CPU limit to itself. Workflow and router files are the same as on Bun and Node.
+Notation Durable runs on Cloudflare in Durable Objects of two classes. One object, the dispatcher, holds the runtime in its SQLite storage, serves the routes, and claims executions when its alarm fires. It runs each delivery in an instance of a `WorkflowObject` class, so every delivery has an isolate and a CPU limit to itself. Workflow and router files are the same as on Bun and Node.
 
 ## How the pieces map
 
-A Bun or Node deployment has a server process, worker processes and a SQLite file. On Cloudflare, Durable Objects of one class do all three jobs:
+A Bun or Node deployment has a server process, worker processes and a SQLite file. On Cloudflare, Durable Objects do all three jobs:
 
 | Bun or Node | Cloudflare |
 | :--- | :--- |
 | SQLite file opened with `createSqliteDb` | The object's SQLite storage (`ctx.storage.sql`) |
 | `ExecutionDispatcher` polling every 10 ms | The object's alarm, set to the next time an execution is due |
-| Worker processes forked by `createWorkflowInvoker` | Other instances of the same class, one for each delivery in flight |
+| Worker processes forked by `createWorkflowInvoker` | Instances of the `WorkflowObject` class, one for each delivery in flight |
 | `createRoutes` mounted in `Bun.serve` or `node:http` | The object's `fetch` handler |
 
 The third row behaves like worker processes do. A step that fails, waits or uses a lot of CPU time affects its own delivery and no other, and the object can stop one delivery without stopping the rest. [Where deliveries run](#where-deliveries-run) describes these instances.
@@ -22,15 +22,20 @@ The third row behaves like worker processes do. A step that fails, waits or uses
 ::code-group
 
 ```ts [src/worker.ts]
-import { DispatcherObject, inOtherInstances } from "@notation/durable/cloudflare";
+import { DispatcherObject, WorkflowObject, toDurableObject } from "@notation/durable/cloudflare";
 import { ownExecutionsOnly, requireUser } from "./auth";
-import { router } from "./workflows/router";
+import { router, type Router } from "./workflows/router";
 
-export class Workflows extends DispatcherObject({
-  workflows: inOtherInstances(router, { maxExpiredDeliveries: 10 }),
+export class Dispatcher extends DispatcherObject<Router>({
+  workflows: toDurableObject((env) => env.WORKFLOW_DO, { maxExpiredDeliveries: 10 }),
   basePath: "/durable",
   middleware: [requireUser], // runs on /trigger
   observationMiddleware: [ownExecutionsOnly], // runs on /poll, /wait, /list, /events and /cancel
+}) {}
+
+export class Workflows extends WorkflowObject({
+  router,
+  dispatcher: (env) => env.WORKFLOWS,
 }) {}
 
 export default {
@@ -45,9 +50,12 @@ export default {
   "compatibility_date": "2026-10-15",
   "compatibility_flags": ["nodejs_compat"],
   "durable_objects": {
-    "bindings": [{ "name": "WORKFLOWS", "class_name": "Workflows" }]
+    "bindings": [
+      { "name": "WORKFLOWS", "class_name": "Dispatcher" },
+      { "name": "WORKFLOW_DO", "class_name": "Workflows" }
+    ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Workflows"] }]
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Dispatcher", "Workflows"] }]
 }
 ```
 
@@ -55,13 +63,13 @@ export default {
 
 What each setting is for:
 
-- **`workflows`** – This chooses where deliveries run. `inOtherInstances(router)` runs each one in another instance of the class. See [Running deliveries in the object](#running-deliveries-in-the-object) for `inDispatcher(router)`.
+- **`workflows`** – This chooses where deliveries run. `toDurableObject(binding)` runs each one in an instance of the `WorkflowObject` class that `binding` returns. See [Running deliveries in the object](#running-deliveries-in-the-object) for `inDispatcher(router)`.
 - **`middleware` and `observationMiddleware`** – These decide who may call the routes. The Worker forwards every request to the object, so without them anyone who can reach the Worker's URL can start workflows, read every execution's params and results with `/list`, and cancel executions. `requireUser` and `ownExecutionsOnly` are the functions from [HTTP Server](./http-server.md#auth-and-execution-privacy).
 - **`maxExpiredDeliveries`** – This ends an execution as `failed` when its deliveries keep being interrupted, instead of delivering it again forever. It is optional. See [Limiting redelivery](#limiting-redelivery).
 - **`nodejs_compat`** – The SDK imports `node:events` and `node:crypto`.
-- **`new_sqlite_classes`** – The class must be SQLite-backed. A key-value-backed Durable Object has no `ctx.storage.sql`.
+- **`new_sqlite_classes`** – The dispatcher's class must be SQLite-backed. A key-value-backed Durable Object has no `ctx.storage.sql`.
 
-The instances that run deliveries need no setup of their own. They are instances of `Workflows`, and the object finds them through the `WORKFLOWS` binding.
+`Workflows` runs the deliveries. Its `router` holds the workflow code, and `dispatcher` returns the namespace of the dispatcher's class, which each delivery calls to write its steps and report its outcome.
 
 ## Triggering executions
 
@@ -92,8 +100,8 @@ The class extends `DurableObject` from `cloudflare:workers`, so a subclass can a
 ```ts [src/worker.ts]
 import { createLocalSdk } from "@notation/durable";
 
-export class Workflows extends DispatcherObject({
-  workflows: inOtherInstances(router),
+export class Dispatcher extends DispatcherObject<Router>({
+  workflows: toDurableObject((env) => env.WORKFLOW_DO),
   basePath: "/durable",
 }) {
   startOnboarding(email: string) {
@@ -123,10 +131,10 @@ A delivery can run longer than one alarm handler. Cloudflare stops an alarm hand
 
 ## Where deliveries run
 
-The object that the Worker addresses, `getByName("default")` in the setup above, holds the runtime. For each delivery it calls another instance of `Workflows`:
+The object that the Worker addresses, `getByName("default")` in the setup above, holds the runtime. For each delivery it calls an instance of `Workflows`, and does not wait for the delivery:
 
 ```text
-Worker ── fetch ──▶ Workflows "default"            runtime, routes, alarm
+Worker ── fetch ──▶ Dispatcher "default"           runtime, routes, alarm
                       ├── RPC ──▶ Workflows "<id>/delivery/0"    one delivery
                       ├── RPC ──▶ Workflows "<id>/delivery/1"    one delivery
                       └── …
@@ -135,15 +143,13 @@ Worker ── fetch ──▶ Workflows "default"            runtime, routes, al
 - **One delivery at a time** – An instance runs one delivery, and the object uses the lowest-numbered instance that is free. So the object uses as many instances as deliveries have run at once, and `concurrency` limits that to 10 by default.
 - **Its own isolate** – Each instance runs in an isolate of its own. In a test on a deployed Worker, five steps that waited at the same time ran in five isolates, none of them the object's.
 - **No storage** – The instance runs the workflow function and its step functions. It sends each step result, store update and effect to the object, which writes it to SQLite. The instance writes nothing to its own storage.
-- **Stopped with its delivery** – The object aborts the instance when the delivery loses its lease. The instance aborts itself when the object stops, at most a third of the lease duration later.
-
-**The constructor runs in these instances too.** A subclass constructor or field initializer that writes to `this.ctx.storage` creates that storage in every instance that runs a delivery. Keep such code in the methods that use it.
+- **Stopped with its delivery** – The delivery renews its lease every third of the lease duration. When the object's reply says that the lease is lost or that the execution was cancelled, the instance aborts itself, and the object also aborts it.
 
 ### What it costs
 
 - **A call for each write** – A step result is one call from the instance to the object, which answers when the write is durable. In tests on a deployed Worker, the next step started 12 to 21 ms after a step function returned, against under 1 ms with deliveries in the object. Reading a finished step costs no call: the object sends the execution's step records with each delivery.
 - **Two calls after a delay** – When a delay ends, the object calls the instance once its claim is durable, and the instance records that the delay has passed before it runs the next step. In tests on a deployed Worker, the next step started 20 to 50 ms after the delay ended, depending on where Cloudflare ran the instance, against 8 to 11 ms with deliveries in the object.
-- **Durable Object duration** – Cloudflare bills each instance as a Durable Object while it runs a delivery, in addition to the object that claimed it, which waits for the delivery. So a step that waits 30 seconds for another service is billed 60 seconds of duration.
+- **Durable Object duration** – Cloudflare bills each instance as a Durable Object while it runs a delivery. The object that claimed the delivery does not wait for it, so it is billed only while it answers the delivery's calls.
 
 ### Running deliveries in the object
 
@@ -155,7 +161,7 @@ export class Workflows extends DispatcherObject({ workflows: inDispatcher(router
 
 Steps that await I/O take turns in one isolate, so this works for workflows whose steps only wait on other services. It removes the call for each write and the second object's duration. In exchange, the deliveries share one CPU limit, and the object cannot stop one of them:
 
-| | Other instances (default) | In the object |
+| | `toDurableObject` | In the object |
 | :--- | :--- | :--- |
 | A step computes without awaiting | Other deliveries and requests carry on | Every delivery and request waits |
 | A delivery exceeds the CPU limit | Cloudflare resets that delivery's instance | Cloudflare resets the object, with every delivery in it |
@@ -163,7 +169,7 @@ Steps that await I/O take turns in one isolate, so this works for workflows whos
 
 In a test on a deployed Worker, one step spun past the CPU limit next to five steps that waited two minutes, with `maxExpiredDeliveries: 3`:
 
-| | Other instances (default) | In the object |
+| | `toDurableObject` | In the object |
 | :--- | :--- | :--- |
 | The five waiting executions | All `completed`, and each step function started once | All `failed` with `DeliveryLimitError`, after three deliveries each |
 | The CPU-bound execution | `failed` with `DeliveryLimitError` | `failed` with `DeliveryLimitError` |
@@ -181,12 +187,10 @@ On Cloudflare a step is interrupted in three situations:
 | Event | Steps that run again |
 | :--- | :--- |
 | A deploy | The steps that are still running when the old code stops. The object and its instances keep running the old code for a while first, so short steps finish |
-| Cloudflare restarts the object or an instance | The steps that the restarted instance was running. When the object restarts, the instances that run its deliveries stop within a third of the lease duration |
+| Cloudflare restarts an instance that runs a delivery | The steps that the restarted instance was running. When the object restarts, the deliveries carry on and call the new instance of the object |
 | A delivery exceeds the CPU limit | The step that was running in that delivery. See [CPU-bound steps](#cpu-bound-steps) |
 
 An interrupted step starts again after its lease expires and the redelivery delay passes. With the default 30-second lease, the next attempt starts about 30 seconds after the interruption.
-
-One interruption is shorter. When the call to an instance fails with an error that Cloudflare marks as transient, such as `Network connection lost`, the object stops that instance and releases the lease, and the next attempt starts after the redelivery delay of one second. In a test of 11,342 executions on a deployed Worker, one delivery lost its connection this way, and no execution finished more than 4.6 seconds late.
 
 For example, in a test on a deployed Worker, `wrangler deploy` finished 28 seconds into a step:
 
@@ -197,7 +201,7 @@ No request to the object failed during the deploy. These times come from one tes
 
 ### A forced cancellation stops a step that is waiting
 
-A delivery can also lose its lease while the object keeps running, for example after a forced cancellation. On Bun or Node the dispatcher kills the worker process. On Cloudflare the object aborts the instance that runs the delivery, which stops a step function at the `await` it is waiting on.
+A delivery can also lose its lease while the object keeps running, for example after a forced cancellation. On Bun or Node the dispatcher kills the worker process. On Cloudflare the instance that runs the delivery is aborted, which stops a step function at the `await` it is waiting on.
 
 For example, `sdk.cancel(id, { force: true })` during a `step.run("charge", …)` that is waiting for a `fetch` ends the execution `cancelled`, and the code after the `await` never runs. The payment service may still process the request that was already sent.
 
@@ -205,7 +209,7 @@ In a test on a deployed Worker, a step that waited 40 seconds was cancelled afte
 
 Two limits apply:
 
-- **The object aborts the instance at the next lease renewal.** The execution is `cancelled` at once, and the step can carry on for up to a third of the lease duration: 10 seconds with the default lease.
+- **The instance is aborted at the delivery's next lease renewal.** The execution is `cancelled` at once, and the step can carry on for up to a third of the lease duration: 20 seconds with the default lease.
 - **A step in a synchronous loop is not waiting**, so the abort reaches it only when the loop ends or the delivery exceeds the CPU limit.
 
 ## CPU-bound steps
@@ -214,13 +218,7 @@ A step is CPU-bound when it computes for a long time without awaiting I/O, for e
 
 Cloudflare gives each delivery 30 seconds of CPU time by default. The limit counts every step function the delivery runs, one after another, until the workflow ends or waits for a delay, a store, a join or an effect.
 
-**A delivery that passes the limit affects only itself.** Cloudflare resets the instance that runs it. The object logs the reset and leaves the delivery's lease to expire, and the next delivery runs the interrupted step again:
-
-```text
-Worker exited without replying; the lease will expire and the execution will be redelivered
-  WorkerExitedError: The Durable Object that ran the delivery stopped before replying:
-  Durable Object exceeded its CPU time limit and was reset.
-```
+**A delivery that passes the limit affects only itself.** Cloudflare resets the instance that runs it. The delivery reports nothing, its lease expires, and the next delivery runs the interrupted step again.
 
 What to do depends on the step:
 
@@ -246,8 +244,8 @@ The default does not help a step that passes the CPU limit on every attempt. Tha
 `maxExpiredDeliveries` sets how many consecutive deliveries of one execution may end with an expired lease. It is an option of the destination:
 
 ```ts [src/worker.ts]
-export class Workflows extends DispatcherObject({
-  workflows: inOtherInstances(router, { maxExpiredDeliveries: 10 }),
+export class Dispatcher extends DispatcherObject<Router>({
+  workflows: toDurableObject((env) => env.WORKFLOW_DO, { maxExpiredDeliveries: 10 }),
 }) {}
 ```
 
