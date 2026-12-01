@@ -1,0 +1,107 @@
+import { WorkerEntrypoint } from "cloudflare:workers";
+import type { Logger } from "pino";
+import type { WorkflowRouter } from "@durable/core";
+import type { WorkflowDestination } from "./destination";
+import { consoleLogger } from "./dispatcher-object";
+import {
+  createStartRequest,
+  runRemoteDelivery,
+  type DeliveryStarter,
+  type DispatcherDeliveryMethods,
+  type StartDeliveryRequest,
+} from "./remote-delivery";
+import type { DurableObjectNamespaceLike } from "./storage";
+
+/**
+ * The lease of a service delivery. Cloudflare stops a Worker 30 s after the
+ * call that started it has returned, so the lease is not renewed: it ends a
+ * little after the delivery can still be running.
+ */
+export const SERVICE_LEASE_DURATION = 35_000;
+
+/**
+ * Runs each delivery in a stateless Worker, through a service binding to a
+ * `WorkflowService` entrypoint. The dispatcher calls the entrypoint once to
+ * start the delivery and does not wait for it. A delivery runs for at most
+ * 30 s, and its lease lasts 35 s and is not renewed.
+ *
+ * ```ts
+ * export class Dispatcher extends DispatcherObject<Router>({
+ *   workflows: toService((env) => env.WORKFLOW_SERVICE),
+ * }) {}
+ * ```
+ */
+export function toService<Router extends WorkflowRouter>(
+  // Returns the service binding from the dispatcher's `env`.
+  binding: (env: any) => DeliveryStarter
+): WorkflowDestination<Router> {
+  return {
+    leaseDuration: SERVICE_LEASE_DURATION,
+    connect(dispatcher) {
+      const dispatcherId = dispatcher.ctx.id?.toString();
+      if (!dispatcherId) throw new Error("toService needs the ID of the dispatcher's Durable Object");
+      const service = binding(dispatcher.env);
+      return {
+        outlivesDispatcher: true,
+        async start(delivery) {
+          await service.durableStartDelivery(
+            createStartRequest(dispatcherId, dispatcher.runtime, delivery)
+          );
+        },
+      };
+    },
+  };
+}
+
+export type WorkflowServiceOptions<Router extends WorkflowRouter> = {
+  /** The workflows that this Worker runs. */
+  router: Router;
+  /**
+   * Returns the namespace of the dispatcher's Durable Object class from this
+   * Worker's `env`. The binding names the dispatcher's script with `script_name`.
+   */
+  dispatcher: (env: any) => DurableObjectNamespaceLike;
+  /** @default a logger that writes to `console` */
+  logger?: Logger;
+};
+
+export type WorkflowServiceClass = new (ctx: any, env: any) => WorkerEntrypoint & DeliveryStarter;
+
+/**
+ * Returns the entrypoint class of a Worker that runs deliveries for
+ * `toService`. Export it under the `entrypoint` that the dispatcher's service
+ * binding names:
+ *
+ * ```ts
+ * export class Workflows extends WorkflowService({
+ *   router,
+ *   dispatcher: (env) => env.DISPATCHER_DO,
+ * }) {}
+ * ```
+ *
+ * Each delivery runs after the call that started it has returned, so
+ * Cloudflare stops it after 30 s. A delivery that is stopped reports
+ * nothing, and the dispatcher starts the execution again when its lease
+ * expires.
+ */
+export function WorkflowService<Router extends WorkflowRouter>(
+  options: WorkflowServiceOptions<Router>
+): WorkflowServiceClass {
+  const logger = options.logger ?? consoleLogger;
+
+  class WorkflowService extends WorkerEntrypoint implements DeliveryStarter {
+    async durableStartDelivery(request: StartDeliveryRequest) {
+      const namespace = options.dispatcher(this.env);
+      this.ctx.waitUntil(
+        runRemoteDelivery(request, {
+          router: options.router,
+          logger,
+          dispatcher: () =>
+            namespace.get(namespace.idFromString(request.dispatcherId)) as DispatcherDeliveryMethods,
+        })
+      );
+    }
+  }
+
+  return WorkflowService;
+}

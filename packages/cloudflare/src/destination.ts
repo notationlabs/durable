@@ -60,6 +60,14 @@ export interface DispatcherContext {
 /** Starts the deliveries of the workflows that run in one place. */
 export interface Destination {
   /**
+   * Whether a delivery keeps running after the instance of the dispatcher
+   * that started it has stopped, as a delivery in another Worker does. A new
+   * instance of the dispatcher then counts the lease of every such delivery
+   * against `concurrency` until it settles or expires.
+   * @default false
+   */
+  readonly outlivesDispatcher?: boolean;
+  /**
    * Starts one delivery. The delivery reports through `settle`, or its lease
    * expires. The returned promise resolves when the dispatcher no longer has
    * to stay in memory for the delivery: at once for a delivery that runs in
@@ -73,6 +81,12 @@ export interface Destination {
 export interface WorkflowDestination<Router extends WorkflowRouter = WorkflowRouter> {
   /** The workflows that run in the dispatcher's script, when they run there. */
   readonly router?: Router;
+  /**
+   * The lease of every delivery of this destination, in milliseconds. It
+   * replaces the dispatcher's `leaseDuration`.
+   * @default the dispatcher's `leaseDuration`
+   */
+  readonly leaseDuration?: number;
   /** Called once for each instance of the dispatcher, before its first claim. */
   connect(dispatcher: DispatcherContext): Destination;
 }

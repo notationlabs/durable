@@ -5,6 +5,7 @@ import {
   DEFAULT_DISPATCHER_CONCURRENCY,
   DEFAULT_LEASE_DURATION,
   REDELIVERY_DELAY_BASE,
+  type ExecutionLease,
   type MiddlewareFunction,
   type WorkflowInvoker,
   type WorkflowRouter,
@@ -24,6 +25,8 @@ import {
   type DeliveryRunner,
 } from "./delivery";
 import { createClaimLoop } from "./claim-loop";
+import { serveDeliveries, type DispatcherDeliveryMethods } from "./remote-delivery";
+import type { RuntimeCall } from "./remote-runtime";
 import { inDispatcher, waitForDeliveries, type WorkflowDestination } from "./destination";
 import { DurableObjectSqliteDriver } from "./do-sqlite-driver";
 import type { DurableObjectNamespaceLike, DurableObjectStateLike } from "./storage";
@@ -43,7 +46,10 @@ export type DispatcherObjectOptions<Router extends WorkflowRouter> = {
   maxWait?: number;
   /** The maximum number of deliveries the object runs at once. @default 10 */
   concurrency?: number;
-  /** How long each lease lasts unless renewed, in milliseconds. @default 30_000 */
+  /**
+   * How long each lease lasts unless renewed, in milliseconds. `toService`
+   * sets its own lease. @default 30_000
+   */
   leaseDuration?: number;
   /**
    * The number of consecutive deliveries of one execution that may end with
@@ -83,7 +89,7 @@ const ALARM_MARGIN = 1_000;
 const ALARM_RETRY_DELAY = 500;
 const MAX_ALARM_RETRY_DELAY = 60_000;
 
-const consoleLogger = {
+export const consoleLogger = {
   info: (...args: unknown[]) => console.log(...args),
   warn: (...args: unknown[]) => console.warn(...args),
   error: (...args: unknown[]) => console.error(...args),
@@ -152,7 +158,8 @@ function createHost<Router extends WorkflowRouter>(
 ) {
   const logger = options.logger ?? consoleLogger;
   const concurrency = options.concurrency ?? DEFAULT_DISPATCHER_CONCURRENCY;
-  const leaseDuration = options.leaseDuration ?? DEFAULT_LEASE_DURATION;
+  const leaseDuration =
+    options.workflows.leaseDuration ?? options.leaseDuration ?? DEFAULT_LEASE_DURATION;
   validate({ concurrency, leaseDuration, maxExpiredDeliveries: options.maxExpiredDeliveries });
   // The alarm that covers a lease is set this far ahead: when the lease
   // expires, plus the redelivery delay.
@@ -348,6 +355,9 @@ function createHost<Router extends WorkflowRouter>(
     runtime,
     invoker,
 
+    /** Serves the calls of the deliveries that run outside the dispatcher. */
+    deliveries: serveDeliveries(runtime, loop.settle),
+
     /** Serves the trigger, poll, wait, list, events and cancel routes. */
     async fetch(request: Request): Promise<Response> {
       const route = routes[new URL(request.url).pathname];
@@ -517,7 +527,10 @@ export function DispatcherObject<Router extends WorkflowRouter>(
 ): DispatcherObjectClass<Router> {
   const logger = options.logger ?? consoleLogger;
 
-  class DispatcherObject extends DurableObject implements DeliveryRunner {
+  class DispatcherObject
+    extends DurableObject
+    implements DeliveryRunner, DispatcherDeliveryMethods
+  {
     #host: ReturnType<typeof createDispatcherObject<Router>> | undefined;
     #delivering = false;
 
@@ -533,6 +546,14 @@ export function DispatcherObject<Router extends WorkflowRouter>(
 
     alarm() {
       return this.durable.alarm();
+    }
+
+    durableDeliveryCall(...args: Parameters<RuntimeCall>) {
+      return this.durable.deliveries.durableDeliveryCall(...args);
+    }
+
+    durableReportDelivery(lease: ExecutionLease, reply: DeliveryReply) {
+      return this.durable.deliveries.durableReportDelivery(lease, reply);
     }
 
     // Runs a delivery for `inOtherInstances`.

@@ -48,7 +48,7 @@ export type ClaimLoop = ReturnType<typeof createClaimLoop>;
  *
  * A delivery in another isolate can outlive the instance of the dispatcher
  * that started it. So the loop starts by counting every lease on the records
- * that has not expired.
+ * that has not expired, for the destinations whose deliveries outlive it.
  */
 export function createClaimLoop(params: {
   ctx: DurableObjectStateLike;
@@ -182,7 +182,8 @@ export function createClaimLoop(params: {
 
   for (const { workflowId, ...lease } of executions.liveLeases()) {
     const route = routes.find((route) => route.workflowIds?.includes(workflowId) ?? true);
-    if (route) held.set(lease.executionId, { token: lease.token, expiresAt: lease.expiresAt, route });
+    // A delivery in the dispatcher's isolate stopped with the earlier instance.
+    if (route?.started.outlivesDispatcher) held.set(lease.executionId, { token: lease.token, expiresAt: lease.expiresAt, route });
   }
 
   // Reads the record of a claimed execution and starts its delivery.

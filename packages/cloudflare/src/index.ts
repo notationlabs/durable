@@ -20,6 +20,17 @@ export {
   type DispatcherContext,
   type WorkflowDestination,
 } from "./destination";
+export {
+  WorkflowService,
+  toService,
+  type WorkflowServiceClass,
+  type WorkflowServiceOptions,
+} from "./service";
+export type {
+  DeliveryStarter,
+  DispatcherDeliveryMethods,
+  StartDeliveryRequest,
+} from "./remote-delivery";
 export type {
   DurableObjectNamespaceLike,
   DurableObjectStateLike,

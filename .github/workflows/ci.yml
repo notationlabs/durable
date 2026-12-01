@@ -48,3 +48,4 @@ jobs:
         working-directory: test/cloudflare-e2e
       - run: node ./node_modules/vitest/vitest.mjs run --root test/cloudflare-e2e/conformance
       - run: node ./node_modules/vitest/vitest.mjs run --root test/cloudflare-e2e/host
+      - run: node ./node_modules/vitest/vitest.mjs run --root test/cloudflare-e2e/service

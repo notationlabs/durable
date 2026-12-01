@@ -30,6 +30,7 @@ function createRemote() {
     connect(context) {
       dispatcher = context;
       return {
+        outlivesDispatcher: true,
         async start(delivery) {
           started.push(delivery);
         },

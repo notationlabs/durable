@@ -26,6 +26,7 @@ import {
   type RuntimeCall,
   type StepRecords,
 } from "./remote-runtime";
+import { collectSteps } from "./remote-delivery";
 
 export type { RuntimeCall };
 
@@ -121,22 +122,6 @@ const messageOf = (error: unknown) => (error instanceof Error ? error.message : 
 function isRetryable(error: unknown) {
   const { retryable, overloaded } = (error ?? {}) as { retryable?: unknown; overloaded?: unknown };
   return retryable === true && overloaded !== true;
-}
-
-/**
- * The most step record text sent with a delivery. A delivery reads the
- * records beyond it from the runtime, one call each.
- */
-const MAX_STEP_RECORD_CHARACTERS = 1_000_000;
-
-function collectSteps(records: Iterable<[string, HeapRecord]>): StepRecords {
-  const steps: StepRecords = {};
-  let characters = 0;
-  for (const [stepKey, record] of records) {
-    characters += record.stepResponseJson.length;
-    steps[stepKey] = characters <= MAX_STEP_RECORD_CHARACTERS ? record : null;
-  }
-  return steps;
 }
 
 /**
