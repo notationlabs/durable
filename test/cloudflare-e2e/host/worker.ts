@@ -3,7 +3,11 @@ import {
   DispatcherObject,
   createDispatcherObject,
   inOtherInstances,
+  toQueue,
+  workflowQueueConsumer,
+  type DeliveryMessage,
   type DurableObjectStateLike,
+  type QueueLike,
 } from "@durable/cloudflare";
 import { createLocalSdk, createWorkflow } from "@durable/sdk";
 
@@ -60,12 +64,18 @@ const stuckOnce = createWorkflow(async function* (step, event: { params: { key: 
 });
 
 // The step records that it started, waits, and records that it finished.
-export const held = { started: new Set<string>(), finished: new Set<string>() };
+export const held = {
+  started: new Set<string>(),
+  finished: new Set<string>(),
+  // The number of times the step function started, by key.
+  starts: new Map<string, number>(),
+};
 export const HOLD = 1_200;
 
 const hold = createWorkflow(async function* (step, event: { params: { key: string } }) {
   return yield* step.run(async () => {
     held.started.add(event.params.key);
+    held.starts.set(event.params.key, (held.starts.get(event.params.key) ?? 0) + 1);
     await sleep(HOLD);
     held.finished.add(event.params.key);
     return "held";
@@ -199,8 +209,48 @@ export class IsolatedWorkflows extends DispatcherObject({
   }
 }
 
+const queued = {
+  logger: silent,
+  basePath: "/durable",
+  concurrency: CONCURRENCY,
+  leaseDuration: SHORT_LEASE,
+} as const;
+
+// Sends each delivery to the queue that this Worker consumes.
+export class QueuedWorkflows extends DispatcherObject<Router>({
+  ...queued,
+  workflows: toQueue((env: { DELIVERIES: QueueLike }) => env.DELIVERIES),
+}) {}
+
+// Keeps each message, for a test to hand to the consumer or to drop.
+export const captured: DeliveryMessage[] = [];
+
+export class CapturedWorkflows extends DispatcherObject<Router>({
+  ...queued,
+  workflows: toQueue(() => ({
+    async send(message) {
+      captured.push(message);
+    },
+  })),
+}) {
+  alarms = 0;
+
+  async alarm() {
+    this.alarms++;
+    await super.alarm();
+  }
+}
+
+export const consume = (binding: "QUEUED" | "CAPTURED") =>
+  workflowQueueConsumer({
+    router,
+    logger: silent,
+    dispatcher: (env: Record<string, unknown>) => env[binding],
+  });
+
 export default {
   fetch() {
     return new Response("ok");
   },
+  queue: consume("QUEUED"),
 };
