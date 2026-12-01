@@ -184,7 +184,11 @@ export class ExecutionsDao {
 
   /**
    * The leases that have not expired at `now`. An execution with a lease has
-   * a `next_claim_at` until it is terminal, so the read uses that index.
+   * a `next_claim_at` until it is terminal, so the read walks the
+   * `next_claim_at` index. No index covers `lease_expires_at`, so the read
+   * visits every execution that is not terminal. A dispatcher reads this
+   * once when it starts. An index would add a row written to every claim and
+   * renewal.
    */
   getLiveLeases(now: number) {
     return this.db
