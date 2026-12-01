@@ -75,7 +75,8 @@ export interface DeliveryRunner {
 /**
  * Runs one delivery in this isolate, against the runtime that `host.call`
  * reaches. The object that claimed the delivery stops it by aborting this
- * instance, so the delivery's signal never aborts here.
+ * instance, so the delivery's signal never aborts here unless
+ * `options.signal` is given.
  *
  * That object renews the delivery's lease. If it stops, nothing renews the
  * lease and another delivery of the execution follows, so `onOrphaned` is
@@ -89,6 +90,8 @@ export async function runDelivery(
     router: WorkflowRouter;
     logger: Logger;
     onOrphaned: () => void;
+    /** Stops the delivery's workflow code when it aborts. @default a signal that never aborts */
+    signal?: AbortSignal;
     /** The clock the delivery reads, such as for the end of a delay. @default Date.now */
     clock?: () => number;
   }
@@ -97,7 +100,7 @@ export async function runDelivery(
   const steps = request.steps && { executionId: event.executionId, records: request.steps };
   const runtime = new RemoteRuntime(host.call, { steps, clock: options.clock });
   const runner = new WorkflowRunner(runtime, options);
-  const { signal } = new AbortController();
+  const signal = options.signal ?? new AbortController().signal;
   const heartbeat = setInterval(() => {
     host.ping().catch(options.onOrphaned);
   }, request.heartbeat);

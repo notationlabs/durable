@@ -2,7 +2,7 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 import type { Logger } from "pino";
 import type { WorkflowRouter } from "@durable/core";
 import type { WorkflowDestination } from "./destination";
-import { consoleLogger } from "./dispatcher-object";
+import { consoleLogger } from "./logger";
 import {
   createStartRequest,
   runRemoteDelivery,

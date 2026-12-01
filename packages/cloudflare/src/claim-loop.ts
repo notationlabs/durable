@@ -270,6 +270,9 @@ export function createClaimLoop(params: {
 
     settle,
 
+    /** The calls that deliveries in other isolates make, from the first route that takes them. */
+    calls: routes.find((route) => route.started.calls)?.started.calls,
+
     /** The leases handed out that have not settled, expired or been lost. */
     leased: () => leasedBy(),
 

@@ -31,6 +31,12 @@ export type {
   DispatcherDeliveryMethods,
   StartDeliveryRequest,
 } from "./remote-delivery";
+export {
+  toQueue,
+  workflowQueueConsumer,
+  type DeliveryMessage,
+  type QueueLike,
+} from "./queue";
 export type {
   DurableObjectNamespaceLike,
   DurableObjectStateLike,
