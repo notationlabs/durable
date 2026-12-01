@@ -5,6 +5,7 @@ import {
   inDispatcher,
   toQueue,
   toService,
+  WorkflowService,
   type DestinationLimits,
   type WorkflowDestination,
   type WorkflowDestinations,
@@ -304,6 +305,17 @@ test("toService has a lease of 35 s and three expired deliveries by default", ()
     maxExpiredDeliveries: 5,
     leaseDuration: 35_000,
   });
+  expect(toService(service, { maxExpiredDeliveries: undefined }).limits).toEqual({
+    maxExpiredDeliveries: 3,
+    leaseDuration: 35_000,
+  });
+});
+
+test("WorkflowService rejects a handOverAfter of 30 s or more", () => {
+  const options = { router: { workflow }, dispatcher: () => ({}) as never };
+  expect(() => WorkflowService({ ...options, handOverAfter: 29_999 })).not.toThrow();
+  expect(() => WorkflowService({ ...options, handOverAfter: 30_000 })).toThrow(RangeError);
+  expect(() => WorkflowService({ ...options, handOverAfter: -1 })).toThrow(RangeError);
 });
 
 test("the map needs an entry for every workflow of the router, of that workflow", () => {

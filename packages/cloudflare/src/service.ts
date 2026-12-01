@@ -51,15 +51,15 @@ const SERVICE_DELIVERY_LIMIT_HINT =
  * }) {}
  * ```
  */
-export function toService<Router extends WorkflowRouter>(
+export function toService<Router extends WorkflowRouter = WorkflowRouter>(
   // Returns the service binding from the dispatcher's `env`.
   binding: (env: any) => DeliveryStarter,
   limits?: Omit<DestinationLimits, "leaseDuration">
 ): WorkflowDestination<Router> {
   return {
     limits: {
-      maxExpiredDeliveries: SERVICE_MAX_EXPIRED_DELIVERIES,
       ...limits,
+      maxExpiredDeliveries: limits?.maxExpiredDeliveries ?? SERVICE_MAX_EXPIRED_DELIVERIES,
       leaseDuration: SERVICE_LEASE_DURATION,
     },
     deliveryLimitHint: SERVICE_DELIVERY_LIMIT_HINT,
@@ -91,7 +91,8 @@ export type WorkflowServiceOptions<Router extends WorkflowRouter> = {
    * next step boundary after this time, the delivery ends as suspended until
    * now, and the dispatcher starts another delivery that carries on.
    * Cloudflare stops a delivery after 30 s, so a step that starts before
-   * this time has at least 30 s minus `handOverAfter` to finish.
+   * this time has at least 30 s minus `handOverAfter` to finish. Must be
+   * less than 30_000.
    * @default 15_000
    */
   handOverAfter?: number;
@@ -124,6 +125,11 @@ export function WorkflowService<Router extends WorkflowRouter>(
   const logger = options.logger ?? consoleLogger;
   const handOverAfter = options.handOverAfter ?? SERVICE_HAND_OVER_AFTER;
   if (!(handOverAfter >= 0)) throw new RangeError("handOverAfter must not be negative");
+  if (handOverAfter >= 30_000) {
+    throw new RangeError(
+      "handOverAfter must be less than 30_000: Cloudflare stops a service delivery after 30 s"
+    );
+  }
 
   class WorkflowService extends WorkerEntrypoint implements DeliveryStarter {
     async durableStartDelivery(request: StartDeliveryRequest) {
