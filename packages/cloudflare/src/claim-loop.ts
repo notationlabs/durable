@@ -141,8 +141,7 @@ export function createClaimLoop(params: {
 
   // Counts the leases held by `route`, or by every route. A lease that
   // expired without a report does not count, even before `sweep` drops it.
-  const leasedBy = (route?: ConnectedRoute) => {
-    const now = runtime.clock();
+  const leasedBy = (route?: ConnectedRoute, now = runtime.clock()) => {
     let count = 0;
     for (const entry of held.values()) {
       if (entry.expiresAt > now && (!route || entry.route === route)) count++;
@@ -202,6 +201,11 @@ export function createClaimLoop(params: {
 
   // Extends `lease` by the lease duration of `route`. A lease that is renewed
   // counts against `route` again, even if it had expired.
+  //
+  // This can put more than `concurrency` leases on `route` for a while. If
+  // `sweep` drops an expired lease and a claim takes its slot, a renewal of
+  // the old lease that succeeds late puts the old lease back in `held`. The
+  // route then holds `concurrency + 1` leases until one of them ends.
   const renewOn = async (route: ConnectedRoute, lease: ExecutionLease) => {
     const result = await executions.renew({ lease, duration: route.limits.leaseDuration });
     if (result.status === "lost") {
@@ -244,8 +248,8 @@ export function createClaimLoop(params: {
   // outlive the dispatcher and that holds every slot can claim only when one
   // of its leases ends, and no write reports a lease that expires.
   const nextClaimFor = (route: ConnectedRoute) => {
-    if (route.started.outlivesDispatcher && leasedBy(route) >= route.limits.concurrency) {
-      const now = runtime.clock();
+    const now = runtime.clock();
+    if (route.started.outlivesDispatcher && leasedBy(route, now) >= route.limits.concurrency) {
       let earliest = Infinity;
       for (const entry of held.values()) {
         if (entry.route === route && entry.expiresAt > now) {
