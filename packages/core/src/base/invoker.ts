@@ -22,6 +22,16 @@ export type DeliveryOptions = {
    * first unfinished step.
    */
   cancellation?: ExecutionCancellation;
+  /**
+   * A time on the runtime clock. Once it has passed, the driver hands the
+   * execution over to another delivery: before it starts the next step that
+   * has no finished record, the delivery ends as `suspended` with `wakeAt`
+   * set to the current time, so the dispatcher can deliver the execution
+   * again at once. A delivery hands over only after it has started at least
+   * one such step, so that every delivery makes progress.
+   * @default the delivery does not hand over
+   */
+  deadline?: number;
 };
 
 export type WorkflowInvoker = {

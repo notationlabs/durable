@@ -102,6 +102,7 @@ export function workflow<
     lease,
     signal,
     cancellation,
+    deadline,
     heapClient,
     storeClient,
     executionClient,
@@ -120,6 +121,11 @@ export function workflow<
     };
     // Shared by every branch, so a key repeated across branches is rejected.
     const stepKeys = new Set<string>();
+    // Whether this delivery has started a step that had no finished record.
+    // Until it has, it does not hand over, so that every delivery makes progress.
+    let startedLiveStep = false;
+    const handsOver = () =>
+      deadline !== undefined && startedLiveStep && clock() >= deadline;
 
     /** Writes one attempt of a step. A lost lease or a conflicting record ends the delivery. */
     async function writeStep(params: {
@@ -369,6 +375,13 @@ export function workflow<
             branch.releaseSlot();
             return { status: "stopped" };
           }
+          // Hand-over: the step has not started, so the next delivery runs it
+          // from the start. The delay is not recorded.
+          if (handsOver()) {
+            branch.releaseSlot();
+            return { status: "suspended", response: new StepDelay(clock()) };
+          }
+          startedLiveStep = true;
         }
         let action: StepAction;
         try {

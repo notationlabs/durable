@@ -34,12 +34,16 @@ export class WorkflowRunner<
    *
    * A workflow that throws `WorkflowCancelledError` ends `cancelled` only when
    * the delivery carried a cancellation request; otherwise it ends `failed`.
+   *
+   * With `options.deadline`, a delivery that is still running at that time
+   * ends `suspended` until now at its next step boundary. See
+   * `DeliveryOptions.deadline`.
    */
   run = async (
     event: WorkflowEvent,
     options: DeliveryOptions & { logger?: Logger }
   ): Promise<WorkflowRunOutcome> => {
-    const { lease, signal, cancellation, logger = this.logger } = options;
+    const { lease, signal, cancellation, deadline, logger = this.logger } = options;
     const workflow = this.router[event.workflowId];
 
     if (!workflow) {
@@ -63,6 +67,7 @@ export class WorkflowRunner<
         lease,
         signal,
         cancellation,
+        deadline,
       });
     } catch (err) {
       if (InfrastructureError.is(err)) throw err;
@@ -93,17 +98,19 @@ export class WorkflowRunner<
     lease: ExecutionLease;
     signal: AbortSignal;
     cancellation: DeliveryOptions["cancellation"];
+    deadline: DeliveryOptions["deadline"];
     logger: Logger;
   }): Promise<
     WorkflowResult<Result> | StepDelay | StepEffectWait | StepStoreWait | StepJoinWait
   > {
-    const { workflow, event, lease, signal, cancellation, logger } = params;
+    const { workflow, event, lease, signal, cancellation, deadline, logger } = params;
 
     const workflowIterator = workflow({
       event,
       lease,
       signal,
       ...(cancellation ? { cancellation } : {}),
+      ...(deadline !== undefined ? { deadline } : {}),
       heapClient: this.runtime.heap,
       storeClient: this.runtime.stores,
       executionClient: this.runtime.executions,

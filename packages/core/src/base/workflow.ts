@@ -25,6 +25,8 @@ export type WorkflowGeneratorParams<
   signal: AbortSignal;
   /** The delivery's cancellation request, from `DeliveryOptions`. */
   cancellation?: ExecutionCancellation;
+  /** The delivery's hand-over time, from `DeliveryOptions`. */
+  deadline?: number;
   heapClient: HeapClient;
   storeClient: StoreClient;
   /** `step.start` admits its target through this client. */
