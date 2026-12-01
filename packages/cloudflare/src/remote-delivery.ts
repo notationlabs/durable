@@ -261,21 +261,24 @@ export async function runRemoteDelivery(
   const steps = request.steps && { executionId: event.executionId, records: request.steps };
   const runtime = new RemoteRuntime(call, { steps, clock });
   const runner = new WorkflowRunner(runtime, { router: options.router, logger });
-  let renewing = false;
+  let renewing: Promise<void> | undefined;
   const renew = async () => {
-    if (renewing || controller.signal.aborted) return;
-    renewing = true;
     try {
       stopUnlessCurrent(await dispatcher().durableRenewDelivery(lease));
     } catch (err) {
       // The lease stays current until another claim takes the execution, so
       // the next renewal tries again.
       logger.error({ executionId: lease.executionId, err }, "Failed to renew lease");
-    } finally {
-      renewing = false;
     }
   };
-  const timer = request.renewEvery ? setInterval(renew, request.renewEvery) : undefined;
+  const timer = request.renewEvery
+    ? setInterval(() => {
+        if (renewing || controller.signal.aborted) return;
+        renewing = renew().finally(() => {
+          renewing = undefined;
+        });
+      }, request.renewEvery)
+    : undefined;
   let reply: DeliveryReply;
   try {
     const outcome = await runner.run(
@@ -293,6 +296,9 @@ export async function runRemoteDelivery(
   } finally {
     clearInterval(timer);
   }
+  // A renewal that replied after the report would find the lease ended by
+  // the report, and would stop the delivery as if its lease were lost.
+  await renewing;
   // The dispatcher has freed the slot of a lease that is not current, and
   // would refuse the report.
   if (controller.signal.aborted) return;

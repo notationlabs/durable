@@ -77,9 +77,18 @@ afterEach(() => {
  * process and does not wait for it, as `WorkflowService` does in another
  * Worker. `reports` holds the leases of the deliveries that reported.
  */
-function inProcessService(options: { handOverAfter?: number; limits?: DestinationLimits } = {}) {
+function inProcessService(
+  options: {
+    handOverAfter?: number;
+    limits?: DestinationLimits;
+    renewEvery?: number;
+    // Called before each renewal reaches the dispatcher. The renewal waits for it.
+    beforeRenew?: () => Promise<void>;
+  } = {}
+) {
   const started: Delivery[] = [];
   const reports: ExecutionLease[] = [];
+  let stopped = 0;
   let methods!: () => DispatcherDeliveryMethods;
   const destination: WorkflowDestination<Router> = {
     limits: options.limits,
@@ -88,9 +97,16 @@ function inProcessService(options: { handOverAfter?: number; limits?: Destinatio
         outlivesDispatcher: true,
         async start(delivery) {
           started.push(delivery);
-          const request = createStartRequest(dispatcher.runtime, dispatcher.ctx.id.toString(), delivery);
+          const request = {
+            ...createStartRequest(dispatcher.runtime, dispatcher.ctx.id.toString(), delivery),
+            renewEvery: options.renewEvery,
+          };
           const stub = (): DispatcherDeliveryMethods => ({
             ...methods(),
+            async durableRenewDelivery(lease) {
+              await options.beforeRenew?.();
+              return methods().durableRenewDelivery(lease);
+            },
             async durableReportDelivery(lease, reply) {
               reports.push(lease);
               return methods().durableReportDelivery(lease, reply);
@@ -101,12 +117,21 @@ function inProcessService(options: { handOverAfter?: number; limits?: Destinatio
             logger,
             handOverAfter: options.handOverAfter,
             namespace: { idFromString: (id) => id, idFromName: (name) => name, get: stub },
+            onStopped: () => stopped++,
           });
         },
       };
     },
   };
-  return { destination, started, reports, connect: (get: () => DispatcherDeliveryMethods) => (methods = get) };
+  return {
+    destination,
+    started,
+    reports,
+    get stopped() {
+      return stopped;
+    },
+    connect: (get: () => DispatcherDeliveryMethods) => (methods = get),
+  };
 }
 
 function createDispatcher(destination: WorkflowDestination<Router>) {
@@ -205,6 +230,35 @@ test("the replies to a delivery whose lease another claim took say lost", async 
   expect(service.reports.map((lease) => lease.token)).toEqual([second.lease.token]);
   expect(ran).toEqual(["wait", "wait", "after"]);
 }, 10_000);
+
+test("a delivery reports after its renewal in flight has replied, so the renewal does not stop it", async () => {
+  closeGate();
+  let renewing = false;
+  let releaseRenewal = () => {};
+  const renewal = new Promise<void>((resolve) => (releaseRenewal = resolve));
+  const service = inProcessService({
+    renewEvery: 20,
+    beforeRenew: () => {
+      renewing = true;
+      return renewal;
+    },
+  });
+  const { object, sdk } = createDispatcher(service.destination);
+  service.connect(() => object.host.durable.deliveries);
+
+  const { executionId } = await sdk.trigger({ workflowId: "gated" });
+  await entered;
+  await expect.poll(() => renewing).toBe(true);
+  openGate();
+  await expect.poll(() => ran).toEqual(["wait", "after"]);
+  await sleep(50);
+  expect(service.reports).toEqual([]);
+
+  releaseRenewal();
+  expect(await sdk.wait(executionId, { timeout: 2_000 })).toMatchObject({ status: "completed" });
+  expect(service.reports).toHaveLength(1);
+  expect(service.stopped).toBe(0);
+});
 
 test("the DeliveryLimitError of a destination names what its hint says", async () => {
   const started: Delivery[] = [];
