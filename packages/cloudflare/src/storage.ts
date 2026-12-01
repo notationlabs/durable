@@ -26,7 +26,7 @@ export interface DurableObjectStateLike {
   abort?(reason?: string): void;
 }
 
-/** The part of a Durable Object namespace that `WorkflowObject` uses. */
+/** The part of a Durable Object namespace that `DispatcherObject` uses. */
 export interface DurableObjectNamespaceLike {
   idFromString(id: string): unknown;
   idFromName(name: string): unknown;

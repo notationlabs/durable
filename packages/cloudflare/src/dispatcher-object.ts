@@ -4,11 +4,8 @@ import type { Logger } from "pino";
 import {
   DEFAULT_DISPATCHER_CONCURRENCY,
   DEFAULT_LEASE_DURATION,
-  ExecutionDispatcher,
   REDELIVERY_DELAY_BASE,
-  WorkflowRunner,
   type MiddlewareFunction,
-  type Runtime,
   type WorkflowInvoker,
   type WorkflowRouter,
 } from "@durable/core";
@@ -26,15 +23,14 @@ import {
   type DeliveryRequest,
   type DeliveryRunner,
 } from "./delivery";
+import { createClaimLoop } from "./claim-loop";
+import { inDispatcher, waitForDeliveries, type WorkflowDestination } from "./destination";
 import { DurableObjectSqliteDriver } from "./do-sqlite-driver";
-import type {
-  DurableObjectNamespaceLike,
-  DurableObjectStateLike,
-  DurableObjectStorageLike,
-} from "./storage";
+import type { DurableObjectNamespaceLike, DurableObjectStateLike } from "./storage";
 
-export type WorkflowObjectOptions<Router extends WorkflowRouter> = {
-  router: Router;
+export type DispatcherObjectOptions<Router extends WorkflowRouter> = {
+  /** Where the deliveries of the workflows run, such as `inDispatcher(router)`. */
+  workflows: WorkflowDestination<Router>;
   /** @default a logger that writes to `console` */
   logger?: Logger;
   /** The path prefix of the HTTP routes, such as `/durable`. @default "" */
@@ -57,23 +53,13 @@ export type WorkflowObjectOptions<Router extends WorkflowRouter> = {
    * @default no limit
    */
   maxExpiredDeliveries?: number;
-  /**
-   * Whether each delivery runs in another instance of the class, with an
-   * isolate and a CPU limit to itself. With `false`, every delivery runs in
-   * the isolate of the object that claims it, where one step that exceeds
-   * the CPU limit resets the object and every delivery in it.
-   * @default true
-   */
-  isolateDeliveries?: boolean;
 };
 
-/** `createWorkflowObject` runs every delivery in the object's own isolate. */
-export type WorkflowHostOptions<Router extends WorkflowRouter> = Omit<
-  WorkflowObjectOptions<Router>,
-  "isolateDeliveries"
->;
-
-type Deliver = WorkflowInvoker["deliver"];
+/** `createDispatcherObject` runs every delivery of `router` in the object's own isolate. */
+export type DispatcherHostOptions<Router extends WorkflowRouter> = Omit<
+  DispatcherObjectOptions<Router>,
+  "workflows"
+> & { router: Router };
 
 /** The shortest wait before claiming again while deliveries are in flight. */
 const MIN_CLAIM_DELAY = 10;
@@ -104,8 +90,9 @@ const consoleLogger = {
 } as unknown as Logger;
 
 /**
- * Runs workflows inside one Durable Object. The object's SQLite storage holds
- * the runtime, and deliveries run in the object's own isolate.
+ * Runs workflows inside one Durable Object, the dispatcher. The object's
+ * SQLite storage holds the runtime, and deliveries run in the object's own
+ * isolate.
  *
  * The object does not poll. After every write to the runtime it makes sure
  * the object's alarm covers the earliest time an execution can be claimed, in
@@ -118,34 +105,55 @@ const consoleLogger = {
  * With nothing left to claim, an alarm that is at most a lease ahead is left
  * to fire once. `alarm` then finds nothing to claim and sets no other alarm.
  *
- * `WorkflowObject` builds a class on it and runs each delivery in its own
- * instance. Call `createWorkflowObject` directly only to write the class
+ * `DispatcherObject` builds a class on it, with a choice of where deliveries
+ * run. Call `createDispatcherObject` directly only to write the class
  * yourself and run every delivery in the object's own isolate:
  *
  * ```ts
- * export class Workflows extends DurableObject {
- *   durable = createWorkflowObject(this.ctx, { router });
+ * export class Dispatcher extends DurableObject {
+ *   durable = createDispatcherObject(this.ctx, { router });
  *   fetch(request: Request) { return this.durable.fetch(request); }
  *   alarm() { return this.durable.alarm(); }
  * }
  * ```
  */
-export function createWorkflowObject<Router extends WorkflowRouter>(
+export function createDispatcherObject<Router extends WorkflowRouter>(
   ctx: DurableObjectStateLike,
-  options: WorkflowHostOptions<Router>
+  options: DispatcherHostOptions<Router>
 ) {
-  return createHost(ctx, options);
+  const { router, ...rest } = options;
+  return createHost(ctx, undefined, { ...rest, workflows: inDispatcher(router) });
+}
+
+function validate(options: {
+  concurrency: number;
+  leaseDuration: number;
+  maxExpiredDeliveries?: number;
+}) {
+  const { concurrency, leaseDuration, maxExpiredDeliveries } = options;
+  if (!Number.isInteger(concurrency) || concurrency < 1) {
+    throw new RangeError("concurrency must be a positive integer");
+  }
+  if (!(leaseDuration > 0)) {
+    throw new RangeError("leaseDuration must be positive");
+  }
+  if (
+    maxExpiredDeliveries !== undefined &&
+    !(Number.isInteger(maxExpiredDeliveries) && maxExpiredDeliveries >= 1)
+  ) {
+    throw new RangeError("maxExpiredDeliveries must be a positive integer");
+  }
 }
 
 function createHost<Router extends WorkflowRouter>(
   ctx: DurableObjectStateLike,
-  options: WorkflowHostOptions<Router>,
-  // Runs each delivery somewhere other than this isolate.
-  createDeliver?: (runtime: SqliteRuntime) => Deliver
+  env: unknown,
+  options: DispatcherObjectOptions<Router>
 ) {
   const logger = options.logger ?? consoleLogger;
   const concurrency = options.concurrency ?? DEFAULT_DISPATCHER_CONCURRENCY;
   const leaseDuration = options.leaseDuration ?? DEFAULT_LEASE_DURATION;
+  validate({ concurrency, leaseDuration, maxExpiredDeliveries: options.maxExpiredDeliveries });
   // The alarm that covers a lease is set this far ahead: when the lease
   // expires, plus the redelivery delay.
   const linger = leaseDuration + REDELIVERY_DELAY_BASE;
@@ -153,18 +161,26 @@ function createHost<Router extends WorkflowRouter>(
 
   const db = new DurableObjectSqliteDriver(storage);
   const runtime = new SqliteRuntime(db);
-  const invoker: WorkflowInvoker = {
+  const invoker: Pick<WorkflowInvoker, "workflowEndEmitter"> = {
     workflowEndEmitter: new EventEmitter(),
-    deliver:
-      createDeliver?.(runtime) ?? inlineDeliver(runtime, storage, options.router, logger),
   };
-  // Never started: the pump below calls `tick` instead of the poll loop.
-  const dispatcher = new ExecutionDispatcher(runtime, {
-    invoker,
+  const loop = createClaimLoop({
+    ctx,
+    env,
+    runtime,
     logger,
-    concurrency,
-    leaseDuration: options.leaseDuration,
-    maxExpiredDeliveries: options.maxExpiredDeliveries,
+    emitter: invoker.workflowEndEmitter,
+    routes: [
+      {
+        destination: options.workflows,
+        concurrency,
+        leaseDuration,
+        maxExpiredDeliveries: options.maxExpiredDeliveries,
+      },
+    ],
+    // A delivery that settles frees a slot, which no write to the runtime
+    // reports when the settle fails.
+    onSlotFreed: () => start(),
   });
   const routes = createRoutes({
     basePath: options.basePath,
@@ -222,14 +238,19 @@ function createHost<Router extends WorkflowRouter>(
     }
     const due = at <= now;
     const claiming =
-      due &&
-      !strict &&
-      (changed || pumping !== undefined) &&
-      dispatcher.activeDeliveries < concurrency;
-    const target = Math.max(due ? now + (claiming ? leaseDuration : 1) : at, now + 1, retryAt);
+      due && !strict && (changed || pumping !== undefined) && loop.hasFreeSlot();
+    // With every slot taken and no delivery in this isolate, nothing here
+    // waits for a slot: the delivery that settles claims again, and the alarm
+    // covers a delivery whose lease expires without a report.
+    const parked = due && loop.waiting === 0 && !loop.hasFreeSlot();
+    const target = Math.max(
+      due ? now + (claiming || parked ? leaseDuration : 1) : at,
+      now + 1,
+      retryAt
+    );
     // With nothing in flight and nothing about to be claimed, the claim time
     // stays where it is until the alarm fires.
-    const moving = !strict || dispatcher.activeDeliveries > 0;
+    const moving = !strict || loop.leased() > 0;
     const covered =
       typeof armedAt === "number" &&
       armedAt <= target &&
@@ -259,19 +280,19 @@ function createHost<Router extends WorkflowRouter>(
   const run = async () => {
     // Other writes may be mid-turn when a commit starts the pump.
     await Promise.resolve();
-    while (requested || dispatcher.activeDeliveries > 0) {
+    while (requested || loop.waiting > 0) {
       requested = false;
-      await dispatcher.tick();
+      await loop.tick();
       // The tick has claimed what it could, so nothing is about to claim an
       // execution that is still due, unless a write has asked for another.
       arm(!requested);
-      if (requested || dispatcher.activeDeliveries === 0) continue;
+      if (requested || loop.waiting === 0) continue;
       let timer: ReturnType<typeof setTimeout> | undefined;
       await new Promise<void>((resolve) => {
         nudge = resolve;
-        void dispatcher.settled().then(resolve);
+        void loop.returned().then(resolve);
         // With every slot busy, nothing can be claimed until a delivery settles.
-        if (dispatcher.activeDeliveries >= concurrency) return;
+        if (!loop.hasFreeSlot()) return;
         const at = runtime.executions.nextClaimAt();
         if (at !== null) {
           timer = setTimeout(resolve, Math.max(MIN_CLAIM_DELAY, at - Date.now()));
@@ -285,9 +306,8 @@ function createHost<Router extends WorkflowRouter>(
     }
   };
 
-  // The hook is attached after the runtime has created its tables.
-  db.onCommit = () => {
-    if (!arm()) return;
+  // Claims what is due, and keeps the object in memory while it claims.
+  const start = () => {
     const starting = !pumping;
     const pumped = pump();
     if (!starting) return;
@@ -302,6 +322,11 @@ function createHost<Router extends WorkflowRouter>(
         }
       })
     );
+  };
+
+  // The hook is attached after the runtime has created its tables.
+  db.onCommit = () => {
+    if (arm()) start();
   };
 
   // A new instance does not know the alarm time. If an alarm write failed
@@ -375,24 +400,6 @@ function createHost<Router extends WorkflowRouter>(
   };
 }
 
-function inlineDeliver(
-  runtime: Runtime,
-  storage: DurableObjectStorageLike,
-  router: WorkflowRouter,
-  logger: Logger
-): Deliver {
-  const runner = new WorkflowRunner(runtime, { router, logger });
-  return async (event, delivery) => {
-    // A step that computes without awaiting can run until Cloudflare resets
-    // the object, and a reset discards the writes that are not yet flushed.
-    // The claim must not be one of them: without it the reset would not count
-    // as an expired delivery, and the execution would be delivered again
-    // whatever `maxExpiredDeliveries` is.
-    await storage.sync?.();
-    return runner.run(event, delivery);
-  };
-}
-
 // A service binding answers every property with an RPC method, so a namespace
 // is recognised by its class: `DurableObjectNamespace` in `env` and
 // `LoopbackDurableObjectNamespace` in `ctx.exports`.
@@ -431,79 +438,93 @@ function findOwnNamespace(
   return undefined;
 }
 
-export interface WorkflowObjectInstance<Router extends WorkflowRouter> {
+/**
+ * Runs each delivery in another instance of the dispatcher's class, with an
+ * isolate and a CPU limit to itself. The dispatcher keeps a pool of these
+ * instances, one for each delivery that runs at once, and names them after
+ * its own ID. An instance that runs a delivery writes nothing to its own
+ * storage: every step it records goes to the dispatcher. The dispatcher
+ * waits for each delivery.
+ *
+ * Temporary: `toDurableObject` replaces it, with deliveries in a class of
+ * their own that the dispatcher does not wait for.
+ */
+export function inOtherInstances<Router extends WorkflowRouter>(
+  router: Router
+): WorkflowDestination<Router> {
+  return {
+    router,
+    connect(dispatcher) {
+      const { ctx, runtime } = dispatcher;
+      const namespace = findOwnNamespace(ctx, dispatcher.env);
+      if (!namespace) {
+        throw new Error(
+          "DispatcherObject could not find the Durable Object namespace of its own class, " +
+            "which it needs to run each delivery in its own instance. Bind the class under " +
+            "durable_objects.bindings in the Worker that exports it, or pass " +
+            "workflows: inDispatcher(router) to run deliveries in the object's own isolate."
+        );
+      }
+      const id = ctx.id!.toString();
+      return waitForDeliveries(
+        dispatcher,
+        createIsolatedDeliver({
+          runtime,
+          readSteps: (executionId) => runtime.heap.readSteps(executionId),
+          leaseDuration: dispatcher.leaseDuration,
+          // A stub stays broken after its instance aborts, so each call gets one.
+          getRunner: (slot) =>
+            namespace.get(namespace.idFromName(`${id}/delivery/${slot}`)) as DeliveryRunner,
+        })
+      );
+    },
+  };
+}
+
+export interface DispatcherObjectInstance<Router extends WorkflowRouter> {
   /**
    * The host: `durable.runtime` for the local SDK, stores and effects, and
    * `durable.invoker`. The first read creates the runtime's tables.
    */
-  readonly durable: ReturnType<typeof createWorkflowObject<Router>>;
+  readonly durable: ReturnType<typeof createDispatcherObject<Router>>;
   /** Serves the trigger, poll, wait, list, events and cancel routes. */
   fetch(request: Request): Promise<Response>;
   /** Claims the executions that are due. */
   alarm(): Promise<void>;
 }
 
-export type WorkflowObjectClass<Router extends WorkflowRouter> = new (
+export type DispatcherObjectClass<Router extends WorkflowRouter> = new (
   ctx: DurableObjectStateLike,
   env: any
-) => DurableObject & WorkflowObjectInstance<Router>;
+) => DurableObject & DispatcherObjectInstance<Router>;
 
 /**
- * Returns a Durable Object class that runs workflows. Export it under the
- * `class_name` that `wrangler.jsonc` binds:
+ * Returns the class of the dispatcher, the Durable Object that holds the
+ * execution records and the alarm, claims the executions that are due and
+ * starts their deliveries. Export it under the `class_name` that
+ * `wrangler.jsonc` binds:
  *
  * ```ts
- * export class Workflows extends WorkflowObject({ router }) {}
+ * export class Dispatcher extends DispatcherObject({ workflows: inDispatcher(router) }) {}
  * ```
  *
  * The class serves the HTTP routes from `fetch`, resumes executions from
  * `alarm`, and exposes the host as `durable`, such as `this.durable.runtime`
- * for the local SDK.
- *
- * The object that receives requests claims executions, and runs each delivery
- * in another instance of the same class. It keeps a pool of these instances,
- * one for each delivery that runs at once, and names them after its own ID.
- * Each instance has its own isolate and runs one delivery at a time, so a
- * step that exceeds the CPU limit resets only its own delivery. An instance
- * that runs a delivery writes nothing to its own storage: every step it
- * records goes to the object that claimed the delivery.
+ * for the local SDK. `workflows` chooses where each delivery runs.
  */
-export function WorkflowObject<Router extends WorkflowRouter>(
-  options: WorkflowObjectOptions<Router>
-): WorkflowObjectClass<Router> {
-  const { isolateDeliveries = true, ...hostOptions } = options;
+export function DispatcherObject<Router extends WorkflowRouter>(
+  options: DispatcherObjectOptions<Router>
+): DispatcherObjectClass<Router> {
+  const logger = options.logger ?? consoleLogger;
 
-  class WorkflowObject extends DurableObject implements DeliveryRunner {
-    #host: ReturnType<typeof createWorkflowObject<Router>> | undefined;
+  class DispatcherObject extends DurableObject implements DeliveryRunner {
+    #host: ReturnType<typeof createDispatcherObject<Router>> | undefined;
     #delivering = false;
 
     // Created on first use, so that an instance that only runs a delivery
     // never creates the runtime's tables.
     get durable() {
-      return (this.#host ??= createHost(this.ctx, hostOptions, this.#createDeliver()));
-    }
-
-    #createDeliver() {
-      if (!isolateDeliveries) return undefined;
-      const namespace = findOwnNamespace(this.ctx, this.env);
-      if (!namespace) {
-        throw new Error(
-          "WorkflowObject could not find the Durable Object namespace of its own class, " +
-            "which it needs to run each delivery in its own instance. Bind the class under " +
-            "durable_objects.bindings in the Worker that exports it, or pass " +
-            "isolateDeliveries: false to run deliveries in the object's own isolate."
-        );
-      }
-      const id = this.ctx.id!.toString();
-      return (runtime: SqliteRuntime) =>
-        createIsolatedDeliver({
-          runtime,
-          readSteps: (executionId) => runtime.heap.readSteps(executionId),
-          leaseDuration: options.leaseDuration,
-          // A stub stays broken after its instance aborts, so each call gets one.
-          getRunner: (slot) =>
-            namespace.get(namespace.idFromName(`${id}/delivery/${slot}`)) as DeliveryRunner,
-        });
+      return (this.#host ??= createHost(this.ctx, this.env, options));
     }
 
     fetch(request: Request) {
@@ -514,15 +535,18 @@ export function WorkflowObject<Router extends WorkflowRouter>(
       return this.durable.alarm();
     }
 
+    // Runs a delivery for `inOtherInstances`.
     async durableRunDelivery(
       request: DeliveryRequest,
       host: DeliveryHost
     ): Promise<DeliveryReply> {
+      const { router } = options.workflows;
+      if (!router) throw new Error("This DispatcherObject has no workflows to run here");
       this.#delivering = true;
       try {
         return await runDelivery(request, host, {
-          router: options.router,
-          logger: options.logger ?? consoleLogger,
+          router,
+          logger,
           onOrphaned: () => this.ctx.abort?.("The object that claimed the delivery stopped"),
         });
       } finally {
@@ -535,5 +559,5 @@ export function WorkflowObject<Router extends WorkflowRouter>(
     }
   }
 
-  return WorkflowObject as unknown as WorkflowObjectClass<Router>;
+  return DispatcherObject as unknown as DispatcherObjectClass<Router>;
 }

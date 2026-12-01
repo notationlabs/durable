@@ -1,5 +1,5 @@
 import { createWorkflowRouter } from "@notation/durable";
-import { WorkflowObject } from "@notation/durable/cloudflare";
+import { DispatcherObject, inDispatcher } from "@notation/durable/cloudflare";
 import { simpleWorkflow } from "../workflows/simple";
 import { dynamicWorkflow } from "../workflows/dynamic";
 
@@ -12,7 +12,10 @@ export type WorkflowRouter = typeof router;
 
 // Serves /durable/trigger, /durable/wait and the other routes to anyone. Pass
 // `middleware` and `observationMiddleware` before exposing them.
-export class Workflows extends WorkflowObject({ router, basePath: "/durable" }) {}
+export class Workflows extends DispatcherObject({
+  workflows: inDispatcher(router),
+  basePath: "/durable",
+}) {}
 
 export default {
   fetch: (request, env) => env.WORKFLOWS.getByName("default").fetch(request),

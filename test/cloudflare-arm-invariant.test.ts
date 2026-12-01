@@ -2,7 +2,7 @@ import pino, { type Logger } from "pino";
 import { afterEach, expect, test, vi } from "vitest";
 import {
   createSqliteDb,
-  createWorkflowObject,
+  createDispatcherObject,
   type DurableObjectStorageLike,
 } from "@durable/cloudflare";
 import { createLocalSdk, createWorkflow } from "@durable/sdk";
@@ -90,7 +90,7 @@ function createHarness(options: Options) {
   const fake = createFakeStorage();
   const errors: unknown[] = [];
   let instance!: { revoked: boolean; pending: number };
-  let host!: ReturnType<typeof createWorkflowObject<Router>>;
+  let host!: ReturnType<typeof createDispatcherObject<Router>>;
   let handler: { scheduled: number } | undefined;
   let inheritedSlowAlarm = false;
 
@@ -107,7 +107,7 @@ function createHarness(options: Options) {
       deleteAlarm: async () => (live(), fake.storage.deleteAlarm()),
     };
     instance = self;
-    host = createWorkflowObject(
+    host = createDispatcherObject(
       {
         storage,
         waitUntil(promise) {

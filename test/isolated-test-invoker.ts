@@ -25,7 +25,7 @@ function* memorySteps(heap: MemoryHeap, executionId: string): Iterable<[string, 
 /**
  * Stands in for `@durable/test-invoker` when `DURABLE_TEST_DELIVERIES` is
  * `isolated` (see vitest.config.ts). Each delivery then runs the way a
- * Cloudflare `WorkflowObject` runs it in another instance: the request and
+ * Cloudflare dispatcher runs it in another instance: the request and
  * the reply are encoded and cloned, and the workflow reaches the runner's
  * runtime through the remote runtime. So every suite that uses the test
  * invoker also checks that path.

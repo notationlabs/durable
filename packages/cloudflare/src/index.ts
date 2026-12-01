@@ -4,13 +4,22 @@ export {
   toPositionalSql,
 } from "./do-sqlite-driver";
 export {
-  WorkflowObject,
-  createWorkflowObject,
-  type WorkflowObjectClass,
-  type WorkflowObjectInstance,
-  type WorkflowObjectOptions,
-  type WorkflowHostOptions,
-} from "./workflow-object";
+  DispatcherObject,
+  createDispatcherObject,
+  inOtherInstances,
+  type DispatcherObjectClass,
+  type DispatcherObjectInstance,
+  type DispatcherObjectOptions,
+  type DispatcherHostOptions,
+} from "./dispatcher-object";
+export {
+  inDispatcher,
+  type Delivery,
+  type DeliveryReport,
+  type Destination,
+  type DispatcherContext,
+  type WorkflowDestination,
+} from "./destination";
 export type {
   DurableObjectNamespaceLike,
   DurableObjectStateLike,

@@ -1,6 +1,6 @@
 import { createHash } from "crypto";
 import { EventEmitter } from "node:events";
-import { WorkflowObject } from "../../packages/durable/dist/cloudflare.js";
+import { DispatcherObject, inDispatcher, inOtherInstances } from "../../packages/durable/dist/cloudflare.js";
 import type { MiddlewareFunction } from "../../packages/durable/dist/runtime.js";
 import { padding } from "./padding";
 import { createTables, isolateId, live, router, scope, type Recorder, type Scope } from "./workflows";
@@ -94,13 +94,14 @@ const tagObject = (binding: Binding): MiddlewareFunction => async (req, event, n
 };
 
 function createClass(binding: Binding, options: { isolateDeliveries: boolean; maxExpiredDeliveries?: number }) {
-  const Base = WorkflowObject({
-    router,
+  const { isolateDeliveries, ...rest } = options;
+  const Base = DispatcherObject({
+    workflows: isolateDeliveries ? inOtherInstances(router) : inDispatcher(router),
     basePath: "/durable",
     logger: logger as never,
     middleware: [tagObject(binding)],
     observationMiddleware: [],
-    ...options,
+    ...rest,
   });
   // Not part of the class's published type.
   const runDelivery = (Base.prototype as any).durableRunDelivery as (...args: unknown[]) => Promise<unknown>;

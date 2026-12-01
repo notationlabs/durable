@@ -1,6 +1,11 @@
 import pino from "pino";
 import { afterEach, expect, test } from "vitest";
-import { WorkflowObject, type DurableObjectStateLike } from "@durable/cloudflare";
+import {
+  DispatcherObject,
+  inDispatcher,
+  inOtherInstances,
+  type DurableObjectStateLike,
+} from "@durable/cloudflare";
 import { createHttpSdkFactory, createWorkflow, defineStore } from "@durable/sdk";
 import type { WorkflowRouter } from "@durable/core";
 import { testSchema } from "@durable/test-utils";
@@ -30,7 +35,7 @@ type Runner = {
  * on Cloudflare. A request and its reply are cloned, as they are between
  * isolates. `ctx.abort` rejects the calls the instance is serving.
  *
- * The class is named as on Cloudflare, because `WorkflowObject` recognises a
+ * The class is named as on Cloudflare, because `inOtherInstances` recognises a
  * namespace by that name.
  */
 class DurableObjectNamespace {
@@ -122,7 +127,12 @@ function createObject<W extends WorkflowRouter>(
   router: W,
   options?: { leaseDuration?: number; maxExpiredDeliveries?: number }
 ) {
-  const Workflows = WorkflowObject({ router, logger, basePath: "/durable", ...options });
+  const Workflows = DispatcherObject({
+    workflows: inOtherInstances(router),
+    logger,
+    basePath: "/durable",
+    ...options,
+  });
   const namespace = new DurableObjectNamespace("workflows", (ctx, env) => new Workflows(ctx, env));
   const object = createFakeObject(
     (ctx) => new Workflows({ ...ctx, id: namespace.coordinatorId() }, { WORKFLOWS: namespace })
@@ -265,7 +275,7 @@ test("a forced cancellation stops the instance that runs the delivery, and the s
 
 test("without a namespace for its own class, the object says how to get one", async () => {
   const workflow = createWorkflow(async function* () {});
-  const Workflows = WorkflowObject({ router: { workflow }, logger });
+  const Workflows = DispatcherObject({ workflows: inOtherInstances({ workflow }), logger });
   const fake = createFakeStorage();
   stops.push(() => fake.close());
   const object = new Workflows(
@@ -274,20 +284,19 @@ test("without a namespace for its own class, the object says how to get one", as
   );
 
   expect(() => object.durable).toThrow(
-    /could not find the Durable Object namespace of its own class.*durable_objects\.bindings.*isolateDeliveries: false/
+    /could not find the Durable Object namespace of its own class.*durable_objects\.bindings.*inDispatcher\(router\)/
   );
 });
 
-test("with isolateDeliveries off, deliveries run in the object and need no namespace", async () => {
+test("with inDispatcher, deliveries run in the object and need no namespace", async () => {
   const workflow = createWorkflow(async function* (step) {
     yield* step.delay(60);
     return yield* step.run(() => "done");
   });
-  const Workflows = WorkflowObject({
-    router: { workflow },
+  const Workflows = DispatcherObject({
+    workflows: inDispatcher({ workflow }),
     logger,
     basePath: "/durable",
-    isolateDeliveries: false,
   });
   const object = createFakeObject((ctx) => new Workflows(ctx, {}));
   stops.push(object.stop);
@@ -310,7 +319,7 @@ test("an instance whose object has stopped aborts at its next heartbeat", async 
       finished = true;
     });
   });
-  const Workflows = WorkflowObject({ router: { workflow }, logger });
+  const Workflows = DispatcherObject({ workflows: inOtherInstances({ workflow }), logger });
   const namespace = new DurableObjectNamespace("workflows", (ctx, env) => new Workflows(ctx, env));
   const runner = namespace.get(namespace.idFromName("orphan"));
   const run = runner.durableRunDelivery(

@@ -2,7 +2,7 @@ import pino from "pino";
 import { afterEach, expect, test } from "vitest";
 import {
   createSqliteDb,
-  createWorkflowObject,
+  createDispatcherObject,
   toPositionalSql,
 } from "@durable/cloudflare";
 import { SqliteRuntime } from "@durable/sqlite-runtime";
@@ -24,7 +24,7 @@ function createObject<W extends WorkflowRouter>(
   objectOptions?: Parameters<typeof createFakeObject>[2]
 ) {
   const object = createFakeObject(
-    (ctx) => createWorkflowObject(ctx, { router, logger, basePath: "/durable", ...options }),
+    (ctx) => createDispatcherObject(ctx, { router, logger, basePath: "/durable", ...options }),
     fake,
     objectOptions
   );
@@ -123,7 +123,7 @@ test("an execution that is due with every slot busy sets the alarm to the clock"
   });
   const fake = createFakeStorage();
   // No alarm fires here, so the alarm time is whatever the object last wrote.
-  const host = createWorkflowObject(
+  const host = createDispatcherObject(
     { storage: fake.storage, waitUntil() {} },
     { router: { workflow }, logger, concurrency: 1 }
   );
@@ -164,7 +164,7 @@ test("the alarm is set to the end of a delay that follows the first delivery", a
   });
   const fake = createFakeStorage();
   // No alarm fires here, so the alarm time is whatever the object last wrote.
-  const host = createWorkflowObject(
+  const host = createDispatcherObject(
     { storage: fake.storage, waitUntil() {} },
     { router: { workflow }, logger }
   );
@@ -398,7 +398,7 @@ test("a delivery in the object starts after the claim is flushed", async () => {
     });
   });
   const fake = createFakeStorage();
-  const host = createWorkflowObject(
+  const host = createDispatcherObject(
     {
       storage: {
         ...fake.storage,

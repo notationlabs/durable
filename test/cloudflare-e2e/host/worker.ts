@@ -1,7 +1,8 @@
 import type { Logger } from "pino";
 import {
-  WorkflowObject,
-  createWorkflowObject,
+  DispatcherObject,
+  createDispatcherObject,
+  inOtherInstances,
   type DurableObjectStateLike,
 } from "@durable/cloudflare";
 import { createLocalSdk, createWorkflow } from "@durable/sdk";
@@ -95,7 +96,7 @@ export class Workflows {
   alarms = 0;
 
   constructor(ctx: DurableObjectStateLike, _env?: unknown, leaseDuration?: number) {
-    this.durable = createWorkflowObject(ctx, {
+    this.durable = createDispatcherObject(ctx, {
       router,
       logger: silent,
       basePath: "/durable",
@@ -171,8 +172,8 @@ export const isolated = { constructed: 0 };
 
 // Runs each delivery in another instance of the class. The lease is short, so
 // the object learns of a lost lease at a renewal a test can wait for.
-export class IsolatedWorkflows extends WorkflowObject({
-  router,
+export class IsolatedWorkflows extends DispatcherObject({
+  workflows: inOtherInstances(router),
   logger: silent,
   basePath: "/durable",
   leaseDuration: SHORT_LEASE,
