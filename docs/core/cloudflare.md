@@ -1,45 +1,200 @@
 # Cloudflare Workers
 
-Notation Durable runs on Cloudflare in Durable Objects of two classes. One object, the dispatcher, holds the runtime in its SQLite storage, serves the routes, and claims executions when its alarm fires. It runs each delivery in an instance of a `WorkflowObject` class, so every delivery has an isolate and a CPU limit to itself. Workflow and router files are the same as on Bun and Node.
+On Cloudflare, Notation Durable keeps every execution record in one Durable Object, the **dispatcher**. The workflow code can run in four places, called **destinations**: in the dispatcher itself, in a Durable Object for each delivery, in a stateless Worker that the dispatcher calls through a service binding, or in a stateless Worker that consumes a Queue. Workflow and router files are the same as on Bun and Node, and they are the same for every destination.
+
+## Terms
+
+The rest of this page uses these words:
+
+- **Dispatcher** – The Durable Object that holds the SQLite database, serves the HTTP routes and owns the alarm. It finds the executions that are due and starts their deliveries. `DispatcherObject` returns its class.
+- **Delivery** – One run of a workflow's code, from where the execution resumes until it finishes or reaches a `step.delay` or a wait.
+- **Lease** – The dispatcher's record that one delivery of an execution is running. When a lease ends without an outcome, the dispatcher starts another delivery of that execution.
+- **Destination** – Where a delivery runs. The `workflows` option of `DispatcherObject` chooses it, and it is required.
 
 ## How the pieces map
 
-A Bun or Node deployment has a server process, worker processes and a SQLite file. On Cloudflare, Durable Objects do all three jobs:
+A Bun or Node deployment has a server process, worker processes and a SQLite file. On Cloudflare, the dispatcher does the work of the server and the SQLite file, and the destination does the work of the worker processes:
 
 | Bun or Node | Cloudflare |
 | :--- | :--- |
-| SQLite file opened with `createSqliteDb` | The object's SQLite storage (`ctx.storage.sql`) |
-| `ExecutionDispatcher` polling every 10 ms | The object's alarm, set to the next time an execution is due |
-| Worker processes forked by `createWorkflowInvoker` | Instances of the `WorkflowObject` class, one for each delivery in flight |
-| `createRoutes` mounted in `Bun.serve` or `node:http` | The object's `fetch` handler |
+| SQLite file opened with `createSqliteDb` | The dispatcher's SQLite storage (`ctx.storage.sql`) |
+| `ExecutionDispatcher` polling every 10 ms | The dispatcher's alarm, set to the next time an execution is due |
+| Worker processes forked by `createWorkflowInvoker` | The destination: the dispatcher's own isolate, Durable Objects, or stateless Workers |
+| `createRoutes` mounted in `Bun.serve` or `node:http` | The dispatcher's `fetch` handler |
 
-The third row behaves like worker processes do. A step that fails, waits or uses a lot of CPU time affects its own delivery and no other, and the object can stop one delivery without stopping the rest. [Where deliveries run](#where-deliveries-run) describes these instances.
+## How a delivery runs
+
+The dispatcher does not wait for workflow code that runs outside it. It claims an execution, starts the delivery and returns. The delivery writes each step result to the dispatcher and reports how it ended:
+
+```text
+┌──────────────────┐   2. start the delivery    ┌──────────────────────┐
+│    Dispatcher    │ ─────────────────────────▶ │       Delivery       │
+│ (Durable Object) │    and do not wait         │ (stateless Worker or │
+│                  │                            │   Durable Object)    │
+│ 1. claim         │ ◀───────────────────────── │                      │
+│ 5. alarm         │   4. write step results,   │ 3. run workflow code │
+│                  │      report the outcome    │                      │
+└──────────────────┘                            └──────────────────────┘
+```
+
+1. **Claim.** The alarm fires, or a trigger arrives. For each destination with a free slot, the dispatcher finds the executions that are due and writes a lease on each one.
+2. **Start.** The dispatcher hands each lease to its destination and returns.
+3. **Run.** The delivery runs the workflow code from where the execution resumes. The dispatcher sends the execution's step records with the delivery, so the delivery replays finished steps without a call.
+4. **Write and report.** Each step result is one call to the dispatcher. At the end, the delivery reports its outcome in one call: completed, failed, cancelled, or suspended until a time. The dispatcher is active only while it answers these calls.
+5. **Alarm.** The dispatcher sets its alarm to the earliest of the next due time and the end of the earliest lease. If a delivery never reports, the alarm fires when its lease ends, and the dispatcher starts another delivery.
+
+**This matters for the bill.** Cloudflare bills a Durable Object for each second that it is active. A dispatcher that waited for a step of 25 s would be billed for those 25 s. In tests on deployed Workers, 40 deliveries of 25 s each kept the dispatcher active for 1003 s when it waited for them, and for 1.7 s when it did not.
+
+A delivery in the dispatcher's own isolate (`inDispatcher`) goes through the same five steps. Steps 2 and 4 are then function calls instead of calls across a binding.
+
+## Choosing a destination
+
+| `workflows` | Workflow code runs in | Start | Longest delivery | Billed while a step waits |
+| :--- | :--- | :--- | :--- | :--- |
+| `inDispatcher(router)` | The dispatcher's own isolate | On time | No limit found | The dispatcher, once for all its deliveries |
+| `toDurableObject(binding)` | A `WorkflowObject` instance for each delivery | On time | No limit found | The delivery's instance |
+| `toService(binding)` | A stateless Worker, called through a service binding | On time | 30 s, then the delivery hands over | Nothing |
+| `toQueue(binding)` | A stateless Worker that consumes a Queue | About 0.3 to 0.6 s late, several seconds at worst | 15 minutes, then the delivery hands over | Nothing |
+
+What each one is for:
+
+- **`inDispatcher`** – Workflows whose steps are short and wait on other services. It is the fastest and needs one class. In exchange, the deliveries share one isolate and one CPU limit with the dispatcher. See [CPU-bound steps](#cpu-bound-steps).
+- **`toDurableObject`** – Steps of any length that need their own isolate and CPU limit, and that a forced cancellation can stop.
+- **`toService`** – Many short steps, where nothing should be billed while a step waits. A delivery can run for 30 s at most, so it hands over to a new delivery after 15 s. See [Hand-over](#hand-over).
+- **`toQueue`** – Steps of up to 15 minutes where nothing should be billed while a step waits, and where a late start of a second or so does not matter.
+
+### Cost
+
+US dollars for one million executions, beyond the monthly allowances of the Workers Paid plan, without storage. A figure with `~` is an estimate.
+
+| Workflow | `inDispatcher` | `toDurableObject` | `toService` | `toQueue` | Cloudflare Workflows |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| One step, no wait | $11.2 | \~$12 | \~$12.5 | \~$14 | $8.30 |
+| 10 steps that each wait 1 s | $39 | \~$40 | \~$26 | \~$28 | $80 |
+| One step that waits 30 s | $68 | \~$62 | not possible | \~$17 | $8.30 |
+| 5 sleeps of 1 s | $59 | \~$62 | \~$63 | \~$71 | $88 |
+
+- **Measured** on deployed Workers: `inDispatcher` and Cloudflare Workflows.
+- **Estimated** from the prices below: `toDurableObject`, `toService` and `toQueue`. A service delivery adds about $1 to an execution: one Worker request ($0.30) and the calls back to the dispatcher. A Queue delivery adds about $2.50: the message ($1.20), the calls back to the dispatcher, and the lease renewals, which write one row each.
+- **Sleeps** cost about the same for every destination, because their cost is rows written (7 for each sleep) and not waiting.
+
+The prices behind the figures:
+
+| Unit | Price per million |
+| :--- | ---: |
+| Durable Object request | $0.15 |
+| Durable Object row written (an alarm write counts as one) | $1.00 |
+| Durable Object second of duration, for each active object | $1.60 |
+| Stateless Worker request | $0.30 |
+| Stateless Worker CPU millisecond | $0.02 |
+| Queue message (write, read and delete) | $1.20 |
+| Cloudflare Workflows step | $8.00 |
+
+### Speed
+
+Medians, in milliseconds, on deployed Workers with the dispatcher in London. A figure with `~` is an estimate.
+
+| Measure | `inDispatcher` | `toDurableObject` | `toService` | `toQueue` | Cloudflare Workflows |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Trigger to the first step starting | 9 | 18 | \~20 | 1,337 | 682 |
+| Sleep ends to the next step starting | 8 | 28 | \~10 | 580 | 27 |
+| One step to the next step | under 1 | 13 | \~10 | 146 | 25 |
+| Longest delivery | no limit found (17 minutes run) | no limit found (30 minutes run) | 30 s | 15 minutes | — |
+
+- **Estimated:** `toService`, from test Workers without Durable. The first line of a delivery ran 9 to 10 ms after the alarm's scheduled time in 20 of 20 runs, and a write to the dispatcher from another Worker took 10 ms.
+- **The Queue's spread is wide.** After a sleep, the next step started a median of 580 ms late, 2.8 s late at the 90th percentile and 7.1 s late at worst.
+- **The Queue's 146 ms between steps** came from a Queue without a jurisdiction, whose consumers ran in the USA. Each step crossed to London and back. A Queue created in the EU jurisdiction had its consumers in central Europe, 21 ms from the dispatcher. See [Create the Queue in the dispatcher's jurisdiction](#create-the-queue-in-the-dispatchers-jurisdiction).
+- **The Queue's 15 minutes** is Cloudflare's documented limit for one consumer invocation. It is not measured.
 
 ## Setup
 
-`DispatcherObject` from `@notation/durable/cloudflare` returns a Durable Object class. The class builds the runtime, the dispatcher and the HTTP routes from the object's `ctx`, serves the routes from `fetch`, and resumes executions from `alarm`. The Worker forwards requests to one instance of it:
+Every example below uses the same workflow files. They do not change between destinations:
+
+::code-group
+
+```ts [src/workflows/onboarding.ts]
+import { workflow } from "@notation/durable";
+import { sendEmail } from "../email";
+
+export const onboarding = workflow<{ email: string }, void>(async function* (step, event) {
+  yield* step.run("send-welcome", () => sendEmail(event.params.email, "Welcome"));
+  yield* step.delay("wait", 3_000);
+  yield* step.run("send-tips", () => sendEmail(event.params.email, "Three tips"));
+});
+```
+
+```ts [src/workflows/router.ts]
+import { createWorkflowRouter } from "@notation/durable";
+import { onboarding } from "./onboarding";
+
+export const router = createWorkflowRouter({ onboarding });
+export type Router = typeof router;
+```
+
+::
+
+Every Worker needs these settings:
+
+- **`nodejs_compat`** – The package imports `node:events` and `node:crypto`.
+- **`new_sqlite_classes`** – The dispatcher's class must be SQLite-backed. A key-value-backed Durable Object has no `ctx.storage.sql`.
+
+A binding that the code reads from `env` and that the Worker does not have throws a `TypeError` that names the binding. In the dispatcher, the first request to the object throws it. In a `WorkflowObject`, `WorkflowService` or queue consumer, each delivery throws it and does not start.
+
+### In the dispatcher
+
+One Worker and one Durable Object class. The dispatcher runs the workflow code itself:
+
+::code-group
+
+```ts [src/worker.ts]
+import { DispatcherObject, inDispatcher } from "@notation/durable/cloudflare";
+import { router, type Router } from "./workflows/router";
+
+export class Dispatcher extends DispatcherObject<Router>({
+  workflows: inDispatcher(router),
+}) {}
+
+export default {
+  fetch: (request, env) => env.DISPATCHER_DO.getByName("default").fetch(request),
+} satisfies ExportedHandler<Env>;
+```
+
+```jsonc [wrangler.jsonc]
+{
+  "name": "my-app",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-10-15",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [{ "name": "DISPATCHER_DO", "class_name": "Dispatcher" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Dispatcher"] }]
+}
+```
+
+::
+
+### In a Durable Object for each delivery
+
+One Worker and two Durable Object classes. The dispatcher starts each delivery in an instance of the `Workflows` class:
 
 ::code-group
 
 ```ts [src/worker.ts]
 import { DispatcherObject, WorkflowObject, toDurableObject } from "@notation/durable/cloudflare";
-import { ownExecutionsOnly, requireUser } from "./auth";
 import { router, type Router } from "./workflows/router";
 
 export class Dispatcher extends DispatcherObject<Router>({
-  workflows: toDurableObject((env) => env.WORKFLOW_DO, { maxExpiredDeliveries: 10 }),
-  basePath: "/durable",
-  middleware: [requireUser], // runs on /trigger
-  observationMiddleware: [ownExecutionsOnly], // runs on /poll, /wait, /list, /events and /cancel
+  workflows: toDurableObject((env) => env.WORKFLOW_DO),
 }) {}
 
 export class Workflows extends WorkflowObject({
   router,
-  dispatcher: (env) => env.WORKFLOWS,
+  dispatcher: (env) => env.DISPATCHER_DO,
 }) {}
 
 export default {
-  fetch: (request, env) => env.WORKFLOWS.getByName("default").fetch(request),
+  fetch: (request, env) => env.DISPATCHER_DO.getByName("default").fetch(request),
 } satisfies ExportedHandler<Env>;
 ```
 
@@ -51,7 +206,7 @@ export default {
   "compatibility_flags": ["nodejs_compat"],
   "durable_objects": {
     "bindings": [
-      { "name": "WORKFLOWS", "class_name": "Dispatcher" },
+      { "name": "DISPATCHER_DO", "class_name": "Dispatcher" },
       { "name": "WORKFLOW_DO", "class_name": "Workflows" }
     ]
   },
@@ -61,19 +216,301 @@ export default {
 
 ::
 
-What each setting is for:
+How the `Workflows` instances behave:
 
-- **`workflows`** – This chooses where deliveries run. `toDurableObject(binding)` runs each one in an instance of the `WorkflowObject` class that `binding` returns. See [Running deliveries in the object](#running-deliveries-in-the-object) for `inDispatcher(router)`.
-- **`middleware` and `observationMiddleware`** – These decide who may call the routes. The Worker forwards every request to the object, so without them anyone who can reach the Worker's URL can start workflows, read every execution's params and results with `/list`, and cancel executions. `requireUser` and `ownExecutionsOnly` are the functions from [HTTP Server](./http-server.md#auth-and-execution-privacy).
-- **`maxExpiredDeliveries`** – This ends an execution as `failed` when its deliveries keep being interrupted, instead of delivering it again forever. It is optional. See [Limiting redelivery](#limiting-redelivery).
-- **`nodejs_compat`** – The SDK imports `node:events` and `node:crypto`.
-- **`new_sqlite_classes`** – The dispatcher's class must be SQLite-backed. A key-value-backed Durable Object has no `ctx.storage.sql`.
+- **One instance for each delivery** – The dispatcher names each instance after its own ID, the execution's ID and the lease token, so every delivery gets a new instance. A dispatcher in a jurisdiction creates its instances in the same jurisdiction.
+- **Its own isolate** – In a test on a deployed Worker, five steps that waited at the same time ran in five isolates, and none of them ran in the dispatcher's isolate.
+- **No storage** – An instance sends each step result, store update and effect to the dispatcher, which writes it to SQLite. The instance writes nothing to its own storage.
+- **Kept running by its lease renewals** – The dispatcher's call to start the delivery returns at once, and the instance runs the delivery under `ctx.waitUntil`. The delivery renews its lease every third of `leaseDuration`, which is every 20 s by default. Cloudflare ends a Durable Object call that has had nothing happen in it for 15 minutes, and these renewals are what keep a long step running. In tests on deployed Workers, an instance that ran a timer every 60 s ran a delivery for 30 minutes. Intervals longer than 60 s were not tested, so keep `leaseDuration` of `toDurableObject` at 180 s or less.
 
-`Workflows` runs the deliveries. Its `router` holds the workflow code, and `dispatcher` returns the namespace of the dispatcher's class, which each delivery calls to write its steps and report its outcome.
+### In a stateless Worker, through a service binding
+
+Two Workers. The dispatcher's Worker has no workflow code. It imports only the router's type. The second Worker, `my-app-deliveries`, exports a `WorkflowService` entrypoint and binds the dispatcher's class from the first Worker with `script_name`:
+
+::code-group
+
+```ts [dispatcher/src/worker.ts]
+import { DispatcherObject, toService } from "@notation/durable/cloudflare";
+import type { Router } from "@my-app/workflows/router";
+
+export class Dispatcher extends DispatcherObject<Router>({
+  workflows: toService((env) => env.WORKFLOW_SERVICE),
+}) {}
+
+export default {
+  fetch: (request, env) => env.DISPATCHER_DO.getByName("default").fetch(request),
+} satisfies ExportedHandler<Env>;
+```
+
+```jsonc [dispatcher/wrangler.jsonc]
+{
+  "name": "my-app",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-10-15",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [{ "name": "DISPATCHER_DO", "class_name": "Dispatcher" }]
+  },
+  "services": [
+    { "binding": "WORKFLOW_SERVICE", "service": "my-app-deliveries", "entrypoint": "Workflows" }
+  ],
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Dispatcher"] }]
+}
+```
+
+```ts [deliveries/src/worker.ts]
+import { WorkflowService } from "@notation/durable/cloudflare";
+import { router } from "@my-app/workflows/router";
+
+export class Workflows extends WorkflowService({
+  router,
+  dispatcher: (env) => env.DISPATCHER_DO,
+}) {}
+
+export default { fetch: () => new Response(null, { status: 404 }) };
+```
+
+```jsonc [deliveries/wrangler.jsonc]
+{
+  "name": "my-app-deliveries",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-10-15",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [{ "name": "DISPATCHER_DO", "class_name": "Dispatcher", "script_name": "my-app" }]
+  }
+}
+```
+
+::
+
+#### The first deploy
+
+On a new account, neither Worker can be deployed first. Cloudflare refuses the dispatcher's Worker because the Worker that its service binding names does not exist (`code: 10143`). Cloudflare refuses the delivery Worker because the script that its Durable Object binding names does not exist (`code: 10061`).
+
+Cloudflare checks only that the Worker named in a service binding exists, and not that it has the entrypoint. So deploy a placeholder under the delivery Worker's name first:
+
+```ts [placeholder.ts]
+export default { fetch: () => new Response(null, { status: 404 }) };
+```
+
+```sh
+npx wrangler deploy placeholder.ts --name my-app-deliveries --compatibility-date 2026-10-15
+(cd dispatcher && npx wrangler deploy)
+(cd deliveries && npx wrangler deploy)
+```
+
+Only the first deploy needs the placeholder. After that, each Worker can be deployed on its own, in any order, and neither config file changes.
+
+**The new delivery code can take about a minute to reach the dispatcher's binding.** In one test, the first call through the binding a few seconds after the last deploy failed with `The RPC receiver does not implement the method`. A minute later it worked. A delivery that fails to start this way is started again after the redelivery delay.
+
+### In a stateless Worker, through a Queue
+
+Two Workers and one Queue. The dispatcher sends one message for each delivery, and the second Worker consumes the Queue with `workflowQueueConsumer`:
+
+::code-group
+
+```ts [dispatcher/src/worker.ts]
+import { DispatcherObject, toQueue } from "@notation/durable/cloudflare";
+import type { Router } from "@my-app/workflows/router";
+
+export class Dispatcher extends DispatcherObject<Router>({
+  workflows: toQueue((env) => env.WORKFLOW_QUEUE),
+}) {}
+
+export default {
+  fetch: (request, env) => env.DISPATCHER_DO.getByName("default").fetch(request),
+} satisfies ExportedHandler<Env>;
+```
+
+```jsonc [dispatcher/wrangler.jsonc]
+{
+  "name": "my-app",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-10-15",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [{ "name": "DISPATCHER_DO", "class_name": "Dispatcher" }]
+  },
+  "queues": {
+    "producers": [{ "binding": "WORKFLOW_QUEUE", "queue": "my-app-deliveries" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Dispatcher"] }]
+}
+```
+
+```ts [deliveries/src/worker.ts]
+import { workflowQueueConsumer } from "@notation/durable/cloudflare";
+import { router } from "@my-app/workflows/router";
+
+export default {
+  queue: workflowQueueConsumer({
+    router,
+    dispatcher: (env) => env.DISPATCHER_DO,
+  }),
+};
+```
+
+```jsonc [deliveries/wrangler.jsonc]
+{
+  "name": "my-app-deliveries",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-10-15",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [{ "name": "DISPATCHER_DO", "class_name": "Dispatcher", "script_name": "my-app" }]
+  },
+  "queues": {
+    "consumers": [{ "queue": "my-app-deliveries", "max_batch_size": 10, "max_batch_timeout": 0 }]
+  }
+}
+```
+
+::
+
+The consumer settings matter:
+
+- **`max_batch_timeout: 0`** – A message does not wait for a batch to fill.
+- **`max_batch_size` above 1** – Cloudflare adds consumers only when a batch finishes. With a batch size of 1, a step that waits holds back every delivery that the dispatcher sends after it.
+- **The messages of one batch run in one invocation**, so they share one CPU limit.
+
+The Queue delivers a message at least once, so a consumer can receive one delivery twice. The dispatcher begins each lease only once, and the second copy runs nothing.
+
+#### Create the Queue in the dispatcher's jurisdiction
+
+**A Queue's consumers run where the Queue is, and only the Queue's jurisdiction moves them.** Each step of a Queue delivery is one call from the consumer to the dispatcher, so the distance between the two is paid on every step.
+
+In tests with a dispatcher in London:
+
+| Queue | Consumers ran in | Time of one call to the dispatcher, median |
+| :--- | :--- | ---: |
+| Created without a jurisdiction | Los Angeles, Denver, San Jose | 137 ms |
+| Created without a jurisdiction, consumer with `placement: { mode: "smart" }` | Los Angeles | 153 ms |
+| Created without a jurisdiction, consumer with `placement: { region: "aws:eu-west-2" }` | Dallas, San Jose | 131 ms |
+| Created with `--jurisdiction eu` | Vienna, Prague, Milan, Frankfurt, Warsaw | 21 ms |
+
+Placement settings did not move the consumers. Cloudflare's placement docs say that placement only affects `fetch` handlers. So create the Queue yourself, in the jurisdiction of the dispatcher, before the first deploy:
+
+```sh
+npx wrangler queues create my-app-deliveries --jurisdiction eu
+(cd dispatcher && npx wrangler deploy)
+(cd deliveries && npx wrangler deploy)
+```
+
+Do not let Wrangler create the Queue. A deploy whose producer binding names a Queue that does not exist creates the Queue without a jurisdiction. `wrangler queues create` offers the jurisdictions `eu`, `us` and `fedramp`.
+
+The Queue setup has no deploy cycle: the dispatcher's Worker needs only the Queue, and the consumer needs the Queue and the dispatcher's Worker.
+
+### A different destination for each workflow
+
+`workflows` also takes a map with one entry for each workflow in the router. Any of the four destinations can be an entry, and TypeScript checks that every workflow in `Router` has an entry.
+
+In this example, `ping` runs in the dispatcher, `settleInvoice` runs in `Workflows` instances, `sendEmail` runs in a service Worker and `renderVideo` runs in a Queue consumer:
+
+```ts [dispatcher/src/worker.ts]
+import {
+  DispatcherObject,
+  WorkflowObject,
+  inDispatcher,
+  toDurableObject,
+  toQueue,
+  toService,
+} from "@notation/durable/cloudflare";
+import type { Router } from "@my-app/workflows/router";
+import { ping } from "@my-app/workflows/ping";
+import { settleInvoice } from "@my-app/workflows/settle-invoice";
+
+export class Dispatcher extends DispatcherObject<Router>({
+  workflows: {
+    ping: inDispatcher({ ping }),
+    settleInvoice: toDurableObject((env) => env.WORKFLOW_DO),
+    sendEmail: toService((env) => env.SEND_EMAIL_SERVICE, { concurrency: 50 }),
+    renderVideo: toQueue((env) => env.RENDER_VIDEO_QUEUE),
+  },
+}) {}
+
+export class Workflows extends WorkflowObject({
+  router: { settleInvoice },
+  dispatcher: (env) => env.DISPATCHER_DO,
+}) {}
+```
+
+The `sendEmail` Worker is set up as in [the service setup](#in-a-stateless-worker-through-a-service-binding) with `router: { sendEmail }`, and the `renderVideo` Worker as in [the Queue setup](#in-a-stateless-worker-through-a-queue) with `router: { renderVideo }`. Each Worker bundles only the code of its own workflows.
+
+With a map:
+
+- **A trigger of a workflow without an entry is rejected** with `400 INVALID_EXECUTION_EVENT`, and `step.start` of such a workflow throws a `WorkflowStartError` with code `INVALID_START_PARAMETERS`.
+- **Each entry has its own limits**, such as `concurrency: 50` above. Entries that hold the same destination object share its limits.
+
+## Limits of each destination
+
+Each destination takes its limits as its last argument, such as `toService(binding, { concurrency: 50 })`:
+
+| Option | Default | Meaning |
+| :--- | :--- | :--- |
+| `concurrency` | 10 | The most deliveries of this destination that hold a lease at once |
+| `leaseDuration` | 60 s. `toService` does not take this option: its lease is 35 s | How long a lease lasts unless the delivery renews it |
+| `maxExpiredDeliveries` | `toService`: 3. Others: no limit | The deliveries of one execution in a row that may end with an expired lease before the execution fails. See [Limiting redelivery](#limiting-redelivery) |
+
+The classes that run deliveries in a stateless Worker take `handOverAfter`:
+
+| Option | On | Default | Must be under |
+| :--- | :--- | :--- | :--- |
+| `handOverAfter` | `WorkflowService` | 15 s | 30 s |
+| `handOverAfter` | `workflowQueueConsumer` | 10 minutes | 15 minutes |
+
+How each destination starts, renews and ends a delivery:
+
+|  | `inDispatcher` | `toDurableObject` | `toService` | `toQueue` |
+| :--- | :--- | :--- | :--- | :--- |
+| Start | A function call | One call to a `WorkflowObject` instance, carrying the event and the step records | One call to the `WorkflowService` entrypoint, carrying the event and the step records | One message, carrying the lease. The consumer calls the dispatcher to begin the delivery and get the event and the step records |
+| Lease | 60 s, renewed every 20 s | 60 s, renewed every 20 s | 35 s, not renewed | 60 s, renewed every 20 s |
+| Hand-over | None | None | After 15 s | After 10 minutes |
+| Cloudflare stops the delivery | When the dispatcher is reset | When the instance is reset | 30 s after the start | After 15 minutes |
+| Isolate | The dispatcher's | One for each delivery | Shared by the deliveries from one dispatcher | Shared by the messages of a batch |
+
+### Hand-over
+
+Cloudflare stops a service delivery 30 s after the call that started it, and a Queue delivery after 15 minutes. So these deliveries end themselves before that, at a step boundary:
+
+1. The delivery has run for `handOverAfter`.
+2. Before it starts the next step that has no finished record, it ends with the outcome "suspended until now".
+3. The dispatcher claims the execution again at once and starts a new delivery.
+4. The new delivery replays the recorded steps and carries on.
+
+This is how a workflow with many short steps runs for longer than 30 s as service deliveries.
+
+What a step can rely on as a service delivery, with the default `handOverAfter` of 15 s:
+
+- **Under 15 s** – Always finishes. A delivery that has run for 15 s hands over before it starts another step, so every step has at least 15 s.
+- **15 to 30 s** – Can finish, and can run twice. If Cloudflare stops the delivery during the step, the next delivery starts with that step and gives it the full 30 s.
+- **Over 30 s** – Never finishes. After three deliveries end this way, the execution fails with a `DeliveryLimitError` whose message says to give the workflow another destination, such as `toQueue` or `toDurableObject`.
+
+### Shared limits of a service Worker
+
+All the deliveries that one dispatcher sends to one service Worker run in one or two isolates. They share two things:
+
+- **The isolate's thread** – A delivery that computes for 1.5 s without awaiting delays the other deliveries in its isolate by 1.5 s. Each delivery still has its own CPU limit: a delivery that exceeded it was stopped, and the others finished.
+- **Outbound requests** – The deliveries from one dispatcher to one Worker can have 8 requests waiting for a response at once. The other requests wait until one of these ends. A second dispatcher gets its own 8, and so does a second Worker: in tests, two dispatchers had 16 requests open at once in one isolate.
+
+So a workflow whose steps make many slow requests at once belongs in another Worker, in another destination, or under more than one dispatcher.
 
 ## Triggering executions
 
-The object serves the same routes as [`createRoutes`](./http-server.md) under `basePath`: `/trigger`, `/poll`, `/wait`, `/list`, `/events` and `/cancel`. The [HTTP SDK](./http-sdk.md) calls them over the public URL, or from another Worker through the object's stub by passing `fetch`:
+The dispatcher serves the same routes as [`createRoutes`](./http-server.md) under `basePath`: `/trigger`, `/poll`, `/wait`, `/list`, `/events` and `/cancel`. Triggering is the same for every destination.
+
+The Worker forwards every request to the dispatcher, so without middleware anyone who can reach the Worker's URL can start workflows, read every execution's params and results with `/list`, and cancel executions. Add `middleware` and `observationMiddleware`, such as `requireUser` and `ownExecutionsOnly` from [HTTP Server](./http-server.md#auth-and-execution-privacy):
+
+```ts [src/worker.ts]
+export class Dispatcher extends DispatcherObject<Router>({
+  workflows: toDurableObject((env) => env.WORKFLOW_DO),
+  basePath: "/durable",
+  middleware: [requireUser], // runs on /trigger
+  observationMiddleware: [ownExecutionsOnly], // runs on /poll, /wait, /list, /events and /cancel
+}) {}
+```
+
+The [HTTP SDK](./http-sdk.md) calls the routes over the public URL, or from another Worker through the dispatcher's stub by passing `fetch`:
 
 ```ts [src/signup.ts]
 import { createHttpSdkFactory } from "@notation/durable/client";
@@ -82,10 +519,10 @@ import type { Router } from "./workflows/router";
 const createSdk = createHttpSdkFactory<Router>();
 
 export async function signup(env: Env, email: string, sessionToken: string) {
-  const object = env.WORKFLOWS.getByName("default");
+  const dispatcher = env.DISPATCHER_DO.getByName("default");
   const sdk = createSdk({
     url: "http://workflows/durable", // only the path is used
-    fetch: (input, init) => object.fetch(input, init),
+    fetch: (input, init) => dispatcher.fetch(input, init),
     fetchOptions: { headers: { Authorization: `Bearer ${sessionToken}` } },
   });
 
@@ -93,9 +530,9 @@ export async function signup(env: Env, email: string, sessionToken: string) {
 }
 ```
 
-A request through the stub still runs the object's middleware, so it needs the same credentials as a request from outside.
+A request through the stub still runs the dispatcher's middleware, so it needs the same credentials as a request from outside.
 
-The class extends `DurableObject` from `cloudflare:workers`, so a subclass can add RPC methods. They can call the [local SDK](./local-sdk.md) on `this.durable.runtime`:
+The dispatcher's class extends `DurableObject` from `cloudflare:workers`, so a subclass can add RPC methods. They can call the [local SDK](./local-sdk.md) on `this.durable.runtime`:
 
 ```ts [src/worker.ts]
 import { createLocalSdk } from "@notation/durable";
@@ -111,119 +548,88 @@ export class Dispatcher extends DispatcherObject<Router>({
 }
 ```
 
-Another Worker then calls `env.WORKFLOWS.getByName("default").startOnboarding(email)`. The local SDK writes to the runtime directly and runs no middleware. Any write to the runtime, from a route or from the local SDK, sets the alarm and starts deliveries, so there is nothing else to call.
+Another Worker then calls `env.DISPATCHER_DO.getByName("default").startOnboarding(email)`. The local SDK writes to the runtime directly and runs no middleware. Any write to the runtime, from a route or from the local SDK, sets the alarm and starts deliveries, so there is nothing else to call.
 
-## When deliveries run
+## When the dispatcher claims
 
-The object does not poll. It claims executions at three moments:
+The dispatcher does not poll. It claims executions at three moments:
 
-1. **After a write.** A trigger, a cancel, a store commit or an effect settlement commits to SQLite. In the same turn the object makes sure its alarm covers the earliest time any execution is due, and claims what is due now.
-2. **While deliveries are in flight.** The object claims again when a delivery settles and when the next due time arrives.
-3. **When the alarm fires.** Once no delivery is in flight the object stops. The alarm starts it again at the next due time, such as the end of a `step.delay`.
+1. **After a write.** A trigger, a cancel, a store commit, an effect settlement or a step result commits to SQLite. In the same turn, the dispatcher makes sure its alarm covers the earliest time any execution is due, and claims what is due now.
+2. **When a delivery settles.** A settled delivery frees a slot, so the dispatcher claims again.
+3. **When the alarm fires.** The alarm starts the dispatcher again at the next due time, such as the end of a `step.delay`, or when a lease ends.
 
-Cloudflare bills each alarm write as a row written, so the object writes the alarm only when it has to:
+Cloudflare bills each alarm write as a row written, so the dispatcher writes the alarm only when it has to:
 
-- **An execution that is due now** – The object claims it at once, and the alarm is needed only if the object stops first. The object sets the alarm one lease ahead (`leaseDuration`, 60 seconds by default), which is also where the alarm must be while the delivery runs. If every delivery slot is busy, it sets the alarm to the current time instead.
-- **An execution that is due later** – The object sets the alarm to that time.
-- **Nothing left to claim** – The object leaves an alarm that is at most a lease ahead. It fires once, finds nothing, and sets no other alarm. That call to `alarm` costs less than the write that would delete the alarm, and an execution that arrives before it fires needs no alarm write. The object deletes an alarm that is further ahead.
+- **An execution that is due now** – The dispatcher claims it at once, and needs the alarm only in case it stops first. It sets the alarm one lease ahead, which is also where the alarm must be while the delivery runs.
+- **An execution that is due while every slot is busy** – A destination outside the dispatcher cannot claim before one of its leases ends, so the dispatcher sets the alarm to the end of the earliest lease. A delivery that settles before then frees a slot, and the dispatcher claims at once. With `inDispatcher`, the dispatcher sets the alarm to the current time, and the alarm handler waits for the deliveries in the dispatcher.
+- **An execution that is due later** – The dispatcher sets the alarm to that time.
+- **Nothing left to claim** – The dispatcher leaves an alarm that is at most a lease ahead. The alarm fires once, finds nothing, and sets no other alarm. That call to `alarm` costs less than the write that would delete the alarm, and an execution that arrives before it fires needs no alarm write. The dispatcher deletes an alarm that is further ahead.
 
-A delivery can run longer than one alarm handler. Cloudflare stops an alarm handler after 15 minutes, so `alarm` returns after five minutes and the delivery carries on. In a test on a deployed Worker, a 17-minute step finished on its first attempt with no requests to the object.
-
-## Where deliveries run
-
-The object that the Worker addresses, `getByName("default")` in the setup above, holds the runtime. For each delivery it calls an instance of `Workflows`, and does not wait for the delivery:
-
-```text
-Worker ── fetch ──▶ Dispatcher "default"           runtime, routes, alarm
-                      ├── RPC ──▶ Workflows "<id>/delivery/0"    one delivery
-                      ├── RPC ──▶ Workflows "<id>/delivery/1"    one delivery
-                      └── …
-```
-
-- **One delivery at a time** – An instance runs one delivery, and the object uses the lowest-numbered instance that is free. So the object uses as many instances as deliveries have run at once, and `concurrency` limits that to 10 by default.
-- **Its own isolate** – Each instance runs in an isolate of its own. In a test on a deployed Worker, five steps that waited at the same time ran in five isolates, none of them the object's.
-- **No storage** – The instance runs the workflow function and its step functions. It sends each step result, store update and effect to the object, which writes it to SQLite. The instance writes nothing to its own storage.
-- **Stopped with its delivery** – The delivery renews its lease every third of the lease duration. When the object's reply says that the lease is lost or that the execution was cancelled, the instance aborts itself, and the object also aborts it.
-
-### What it costs
-
-- **A call for each write** – A step result is one call from the instance to the object, which answers when the write is durable. In tests on a deployed Worker, the next step started 12 to 21 ms after a step function returned, against under 1 ms with deliveries in the object. Reading a finished step costs no call: the object sends the execution's step records with each delivery.
-- **Two calls after a delay** – When a delay ends, the object calls the instance once its claim is durable, and the instance records that the delay has passed before it runs the next step. In tests on a deployed Worker, the next step started 20 to 50 ms after the delay ended, depending on where Cloudflare ran the instance, against 8 to 11 ms with deliveries in the object.
-- **Durable Object duration** – Cloudflare bills each instance as a Durable Object while it runs a delivery. The object that claimed the delivery does not wait for it, so it is billed only while it answers the delivery's calls.
-
-### Running deliveries in the object
-
-`inDispatcher(router)` runs every delivery in the object's own isolate, with no other instances:
-
-```ts [src/worker.ts]
-export class Workflows extends DispatcherObject({ workflows: inDispatcher(router) }) {}
-```
-
-Steps that await I/O take turns in one isolate, so this works for workflows whose steps only wait on other services. It removes the call for each write and the second object's duration. In exchange, the deliveries share one CPU limit, and the object cannot stop one of them:
-
-| | `toDurableObject` | In the object |
-| :--- | :--- | :--- |
-| A step computes without awaiting | Other deliveries and requests carry on | Every delivery and request waits |
-| A delivery exceeds the CPU limit | Cloudflare resets that delivery's instance | Cloudflare resets the object, with every delivery in it |
-| A forced cancellation during a step | The step stops at its `await` | The step function runs to its end |
-
-In a test on a deployed Worker, one step spun past the CPU limit next to five steps that waited two minutes, with `maxExpiredDeliveries: 3`:
-
-| | `toDurableObject` | In the object |
-| :--- | :--- | :--- |
-| The five waiting executions | All `completed`, and each step function started once | All `failed` with `DeliveryLimitError`, after three deliveries each |
-| The CPU-bound execution | `failed` with `DeliveryLimitError` | `failed` with `DeliveryLimitError` |
-| Requests to the object, sent one after another | 145 sent, and none took over 2 seconds | 26 sent, and two of them took 35 and 37 seconds |
-| Instances of the object that Cloudflare started | 1 | 7 |
+With `inDispatcher`, a delivery can run for longer than one alarm handler. Cloudflare stops an alarm handler after 15 minutes, so `alarm` returns after five minutes and the delivery carries on. In a test on a deployed Worker, a 17-minute step finished on its first attempt with no requests to the dispatcher.
 
 ## When a step runs again
 
-`step.run` runs a step body at least once on every host. If the process stops while a step is running, the step does not finish. Its lease expires, and the next delivery replays the steps that finished and **runs the interrupted step from the start**. [Running a Server](./running-a-server.md#graceful-shutdown) describes this for a server crash on Bun and Node.
+`step.run` runs a step body at least once on every host. If a delivery stops while a step is running, the step does not finish. Its lease expires, and the next delivery replays the steps that finished and **runs the interrupted step from the start**. [Running a Server](./running-a-server.md#graceful-shutdown) describes this for a server crash on Bun and Node.
 
 So the practice is the same on every host: **write every `step.run` body so that running it twice is safe.** Use [`step.effect`](./external-effects.md) for an operation that must not happen twice, such as charging a card.
 
-On Cloudflare a step is interrupted in three situations:
+On Cloudflare, a step is interrupted in these situations:
 
 | Event | Steps that run again |
 | :--- | :--- |
-| A deploy | The steps that are still running when the old code stops. The object and its instances keep running the old code for a while first, so short steps finish |
-| Cloudflare restarts an instance that runs a delivery | The steps that the restarted instance was running. When the object restarts, the deliveries carry on and call the new instance of the object |
+| A deploy | The steps that are still running when the old code stops. The old code keeps running for a while first, so short steps finish |
+| Cloudflare resets the isolate that runs a delivery | The steps that the delivery was running. When only the dispatcher is reset, a delivery outside it carries on and calls the new instance of the dispatcher |
 | A delivery exceeds the CPU limit | The step that was running in that delivery. See [CPU-bound steps](#cpu-bound-steps) |
+| A service delivery runs for 30 s, or a Queue delivery for 15 minutes | The step that was running. See [Hand-over](#hand-over) |
 
-An interrupted step starts again after its lease expires and the redelivery delay passes. With the default 30-second lease, the next attempt starts about 30 seconds after the interruption.
+An interrupted step starts again after its lease expires and the redelivery delay passes. With the default 60-second lease, the next attempt starts about a minute after the interruption. With `toService`, it starts about 35 s after the interrupted delivery started, plus the redelivery delay.
 
-For example, in a test on a deployed Worker, `wrangler deploy` finished 28 seconds into a step:
+For example, in a test on a deployed Worker with `toDurableObject`, `wrangler deploy` finished 28 seconds into a step:
 
 - **Steps of 60 and 180 seconds** finished on the old code, on their first attempt.
-- **Steps of 600 seconds** stopped about 295 seconds after the deploy. They ran again from the start on the new code, 31 seconds later. Each of those step functions started twice and finished once.
+- **Steps of 600 seconds** stopped about 295 seconds after the deploy. They ran again from the start on the new code. Each of those step functions started twice and finished once.
 
-No request to the object failed during the deploy. These times come from one test, so do not rely on the old code running for a fixed time after a deploy.
+No request to the dispatcher failed during the deploy. These times come from one test, so do not rely on the old code running for a fixed time after a deploy.
 
-### A forced cancellation stops a step that is waiting
+## Stopping a delivery
 
-A delivery can also lose its lease while the object keeps running, for example after a forced cancellation. On Bun or Node the dispatcher kills the worker process. On Cloudflare the instance that runs the delivery is aborted, which stops a step function at the `await` it is waiting on.
+A delivery must stop when its lease is lost, such as after a forced cancellation with `sdk.cancel(id, { force: true })`. The execution is `cancelled` at once in every destination. What happens to a step function that is still running depends on the destination:
 
-For example, `sdk.cancel(id, { force: true })` during a `step.run("charge", …)` that is waiting for a `fetch` ends the execution `cancelled`, and the code after the `await` never runs. The payment service may still process the request that was already sent.
+| Destination | What stops the delivery | A step function that is waiting |
+| :--- | :--- | :--- |
+| `inDispatcher` | The delivery's signal aborts at its next lease renewal | Runs to its end |
+| `toDurableObject` | The dispatcher aborts the instance when it learns that the lease is lost, at the latest at the delivery's next renewal. The instance also aborts itself when a reply from the dispatcher says so | Stops at the `await` it is waiting on |
+| `toService` | The dispatcher cannot reach the delivery. The reply to the delivery's next call says that the lease is lost or cancelled, and the delivery stops | Runs to its end, and its result is not written |
+| `toQueue` | As `toService`. The delivery also renews its lease every 20 s, and a renewal's reply stops it | Runs to its end, and its result is not written |
 
-In a test on a deployed Worker, a step that waited 40 seconds was cancelled after one second. Its step function started once and never finished. With [deliveries in the object](#running-deliveries-in-the-object), the same step function ran to its end.
+For example, `sdk.cancel(id, { force: true })` during a `step.run("charge", …)` that is waiting for a `fetch` ends the execution `cancelled`. With `toDurableObject`, the code after the `await` never runs. The payment service may still process the request that was already sent.
 
-Two limits apply:
+Two limits apply to `toDurableObject`:
 
-- **The instance is aborted at the delivery's next lease renewal.** The execution is `cancelled` at once, and the step can carry on for up to a third of the lease duration: 20 seconds with the default lease.
+- **The instance can be aborted as late as the delivery's next lease renewal.** The step can carry on for up to a third of the lease duration: 20 seconds with the default lease.
 - **A step in a synchronous loop is not waiting**, so the abort reaches it only when the loop ends or the delivery exceeds the CPU limit.
 
 ## CPU-bound steps
 
 A step is CPU-bound when it computes for a long time without awaiting I/O, for example when it parses a large file in a loop. Time that a step spends waiting for `fetch`, a timer or another service is not CPU time. So a step that waits ten minutes for an API is not CPU-bound.
 
-Cloudflare gives each delivery 30 seconds of CPU time by default. The limit counts every step function the delivery runs, one after another, until the workflow ends or waits for a delay, a store, a join or an effect.
+Cloudflare gives each invocation 30 seconds of CPU time by default. The limit counts every step function that the delivery runs, one after another, until the delivery ends.
 
-**A delivery that passes the limit affects only itself.** Cloudflare resets the instance that runs it. The delivery reports nothing, its lease expires, and the next delivery runs the interrupted step again.
+**Where the limit applies depends on the destination.** With `inDispatcher`, every delivery shares the dispatcher's limit, so one CPU-bound step resets the dispatcher and every delivery in it. With the other destinations, a delivery that passes the limit stops only itself. A Queue batch is one invocation, so the deliveries in one batch share a limit.
+
+In a test on a deployed Worker, one step spun past the CPU limit next to five steps that waited two minutes, with `maxExpiredDeliveries: 3`:
+
+| | `toDurableObject` | `inDispatcher` |
+| :--- | :--- | :--- |
+| The five waiting executions | All `completed`, and each step function started once | All `failed` with `DeliveryLimitError`, after three deliveries each |
+| The CPU-bound execution | `failed` with `DeliveryLimitError` | `failed` with `DeliveryLimitError` |
+| Requests to the dispatcher, sent one after another | 145 sent, and none took over 2 seconds | 26 sent, and two of them took 35 and 37 seconds |
+| Instances of the dispatcher that Cloudflare started | 1 | 7 |
 
 What to do depends on the step:
 
 - **Several steps that together pass the limit** need no change. The steps that finished are not run again, so each delivery carries on from the last finished step. In a test on a deployed Worker, six steps of about 10 seconds of CPU time each completed in 89 seconds with one reset, and only the step that the reset interrupted ran twice.
-- **One step that needs more than 30 seconds** needs a higher limit. The maximum is five minutes:
+- **One step that needs more than 30 seconds** needs a higher limit, in the Worker that runs the delivery. The maximum is five minutes:
 
   ```jsonc [wrangler.jsonc]
   {
@@ -231,15 +637,15 @@ What to do depends on the step:
   }
   ```
 
-  With this limit, steps that spun for 53 and 279 seconds finished on their first attempt in tests on a deployed Worker. None of the requests sent to the object in that time was slow or failed.
+  With this limit, steps that spun for 53 and 279 seconds finished on their first attempt in tests on a deployed Worker with `toDurableObject`.
 - **One step that needs more than five minutes** cannot run in a Worker. Run the computation in another service, and call it from the step.
 - **A step that passes the limit on every attempt** is delivered again until `maxExpiredDeliveries` ends its execution. See [Limiting redelivery](#limiting-redelivery).
 
 ## Limiting redelivery
 
-By default the object delivers an execution again every time its lease expires. The delay before each new delivery doubles from one second up to five minutes. After a deploy or a restart this is what recovers the execution, because the next delivery finishes the step.
+By default the dispatcher delivers an execution again every time its lease expires. The delay before each new delivery doubles from one second up to five minutes. After a deploy or a reset this is what recovers the execution, because the next delivery finishes the step.
 
-The default does not help a step that passes the CPU limit on every attempt. That step is delivered again about every five minutes for as long as the execution exists.
+The default does not help a step that passes the CPU limit on every attempt, or a service step that needs more than 30 s. That step is delivered again about every five minutes for as long as the execution exists. `toService` has a default limit of 3 for this reason.
 
 `maxExpiredDeliveries` sets how many consecutive deliveries of one execution may end with an expired lease. It is an option of the destination:
 
@@ -249,18 +655,20 @@ export class Dispatcher extends DispatcherObject<Router>({
 }) {}
 ```
 
-The claim that would reach the limit records the execution `failed` with a `DeliveryLimitError`, and no workflow code runs. A completed step or a suspension resets the count, so only an execution that makes no progress reaches the limit.
+The claim that would reach the limit records the execution `failed` with a `DeliveryLimitError`, and no workflow code runs. A completed step or a suspension resets the count, so only an execution that makes no progress reaches the limit. A hand-over is a suspension, so it resets the count too.
 
-**Choose a limit with deploys in mind.** A CPU reset adds one to the count of the execution whose delivery was reset, and to no other. A deploy or a restart of the object adds one to the count of every execution that has a step running at that moment. An execution with one long step can meet several deploys during that step, so set the limit above the number of deploys and restarts that your longest step is likely to meet.
+**Choose a limit with deploys in mind.** A CPU reset adds one to the count of the execution whose delivery was reset, and to no other. A deploy adds one to the count of every execution that has a step running at that moment. An execution with one long step can meet several deploys during that step, so set the limit above the number of deploys that your longest step is likely to meet.
 
 ## Capacity
 
-One object holds every execution in one database, and claims every delivery:
+One dispatcher holds every execution in one database, and claims every delivery:
 
 | Limit | Value |
 | :--- | :--- |
-| Deliveries at once | `concurrency` of the destination, 10 by default. Each one runs in its own instance |
-| Throughput | A three-minute test on a deployed Worker kept up with 50 triggers per second: executions finished a median of 0.4 seconds and at most 4.6 seconds behind schedule. At 100 per second it fell behind, with a median of 13 seconds. With [deliveries in the object](#running-deliveries-in-the-object), a two-minute test kept up with 100 per second, a median of 25 ms behind |
-| Storage | Cloudflare limits a SQLite-backed object to 10 GB. Finished executions stay in the database. A one-hour test stored about 1.3 KB per execution |
+| Deliveries at once | `concurrency` of each destination, 10 by default |
+| Throughput | A three-minute test on a deployed Worker, with deliveries in Durable Objects and a dispatcher that waited for each one, kept up with 50 triggers per second: executions finished a median of 0.4 seconds and at most 4.6 seconds behind schedule. At 100 per second it fell behind, with a median of 13 seconds. With `inDispatcher`, a two-minute test kept up with 100 per second, a median of 25 ms behind. A dispatcher started 1,000 service deliveries in 342 ms |
+| Storage | Cloudflare limits a SQLite-backed Durable Object to 10 GB. Finished executions stay in the database. A one-hour test stored about 1.3 KB per execution |
 
-For more throughput or storage, give each tenant its own object with `getByName(tenantId)`. Each object has its own instances for deliveries. Executions in different objects cannot join each other or share stores.
+For more throughput or storage, use more than one dispatcher. Each name of the dispatcher's class is an independent dispatcher, with its own records, alarm and limits, so the Worker's `fetch` handler can choose one for each tenant with `env.DISPATCHER_DO.getByName(tenantId)`. Every delivery carries the ID of the dispatcher that claimed it, so one `WorkflowService` Worker or Queue consumer serves any number of dispatchers.
+
+Two things do not cross dispatchers: a child workflow runs in its parent's dispatcher, and `/list` reads one dispatcher. Executions in different dispatchers cannot join each other or share stores.
