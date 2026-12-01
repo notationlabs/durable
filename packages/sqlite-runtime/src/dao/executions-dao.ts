@@ -106,6 +106,7 @@ export class ExecutionsDao {
       "cancellation_forced INTEGER",
       "cancellation_requested_at INTEGER",
       "cancellation_delivered_at INTEGER",
+      "begun_lease_token INTEGER",
     ];
     const missing = () => {
       const existing = new Set(
@@ -198,6 +199,22 @@ export class ExecutionsDao {
         token: Number(row.lease_token),
         expiresAt: Number(row.lease_expires_at),
       }));
+  }
+
+  /**
+   * Records that the delivery under lease `token` has begun. Returns false
+   * when `token` is not the current lease, or when a delivery under it or a
+   * later lease has begun already.
+   */
+  markBegun(executionId: string, token: number): boolean {
+    const { changes } = this.db
+      .query(
+        `UPDATE executions SET begun_lease_token = $token
+         WHERE execution_id = $executionId AND lease_token = $token
+           AND (begun_lease_token IS NULL OR begun_lease_token < $token)`
+      )
+      .run({ $executionId: executionId, $token: token });
+    return Number(changes) > 0;
   }
 
   /** The earliest `next_claim_at` of any execution, or null when none is waiting to be claimed. */

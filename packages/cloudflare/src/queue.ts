@@ -1,9 +1,8 @@
 import type { Logger } from "pino";
-import { LeaseLostError, type ExecutionLease, type WorkflowRouter } from "@durable/core";
-import { runDelivery } from "./delivery";
+import type { ExecutionLease, WorkflowRouter } from "@durable/core";
 import type { WorkflowDestination } from "./destination";
 import { consoleLogger } from "./logger";
-import { callDispatcher, serveDeliveryCalls } from "./queue-calls";
+import { runRemoteDelivery, type DispatcherDeliveryMethods } from "./remote-delivery";
 import type { DurableObjectNamespaceLike } from "./storage";
 
 /** The body of a message that asks the queue's consumer to run one delivery. */
@@ -43,7 +42,7 @@ export function toQueue<Router extends WorkflowRouter = WorkflowRouter>(
       if (!id) throw new Error("toQueue needs the ID of the dispatcher's Durable Object");
       const binding = queue(dispatcher.env);
       return {
-        calls: serveDeliveryCalls(dispatcher),
+        outlivesDispatcher: true,
         async start({ lease }) {
           try {
             await binding.send({ dispatcher: id, lease });
@@ -65,9 +64,6 @@ type QueueMessageLike = {
   ack(): void;
   retry(): void;
 };
-
-/** The attempts to report a delivery's outcome before its lease is left to expire. */
-const SETTLE_ATTEMPTS = 3;
 
 /**
  * Returns the `queue` handler of the Worker that consumes the Queue of
@@ -101,50 +97,10 @@ export function workflowQueueConsumer<Env = any>(options: {
   const logger = options.logger ?? consoleLogger;
 
   const run = async (body: DeliveryMessage, namespace: DurableObjectNamespaceLike) => {
-    const dispatcher = callDispatcher(namespace, body.dispatcher);
-    const request = await dispatcher.begin(body.lease);
-    if (!request) return;
-    const { lease } = request;
-
-    const controller = new AbortController();
-    const reply = await runDelivery(
-      request,
-      {
-        call: dispatcher.call,
-        // Rejects only for a lost lease. After a call that fails, the lease
-        // may still be current, and the next renewal tries again.
-        async ping() {
-          let current: boolean;
-          try {
-            current = await dispatcher.renew(lease);
-          } catch (err) {
-            logger.error({ executionId: lease.executionId, err }, "Failed to renew lease");
-            return;
-          }
-          if (!current) throw new LeaseLostError(lease.executionId);
-        },
-      },
-      {
-        router: options.router,
-        logger,
-        signal: controller.signal,
-        onOrphaned: () => controller.abort(new LeaseLostError(lease.executionId)),
-      }
-    );
-
-    for (let attempt = 1; ; attempt++) {
-      try {
-        await dispatcher.settle(lease, reply);
-        return;
-      } catch (err) {
-        if (attempt < SETTLE_ATTEMPTS) continue;
-        logger.error(
-          { executionId: lease.executionId, err },
-          "Failed to report the delivery's outcome; the lease will expire and the execution will be redelivered"
-        );
-        return;
-      }
-    }
+    const dispatcher = () =>
+      namespace.get(namespace.idFromString(body.dispatcher)) as DispatcherDeliveryMethods;
+    const request = await dispatcher().durableBeginDelivery(body.lease);
+    if (request) await runRemoteDelivery(request, { router: options.router, logger, dispatcher });
   };
 
   return async (batch: { messages: readonly QueueMessageLike[] }, env: Env): Promise<void> => {

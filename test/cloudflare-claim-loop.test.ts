@@ -124,3 +124,19 @@ test("a new instance counts the leases that an earlier instance handed out", asy
     "after",
   ]);
 });
+
+test("a delivery that begins after its execution has finished frees its slot", async () => {
+  const remote = createRemote();
+  const { object, sdk } = createDispatcher(remote.destination, { concurrency: 1 });
+
+  await sdk.trigger({ workflowId: "workflow", executionId: "cancelled" });
+  await expect.poll(() => remote.started.length).toBe(1);
+  await sdk.cancel("cancelled", { force: true });
+  await sdk.trigger({ workflowId: "workflow", executionId: "next" });
+
+  expect(await object.host.durable.deliveries.durableBeginDelivery(remote.started[0].lease)).toBeNull();
+  await expect.poll(() => remote.started.map((d) => d.event.executionId)).toEqual([
+    "cancelled",
+    "next",
+  ]);
+});

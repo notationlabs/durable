@@ -8,9 +8,12 @@ import {
   type ExecutionAcknowledgeResult,
   type ExecutionClaimFilter,
   type ExecutionLease,
+  type ExecutionRecord,
+  type ExecutionRenewResult,
 } from "@durable/core";
 import type { SqliteRuntime } from "@durable/sqlite-runtime";
 import type {
+  Delivery,
   Destination,
   DispatcherContext,
   DeliveryReport,
@@ -156,6 +159,19 @@ export function createClaimLoop(params: {
     }
   };
 
+  // Extends `lease` by the lease duration of `route`.
+  const renewOn = async (route: Route, lease: ExecutionLease) => {
+    const result = await executions.renew({ lease, duration: route.leaseDuration });
+    if (result.status === "lost") {
+      warnLost(lease);
+      if (forget(lease)) onSlotFreed();
+      return result;
+    }
+    const entry = held.get(lease.executionId);
+    if (entry?.token === lease.token) entry.expiresAt = result.lease.expiresAt;
+    return result;
+  };
+
   const connect = (route: Route): ConnectedRoute => {
     const context: DispatcherContext = {
       ctx: params.ctx,
@@ -163,28 +179,32 @@ export function createClaimLoop(params: {
       runtime,
       logger,
       leaseDuration: route.leaseDuration,
-      async renew(lease) {
-        const result = await executions.renew({ lease, duration: route.leaseDuration });
-        if (result.status === "lost") {
-          warnLost(lease);
-          if (forget(lease)) onSlotFreed();
-          return result;
-        }
-        const entry = held.get(lease.executionId);
-        if (entry?.token === lease.token) entry.expiresAt = result.lease.expiresAt;
-        return result;
-      },
+      renew: (lease) => renewOn(route, lease),
       settle,
     };
     return { ...route, started: route.destination.connect(context), claiming: 0 };
   };
   const routes = params.routes.map(connect);
 
+  const routeFor = (workflowId: string) =>
+    routes.find((route) => route.workflowIds?.includes(workflowId) ?? true);
+
   for (const { workflowId, ...lease } of executions.liveLeases()) {
-    const route = routes.find((route) => route.workflowIds?.includes(workflowId) ?? true);
+    const route = routeFor(workflowId);
     // A delivery in the dispatcher's isolate stopped with the earlier instance.
     if (route?.started.outlivesDispatcher) held.set(lease.executionId, { token: lease.token, expiresAt: lease.expiresAt, route });
   }
+
+  const toDelivery = (record: ExecutionRecord, lease: ExecutionLease): Delivery => ({
+    event: {
+      workflowId: record.workflowId,
+      executionId: record.executionId,
+      params: record.params,
+      context: record.context,
+    },
+    lease,
+    ...(record.cancellation ? { cancellation: record.cancellation } : {}),
+  });
 
   // Reads the record of a claimed execution and starts its delivery.
   const dispatch = async (route: ConnectedRoute, lease: ExecutionLease) => {
@@ -212,16 +232,7 @@ export function createClaimLoop(params: {
       return;
     }
     try {
-      await route.started.start({
-        event: {
-          workflowId: record.workflowId,
-          executionId,
-          params: record.params,
-          context: record.context,
-        },
-        lease,
-        ...(record.cancellation ? { cancellation: record.cancellation } : {}),
-      });
+      await route.started.start(toDelivery(record, lease));
     } catch (err) {
       logger.error(
         { executionId, err },
@@ -270,8 +281,41 @@ export function createClaimLoop(params: {
 
     settle,
 
-    /** The calls that deliveries in other isolates make, from the first route that takes them. */
-    calls: routes.find((route) => route.started.calls)?.started.calls,
+    /**
+     * Extends `lease` by the lease duration of its route. The route is the
+     * one that holds the lease, or else the route of the execution's workflow.
+     */
+    async renew(lease: ExecutionLease): Promise<ExecutionRenewResult> {
+      let route = held.get(lease.executionId)?.route;
+      if (!route) {
+        const record = await executions.get(lease.executionId);
+        route = record && routeFor(record.workflowId);
+      }
+      return route ? renewOn(route, lease) : { status: "lost" };
+    },
+
+    /**
+     * Begins the delivery under `lease` for a destination that sends only the
+     * lease, and renews the lease. Resolves with the delivery and the lease
+     * duration of its route. Resolves with undefined when a delivery under
+     * this lease has begun already, when the lease is lost, or when the
+     * execution has finished.
+     */
+    async begin(lease: ExecutionLease) {
+      const record = await executions.get(lease.executionId);
+      const route = record && routeFor(record.workflowId);
+      // A finished execution's lease has ended, such as by a forced
+      // cancellation, so its slot is freed now.
+      if (!record || !route || isTerminalExecutionStatus(record.status)) {
+        if (forget(lease)) onSlotFreed();
+        return undefined;
+      }
+      // A queue can deliver the same message more than once.
+      if (!executions.beginDelivery(lease)) return undefined;
+      const renewed = await renewOn(route, lease);
+      if (renewed.status === "lost") return undefined;
+      return { delivery: toDelivery(record, renewed.lease), leaseDuration: route.leaseDuration };
+    },
 
     /** The leases handed out that have not settled, expired or been lost. */
     leased: () => leasedBy(),

@@ -12,7 +12,6 @@ import {
   type WorkflowRunOutcome,
 } from "@durable/core";
 import type { SqliteRuntime } from "@durable/sqlite-runtime";
-import type { DeliveryCalls } from "./queue-calls";
 import type { DurableObjectStateLike } from "./storage";
 
 /** One delivery of an execution, under a lease that the dispatcher holds. */
@@ -76,12 +75,6 @@ export interface Destination {
    * dispatcher's own isolate.
    */
   start(delivery: Delivery): Promise<void>;
-  /**
-   * Serves the calls that a delivery in another isolate makes back to the
-   * dispatcher, which the dispatcher's class exposes as RPC methods.
-   * @default the destination takes no calls
-   */
-  readonly calls?: DeliveryCalls;
 }
 
 /** The value of the `workflows` option: where the deliveries of the workflows run. */

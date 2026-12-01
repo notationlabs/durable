@@ -44,9 +44,10 @@ export function toService<Router extends WorkflowRouter>(
       return {
         outlivesDispatcher: true,
         async start(delivery) {
-          await service.durableStartDelivery(
-            createStartRequest(dispatcherId, dispatcher.runtime, delivery)
-          );
+          await service.durableStartDelivery({
+            dispatcherId,
+            ...createStartRequest(dispatcher.runtime, delivery),
+          });
         },
       };
     },

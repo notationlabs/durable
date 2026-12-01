@@ -326,6 +326,16 @@ export class SqliteExecutionClient implements ExecutionClient {
   }
 
   /**
+   * Records that the delivery under `lease` has begun, and returns whether it
+   * is the first to begin. A host whose deliveries can be started more than
+   * once under one lease, such as through a queue that delivers a message at
+   * least once, runs only the delivery for which this returns true.
+   */
+  beginDelivery(lease: ExecutionLease): boolean {
+    return this.executionsDao.markBegun(lease.executionId, lease.token);
+  }
+
+  /**
    * Applies a fenced transition in one transaction. The transition checks the
    * lease against the stored token, so the check and the write are atomic.
    */
