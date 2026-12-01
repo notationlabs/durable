@@ -109,6 +109,7 @@ function createHarness(options: Options) {
     instance = self;
     host = createDispatcherObject(
       {
+        id: { toString: () => "dispatcher" },
         storage,
         waitUntil(promise) {
           self.pending++;

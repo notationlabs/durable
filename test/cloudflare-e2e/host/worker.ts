@@ -6,10 +6,9 @@ import {
   toDurableObject,
   toQueue,
   workflowQueueConsumer,
-  type DeliveryMessage,
   type DurableObjectStateLike,
-  type QueueLike,
 } from "@durable/cloudflare";
+import type { DeliveryMessage, QueueLike } from "../../../packages/cloudflare/src/queue";
 import { createLocalSdk, createWorkflow } from "@durable/sdk";
 
 // The pool runs this module in the same isolate as the test files, so the
@@ -137,6 +136,7 @@ type Cursor = { toArray(): unknown[]; rowsWritten: number };
 function counted(ctx: DurableObjectStateLike): DurableObjectStateLike {
   const { storage } = ctx;
   return {
+    id: ctx.id,
     waitUntil: (promise) => ctx.waitUntil(promise),
     storage: {
       sql: {

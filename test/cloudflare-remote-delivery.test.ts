@@ -3,14 +3,17 @@ import { afterEach, expect, test } from "vitest";
 import {
   DispatcherObject,
   toService,
-  type Delivery,
   type DestinationLimits,
-  type DispatcherDeliveryMethods,
   type WorkflowDestination,
 } from "@durable/cloudflare";
 import { durableValueCodec, type ExecutionLease, type WorkflowRouter } from "@durable/core";
 import { createHttpSdkFactory, createWorkflow } from "@durable/sdk";
-import { createStartRequest, runRemoteDelivery } from "../packages/cloudflare/src/remote-delivery";
+import type { Delivery } from "../packages/cloudflare/src/destination";
+import {
+  createStartRequest,
+  runRemoteDelivery,
+  type DispatcherDeliveryMethods,
+} from "../packages/cloudflare/src/remote-delivery";
 import { createFakeObject } from "./durable-object-storage";
 
 const logger = pino({ level: "silent" });
@@ -85,17 +88,19 @@ function inProcessService(options: { handOverAfter?: number; limits?: Destinatio
         outlivesDispatcher: true,
         async start(delivery) {
           started.push(delivery);
-          void runRemoteDelivery(createStartRequest(dispatcher.runtime, delivery), {
+          const request = createStartRequest(dispatcher.runtime, dispatcher.ctx.id.toString(), delivery);
+          const stub = (): DispatcherDeliveryMethods => ({
+            ...methods(),
+            async durableReportDelivery(lease, reply) {
+              reports.push(lease);
+              return methods().durableReportDelivery(lease, reply);
+            },
+          });
+          void runRemoteDelivery(request, {
             router,
             logger,
             handOverAfter: options.handOverAfter,
-            dispatcher: () => ({
-              ...methods(),
-              async durableReportDelivery(lease, reply) {
-                reports.push(lease);
-                return methods().durableReportDelivery(lease, reply);
-              },
-            }),
+            namespace: { idFromString: (id) => id, idFromName: (name) => name, get: stub },
           });
         },
       };

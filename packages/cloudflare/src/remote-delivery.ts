@@ -17,6 +17,7 @@ import {
 import type { SqliteRuntime } from "@durable/sqlite-runtime";
 import type { ClaimLoop, LeaseStatus } from "./claim-loop";
 import type { Delivery, DeliveryReport } from "./destination";
+import type { DurableObjectNamespaceLike } from "./storage";
 import {
   RemoteRuntime,
   decodeError,
@@ -93,9 +94,7 @@ export interface DispatcherDeliveryMethods {
    * its lease. Resolves with null when a delivery under this lease has begun
    * already, when the lease is lost, or when the execution has finished.
    */
-  durableBeginDelivery(
-    lease: ExecutionLease
-  ): Promise<Omit<StartDeliveryRequest, "dispatcherId"> | null>;
+  durableBeginDelivery(lease: ExecutionLease): Promise<StartDeliveryRequest | null>;
   /**
    * Runs one call of the delivery under `lease` on the dispatcher's runtime,
    * such as a step write, if the lease is current.
@@ -137,9 +136,11 @@ export function collectSteps(records: Iterable<[string, HeapRecord]>): StepRecor
  */
 export function createStartRequest(
   runtime: SqliteRuntime,
+  dispatcherId: string,
   { event, lease, cancellation }: Delivery
-): Omit<StartDeliveryRequest, "dispatcherId"> {
+): StartDeliveryRequest {
   return {
+    dispatcherId,
     event: { ...event, ...encodeExecutionEvent(event) },
     lease,
     ...(cancellation ? { cancellation } : {}),
@@ -150,6 +151,7 @@ export function createStartRequest(
 /** Returns the dispatcher's side of the methods in `DispatcherDeliveryMethods`. */
 export function serveDeliveries(
   runtime: SqliteRuntime,
+  dispatcherId: string,
   loop: Pick<ClaimLoop, "begin" | "renew" | "settle" | "leaseStatus">
 ): DispatcherDeliveryMethods {
   const call = serveRuntime(runtime);
@@ -158,7 +160,7 @@ export function serveDeliveries(
       const begun = await loop.begin(lease);
       if (!begun) return null;
       return {
-        ...createStartRequest(runtime, begun.delivery),
+        ...createStartRequest(runtime, dispatcherId, begun.delivery),
         renewEvery: begun.leaseDuration / 3,
       };
     },
@@ -170,12 +172,7 @@ export function serveDeliveries(
       }
       return { ...(await call(client, method, args)), lease: status };
     },
-    async durableRenewDelivery(lease) {
-      const result = await loop.renew(lease);
-      if (result.status !== "lost") return "current";
-      const status = loop.leaseStatus(lease);
-      return status === "current" ? "lost" : status;
-    },
+    durableRenewDelivery: (lease) => loop.renew(lease),
     async durableReportDelivery(lease, reply) {
       let report: DeliveryReport;
       try {
@@ -208,17 +205,18 @@ export function serveDeliveries(
  *
  * With `request.renewEvery`, the delivery renews its lease on that interval.
  *
- * `dispatcher` returns a stub for the dispatcher's object. It is called for
- * each call, because a stub stays broken after its object is reset.
+ * `namespace` is the namespace of the dispatcher's class. The delivery gets
+ * a new stub of the dispatcher for each call, because a stub stays broken
+ * after its object is reset.
  *
  * Resolves after the report, and never rejects. When the report fails, the
  * delivery's lease expires and the dispatcher starts the execution again.
  */
 export async function runRemoteDelivery(
-  request: Omit<StartDeliveryRequest, "dispatcherId">,
+  request: StartDeliveryRequest,
   options: {
     router: WorkflowRouter;
-    dispatcher: () => DispatcherDeliveryMethods;
+    namespace: DurableObjectNamespaceLike;
     logger: Logger;
     /**
      * How long the delivery runs before it hands over, in milliseconds.
@@ -238,7 +236,9 @@ export async function runRemoteDelivery(
   }
 ): Promise<void> {
   const { event, lease, cancellation } = request;
-  const { dispatcher, logger, handOverAfter } = options;
+  const { namespace, logger, handOverAfter } = options;
+  const dispatcher = () =>
+    namespace.get(namespace.idFromString(request.dispatcherId)) as DispatcherDeliveryMethods;
   const clock = options.clock ?? Date.now;
   const deadline = handOverAfter === undefined ? undefined : clock() + handOverAfter;
   const controller = new AbortController();

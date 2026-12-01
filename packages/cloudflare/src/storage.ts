@@ -19,7 +19,7 @@ export interface DurableObjectStateLike {
   storage: DurableObjectStorageLike;
   waitUntil(promise: Promise<unknown>): void;
   /** The object's ID, which a dispatcher sends with its deliveries. */
-  id?: { toString(): string; jurisdiction?: string };
+  id: { toString(): string; jurisdiction?: string };
   /** Called to stop a delivery that this instance runs for a dispatcher. */
   abort?(reason?: string): void;
 }

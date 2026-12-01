@@ -124,7 +124,7 @@ test("an execution that is due with every slot busy sets the alarm to the clock"
   const fake = createFakeStorage();
   // No alarm fires here, so the alarm time is whatever the object last wrote.
   const host = createDispatcherObject(
-    { storage: fake.storage, waitUntil() {} },
+    { id: { toString: () => "dispatcher" }, storage: fake.storage, waitUntil() {} },
     { router: { workflow }, logger, concurrency: 1 }
   );
   const local = createLocalSdk<{ workflow: typeof workflow }>(host.runtime);
@@ -165,7 +165,7 @@ test("the alarm is set to the end of a delay that follows the first delivery", a
   const fake = createFakeStorage();
   // No alarm fires here, so the alarm time is whatever the object last wrote.
   const host = createDispatcherObject(
-    { storage: fake.storage, waitUntil() {} },
+    { id: { toString: () => "dispatcher" }, storage: fake.storage, waitUntil() {} },
     { router: { workflow }, logger }
   );
   const local = createLocalSdk<{ workflow: typeof workflow }>(host.runtime);
@@ -400,6 +400,7 @@ test("a delivery in the object starts after the claim is flushed", async () => {
   const fake = createFakeStorage();
   const host = createDispatcherObject(
     {
+      id: { toString: () => "dispatcher" },
       storage: {
         ...fake.storage,
         async sync() {

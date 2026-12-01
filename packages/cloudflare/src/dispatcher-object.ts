@@ -125,7 +125,7 @@ function createHost(
   routes: Route[]
 ) {
   const logger = options.logger ?? consoleLogger;
-  const leaseDurations = routes.map((route) => route.leaseDuration);
+  const leaseDurations = routes.map((route) => route.limits.leaseDuration);
   // An alarm this far ahead is at or before the end of the lease of a
   // delivery that any route is about to start.
   const shortestLease = Math.min(...leaseDurations);
@@ -319,7 +319,7 @@ function createHost(
     invoker,
 
     /** Serves the calls of the deliveries that run outside the dispatcher. */
-    deliveries: serveDeliveries(runtime, loop),
+    deliveries: serveDeliveries(runtime, ctx.id.toString(), loop),
 
     /** Serves the trigger, poll, wait, list, events and cancel routes. */
     async fetch(request: Request): Promise<Response> {

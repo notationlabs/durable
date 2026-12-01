@@ -7,7 +7,6 @@ import {
   createStartRequest,
   runRemoteDelivery,
   type DeliveryStarter,
-  type DispatcherDeliveryMethods,
   type StartDeliveryRequest,
 } from "./remote-delivery";
 import type { DurableObjectNamespaceLike } from "./storage";
@@ -65,16 +64,14 @@ export function toService<Router extends WorkflowRouter>(
     },
     deliveryLimitHint: SERVICE_DELIVERY_LIMIT_HINT,
     connect(dispatcher) {
-      const dispatcherId = dispatcher.ctx.id?.toString();
-      if (!dispatcherId) throw new Error("toService needs the ID of the dispatcher's Durable Object");
+      const dispatcherId = dispatcher.ctx.id.toString();
       const service = binding(dispatcher.env);
       return {
         outlivesDispatcher: true,
         async start(delivery) {
-          await service.durableStartDelivery({
-            dispatcherId,
-            ...createStartRequest(dispatcher.runtime, delivery),
-          });
+          await service.durableStartDelivery(
+            createStartRequest(dispatcher.runtime, dispatcherId, delivery)
+          );
         },
       };
     },
@@ -130,14 +127,12 @@ export function WorkflowService<Router extends WorkflowRouter>(
 
   class WorkflowService extends WorkerEntrypoint implements DeliveryStarter {
     async durableStartDelivery(request: StartDeliveryRequest) {
-      const namespace = options.dispatcher(this.env);
       this.ctx.waitUntil(
         runRemoteDelivery(request, {
           router: options.router,
+          namespace: options.dispatcher(this.env),
           logger,
           handOverAfter,
-          dispatcher: () =>
-            namespace.get(namespace.idFromString(request.dispatcherId)) as DispatcherDeliveryMethods,
         })
       );
     }

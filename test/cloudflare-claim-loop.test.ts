@@ -5,12 +5,11 @@ import {
   inDispatcher,
   toQueue,
   toService,
-  type Delivery,
   type DestinationLimits,
-  type DispatcherContext,
   type WorkflowDestination,
   type WorkflowDestinations,
 } from "@durable/cloudflare";
+import type { Delivery, DispatcherContext } from "../packages/cloudflare/src/destination";
 import type { WorkflowRouter } from "@durable/core";
 import { createHttpSdkFactory, createWorkflow } from "@durable/sdk";
 import { createFakeObject } from "./durable-object-storage";
@@ -111,6 +110,49 @@ test("a delivery that never reports is started again after its lease expires", a
     result: "on time",
   });
 }, 10_000);
+
+test("a delivery whose start rejects releases its lease, and the execution is started again", async () => {
+  const started: Delivery[] = [];
+  const destination: WorkflowDestination<Router> = {
+    limits: { leaseDuration: 10_000, maxExpiredDeliveries: 1 },
+    connect: () => ({
+      outlivesDispatcher: true,
+      async start(delivery) {
+        started.push(delivery);
+        if (started.length === 1) throw new Error("The binding is unreachable");
+      },
+    }),
+  };
+  const { sdk } = createDispatcher(destination);
+
+  await sdk.trigger({ workflowId: "workflow", executionId: "retried" });
+
+  // A lease left to expire would start the execution again only after
+  // 10 s, and would fail it with a `DeliveryLimitError`.
+  await expect.poll(() => started.length, { timeout: 3_000 }).toBe(2);
+  expect(started[1].lease.token).toBeGreaterThan(started[0].lease.token);
+  expect((await sdk.poll("retried"))?.status).toBe("running");
+}, 10_000);
+
+test("a lease that is renewed after it expired counts against concurrency again", async () => {
+  const remote = createRemote();
+  const { object, sdk } = createDispatcher(remote.destination, { concurrency: 1, leaseDuration: 200 });
+
+  await sdk.trigger({ workflowId: "workflow", executionId: "late" });
+  await expect.poll(() => remote.started.length).toBe(1);
+  // The lease has expired. The execution can be claimed again only after the
+  // redelivery delay, so the renewal finds the lease still current.
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const { deliveries } = object.host.durable;
+  expect(await deliveries.durableRenewDelivery(remote.started[0].lease)).toBe("current");
+
+  await sdk.trigger({ workflowId: "workflow", executionId: "next" });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(startedIds(remote)).toEqual(["late"]);
+
+  await remote.settle(remote.started[0], "settled");
+  await expect.poll(() => startedIds(remote)).toEqual(["late", "next"]);
+});
 
 test("a new instance counts the leases that an earlier instance handed out", async () => {
   const remote = createRemote();

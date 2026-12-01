@@ -1,6 +1,6 @@
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { expect, test } from "vitest";
-import type { DeliveryMessage } from "@durable/cloudflare";
+import type { DeliveryMessage } from "../../../packages/cloudflare/src/queue";
 import { createHttpSdkFactory } from "@durable/sdk";
 import {
   CONCURRENCY,
@@ -27,7 +27,7 @@ function createDispatcher(binding: "QUEUED" | "CAPTURED") {
   });
   // The messages this dispatcher has sent and no test has taken.
   const take = () => {
-    const mine = captured.filter((message) => message.dispatcher === id.toString());
+    const mine = captured.filter((message) => message.dispatcherId === id.toString());
     for (const message of mine) captured.splice(captured.indexOf(message), 1);
     return mine;
   };

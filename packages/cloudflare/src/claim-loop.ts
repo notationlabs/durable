@@ -3,13 +3,12 @@ import type { Logger } from "pino";
 import {
   DEFAULT_DISPATCHER_CONCURRENCY,
   DeliveryLimitError,
-  WorkerExitedError,
-  WorkflowCancelledError,
+  emitExecutionEnd,
   isTerminalExecutionStatus,
-  type ExecutionAcknowledgeResult,
+  settleDelivery,
+  warnLeaseLost,
   type ExecutionLease,
   type ExecutionRecord,
-  type ExecutionRenewResult,
 } from "@durable/core";
 import type { SqliteRuntime } from "@durable/sqlite-runtime";
 import type {
@@ -36,11 +35,13 @@ export const DEFAULT_DESTINATION_LEASE_DURATION = 60_000;
 /** One destination, and the limits of its deliveries. */
 export type Route = {
   destination: WorkflowDestination<any>;
-  /** The most deliveries of this destination that hold a lease at once. */
-  concurrency: number;
-  leaseDuration: number;
-  maxExpiredDeliveries?: number;
-  deliveryLimitHint?: string;
+  /** The destination's limits, with the defaults applied. */
+  limits: {
+    /** The most deliveries of this destination that hold a lease at once. */
+    concurrency: number;
+    leaseDuration: number;
+    maxExpiredDeliveries?: number;
+  };
   /** The workflows whose deliveries this route starts. @default every workflow */
   workflowIds?: readonly string[];
 };
@@ -91,10 +92,11 @@ function toRoute(destination: WorkflowDestination<any>, workflowIds?: string[]):
   }
   return {
     destination,
-    concurrency,
-    leaseDuration,
-    ...(maxExpiredDeliveries !== undefined ? { maxExpiredDeliveries } : {}),
-    ...(destination.deliveryLimitHint ? { deliveryLimitHint: destination.deliveryLimitHint } : {}),
+    limits: {
+      concurrency,
+      leaseDuration,
+      ...(maxExpiredDeliveries !== undefined ? { maxExpiredDeliveries } : {}),
+    },
     ...(workflowIds ? { workflowIds } : {}),
   };
 }
@@ -157,24 +159,7 @@ export function createClaimLoop(params: {
   };
 
   const freeSlots = (route: ConnectedRoute) =>
-    route.concurrency - leasedBy(route) - route.claiming;
-
-  const emit = (executionId: string, result: ExecutionAcknowledgeResult) => {
-    if (result.status === "completed") emitter.emit(executionId, result.result);
-    else if (result.status === "failed") emitter.emit(executionId, result.error);
-    else if (result.status === "cancelled") {
-      emitter.emit(
-        executionId,
-        new WorkflowCancelledError({ reason: result.reason, source: result.source })
-      );
-    }
-  };
-
-  const warnLost = (lease: ExecutionLease) =>
-    logger.warn(
-      { executionId: lease.executionId, token: lease.token },
-      "Lease was lost to another claim; this delivery stops without an outcome"
-    );
+    route.limits.concurrency - leasedBy(route) - route.claiming;
 
   const onDeliveryLimit = (
     event: { executionId: string; deliveries: number },
@@ -190,38 +175,14 @@ export function createClaimLoop(params: {
   };
 
   const settle = async (lease: ExecutionLease, report: DeliveryReport) => {
-    const { executionId } = lease;
     forget(lease, "settled");
     try {
-      if (report.status === "error") {
-        if (WorkerExitedError.is(report.error)) {
-          // The delivery may have stopped mid-write. Its lease expires rather
-          // than inviting a new holder while its last writes may still land.
-          logger.error(
-            { executionId, err: report.error },
-            "Worker exited without replying; the lease will expire and the execution will be redelivered"
-          );
-          return;
-        }
-        logger.error(
-          { executionId, err: report.error },
-          "Delivery failed without an outcome; releasing its lease for redelivery"
-        );
-        const released = await executions.release({ lease });
-        if (released.status === "lost") warnLost(lease);
-        return;
-      }
-      const result = await executions.acknowledge({ lease, outcome: report.outcome });
-      if (result.status === "lost") {
-        warnLost(lease);
-        return;
-      }
-      emit(executionId, result);
+      await settleDelivery(lease, report, { executions, logger, emitter });
     } catch (err) {
       // The backend that just threw may be unreachable, so the lease is left
       // to expire, which counts as an unacknowledged delivery.
       logger.error(
-        { executionId, err },
+        { executionId: lease.executionId, err },
         "Failed to settle the delivery; the lease will expire and the execution will be redelivered"
       );
     } finally {
@@ -229,30 +190,32 @@ export function createClaimLoop(params: {
     }
   };
 
-  // Extends `lease` by the lease duration of `route`.
-  const renewOn = async (route: Route, lease: ExecutionLease) => {
-    const result = await executions.renew({ lease, duration: route.leaseDuration });
+  // Extends `lease` by the lease duration of `route`. A lease that is renewed
+  // counts against `route` again, even if it had expired.
+  const renewOn = async (route: ConnectedRoute, lease: ExecutionLease) => {
+    const result = await executions.renew({ lease, duration: route.limits.leaseDuration });
     if (result.status === "lost") {
-      warnLost(lease);
+      warnLeaseLost(logger, lease);
       if (forget(lease, "lost")) onSlotFreed();
       return result;
     }
-    const entry = held.get(lease.executionId);
-    if (entry?.token === lease.token) entry.expiresAt = result.lease.expiresAt;
+    held.set(lease.executionId, { token: lease.token, expiresAt: result.lease.expiresAt, route });
     return result;
   };
 
   const connect = (route: Route): ConnectedRoute => {
+    let connected: ConnectedRoute;
     const context: DispatcherContext = {
       ctx: params.ctx,
       env: params.env,
       runtime,
       logger,
-      leaseDuration: route.leaseDuration,
-      renew: (lease) => renewOn(route, lease),
+      leaseDuration: route.limits.leaseDuration,
+      renew: (lease) => renewOn(connected, lease),
       settle,
     };
-    return { ...route, started: route.destination.connect(context), claiming: 0 };
+    connected = { ...route, started: route.destination.connect(context), claiming: 0 };
+    return connected;
   };
   const routes = params.routes.map(connect);
 
@@ -265,12 +228,18 @@ export function createClaimLoop(params: {
     if (route?.started.outlivesDispatcher) held.set(lease.executionId, { token: lease.token, expiresAt: lease.expiresAt, route });
   }
 
-  // The earliest claim time of the executions of `selected`. Either one
-  // route takes every workflow, or each route has its list.
-  const claimTimeOf = (selected: ConnectedRoute[]) => {
-    if (selected.length === 0) return null;
-    if (selected.some((route) => !route.workflowIds)) return executions.nextClaimAt();
-    return executions.nextClaimAt({ workflowIds: selected.flatMap((route) => route.workflowIds!) });
+  // The earliest time that `route` can claim. A route whose deliveries
+  // outlive the dispatcher and that holds every slot can claim only when one
+  // of its leases ends, and no write reports a lease that expires.
+  const nextClaimFor = (route: ConnectedRoute) => {
+    if (route.started.outlivesDispatcher && leasedBy(route) >= route.limits.concurrency) {
+      let earliest = Infinity;
+      for (const entry of held.values()) {
+        if (entry.route === route) earliest = Math.min(earliest, entry.expiresAt);
+      }
+      return earliest;
+    }
+    return executions.nextClaimAt(route.workflowIds && { workflowIds: route.workflowIds });
   };
 
   const toDelivery = (record: ExecutionRecord, lease: ExecutionLease): Delivery => ({
@@ -306,16 +275,14 @@ export function createClaimLoop(params: {
     // Reaching a terminal status ends the lease.
     if (isTerminalExecutionStatus(record.status)) {
       forget(lease, "lost");
-      emit(executionId, record.outcome!);
+      emitExecutionEnd(emitter, executionId, record.outcome!);
       return;
     }
     try {
       await route.started.start(toDelivery(record, lease));
-    } catch (err) {
-      logger.error(
-        { executionId, err },
-        "Failed to start the delivery; the lease will expire and the execution will be redelivered"
-      );
+    } catch (error) {
+      // Released, so the execution is delivered again after the redelivery delay.
+      await settle(lease, { status: "error", error });
     }
   };
 
@@ -323,15 +290,16 @@ export function createClaimLoop(params: {
     const slots = freeSlots(route);
     if (slots <= 0) return 0;
     route.claiming += slots;
+    const { deliveryLimitHint } = route.destination;
     let leases: ExecutionLease[];
     try {
       leases = await executions.claimDue({
         limit: slots,
-        duration: route.leaseDuration,
+        duration: route.limits.leaseDuration,
         filter: route.workflowIds && { workflowIds: route.workflowIds },
-        maxExpiredDeliveries: route.maxExpiredDeliveries,
-        deliveryLimitHint: route.deliveryLimitHint,
-        onDeliveryLimit: (event) => onDeliveryLimit(event, route.deliveryLimitHint),
+        maxExpiredDeliveries: route.limits.maxExpiredDeliveries,
+        deliveryLimitHint,
+        onDeliveryLimit: (event) => onDeliveryLimit(event, deliveryLimitHint),
       });
     } finally {
       route.claiming -= slots;
@@ -361,16 +329,19 @@ export function createClaimLoop(params: {
     settle,
 
     /**
-     * Extends `lease` by the lease duration of its route. The route is the
-     * one that holds the lease, or else the route of the execution's workflow.
+     * Extends `lease` by the lease duration of its route, and resolves with
+     * whether the lease is still current. The route is the one that holds the
+     * lease, or else the route of the execution's workflow.
      */
-    async renew(lease: ExecutionLease): Promise<ExecutionRenewResult> {
+    async renew(lease: ExecutionLease): Promise<LeaseStatus> {
       let route = held.get(lease.executionId)?.route;
       if (!route) {
         const record = await executions.get(lease.executionId);
         route = record && routeFor(record.workflowId);
       }
-      return route ? renewOn(route, lease) : { status: "lost" };
+      if (route && (await renewOn(route, lease)).status !== "lost") return "current";
+      const status = executions.leaseStatus(lease);
+      return status === "current" ? "lost" : status;
     },
 
     /**
@@ -393,7 +364,7 @@ export function createClaimLoop(params: {
       if (!executions.beginDelivery(lease)) return undefined;
       const renewed = await renewOn(route, lease);
       if (renewed.status === "lost") return undefined;
-      return { delivery: toDelivery(record, renewed.lease), leaseDuration: route.leaseDuration };
+      return { delivery: toDelivery(record, renewed.lease), leaseDuration: route.limits.leaseDuration };
     },
 
     /**
@@ -414,39 +385,24 @@ export function createClaimLoop(params: {
      * The claim times that the dispatcher's alarm and pump wait for. Each may
      * be in the past, and is null when nothing waits.
      *
-     * - `free` is the earliest claim time of the executions of the routes
-     *   with a free slot: when a tick can claim next.
-     * - `next` adds the routes whose slots are all held. A route whose
+     * - `next` is the earliest claim time of every route. A route whose
      *   deliveries run in the dispatcher's isolate adds the claim times of
-     *   its executions, as the pump waits for those deliveries anyway. A
-     *   route whose deliveries outlive the dispatcher adds the earliest end
-     *   of the leases it holds instead, since no write reports a slot that
-     *   frees when a lease expires, and an execution that is due cannot be
-     *   claimed before then.
+     *   its executions even when its slots are all held, as the pump waits
+     *   for those deliveries anyway.
+     * - `free` is the earliest claim time of the routes with a free slot:
+     *   when a tick can claim next.
      */
     claimTimes(): { next: number | null; free: number | null } {
-      const free: ConnectedRoute[] = [];
-      const queried: ConnectedRoute[] = [];
-      let expiry: number | null = null;
+      const earlier = (a: number | null, b: number | null) =>
+        a === null ? b : b === null ? a : Math.min(a, b);
+      let next: number | null = null;
+      let free: number | null = null;
       for (const route of routes) {
-        if (freeSlots(route) > 0) free.push(route);
-        if (leasedBy(route) < route.concurrency || !route.started.outlivesDispatcher) {
-          queried.push(route);
-          continue;
-        }
-        for (const entry of held.values()) {
-          if (entry.route === route && (expiry === null || entry.expiresAt < expiry)) {
-            expiry = entry.expiresAt;
-          }
-        }
+        const at = nextClaimFor(route);
+        next = earlier(next, at);
+        if (freeSlots(route) > 0) free = earlier(free, at);
       }
-      const freeAt = claimTimeOf(free);
-      const queriedAt = queried.length === free.length ? freeAt : claimTimeOf(queried);
-      const next = [queriedAt, expiry].reduce<number | null>(
-        (min, at) => (at !== null && (min === null || at < min) ? at : min),
-        null
-      );
-      return { next, free: freeAt };
+      return { next, free };
     },
 
     /** The deliveries that the dispatcher stays in memory for. */

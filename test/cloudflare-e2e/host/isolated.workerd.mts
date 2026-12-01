@@ -73,7 +73,7 @@ test("a step that is not cancelled runs to its end", async () => {
   expect(held.finished.has(key)).toBe(true);
 });
 
-test("the instance that runs deliveries is named after the dispatcher, and stores nothing", async () => {
+test("the instance that runs a delivery is named after the dispatcher and the lease, and stores nothing", async () => {
   const id = namespace.newUniqueId();
   const sdk = createObject(id);
 
@@ -81,7 +81,8 @@ test("the instance that runs deliveries is named after the dispatcher, and store
   expect(await execution.waitForResult()).toBe(9);
 
   expect(await namespace.get(id).tables()).toContain("executions");
-  const runner = deliveries.get(deliveries.idFromName(`${id.toString()}/delivery/0`));
+  // The first claim of an execution has the token 1.
+  const runner = deliveries.get(deliveries.idFromName(`${id.toString()}/${execution.executionId}/1`));
   expect(await runner.tables()).toEqual([]);
 });
 

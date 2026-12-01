@@ -91,10 +91,9 @@ export function toDurableObject<Router extends WorkflowRouter>(
 
 Runs each delivery in an instance of a [`WorkflowObject`](#workflowobject) class. `binding` returns the namespace of that class from the dispatcher's `env`. The dispatcher calls the instance once to start the delivery and does not wait for it.
 
-- **Names** – The dispatcher gets each instance with `idFromName` from its own ID and a slot number. A dispatcher in a jurisdiction creates its instances in the same one.
-- **Pool** – An instance runs one delivery at a time, and the dispatcher uses the lowest free slot. An instance that still runs a delivery refuses a new one, and the dispatcher tries the next slot. This happens after the dispatcher restarts, because a new instance of the dispatcher does not know which slots are busy.
+- **Names** – Each delivery runs in its own instance. The dispatcher gets the instance with `idFromName` from its own ID, the execution's ID and the lease token. A dispatcher in a jurisdiction creates its instances in the same one.
 - **Lease** – The delivery renews its lease every third of `leaseDuration`. These calls also keep the instance running while a step waits.
-- **Stopping** – When a reply from the dispatcher says that the lease is lost or that the execution was cancelled, the instance aborts itself. The dispatcher also aborts the instance of a delivery whose lease it finds lost, cancelled or expired, before it uses the slot again.
+- **Stopping** – When a reply from the dispatcher says that the lease is lost or that the execution was cancelled, the instance aborts itself. The dispatcher also aborts the instance of a delivery whose lease it finds lost, cancelled or expired.
 - **Step records** – The dispatcher sends the execution's step records with each delivery, up to one million characters of them, so the instance replays finished steps without a call. It reads the records beyond that from the dispatcher, one call each.
 - **A reset** – When Cloudflare resets an instance, such as after a CPU limit, its delivery reports nothing. The lease expires, which counts towards `maxExpiredDeliveries`.
 

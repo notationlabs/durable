@@ -174,6 +174,7 @@ export function createFakeObject<Host extends { alarm(): Promise<void> }>(
   const failures: unknown[] = [];
   let dropped = 0;
   const ctx: DurableObjectStateLike = {
+    id: { toString: () => "dispatcher" },
     storage: fake.storage,
     waitUntil() {},
   };

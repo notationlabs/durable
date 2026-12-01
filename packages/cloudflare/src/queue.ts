@@ -8,7 +8,7 @@ import type { DurableObjectNamespaceLike } from "./storage";
 /** The body of a message that asks the queue's consumer to run one delivery. */
 export type DeliveryMessage = {
   /** The ID of the dispatcher that claimed the delivery. */
-  dispatcher: string;
+  dispatcherId: string;
   lease: ExecutionLease;
 };
 
@@ -46,21 +46,12 @@ export function toQueue<Router extends WorkflowRouter = WorkflowRouter>(
   return {
     limits,
     connect(dispatcher) {
-      const id = dispatcher.ctx.id?.toString();
-      if (!id) throw new Error("toQueue needs the ID of the dispatcher's Durable Object");
+      const dispatcherId = dispatcher.ctx.id.toString();
       const binding = queue(dispatcher.env);
       return {
         outlivesDispatcher: true,
         async start({ lease }) {
-          try {
-            await binding.send({ dispatcher: id, lease });
-          } catch (error) {
-            // Released, so the execution is delivered again after the redelivery delay.
-            await dispatcher.settle(lease, {
-              status: "error",
-              error: new Error("Failed to send the delivery to the queue", { cause: error }),
-            });
-          }
+          await binding.send({ dispatcherId, lease });
         },
       };
     },
@@ -115,11 +106,12 @@ export function workflowQueueConsumer<Env = any>(options: {
   if (!(handOverAfter >= 0)) throw new RangeError("handOverAfter must not be negative");
 
   const run = async (body: DeliveryMessage, namespace: DurableObjectNamespaceLike) => {
-    const dispatcher = () =>
-      namespace.get(namespace.idFromString(body.dispatcher)) as DispatcherDeliveryMethods;
-    const request = await dispatcher().durableBeginDelivery(body.lease);
+    const dispatcher = namespace.get(
+      namespace.idFromString(body.dispatcherId)
+    ) as DispatcherDeliveryMethods;
+    const request = await dispatcher.durableBeginDelivery(body.lease);
     if (request) {
-      await runRemoteDelivery(request, { router: options.router, logger, handOverAfter, dispatcher });
+      await runRemoteDelivery(request, { router: options.router, namespace, logger, handOverAfter });
     }
   };
 

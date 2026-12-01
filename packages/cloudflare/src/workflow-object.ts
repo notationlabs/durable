@@ -3,12 +3,7 @@ import type { Logger } from "pino";
 import type { ExecutionLease, WorkflowRouter } from "@durable/core";
 import type { DestinationLimits, WorkflowDestination } from "./destination";
 import { consoleLogger } from "./logger";
-import {
-  createStartRequest,
-  runRemoteDelivery,
-  type DispatcherDeliveryMethods,
-  type StartDeliveryRequest,
-} from "./remote-delivery";
+import { createStartRequest, runRemoteDelivery, type StartDeliveryRequest } from "./remote-delivery";
 import type { DurableObjectNamespaceLike } from "./storage";
 
 /** The reason a `WorkflowObject` instance aborts with when the dispatcher stops its delivery. */
@@ -18,18 +13,15 @@ export const DELIVERY_STOPPED = "The delivery was stopped";
 export interface WorkflowObjectMethods {
   /**
    * Starts the delivery and returns without waiting for it. The delivery
-   * reports its outcome to the dispatcher. Resolves with false, and starts
-   * nothing, when the instance runs another delivery.
+   * reports its outcome to the dispatcher.
    */
-  durableStartDelivery(request: StartDeliveryRequest): Promise<boolean>;
+  durableStartDelivery(request: StartDeliveryRequest): Promise<void>;
   /**
-   * Aborts the instance if it runs a delivery under `lease`, which stops the
-   * workflow code at once, a step that is waiting included.
+   * Aborts the instance, which stops the workflow code of its delivery at
+   * once, a step that is waiting included.
    */
-  durableStopDelivery(lease: ExecutionLease): Promise<void>;
+  durableStopDelivery(): Promise<void>;
 }
-
-const leaseKey = (lease: ExecutionLease) => `${lease.executionId}:${lease.token}`;
 
 /**
  * Runs each delivery in an instance of a `WorkflowObject` class, with an
@@ -44,14 +36,11 @@ const leaseKey = (lease: ExecutionLease) => `${lease.executionId}:${lease.token}
  * }) {}
  * ```
  *
- * The dispatcher keeps a pool of instances, one for each delivery in
- * flight, named after the dispatcher's ID and a slot number. An instance
- * runs one delivery at a time. When the dispatcher finds that the lease of a
- * delivery is lost or cancelled, or that it expired, it aborts the instance
- * before it uses the slot again. The instance also aborts itself when a reply
- * from the dispatcher says that its lease is lost or cancelled, as a new
- * instance of the dispatcher does not know the slots of the deliveries that
- * an earlier one started.
+ * Each delivery runs in its own instance, named after the dispatcher's ID,
+ * the execution's ID and the lease token. When the dispatcher finds that the
+ * lease of a delivery is lost or cancelled, or that it expired, it aborts the
+ * instance of that lease. The instance also aborts itself when a reply from
+ * the dispatcher says that its lease is lost or cancelled.
  */
 export function toDurableObject<Router extends WorkflowRouter = WorkflowRouter>(
   // Returns the namespace of the `WorkflowObject` class from the dispatcher's `env`.
@@ -62,7 +51,6 @@ export function toDurableObject<Router extends WorkflowRouter = WorkflowRouter>(
     limits,
     connect(dispatcher) {
       const { id } = dispatcher.ctx;
-      if (!id) throw new Error("toDurableObject needs the ID of the dispatcher's Durable Object");
       const dispatcherId = id.toString();
       let namespace = binding(dispatcher.env);
       // A dispatcher in a jurisdiction runs its deliveries in the same one.
@@ -70,63 +58,26 @@ export function toDurableObject<Router extends WorkflowRouter = WorkflowRouter>(
         namespace = namespace.jurisdiction(id.jurisdiction);
       }
       // A stub stays broken after its instance aborts, so each call gets a new one.
-      const instance = (slot: number) =>
+      const instance = (lease: ExecutionLease) =>
         namespace.get(
-          namespace.idFromName(`${dispatcherId}/delivery/${slot}`)
+          namespace.idFromName(`${dispatcherId}/${lease.executionId}/${lease.token}`)
         ) as WorkflowObjectMethods;
-
-      const free: number[] = [];
-      let size = 0;
-      const slots = new Map<string, number>();
-      const acquire = () => {
-        if (free.length === 0) return size++;
-        free.sort((a, b) => b - a);
-        return free.pop()!;
-      };
 
       return {
         outlivesDispatcher: true,
         async start(delivery) {
-          const key = leaseKey(delivery.lease);
-          // The slots whose instance runs a delivery that an earlier instance
-          // of the dispatcher started. They are tried again by later deliveries.
-          const busy: number[] = [];
-          try {
-            for (;;) {
-              const slot = acquire();
-              slots.set(key, slot);
-              const started = await instance(slot).durableStartDelivery({
-                dispatcherId,
-                renewEvery: dispatcher.leaseDuration / 3,
-                ...createStartRequest(dispatcher.runtime, delivery),
-              });
-              if (started) return;
-              slots.delete(key);
-              busy.push(slot);
-            }
-          } finally {
-            free.push(...busy);
-          }
+          await instance(delivery.lease).durableStartDelivery({
+            ...createStartRequest(dispatcher.runtime, dispatcherId, delivery),
+            renewEvery: dispatcher.leaseDuration / 3,
+          });
         },
         ended(lease, reason) {
-          const key = leaseKey(lease);
-          const slot = slots.get(key);
-          if (slot === undefined) return;
-          slots.delete(key);
-          if (reason === "settled") {
-            free.push(slot);
-            return;
-          }
-          // The slot is held until the instance has stopped, so that the next
-          // delivery does not arrive at an instance that is about to abort.
+          if (reason === "settled") return;
           void Promise.resolve()
-            .then(() => instance(slot).durableStopDelivery(lease))
+            .then(() => instance(lease).durableStopDelivery())
             .catch(() => {
-              // Rejects when the stop aborts the instance. An instance that
-              // cannot be reached and still runs the delivery refuses the
-              // next start, and `start` tries another slot.
-            })
-            .finally(() => free.push(slot));
+              // Rejects when the stop aborts the instance.
+            });
         },
       };
     },
@@ -167,30 +118,19 @@ export function WorkflowObject<Router extends WorkflowRouter>(
   const logger = options.logger ?? consoleLogger;
 
   class WorkflowObject extends DurableObject implements WorkflowObjectMethods {
-    // The lease of the delivery that this instance runs.
-    #running: string | undefined;
-
     async durableStartDelivery(request: StartDeliveryRequest) {
-      if (this.#running) return false;
-      const namespace = options.dispatcher(this.env);
-      const key = leaseKey(request.lease);
-      this.#running = key;
       this.ctx.waitUntil(
         runRemoteDelivery(request, {
           router: options.router,
+          namespace: options.dispatcher(this.env),
           logger,
-          dispatcher: () =>
-            namespace.get(namespace.idFromString(request.dispatcherId)) as DispatcherDeliveryMethods,
           onStopped: () => this.ctx.abort?.(DELIVERY_STOPPED),
-        }).finally(() => {
-          this.#running = undefined;
         })
       );
-      return true;
     }
 
-    async durableStopDelivery(lease: ExecutionLease) {
-      if (this.#running === leaseKey(lease)) this.ctx.abort?.(DELIVERY_STOPPED);
+    async durableStopDelivery() {
+      this.ctx.abort?.(DELIVERY_STOPPED);
     }
   }
 

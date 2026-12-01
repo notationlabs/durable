@@ -459,7 +459,7 @@ The dispatcher has one loop that claims and routes. It replaces the two that exi
 
 **Stopping a delivery.** The dispatcher's reply to each call says whether the lease is still current and whether the execution was cancelled. The delivery aborts its signal when it is not, and runs no more workflow code. The dispatcher also stops a `WorkflowObject` instance directly, as it does today.
 
-**Delivery objects.** A dispatcher uses a pool of `WorkflowObject` instances, one for each delivery in flight, named after the dispatcher and a slot number as today. The class is separate from the dispatcher's class, so the dispatcher's class no longer plays both parts.
+**Delivery objects.** A dispatcher runs each delivery in its own `WorkflowObject` instance, named after the dispatcher, the execution and the lease token. The class is separate from the dispatcher's class, so the dispatcher's class no longer plays both parts.
 
 ### More than one dispatcher
 

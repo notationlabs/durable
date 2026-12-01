@@ -5,11 +5,11 @@ import {
   WorkflowObject,
   inDispatcher,
   toDurableObject,
-  type DispatcherDeliveryMethods,
   type DurableObjectStateLike,
 } from "@durable/cloudflare";
+import type { DispatcherDeliveryMethods } from "../packages/cloudflare/src/remote-delivery";
 import { createHttpSdkFactory, createWorkflow, defineStore } from "@durable/sdk";
-import type { ExecutionLease, WorkflowRouter } from "@durable/core";
+import type { WorkflowRouter } from "@durable/core";
 import { testSchema } from "@durable/test-utils";
 import { createFakeObject, createFakeStorage } from "./durable-object-storage";
 
@@ -43,9 +43,9 @@ class WorkflowNamespace {
   /** Every instance made, the aborted ones included. */
   readonly runners: Runner[] = [];
   /**
-   * Returns an error to reject a start with, as a reset does. The workflow
-   * code of the delivery then runs in this process, but its calls to the
-   * dispatcher reject.
+   * Returns an error to reset the instance with, after the call that started
+   * its delivery has returned. The workflow code of the delivery then runs in
+   * this process, but its calls to the dispatcher reject.
    */
   reset: (executionId: string, attempt: number) => Error | undefined = () => undefined;
   /** The calls that started a delivery and have returned. */
@@ -128,9 +128,8 @@ class WorkflowNamespace {
       durableStartDelivery: async (request: any) => {
         const { instance, runner } = this.instanceOf(id);
         const { executionId } = request.event;
-        const started = await instance.durableStartDelivery(structuredClone(request));
+        await instance.durableStartDelivery(structuredClone(request));
         this.returned++;
-        if (!started) return false;
         runner.deliveries.push(executionId);
         const attempt = (this.attempts.get(executionId) ?? 0) + 1;
         this.attempts.set(executionId, attempt);
@@ -138,13 +137,11 @@ class WorkflowNamespace {
         if (error) {
           runner.aborted = error.message;
           this.live.delete(id.toString());
-          throw error;
         }
-        return true;
       },
-      durableStopDelivery: async (lease: ExecutionLease) => {
+      durableStopDelivery: async () => {
         const { instance } = this.instanceOf(id);
-        await instance.durableStopDelivery(structuredClone(lease));
+        await instance.durableStopDelivery();
       },
     };
   }
@@ -212,15 +209,14 @@ test("each delivery runs in an instance of the WorkflowObject class, which write
     count: 2,
     at: new Date(86_400_000),
   });
-  // The parent's two deliveries and the child's two ran in the pool, which
-  // is as large as the most deliveries that ran at once.
+  // Each of the parent's two deliveries and the child's two ran in its own
+  // instance, named after the dispatcher, the execution and the lease token.
   expect(namespace.deliveriesOf(execution.executionId)).toBe(2);
-  expect(namespace.runners.map((runner) => runner.name)).toEqual(
-    [`workflows:${DISPATCHER_ID}/delivery/0`, `workflows:${DISPATCHER_ID}/delivery/1`].slice(
-      0,
-      namespace.runners.length
-    )
-  );
+  expect(namespace.runners).toHaveLength(4);
+  for (const { name, deliveries } of namespace.runners) {
+    expect(deliveries).toHaveLength(1);
+    expect(name).toMatch(new RegExp(`^workflows:${DISPATCHER_ID}/${deliveries[0]}/\\d+$`));
+  }
   expect(namespace.runners.map((runner) => runner.statements)).toEqual(
     namespace.runners.map(() => 0)
   );
@@ -278,7 +274,7 @@ test("at the delivery limit, only the execution whose instances were reset fails
   expect(namespace.deliveriesOf("slow")).toBe(1);
 }, 15_000);
 
-test("a forced cancellation stops the instance that runs the delivery, and the slot runs the next one", async () => {
+test("a forced cancellation stops the instance that runs the delivery", async () => {
   let finished = false;
   const workflow = createWorkflow(async function* (step, event: { params: { ms: number } }) {
     return yield* step.run(async () => {
@@ -302,13 +298,10 @@ test("a forced cancellation stops the instance that runs the delivery, and the s
 
   const next = await sdk.trigger({ workflowId: "workflow", params: { ms: 0 } });
   expect(await next.waitForResult()).toBe("done");
-  expect(namespace.runners.map((runner) => runner.name)).toEqual([
-    `workflows:${DISPATCHER_ID}/delivery/0`,
-    `workflows:${DISPATCHER_ID}/delivery/0`,
-  ]);
+  expect(namespace.runners.map((runner) => runner.deliveries)).toEqual([[executionId], [next.executionId]]);
 }, 10_000);
 
-test("after the dispatcher restarts, it starts no delivery in a busy instance, and a cancelled delivery stops its own instance", async () => {
+test("after the dispatcher restarts, a forced cancellation stops the instance of a delivery that an earlier instance started", async () => {
   let finished = false;
   const workflow = createWorkflow(async function* (step, event: { params: { ms: number } }) {
     return yield* step.run(async () => {
@@ -321,7 +314,6 @@ test("after the dispatcher restarts, it starts no delivery in a busy instance, a
 
   const held = await sdk.trigger({ workflowId: "workflow", params: { ms: 60_000 } });
   await expect.poll(() => namespace.deliveriesOf(held.executionId)).toBe(1);
-  // The new instance of the dispatcher does not know which slot runs `held`.
   object.restart();
   const next = await sdk.trigger({ workflowId: "workflow", params: { ms: 0 } });
   expect(await next.waitForResult()).toBe("done");

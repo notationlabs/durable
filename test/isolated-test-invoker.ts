@@ -112,6 +112,7 @@ export function createWorkflowInvoker(params: {
           },
         };
         const request = structuredClone({
+          dispatcherId: "dispatcher",
           event: { ...event, ...encodeExecutionEvent(event) },
           lease,
           ...(cancellation ? { cancellation } : {}),
@@ -121,7 +122,7 @@ export function createWorkflowInvoker(params: {
           router,
           logger,
           clock: runtime.clock,
-          dispatcher: () => dispatcher,
+          namespace: { idFromString: (id) => id, idFromName: (name) => name, get: () => dispatcher },
         });
       }),
   };
