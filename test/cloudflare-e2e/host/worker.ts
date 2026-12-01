@@ -6,6 +6,7 @@ import {
   toDurableObject,
   toQueue,
   workflowQueueConsumer,
+  type DurableObjectNamespaceLike,
   type DurableObjectStateLike,
 } from "@durable/cloudflare";
 import type { DeliveryMessage, QueueLike } from "../../../packages/cloudflare/src/queue";
@@ -262,7 +263,7 @@ export const consume = (binding: "QUEUED" | "CAPTURED") =>
   workflowQueueConsumer({
     router,
     logger: silent,
-    dispatcher: (env: Record<string, unknown>) => env[binding],
+    dispatcher: (env: Record<string, unknown>) => env[binding] as DurableObjectNamespaceLike,
   });
 
 export default {

@@ -55,6 +55,13 @@ export type SqliteExecutionClientOptions = {
 };
 
 /**
+ * Whether a delivery's lease is still the execution's current lease. `lost`:
+ * another claim holds the execution, or the lease has ended. `cancelled`: the
+ * execution is cancelled, as a forced cancel ends the lease.
+ */
+export type LeaseStatus = "current" | "lost" | "cancelled";
+
+/**
  * Execution records in the `executions` table. Every operation loads a row,
  * applies a pure transition from the core package and writes it back inside one
  * IMMEDIATE transaction, so processes sharing the database file see the same
@@ -342,13 +349,11 @@ export class SqliteExecutionClient implements ExecutionClient {
   }
 
   /**
-   * Whether `lease` is still the execution's current lease. `lost` means that
-   * another claim holds the execution or that the lease has ended. `cancelled`
-   * means that the execution is cancelled, as a forced cancel ends the lease.
-   * A host whose deliveries run elsewhere sends this with its replies, so that
-   * a delivery stops once its lease is not current.
+   * Whether `lease` is still the execution's current lease. A host whose
+   * deliveries run elsewhere sends this with its replies, so that a delivery
+   * stops once its lease is not current.
    */
-  leaseStatus(lease: ExecutionLease): "current" | "lost" | "cancelled" {
+  leaseStatus(lease: ExecutionLease): LeaseStatus {
     const state = this.executionsDao.getState(lease.executionId);
     if (state && isLeaseCurrent(state, lease)) return "current";
     return state?.status === "cancelled" ? "cancelled" : "lost";

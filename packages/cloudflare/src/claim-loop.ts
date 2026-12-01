@@ -10,7 +10,7 @@ import {
   type ExecutionLease,
   type ExecutionRecord,
 } from "@durable/core";
-import type { SqliteRuntime } from "@durable/sqlite-runtime";
+import type { LeaseStatus, SqliteRuntime } from "@durable/sqlite-runtime";
 import type {
   Delivery,
   Destination,
@@ -21,13 +21,6 @@ import type {
   WorkflowDestinations,
 } from "./destination";
 import type { DurableObjectStateLike } from "./storage";
-
-/**
- * Whether a delivery's lease is still held. `lost`: another claim holds the
- * execution, or the lease has ended. `cancelled`: the execution was
- * cancelled, which ended the lease.
- */
-export type LeaseStatus = "current" | "lost" | "cancelled";
 
 /** The lease of a destination that does not set its own. */
 export const DEFAULT_DESTINATION_LEASE_DURATION = 60_000;
@@ -146,16 +139,33 @@ export function createClaimLoop(params: {
     return true;
   };
 
+  // Counts the leases held by `route`, or by every route. A lease that
+  // expired without a report does not count, even before `sweep` drops it.
   const leasedBy = (route?: ConnectedRoute) => {
     const now = runtime.clock();
     let count = 0;
-    for (const [executionId, entry] of held) {
-      // A lease that expired without a report frees its slot.
-      if (entry.expiresAt <= now) {
-        forget({ executionId, token: entry.token, expiresAt: entry.expiresAt }, "expired");
-      } else if (!route || entry.route === route) count++;
+    for (const entry of held.values()) {
+      if (entry.expiresAt > now && (!route || entry.route === route)) count++;
     }
     return count;
+  };
+
+  // Drops the leases that expired without a report, and tells their
+  // destinations. Their slots are free already, as `leasedBy` does not count
+  // them, so the claim that follows the sweep in `tick` takes them.
+  const sweep = () => {
+    const now = runtime.clock();
+    for (const [executionId, entry] of held) {
+      if (entry.expiresAt <= now) {
+        forget({ executionId, token: entry.token, expiresAt: entry.expiresAt }, "expired");
+      }
+    }
+  };
+
+  // Drops a lease whose delivery `dispatch` did not start, without telling
+  // the destination, which has nothing to free.
+  const drop = (lease: ExecutionLease) => {
+    if (held.get(lease.executionId)?.token === lease.token) held.delete(lease.executionId);
   };
 
   const freeSlots = (route: ConnectedRoute) =>
@@ -225,7 +235,9 @@ export function createClaimLoop(params: {
   for (const { workflowId, ...lease } of executions.liveLeases()) {
     const route = routeFor(workflowId);
     // A delivery in the dispatcher's isolate stopped with the earlier instance.
-    if (route?.started.outlivesDispatcher) held.set(lease.executionId, { token: lease.token, expiresAt: lease.expiresAt, route });
+    if (route?.started.outlivesDispatcher) {
+      held.set(lease.executionId, { token: lease.token, expiresAt: lease.expiresAt, route });
+    }
   }
 
   // The earliest time that `route` can claim. A route whose deliveries
@@ -233,9 +245,12 @@ export function createClaimLoop(params: {
   // of its leases ends, and no write reports a lease that expires.
   const nextClaimFor = (route: ConnectedRoute) => {
     if (route.started.outlivesDispatcher && leasedBy(route) >= route.limits.concurrency) {
+      const now = runtime.clock();
       let earliest = Infinity;
       for (const entry of held.values()) {
-        if (entry.route === route) earliest = Math.min(earliest, entry.expiresAt);
+        if (entry.route === route && entry.expiresAt > now) {
+          earliest = Math.min(earliest, entry.expiresAt);
+        }
       }
       return earliest;
     }
@@ -267,14 +282,14 @@ export function createClaimLoop(params: {
       return;
     }
     if (!record) {
-      forget(lease, "lost");
+      drop(lease);
       logger.error({ executionId }, "Claimed execution has no record");
       return;
     }
     // A finished execution never runs again: emit its recorded outcome.
     // Reaching a terminal status ends the lease.
     if (isTerminalExecutionStatus(record.status)) {
-      forget(lease, "lost");
+      drop(lease);
       emitExecutionEnd(emitter, executionId, record.outcome!);
       return;
     }
@@ -316,11 +331,12 @@ export function createClaimLoop(params: {
 
   return {
     /**
-     * Claims what is due for every route with a free slot and starts the
-     * deliveries. Resolves with the number of executions claimed, without
-     * waiting for their deliveries.
+     * Drops the leases that have expired, then claims what is due for every
+     * route with a free slot and starts the deliveries. Resolves with the
+     * number of executions claimed, without waiting for their deliveries.
      */
     async tick() {
+      sweep();
       let claimed = 0;
       for (const route of routes) claimed += await claim(route);
       return claimed;
@@ -339,9 +355,10 @@ export function createClaimLoop(params: {
         const record = await executions.get(lease.executionId);
         route = record && routeFor(record.workflowId);
       }
-      if (route && (await renewOn(route, lease)).status !== "lost") return "current";
-      const status = executions.leaseStatus(lease);
-      return status === "current" ? "lost" : status;
+      // No record, or no route takes the execution's workflow.
+      if (!route) return "lost";
+      if ((await renewOn(route, lease)).status !== "lost") return "current";
+      return executions.leaseStatus(lease);
     },
 
     /**

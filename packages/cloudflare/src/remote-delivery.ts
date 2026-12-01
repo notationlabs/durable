@@ -14,8 +14,8 @@ import {
   type WorkflowEvent,
   type WorkflowRouter,
 } from "@durable/core";
-import type { SqliteRuntime } from "@durable/sqlite-runtime";
-import type { ClaimLoop, LeaseStatus } from "./claim-loop";
+import type { LeaseStatus, SqliteRuntime } from "@durable/sqlite-runtime";
+import type { ClaimLoop } from "./claim-loop";
 import type { Delivery, DeliveryReport } from "./destination";
 import type { DurableObjectNamespaceLike } from "./storage";
 import {
