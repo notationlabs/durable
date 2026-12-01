@@ -25,6 +25,12 @@ afterEach(() => {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// The hand-over test lets two steps start before `HAND_OVER_AFTER` and not a
+// third. The margins are half a step on each side, so a slow machine does
+// not hand over one step early or late.
+const STEP_MS = 300;
+const HAND_OVER_AFTER = 450;
+
 /** The step functions that ran, by name. */
 let ran: string[] = [];
 let openGate = () => {};
@@ -47,7 +53,7 @@ const router = {
       marks.push(
         yield* step.run(name, async () => {
           ran.push(name);
-          await sleep(60);
+          await sleep(STEP_MS);
           return delivery;
         })
       );
@@ -152,13 +158,13 @@ function readStepArgs(executionId: string) {
 }
 
 test("a delivery hands over after handOverAfter, and the next delivery carries on", async () => {
-  const service = inProcessService({ handOverAfter: 100 });
+  const service = inProcessService({ handOverAfter: HAND_OVER_AFTER });
   const { object, sdk } = createDispatcher(service.destination);
   service.connect(() => object.host.durable.deliveries);
 
   const execution = await sdk.trigger({ workflowId: "steps" });
 
-  // Each delivery runs two steps of 60 ms, and hands over before the third.
+  // Each delivery runs two steps, and hands over before the third.
   expect(await execution.waitForResult()).toBe(2);
   expect(ran).toEqual(["a", "b", "c", "d"]);
   expect(service.started).toHaveLength(2);
