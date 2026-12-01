@@ -374,23 +374,28 @@ function createHost(
 }
 
 /**
- * Makes `admit` reject a workflow that no route takes, when every route has
- * a list of workflows. No claim would ever take its executions.
+ * Makes `admit` and `start` reject a workflow that no route takes, when every
+ * route has a list of workflows. No claim would ever take its executions, so
+ * a parent that joined a child of that workflow would wait forever.
  */
 function rejectWorkflowsWithoutDestination(runtime: SqliteRuntime, routes: Route[]) {
   if (!routes.every((route) => route.workflowIds)) return;
   const workflowIds = new Set(routes.flatMap((route) => route.workflowIds!));
+  const message = (workflowId: string) =>
+    `Workflow "${workflowId}" has no destination. ` +
+    "Add it to the workflows option of DispatcherObject.";
   const { executions } = runtime;
   const admit = executions.admit.bind(executions);
   executions.admit = async (request) => {
     if (workflowIds.has(request.workflowId)) return admit(request);
-    return {
-      status: "rejected",
-      code: "INVALID_EXECUTION_EVENT",
-      message:
-        `Workflow "${request.workflowId}" has no destination. ` +
-        "Add it to the workflows option of DispatcherObject.",
-    };
+    return { status: "rejected", code: "INVALID_EXECUTION_EVENT", message: message(request.workflowId) };
+  };
+  const start = executions.start.bind(executions);
+  executions.start = async (request) => {
+    if (workflowIds.has(request.workflowId)) return start(request);
+    // `step.start` throws this to the workflow as a `WorkflowStartError`, and
+    // records it, so a replay throws it again.
+    return { status: "rejected", code: "INVALID_START_PARAMETERS", message: message(request.workflowId) };
   };
 }
 

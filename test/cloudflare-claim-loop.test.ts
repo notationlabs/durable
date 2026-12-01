@@ -235,6 +235,31 @@ test("a trigger of a workflow that has no entry in the map is rejected", async (
   expect(await sdk.poll("missing")).toBeUndefined();
 });
 
+test("step.start of a workflow that has no entry in the map throws to the parent", async () => {
+  const child = createWorkflow(async function* (step) {
+    return yield* step.run(() => "never runs");
+  });
+  const parent = createWorkflow(async function* (step) {
+    try {
+      yield* step.start("child", { workflowId: "child" });
+      return "started";
+    } catch (err) {
+      return `${(err as Error).name}: ${(err as Error).message}`;
+    }
+  });
+  const router = { parent, child };
+  const { sdk } = createDispatcher<typeof router>({
+    parent: inDispatcher({ parent }),
+  } as WorkflowDestinations<typeof router>);
+
+  await sdk.trigger({ workflowId: "parent", executionId: "parent" });
+  expect(await sdk.wait("parent", { timeout: 2_000 })).toMatchObject({
+    status: "completed",
+    result: expect.stringMatching(/^WorkflowStartError: Workflow "child" has no destination/),
+  });
+  expect((await sdk.list({ workflowId: "child" })).executions).toHaveLength(0);
+});
+
 test("a destination outside the dispatcher with every slot held sets the alarm to the end of its earliest lease", async () => {
   const busy = createRemote<Mapped>({ concurrency: 1, leaseDuration: 10_000 });
   const idle = createRemote<Mapped>();

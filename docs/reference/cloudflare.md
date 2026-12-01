@@ -38,7 +38,7 @@ Returns a Durable Object class that extends `DurableObject` from `cloudflare:wor
 
 | Option | Default | Purpose |
 | :--- | :--- | :--- |
-| `workflows` | required | Where the deliveries run: one destination, such as [`inDispatcher(router)`](#indispatcher), or a map with one destination for each workflow of `Router`. With a map, `/trigger` and the local SDK reject a workflow that has no entry with `400 INVALID_EXECUTION_EVENT`. Entries that hold the same destination object share its limits |
+| `workflows` | required | Where the deliveries run: one destination, such as [`inDispatcher(router)`](#indispatcher), or a map with one destination for each workflow of `Router`. With a map, `/trigger` and the local SDK reject a workflow that has no entry with `400 INVALID_EXECUTION_EVENT`, and `step.start` of such a workflow throws a `WorkflowStartError` with code `INVALID_START_PARAMETERS`. Entries that hold the same destination object share its limits |
 | `logger` | writes to `console` | A pino-compatible logger |
 | `basePath` | `""` | Path prefix of the HTTP routes |
 | `middleware` | `[]` | Runs before admission on `/trigger` |
