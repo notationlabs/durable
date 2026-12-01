@@ -7,19 +7,22 @@ import {
   decodeWorkflowRunOutcome,
   encodeExecutionEvent,
   encodeWorkflowRunOutcome,
+  type EncodedWorkflowRunOutcome,
+  type ExecutionCancellation,
   type ExecutionLease,
   type HeapRecord,
+  type WorkflowEvent,
   type WorkflowRouter,
 } from "@durable/core";
 import type { SqliteRuntime } from "@durable/sqlite-runtime";
 import type { ClaimLoop, LeaseStatus } from "./claim-loop";
 import type { Delivery, DeliveryReport } from "./destination";
-import type { DeliveryReply, DeliveryRequest } from "./delivery";
 import {
   RemoteRuntime,
   decodeError,
   encodeError,
   serveRuntime,
+  type EncodedError,
   type RuntimeCall,
   type RuntimeReply,
   type StepRecords,
@@ -29,7 +32,16 @@ import {
  * What the dispatcher sends to start a delivery that it does not wait for.
  * The delivery calls the dispatcher back through `DispatcherDeliveryMethods`.
  */
-export type StartDeliveryRequest = Omit<DeliveryRequest, "heartbeat"> & {
+export type StartDeliveryRequest = {
+  /** `params` and `context` as encoded by `encodeExecutionEvent`. */
+  event: Omit<WorkflowEvent, "params" | "context"> & {
+    params: string;
+    context: string;
+  };
+  lease: ExecutionLease;
+  cancellation?: ExecutionCancellation;
+  /** The execution's step records, when the dispatcher sends them. */
+  steps?: StepRecords;
   /**
    * How often the delivery renews its lease with `durableRenewDelivery`, in
    * milliseconds.
@@ -43,6 +55,14 @@ export type StartDeliveryRequest = Omit<DeliveryRequest, "heartbeat"> & {
    */
   dispatcherId: string;
 };
+
+/**
+ * How a delivery ended. `outcome` reports a finished delivery. `error`
+ * reports an infrastructure error, which is not an outcome.
+ */
+export type DeliveryReply =
+  | { status: "outcome"; outcome: EncodedWorkflowRunOutcome }
+  | ({ status: "error" } & EncodedError);
 
 /** The method that a destination outside the dispatcher serves to start a delivery. */
 export interface DeliveryStarter {
@@ -207,6 +227,14 @@ export async function runRemoteDelivery(
     handOverAfter?: number;
     /** The clock the delivery reads, such as for the end of a delay. @default Date.now */
     clock?: () => number;
+    /**
+     * Called once when a reply says that the lease is lost or that the
+     * execution was cancelled, after the delivery's signal has aborted.
+     * Workflow code that does not watch the signal runs on until its next
+     * step, so a destination that can stop it at once, such as by aborting
+     * its Durable Object, does that here.
+     */
+    onStopped?: () => void;
   }
 ): Promise<void> {
   const { event, lease, cancellation } = request;
@@ -223,6 +251,7 @@ export async function runRemoteDelivery(
         : "Lease was lost; this delivery stops without an outcome"
     );
     controller.abort(new LeaseLostError(lease.executionId));
+    options.onStopped?.();
   };
   const call: RuntimeCall = async (client, method, args) => {
     const reply = await dispatcher().durableDeliveryCall(lease, client, method, args);

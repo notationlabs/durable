@@ -10,7 +10,9 @@
       { "name": "INLINE", "class_name": "InlineWorkflows" },
       { "name": "LIMITED", "class_name": "LimitedWorkflows" },
       { "name": "INLINE_LIMITED", "class_name": "InlineLimitedWorkflows" },
-      { "name": "PROBE", "class_name": "Probe" }
+      { "name": "PROBE", "class_name": "Probe" },
+      { "name": "WORKFLOW_DELIVERIES", "class_name": "WorkflowDeliveries" },
+      { "name": "LIMITED_DELIVERIES", "class_name": "LimitedWorkflowDeliveries" }
     ]
   },
   "migrations": [
@@ -23,7 +25,8 @@
         "InlineLimitedWorkflows",
         "Probe"
       ]
-    }
+    },
+    { "tag": "v2", "new_sqlite_classes": ["WorkflowDeliveries", "LimitedWorkflowDeliveries"] }
   ],
   "observability": { "enabled": true }
 }

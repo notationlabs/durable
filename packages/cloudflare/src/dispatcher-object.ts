@@ -13,28 +13,21 @@ import {
   type ObservationMiddlewareFunction,
 } from "@durable/http-server";
 import { SqliteRuntime } from "@durable/sqlite-runtime";
-import {
-  DELIVERY_STOPPED,
-  createIsolatedDeliver,
-  runDelivery,
-  type DeliveryHost,
-  type DeliveryReply,
-  type DeliveryRequest,
-  type DeliveryRunner,
-} from "./delivery";
 import { createClaimLoop, toRoutes, type Route } from "./claim-loop";
-import { serveDeliveries, type DispatcherDeliveryMethods } from "./remote-delivery";
+import {
+  serveDeliveries,
+  type DeliveryReply,
+  type DispatcherDeliveryMethods,
+} from "./remote-delivery";
 import type { RuntimeCall } from "./remote-runtime";
 import {
   inDispatcher,
-  waitForDeliveries,
   type DestinationLimits,
-  type WorkflowDestination,
   type WorkflowDestinations,
 } from "./destination";
 import { DurableObjectSqliteDriver } from "./do-sqlite-driver";
 import { consoleLogger } from "./logger";
-import type { DurableObjectNamespaceLike, DurableObjectStateLike } from "./storage";
+import type { DurableObjectStateLike } from "./storage";
 
 export type DispatcherObjectOptions<Router extends WorkflowRouter> = {
   /**
@@ -401,89 +394,6 @@ function rejectWorkflowsWithoutDestination(runtime: SqliteRuntime, routes: Route
   };
 }
 
-// A service binding answers every property with an RPC method, so a namespace
-// is recognised by its class: `DurableObjectNamespace` in `env` and
-// `LoopbackDurableObjectNamespace` in `ctx.exports`.
-function isNamespace(value: unknown): value is DurableObjectNamespaceLike {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    /DurableObjectNamespace$/.test(value.constructor?.name ?? "")
-  );
-}
-
-/**
- * Finds the namespace of the object's own class in `ctx.exports` or `env`. A
- * namespace accepts an ID string only when the ID belongs to its class.
- */
-function findOwnNamespace(
-  ctx: DurableObjectStateLike,
-  env: unknown
-): DurableObjectNamespaceLike | undefined {
-  const id = ctx.id?.toString();
-  if (!id) return undefined;
-  for (const bindings of [ctx.exports, env]) {
-    if (typeof bindings !== "object" || bindings === null) continue;
-    for (const value of Object.values(bindings)) {
-      if (!isNamespace(value)) continue;
-      try {
-        value.idFromString(id);
-      } catch {
-        continue;
-      }
-      // An object in a jurisdiction runs its deliveries in the same one.
-      const { jurisdiction } = ctx.id!;
-      return jurisdiction && value.jurisdiction ? value.jurisdiction(jurisdiction) : value;
-    }
-  }
-  return undefined;
-}
-
-/**
- * Runs each delivery in another instance of the dispatcher's class, with an
- * isolate and a CPU limit to itself. The dispatcher keeps a pool of these
- * instances, one for each delivery that runs at once, and names them after
- * its own ID. An instance that runs a delivery writes nothing to its own
- * storage: every step it records goes to the dispatcher. The dispatcher
- * waits for each delivery.
- *
- * Temporary: `toDurableObject` replaces it, with deliveries in a class of
- * their own that the dispatcher does not wait for.
- */
-export function inOtherInstances<Router extends WorkflowRouter>(
-  router: Router,
-  limits?: DestinationLimits
-): WorkflowDestination<Router> {
-  return {
-    router,
-    limits,
-    connect(dispatcher) {
-      const { ctx, runtime } = dispatcher;
-      const namespace = findOwnNamespace(ctx, dispatcher.env);
-      if (!namespace) {
-        throw new Error(
-          "DispatcherObject could not find the Durable Object namespace of its own class, " +
-            "which it needs to run each delivery in its own instance. Bind the class under " +
-            "durable_objects.bindings in the Worker that exports it, or pass " +
-            "workflows: inDispatcher(router) to run deliveries in the object's own isolate."
-        );
-      }
-      const id = ctx.id!.toString();
-      return waitForDeliveries(
-        dispatcher,
-        createIsolatedDeliver({
-          runtime,
-          readSteps: (executionId) => runtime.heap.readSteps(executionId),
-          leaseDuration: dispatcher.leaseDuration,
-          // A stub stays broken after its instance aborts, so each call gets one.
-          getRunner: (slot) =>
-            namespace.get(namespace.idFromName(`${id}/delivery/${slot}`)) as DeliveryRunner,
-        })
-      );
-    },
-  };
-}
-
 export interface DispatcherObjectInstance<Router extends WorkflowRouter> {
   /**
    * The host: `durable.runtime` for the local SDK, stores and effects, and
@@ -518,19 +428,12 @@ export type DispatcherObjectClass<Router extends WorkflowRouter> = new (
 export function DispatcherObject<Router extends WorkflowRouter>(
   options: DispatcherObjectOptions<Router>
 ): DispatcherObjectClass<Router> {
-  const logger = options.logger ?? consoleLogger;
   // Built here, so that a limit out of range throws where the class is defined.
   const routes = toRoutes(options.workflows);
 
-  class DispatcherObject
-    extends DurableObject
-    implements DeliveryRunner, DispatcherDeliveryMethods
-  {
+  class DispatcherObject extends DurableObject implements DispatcherDeliveryMethods {
     #host: ReturnType<typeof createDispatcherObject<Router>> | undefined;
-    #delivering = false;
 
-    // Created on first use, so that an instance that only runs a delivery
-    // never creates the runtime's tables.
     get durable() {
       return (this.#host ??= createHost(this.ctx, this.env, options, routes));
     }
@@ -557,31 +460,6 @@ export function DispatcherObject<Router extends WorkflowRouter>(
 
     durableReportDelivery(lease: ExecutionLease, reply: DeliveryReply) {
       return this.durable.deliveries.durableReportDelivery(lease, reply);
-    }
-
-    // Runs a delivery for `inOtherInstances`.
-    async durableRunDelivery(
-      request: DeliveryRequest,
-      host: DeliveryHost
-    ): Promise<DeliveryReply> {
-      const { workflowId } = request.event;
-      const router = routes.find((route) => route.workflowIds?.includes(workflowId) ?? true)
-        ?.destination.router;
-      if (!router) throw new Error(`This DispatcherObject does not run workflow "${workflowId}" here`);
-      this.#delivering = true;
-      try {
-        return await runDelivery(request, host, {
-          router,
-          logger,
-          onOrphaned: () => this.ctx.abort?.("The object that claimed the delivery stopped"),
-        });
-      } finally {
-        this.#delivering = false;
-      }
-    }
-
-    async durableStopDelivery() {
-      if (this.#delivering) this.ctx.abort?.(DELIVERY_STOPPED);
     }
   }
 

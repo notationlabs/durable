@@ -16,10 +16,14 @@ type Namespace = {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// The object finds the namespace of its own class, and calls the instance
-// that runs a delivery over workerd's RPC. Local workerd puts every instance
-// in one isolate, so these tests cover the calls and not the CPU limit.
-const namespace = (env as unknown as { ISOLATED: Namespace }).ISOLATED;
+// The dispatcher starts each delivery in an instance of `IsolatedDeliveries`
+// over workerd's RPC, and the delivery calls the dispatcher back. Local
+// workerd puts every instance in one isolate, so these tests cover the calls
+// and not the CPU limit.
+const { ISOLATED: namespace, ISOLATED_DELIVERIES: deliveries } = env as unknown as {
+  ISOLATED: Namespace;
+  ISOLATED_DELIVERIES: Namespace;
+};
 
 function createObject(id = namespace.newUniqueId()) {
   return createHttpSdkFactory<Router>()({
@@ -28,15 +32,14 @@ function createObject(id = namespace.newUniqueId()) {
   });
 }
 
-test("each delivery runs in another instance of the class", async () => {
+test("each delivery runs in an instance of the WorkflowObject class", async () => {
   const sdk = createObject();
   const before = isolated.constructed;
 
   const execution = await sdk.trigger({ workflowId: "parent" });
 
   expect(await execution.waitForResult()).toBe(21);
-  // The object that claims, and at least one instance that runs deliveries.
-  expect(isolated.constructed - before).toBeGreaterThanOrEqual(2);
+  expect(isolated.constructed - before).toBeGreaterThanOrEqual(1);
 });
 
 test("a delay resumes when the alarm fires", async () => {
@@ -70,7 +73,7 @@ test("a step that is not cancelled runs to its end", async () => {
   expect(held.finished.has(key)).toBe(true);
 });
 
-test("the instance that runs deliveries is named after the object, and stores nothing", async () => {
+test("the instance that runs deliveries is named after the dispatcher, and stores nothing", async () => {
   const id = namespace.newUniqueId();
   const sdk = createObject(id);
 
@@ -78,7 +81,7 @@ test("the instance that runs deliveries is named after the object, and stores no
   expect(await execution.waitForResult()).toBe(9);
 
   expect(await namespace.get(id).tables()).toContain("executions");
-  const runner = namespace.get(namespace.idFromName(`${id.toString()}/delivery/0`));
+  const runner = deliveries.get(deliveries.idFromName(`${id.toString()}/delivery/0`));
   expect(await runner.tables()).toEqual([]);
 });
 

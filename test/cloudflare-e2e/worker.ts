@@ -1,6 +1,11 @@
 import { createHash } from "crypto";
 import { EventEmitter } from "node:events";
-import { DispatcherObject, inDispatcher, inOtherInstances } from "../../packages/durable/dist/cloudflare.js";
+import {
+  DispatcherObject,
+  WorkflowObject,
+  inDispatcher,
+  toDurableObject,
+} from "../../packages/durable/dist/cloudflare.js";
 import type { MiddlewareFunction } from "../../packages/durable/dist/runtime.js";
 import { padding } from "./padding";
 import { createTables, isolateId, live, router, scope, type Recorder, type Scope } from "./workflows";
@@ -31,6 +36,9 @@ type Namespace = {
   jurisdiction(jurisdiction: string): Namespace;
 };
 type Env = Record<Binding | "PROBE", Namespace> & { E2E_SECRET?: string };
+
+// The `WorkflowObject` class that runs the deliveries of each isolated mode.
+const DELIVERIES = { WORKFLOWS: "WORKFLOW_DELIVERIES", LIMITED: "LIMITED_DELIVERIES" } as const;
 
 // `?mode=` picks the class. Each mode has its own namespace, so an object
 // name can be used in every mode.
@@ -74,11 +82,12 @@ function describe(value: unknown): unknown {
 
 // Warnings and errors from the host also go to the debug log of the object
 // that logged them, so a run can count them afterwards without a tail session.
-// A delivery that runs in another instance logs to the console only.
+// A delivery that runs in a `WorkflowObject` instance logs to the console only:
+// its scope has no recorder, and its storage has no log table.
 const record = (level: string, method: "log" | "warn" | "error") => (...args: unknown[]) => {
   console[method](...args);
   const object = scope.getStore();
-  if (level !== "info" && object) log(object.storage as Storage, object.instance, `log-${level}`, args.map(describe));
+  if (level !== "info" && object?.recorder) log(object.storage as Storage, object.instance, `log-${level}`, args.map(describe));
 };
 const logger = { info: record("info", "log"), warn: record("warn", "warn"), error: record("error", "error") };
 
@@ -93,17 +102,17 @@ const tagObject = (binding: Binding): MiddlewareFunction => async (req, event, n
   return next();
 };
 
-function createClass(binding: Binding, options: { isolateDeliveries: boolean; maxExpiredDeliveries?: number }) {
-  const { isolateDeliveries, ...limits } = options;
+function createClass(binding: Binding, limits: { maxExpiredDeliveries?: number } = {}) {
+  const deliveries = DELIVERIES[binding as keyof typeof DELIVERIES];
   const Base = DispatcherObject({
-    workflows: isolateDeliveries ? inOtherInstances(router, limits) : inDispatcher(router, limits),
+    workflows: deliveries
+      ? toDurableObject((env) => env[deliveries], limits)
+      : inDispatcher(router, limits),
     basePath: "/durable",
     logger: logger as never,
     middleware: [tagObject(binding)],
     observationMiddleware: [],
   });
-  // Not part of the class's published type.
-  const runDelivery = (Base.prototype as any).durableRunDelivery as (...args: unknown[]) => Promise<unknown>;
   return class extends Base {
     private instance = crypto.randomUUID().slice(0, 8);
     private constructedAt = Date.now();
@@ -114,8 +123,6 @@ function createClass(binding: Binding, options: { isolateDeliveries: boolean; ma
       return this.ctx as unknown as State;
     }
 
-    // Not in the constructor: the instances that run deliveries construct the
-    // class too, and they must not create tables of their own.
     private enter<R>(fn: () => R): R {
       const { storage } = this.state;
       if (!this.ready) {
@@ -136,12 +143,6 @@ function createClass(binding: Binding, options: { isolateDeliveries: boolean; ma
       e2eMark: async (event, detail) => this.e2eMark(event, detail),
       e2eLive: async (delta) => this.e2eLive(delta),
     };
-
-    // An instance that runs a delivery. Its steps read which instance that
-    // is from the async context, and nothing here touches its storage.
-    durableRunDelivery(...args: unknown[]) {
-      return scope.run(this.scope, () => runDelivery.apply(this, args));
-    }
 
     fetch(request: Request) {
       return this.enter(() => this.handle(request));
@@ -235,17 +236,35 @@ function createClass(binding: Binding, options: { isolateDeliveries: boolean; ma
   };
 }
 
-export class Workflows extends createClass("WORKFLOWS", { isolateDeliveries: true }) {}
-export class InlineWorkflows extends createClass("INLINE", { isolateDeliveries: false }) {}
+export class Workflows extends createClass("WORKFLOWS") {}
+export class InlineWorkflows extends createClass("INLINE") {}
 // The limit a CPU-bound step reaches in the `spin-neighbours` scenario.
-export class LimitedWorkflows extends createClass("LIMITED", {
-  isolateDeliveries: true,
-  maxExpiredDeliveries: 3,
-}) {}
-export class InlineLimitedWorkflows extends createClass("INLINE_LIMITED", {
-  isolateDeliveries: false,
-  maxExpiredDeliveries: 3,
-}) {}
+export class LimitedWorkflows extends createClass("LIMITED", { maxExpiredDeliveries: 3 }) {}
+export class InlineLimitedWorkflows extends createClass("INLINE_LIMITED", { maxExpiredDeliveries: 3 }) {}
+
+// Runs the deliveries of the dispatcher class bound as `binding`. Its steps
+// read which instance runs them from the async context, and nothing here
+// touches its storage.
+function createDeliveryClass(binding: Binding) {
+  const Base = WorkflowObject({
+    router,
+    dispatcher: (env) => env[binding],
+    logger: logger as never,
+  });
+  const start = Base.prototype.durableStartDelivery;
+  return class extends Base {
+    private instance = crypto.randomUUID().slice(0, 8);
+
+    durableStartDelivery(...args: Parameters<typeof start>) {
+      const { storage, id } = this.ctx as unknown as State;
+      const scoped: Scope = { storage, isolate: isolateId(), instance: this.instance, id };
+      return scope.run(scoped, () => start.apply(this, args));
+    }
+  };
+}
+
+export class WorkflowDeliveries extends createDeliveryClass("WORKFLOWS") {}
+export class LimitedWorkflowDeliveries extends createDeliveryClass("LIMITED") {}
 
 function attempt(fn: () => unknown) {
   try {

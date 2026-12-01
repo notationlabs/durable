@@ -1,8 +1,9 @@
 import type { Logger } from "pino";
 import {
   DispatcherObject,
+  WorkflowObject,
   createDispatcherObject,
-  inOtherInstances,
+  toDurableObject,
   toQueue,
   workflowQueueConsumer,
   type DeliveryMessage,
@@ -180,23 +181,38 @@ export class ShortLeaseWorkflows extends Workflows {
 
 export const isolated = { constructed: 0 };
 
-// Runs each delivery in another instance of the class. The lease is short, so
-// the object learns of a lost lease at a renewal a test can wait for.
+// Runs each delivery in an instance of `IsolatedDeliveries`. The lease is
+// short, so the dispatcher learns of a lost lease at a renewal that a test
+// can wait for.
 export class IsolatedWorkflows extends DispatcherObject({
-  workflows: inOtherInstances(router, { leaseDuration: SHORT_LEASE }),
+  workflows: toDurableObject((env) => env.ISOLATED_DELIVERIES, { leaseDuration: SHORT_LEASE }),
   logger: silent,
   basePath: "/durable",
 }) {
-  constructor(ctx: DurableObjectStateLike, env: unknown) {
-    super(ctx, env);
-    isolated.constructed++;
-  }
-
   // An RPC method of a subclass, which triggers through the local SDK.
   async double(n: number) {
     const sdk = createLocalSdk<Router>(this.durable.runtime, { invoker: this.durable.invoker });
     const { executionId } = await sdk.trigger({ workflowId: "double", params: { n } });
     return executionId;
+  }
+
+  // Whether this instance has anything in its own storage.
+  tables() {
+    return this.ctx.storage.sql
+      .exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '\\_cf%' ESCAPE '\\'")
+      .toArray()
+      .map((row) => row.name as string);
+  }
+}
+
+export class IsolatedDeliveries extends WorkflowObject({
+  router,
+  dispatcher: (env) => env.ISOLATED,
+  logger: silent,
+}) {
+  constructor(ctx: DurableObjectStateLike, env: unknown) {
+    super(ctx, env);
+    isolated.constructed++;
   }
 
   // Whether this instance has anything in its own storage.

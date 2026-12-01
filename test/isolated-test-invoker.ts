@@ -1,13 +1,23 @@
 import { EventEmitter } from "node:events";
 import type { Logger } from "pino";
-import type {
-  HeapRecord,
-  Runtime,
-  WorkflowInvoker,
-  WorkflowRouter,
-  WorkflowRunner,
+import {
+  InfrastructureError,
+  LeaseLostError,
+  decodeWorkflowRunOutcome,
+  encodeExecutionEvent,
+  type HeapRecord,
+  type Runtime,
+  type WorkflowInvoker,
+  type WorkflowRouter,
+  type WorkflowRunner,
 } from "@durable/core";
-import { createIsolatedDeliver, runDelivery } from "../packages/cloudflare/src/delivery";
+import {
+  collectSteps,
+  runRemoteDelivery,
+  type DeliveryReply,
+  type DispatcherDeliveryMethods,
+} from "../packages/cloudflare/src/remote-delivery";
+import { decodeError, encodeError, serveRuntime } from "../packages/cloudflare/src/remote-runtime";
 
 type MemoryHeap = {
   cache: Record<string, HeapRecord[]>;
@@ -25,15 +35,16 @@ function* memorySteps(heap: MemoryHeap, executionId: string): Iterable<[string, 
 /**
  * Stands in for `@durable/test-invoker` when `DURABLE_TEST_DELIVERIES` is
  * `isolated` (see vitest.config.ts). Each delivery then runs the way a
- * Cloudflare dispatcher runs it in another instance: the request and
- * the reply are encoded and cloned, and the workflow reaches the runner's
- * runtime through the remote runtime. So every suite that uses the test
- * invoker also checks that path.
+ * delivery outside the Cloudflare dispatcher runs: the request, each call
+ * and the report are encoded and cloned, and the workflow reaches the
+ * runner's runtime through the remote runtime. So every suite that uses the
+ * test invoker also checks that path.
  *
- * A delivery in another instance differs from one in the same process in
+ * A delivery outside the dispatcher differs from one in the same process in
  * three ways, and the tests that depend on them are skipped in this mode:
  *
- * - Its signal never aborts. The object aborts the instance instead.
+ * - Its signal aborts only at its next call to the dispatcher after the
+ *   lease is lost, and `deliver` rejects at once.
  * - It checks a start or effect request before sending it, so an invalid
  *   request does not reach the runtime's client.
  * - It calls the store client's compare-and-swap methods, not `updateStore`.
@@ -59,39 +70,59 @@ export function createWorkflowInvoker(params: {
     };
   }
   const heap = runtime.heap as unknown as Partial<MemoryHeap & SqliteHeap>;
-  const instances = new Map<number, { aborted: boolean }>();
+  const readSteps = heap.readSteps
+    ? (executionId: string) => heap.readSteps!(executionId)
+    : heap.cache
+      ? (executionId: string) => memorySteps(heap as MemoryHeap, executionId)
+      : undefined;
+  const call = serveRuntime(runtime);
   return {
     workflowEndEmitter: new EventEmitter(),
-    deliver: createIsolatedDeliver({
-      runtime,
-      readSteps: heap.readSteps
-        ? (executionId) => heap.readSteps!(executionId)
-        : heap.cache
-          ? (executionId) => memorySteps(heap as MemoryHeap, executionId)
-          : undefined,
-      getRunner: (slot) => ({
-        durableRunDelivery: async (request, host) => {
-          const instance = { aborted: false };
-          instances.set(slot, instance);
-          // An aborted instance runs no more code. Here its step function
-          // cannot be stopped, so its calls to the runtime reject instead.
-          const call: typeof host.call = async (...args) => {
-            if (instance.aborted) throw new Error("The instance was aborted");
-            return host.call(...args);
-          };
-          const reply = await runDelivery(
-            structuredClone(request),
-            { ...host, call },
-            { router, logger, clock: runtime.clock, onOrphaned() {} }
-          );
-          instances.delete(slot);
-          return structuredClone(reply);
-        },
-        async durableStopDelivery() {
-          const instance = instances.get(slot);
-          if (instance) instance.aborted = true;
-        },
+    deliver: (event, { lease, signal, cancellation }) =>
+      new Promise((resolve, reject) => {
+        if (signal.aborted) return reject(new InfrastructureError(signal.reason));
+        const onAbort = () => reject(new InfrastructureError(signal.reason));
+        signal.addEventListener("abort", onAbort, { once: true });
+        const lost = () => ({
+          ok: false as const,
+          ...encodeError(new InfrastructureError(new LeaseLostError(lease.executionId))),
+          lease: "lost" as const,
+        });
+        const dispatcher: DispatcherDeliveryMethods = {
+          async durableBeginDelivery() {
+            return null;
+          },
+          async durableDeliveryCall(_, client, method, args) {
+            if (signal.aborted) return lost();
+            const reply = await call(client, method, structuredClone(args));
+            return structuredClone({ ...reply, lease: "current" as const });
+          },
+          async durableRenewDelivery() {
+            return signal.aborted ? "lost" : "current";
+          },
+          async durableReportDelivery(_, reply: DeliveryReply) {
+            signal.removeEventListener("abort", onAbort);
+            reply = structuredClone(reply);
+            if (reply.status === "error") return reject(decodeError(reply));
+            try {
+              resolve(decodeWorkflowRunOutcome(reply.outcome));
+            } catch (error) {
+              reject(error);
+            }
+          },
+        };
+        const request = structuredClone({
+          event: { ...event, ...encodeExecutionEvent(event) },
+          lease,
+          ...(cancellation ? { cancellation } : {}),
+          ...(readSteps ? { steps: collectSteps(readSteps(event.executionId)) } : {}),
+        });
+        void runRemoteDelivery(request, {
+          router,
+          logger,
+          clock: runtime.clock,
+          dispatcher: () => dispatcher,
+        });
       }),
-    }),
   };
 }

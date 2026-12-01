@@ -75,7 +75,23 @@ export interface Destination {
    * dispatcher's own isolate.
    */
   start(delivery: Delivery): Promise<void>;
+  /**
+   * Called when the dispatcher stops counting a lease, so that the
+   * destination can free what the delivery held. The lease may be one that
+   * `start` was not given, such as one held by a delivery that an earlier
+   * instance of the dispatcher started. It must not throw.
+   */
+  ended?(lease: ExecutionLease, reason: LeaseEnd): void;
 }
+
+/**
+ * Why the dispatcher stopped counting a lease. `settled`: the delivery
+ * reported. `lost`: the lease is no longer current, because another claim
+ * took the execution or the execution was cancelled or finished. `expired`:
+ * the lease ended without a report. After `lost` and `expired`, the delivery
+ * may still be running.
+ */
+export type LeaseEnd = "settled" | "lost" | "expired";
 
 /**
  * The limits of the deliveries of one destination. Each destination takes

@@ -17,6 +17,7 @@ import type {
   Destination,
   DispatcherContext,
   DeliveryReport,
+  LeaseEnd,
   WorkflowDestination,
   WorkflowDestinations,
 } from "./destination";
@@ -133,12 +134,13 @@ export function createClaimLoop(params: {
   // dispatcher stays in memory for.
   const local = new Set<Promise<void>>();
 
-  // Drops the lease of an execution if it is the one held, and reports
-  // whether it was.
-  const forget = (lease: ExecutionLease) => {
+  // Drops the lease of an execution if it is the one held, tells its
+  // destination how the lease ended, and reports whether it was held.
+  const forget = (lease: ExecutionLease, reason: LeaseEnd) => {
     const entry = held.get(lease.executionId);
     if (!entry || entry.token !== lease.token) return false;
     held.delete(lease.executionId);
+    entry.route.started.ended?.(lease, reason);
     return true;
   };
 
@@ -147,8 +149,9 @@ export function createClaimLoop(params: {
     let count = 0;
     for (const [executionId, entry] of held) {
       // A lease that expired without a report frees its slot.
-      if (entry.expiresAt <= now) held.delete(executionId);
-      else if (!route || entry.route === route) count++;
+      if (entry.expiresAt <= now) {
+        forget({ executionId, token: entry.token, expiresAt: entry.expiresAt }, "expired");
+      } else if (!route || entry.route === route) count++;
     }
     return count;
   };
@@ -188,7 +191,7 @@ export function createClaimLoop(params: {
 
   const settle = async (lease: ExecutionLease, report: DeliveryReport) => {
     const { executionId } = lease;
-    forget(lease);
+    forget(lease, "settled");
     try {
       if (report.status === "error") {
         if (WorkerExitedError.is(report.error)) {
@@ -231,7 +234,7 @@ export function createClaimLoop(params: {
     const result = await executions.renew({ lease, duration: route.leaseDuration });
     if (result.status === "lost") {
       warnLost(lease);
-      if (forget(lease)) onSlotFreed();
+      if (forget(lease, "lost")) onSlotFreed();
       return result;
     }
     const entry = held.get(lease.executionId);
@@ -295,14 +298,14 @@ export function createClaimLoop(params: {
       return;
     }
     if (!record) {
-      forget(lease);
+      forget(lease, "lost");
       logger.error({ executionId }, "Claimed execution has no record");
       return;
     }
     // A finished execution never runs again: emit its recorded outcome.
     // Reaching a terminal status ends the lease.
     if (isTerminalExecutionStatus(record.status)) {
-      forget(lease);
+      forget(lease, "lost");
       emit(executionId, record.outcome!);
       return;
     }
@@ -383,7 +386,7 @@ export function createClaimLoop(params: {
       // A finished execution's lease has ended, such as by a forced
       // cancellation, so its slot is freed now.
       if (!record || !route || isTerminalExecutionStatus(record.status)) {
-        if (forget(lease)) onSlotFreed();
+        if (forget(lease, "lost")) onSlotFreed();
         return undefined;
       }
       // A queue can deliver the same message more than once.
@@ -400,7 +403,7 @@ export function createClaimLoop(params: {
      */
     leaseStatus(lease: ExecutionLease): LeaseStatus {
       const status = executions.leaseStatus(lease);
-      if (status !== "current" && forget(lease)) onSlotFreed();
+      if (status !== "current" && forget(lease, "lost")) onSlotFreed();
       return status;
     },
 

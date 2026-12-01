@@ -18,15 +18,13 @@ export interface DurableObjectStorageLike {
 export interface DurableObjectStateLike {
   storage: DurableObjectStorageLike;
   waitUntil(promise: Promise<unknown>): void;
-  /** Read to find the namespace of the object's own class. */
+  /** The object's ID, which a dispatcher sends with its deliveries. */
   id?: { toString(): string; jurisdiction?: string };
-  /** Searched, before `env`, for the namespace of the object's own class. */
-  exports?: object;
-  /** Called to stop a delivery that this instance runs for another. */
+  /** Called to stop a delivery that this instance runs for a dispatcher. */
   abort?(reason?: string): void;
 }
 
-/** The part of a Durable Object namespace that `DispatcherObject` uses. */
+/** The part of a Durable Object namespace that the destinations and the delivery classes use. */
 export interface DurableObjectNamespaceLike {
   idFromString(id: string): unknown;
   idFromName(name: string): unknown;

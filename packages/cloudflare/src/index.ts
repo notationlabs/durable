@@ -6,7 +6,6 @@ export {
 export {
   DispatcherObject,
   createDispatcherObject,
-  inOtherInstances,
   type DispatcherObjectClass,
   type DispatcherObjectInstance,
   type DispatcherObjectOptions,
@@ -19,6 +18,7 @@ export {
   type Destination,
   type DestinationLimits,
   type DispatcherContext,
+  type LeaseEnd,
   type WorkflowDestination,
   type WorkflowDestinations,
 } from "./destination";
@@ -28,9 +28,17 @@ export {
   type WorkflowServiceClass,
   type WorkflowServiceOptions,
 } from "./service";
+export {
+  WorkflowObject,
+  toDurableObject,
+  type WorkflowObjectClass,
+  type WorkflowObjectMethods,
+  type WorkflowObjectOptions,
+} from "./workflow-object";
 export type { LeaseStatus } from "./claim-loop";
 export type {
   DeliveryCallReply,
+  DeliveryReply,
   DeliveryStarter,
   DispatcherDeliveryMethods,
   StartDeliveryRequest,

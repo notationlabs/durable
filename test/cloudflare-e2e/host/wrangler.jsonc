@@ -8,6 +8,7 @@
       { "name": "WORKFLOWS", "class_name": "Workflows" },
       { "name": "SHORT_LEASE", "class_name": "ShortLeaseWorkflows" },
       { "name": "ISOLATED", "class_name": "IsolatedWorkflows" },
+      { "name": "ISOLATED_DELIVERIES", "class_name": "IsolatedDeliveries" },
       { "name": "COUNTED", "class_name": "CountedWorkflows" },
       { "name": "QUEUED", "class_name": "QueuedWorkflows" },
       { "name": "CAPTURED", "class_name": "CapturedWorkflows" }
@@ -22,6 +23,7 @@
       "tag": "v1",
       "new_sqlite_classes": ["Workflows", "ShortLeaseWorkflows", "IsolatedWorkflows", "CountedWorkflows"]
     },
-    { "tag": "v2", "new_sqlite_classes": ["QueuedWorkflows", "CapturedWorkflows"] }
+    { "tag": "v2", "new_sqlite_classes": ["QueuedWorkflows", "CapturedWorkflows"] },
+    { "tag": "v3", "new_sqlite_classes": ["IsolatedDeliveries"] }
   ]
 }
