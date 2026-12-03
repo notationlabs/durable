@@ -1,0 +1,367 @@
+import { DurableObject } from "cloudflare:workers";
+import { InfrastructureError } from "@durable/core";
+import { SqliteRuntime } from "@durable/sqlite-runtime";
+import { createSqliteDb } from "./do-sqlite-driver";
+import {
+  SERVED_METHODS,
+  encodeError,
+  serveRuntime,
+  type RuntimeCall,
+  type RuntimeReply,
+} from "./remote-runtime";
+import {
+  PING,
+  PONG,
+  REFUSED_CLOSE_CODE,
+  RUNTIME_PROTOCOL,
+  RUNTIME_PROTOCOL_PARAM,
+  isRead,
+  type CallMessage,
+  type ObjectMessage,
+  type ProcessMessage,
+} from "./runtime-protocol";
+import {
+  requireBinding,
+  type DurableObjectNamespaceLike,
+  type DurableObjectStateLike,
+  type DurableObjectStorageLike,
+} from "./storage";
+
+/**
+ * The storage of a runtime object. `transaction` is the asynchronous
+ * transaction of Durable Object storage: it rolls back every write made in
+ * `closure`, SQL included, when `closure` rejects.
+ */
+export type RuntimeObjectStorage = DurableObjectStorageLike & {
+  transaction<R>(closure: () => Promise<R>): Promise<R>;
+};
+
+/**
+ * How long the object keeps a reply that the process has not confirmed, in
+ * milliseconds. A process that sends the call again after this time runs the
+ * call again.
+ */
+const REPLY_RETENTION = 7 * 24 * 60 * 60_000;
+
+/** The most execution IDs that the object reads for one wake. */
+const WAKE_LIMIT = 100;
+
+/** Hooks for tests. Each hook runs inside the transaction of a call that writes. */
+export type RuntimeHostHooks = {
+  /** Runs after the call and before the reply row is written. */
+  beforeReplyWrite?(call: CallMessage): void;
+  /** Runs after the reply row is written, before the transaction commits. */
+  afterReplyWrite?(call: CallMessage): void;
+};
+
+/**
+ * Answers the messages of the processes that are connected to one runtime
+ * object. It does not depend on the WebSocket API, so tests can run it
+ * without workerd.
+ *
+ * It runs one call at a time. A call that writes runs in a transaction
+ * together with the write of its reply row, so the call and its reply commit
+ * together or not at all. The reply row stays until the process confirms the
+ * reply, and a repeated call gets the stored reply. A call that only reads
+ * runs again when it is repeated.
+ *
+ * After each call that writes, the host reads which executions can be
+ * claimed. It sends a wake to every process for each execution that was not
+ * claimable after the previous call. The set of announced executions is kept
+ * in memory only, so an object that wakes from hibernation can send a wake
+ * again for an execution that is still due.
+ */
+export class RuntimeHost {
+  readonly runtime: SqliteRuntime;
+  hooks: RuntimeHostHooks = {};
+  /** The clock of every lease and due time. Tests replace it. */
+  clock: () => number = () => Date.now();
+  #serve: RuntimeCall;
+  #queue: Promise<unknown> = Promise.resolve();
+  #announced = new Set<string>();
+
+  constructor(
+    private readonly storage: RuntimeObjectStorage,
+    private readonly broadcast: (message: string) => void
+  ) {
+    this.runtime = new SqliteRuntime(createSqliteDb(storage), { clock: () => this.clock() });
+    this.#serve = serveRuntime(this.runtime, SERVED_METHODS);
+    storage.sql.exec(`CREATE TABLE IF NOT EXISTS runtime_replies (
+      call_id TEXT PRIMARY KEY,
+      reply TEXT NOT NULL,
+      stored_at INTEGER NOT NULL
+    )`);
+    storage.sql.exec(
+      "CREATE INDEX IF NOT EXISTS runtime_replies_stored_at ON runtime_replies (stored_at)"
+    );
+  }
+
+  /**
+   * Returns the first message for a new socket, and whether the socket is
+   * accepted. `protocol` is the value of the `protocol` query parameter.
+   */
+  open(protocol: string | null): { message: string; accepted: boolean } {
+    if (protocol !== String(RUNTIME_PROTOCOL)) {
+      const message =
+        `The runtime object uses protocol ${RUNTIME_PROTOCOL}, and the process ` +
+        `uses protocol ${protocol ?? "(none)"}. Use the same version of @notation/durable in both.`;
+      return { message: send({ type: "refused", protocol: RUNTIME_PROTOCOL, message }), accepted: false };
+    }
+    this.storage.sql.exec(
+      "DELETE FROM runtime_replies WHERE stored_at < ?",
+      Date.now() - REPLY_RETENTION
+    );
+    const now = this.clock();
+    return { message: send({ type: "hello", protocol: RUNTIME_PROTOCOL, now }), accepted: true };
+  }
+
+  /** Handles one message from a process, and returns the message to send back, if any. */
+  receive(text: string): Promise<string | undefined> {
+    const result = this.#queue.then(() => this.#handle(text));
+    this.#queue = result.catch(() => {});
+    return result;
+  }
+
+  async #handle(text: string): Promise<string | undefined> {
+    let message: ProcessMessage;
+    try {
+      message = JSON.parse(text);
+    } catch {
+      return undefined;
+    }
+    if (message.type === "confirm") {
+      this.#confirm(message.ids);
+      return undefined;
+    }
+    if (message.type !== "call" || typeof message.id !== "string") return undefined;
+    if (message.confirm) this.#confirm(message.confirm);
+    const reply = await this.#call(message);
+    return send({ type: "reply", id: message.id, reply });
+  }
+
+  #confirm(ids: unknown) {
+    if (!Array.isArray(ids)) return;
+    for (const id of ids) {
+      if (typeof id === "string") {
+        this.storage.sql.exec("DELETE FROM runtime_replies WHERE call_id = ?", id);
+      }
+    }
+  }
+
+  async #call(call: CallMessage): Promise<RuntimeReply> {
+    if (isRead(call.client, call.method)) {
+      return this.#serve(call.client, call.method, call.args);
+    }
+    const [stored] = this.storage.sql
+      .exec("SELECT reply FROM runtime_replies WHERE call_id = ?", call.id)
+      .toArray();
+    if (stored) return JSON.parse(stored.reply as string);
+    let reply: RuntimeReply;
+    try {
+      // `transaction` rolls back the call's writes if the reply row cannot be
+      // written. Without it, Cloudflare would commit the call's writes
+      // without the reply, because a failed statement does not undo the
+      // earlier statements of the same turn. The call must not wait for I/O
+      // inside the transaction.
+      reply = await this.storage.transaction(async () => {
+        const reply = await this.#serve(call.client, call.method, call.args);
+        this.hooks.beforeReplyWrite?.(call);
+        this.storage.sql.exec(
+          "INSERT INTO runtime_replies (call_id, reply, stored_at) VALUES (?, ?, ?)",
+          call.id,
+          JSON.stringify(reply),
+          Date.now()
+        );
+        this.hooks.afterReplyWrite?.(call);
+        return reply;
+      });
+    } catch (err) {
+      // Nothing of the call was committed, so this reply is not stored. A
+      // repeated call runs again.
+      return { ok: false, ...encodeError(new InfrastructureError(err)) };
+    }
+    this.#wake();
+    return reply;
+  }
+
+  #wake() {
+    const ids = this.runtime.executions.claimableIds(WAKE_LIMIT);
+    const woken = ids.filter((id) => !this.#announced.has(id));
+    this.#announced = new Set(ids);
+    if (woken.length > 0) this.broadcast(send({ type: "wake", executionIds: woken }));
+  }
+}
+
+function send(message: ObjectMessage) {
+  return JSON.stringify(message);
+}
+
+/** A WebSocket as the Hibernation API hands it to the object. */
+interface HibernatingSocket {
+  send(message: string): void;
+  close(code?: number, reason?: string): void;
+}
+
+interface HibernationState extends DurableObjectStateLike {
+  storage: RuntimeObjectStorage;
+  acceptWebSocket(socket: HibernatingSocket): void;
+  getWebSockets(): HibernatingSocket[];
+  setWebSocketAutoResponse(pair: unknown): void;
+}
+
+declare const WebSocketPair: new () => { 0: HibernatingSocket; 1: HibernatingSocket };
+declare const WebSocketRequestResponsePair: new (request: string, response: string) => unknown;
+
+function isUpgrade(request: Request) {
+  return request.headers.get("Upgrade")?.toLowerCase() === "websocket";
+}
+
+export type RuntimeObjectClass = new (ctx: any, env: any) => DurableObject & {
+  fetch(request: Request): Promise<Response>;
+  webSocketMessage(socket: unknown, message: string | ArrayBuffer): Promise<void>;
+  webSocketClose(socket: unknown, code: number, reason: string): Promise<void>;
+  webSocketError(socket: unknown, error: unknown): Promise<void>;
+};
+
+/**
+ * Returns the Durable Object class of a runtime object. The object keeps the
+ * records of a `SqliteRuntime` in its own SQLite storage, and answers the
+ * runtime calls of the processes that `connectRemoteRuntime` connects. It
+ * does not run workflow code, set an alarm or claim executions. Export it
+ * under the `class_name` that the Worker's binding names, in a
+ * `new_sqlite_classes` migration:
+ *
+ * ```ts
+ * export class State extends RuntimeObject() {}
+ * ```
+ *
+ * The object accepts each WebSocket with the Hibernation API, so Cloudflare
+ * does not bill the object while its sockets are idle. Leases are timed
+ * with the object's clock. A closed socket does not release the leases of
+ * its process: a lease ends when it expires, as it does with any runtime.
+ */
+export function RuntimeObject(): RuntimeObjectClass {
+  class RuntimeObject extends DurableObject {
+    protected readonly host: RuntimeHost;
+
+    constructor(ctx: any, env: any) {
+      super(ctx, env);
+      const state = ctx as HibernationState;
+      this.host = new RuntimeHost(state.storage, (message) => {
+        for (const socket of state.getWebSockets()) {
+          try {
+            socket.send(message);
+          } catch {
+            // The socket is closing.
+          }
+        }
+      });
+      // Cloudflare answers the process's ping without waking the object.
+      state.setWebSocketAutoResponse(new WebSocketRequestResponsePair(PING, PONG));
+    }
+
+    async fetch(request: Request) {
+      if (!isUpgrade(request)) {
+        return new Response("Expected a WebSocket upgrade", { status: 426 });
+      }
+      const state = this.ctx as HibernationState;
+      const { 0: client, 1: server } = new WebSocketPair();
+      state.acceptWebSocket(server);
+      const protocol = new URL(request.url).searchParams.get(RUNTIME_PROTOCOL_PARAM);
+      const { message, accepted } = this.host.open(protocol);
+      server.send(message);
+      if (!accepted) server.close(REFUSED_CLOSE_CODE, "Protocol mismatch");
+      return new Response(null, { status: 101, webSocket: client } as ResponseInit);
+    }
+
+    async webSocketMessage(socket: HibernatingSocket, message: string | ArrayBuffer) {
+      const text = typeof message === "string" ? message : new TextDecoder().decode(message);
+      const reply = await this.host.receive(text);
+      if (reply === undefined) return;
+      try {
+        socket.send(reply);
+      } catch {
+        // The socket closed during the call. The process sends the call
+        // again, and gets the stored reply.
+      }
+    }
+
+    async webSocketClose(socket: HibernatingSocket, code: number, reason: string) {
+      try {
+        socket.close(code, reason);
+      } catch {
+        // The socket is already closed.
+      }
+    }
+
+    async webSocketError() {}
+  }
+
+  return RuntimeObject as unknown as RuntimeObjectClass;
+}
+
+export type RuntimeFetchOptions = {
+  /** Returns the namespace of the `RuntimeObject` class from the Worker's `env`. */
+  namespace: (env: any) => DurableObjectNamespaceLike;
+  /** Returns the token that every process must send, from the Worker's `env`. */
+  token: (env: any) => string | undefined;
+};
+
+/**
+ * Returns the `fetch` handler of a Worker that routes each process to its
+ * runtime object. The path of the URL is the deployment ID, and each
+ * deployment ID has its own object. The handler answers 401 to a request
+ * without `Authorization: Bearer <token>`, before the request reaches an
+ * object. The same token protects every object of the Worker.
+ *
+ * ```ts
+ * export default {
+ *   fetch: runtimeFetch({
+ *     namespace: (env) => env.STATE_DO,
+ *     token: (env) => env.STATE_TOKEN,
+ *   }),
+ * };
+ * ```
+ */
+export function runtimeFetch(options: RuntimeFetchOptions) {
+  return async (request: Request, env: any): Promise<Response> => {
+    const token = options.token(env);
+    if (!token) {
+      return new Response("The runtime token is not set in the Worker", { status: 500 });
+    }
+    if (!sameText(request.headers.get("Authorization") ?? "", `Bearer ${token}`)) {
+      return new Response("Unauthorized", { status: 401 });
+    }
+    if (!isUpgrade(request)) {
+      return new Response("Expected a WebSocket upgrade", { status: 426 });
+    }
+    let deploymentId: string;
+    try {
+      deploymentId = decodeURIComponent(new URL(request.url).pathname.slice(1));
+    } catch {
+      return new Response("The path is not a valid deployment ID", { status: 400 });
+    }
+    if (deploymentId === "") {
+      return new Response("The path must name a deployment", { status: 404 });
+    }
+    const namespace = requireBinding(
+      options.namespace(env),
+      "idFromName",
+      "The Durable Object namespace of runtimeFetch"
+    );
+    const stub = namespace.get(namespace.idFromName(deploymentId)) as {
+      fetch(request: Request): Promise<Response>;
+    };
+    return stub.fetch(request);
+  };
+}
+
+// Compares in a time that does not depend on where the texts differ, so the
+// time of a refusal does not tell how much of a guessed token was right.
+function sameText(a: string, b: string) {
+  const left = new TextEncoder().encode(a);
+  const right = new TextEncoder().encode(b);
+  let difference = left.length ^ right.length;
+  for (let i = 0; i < right.length; i++) difference |= (left[i] ?? 0) ^ right[i];
+  return difference === 0;
+}

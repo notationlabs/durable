@@ -47,3 +47,4 @@ jobs:
       - run: node ./node_modules/vitest/vitest.mjs run --root test/cloudflare-e2e/host
       - run: node ./node_modules/vitest/vitest.mjs run --root test/cloudflare-e2e/service
       - run: node ./node_modules/vitest/vitest.mjs run --root test/cloudflare-e2e/destinations
+      - run: node ./node_modules/vitest/vitest.mjs run --root test/cloudflare-e2e/remote

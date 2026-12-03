@@ -36,6 +36,13 @@ export {
   type QueueLike,
 } from "./queue";
 export { DELIVERY_PROTOCOL, DeliveryProtocolError } from "./remote-delivery";
+export {
+  RuntimeObject,
+  runtimeFetch,
+  type RuntimeObjectClass,
+  type RuntimeFetchOptions,
+} from "./runtime-object";
+export { RUNTIME_PROTOCOL } from "./runtime-protocol";
 export type {
   DurableObjectNamespaceLike,
   DurableObjectStateLike,

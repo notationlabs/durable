@@ -38,7 +38,25 @@ export function createFakeStorage() {
   let onAlarmChange = () => {};
   let fault: Error | undefined;
 
-  const storage: DurableObjectStorageLike = {
+  // A transaction inside another one is a savepoint, as in workerd.
+  let depth = 0;
+  const begin = () => {
+    const savepoint = `s${depth++}`;
+    db.run(depth === 1 ? "BEGIN IMMEDIATE" : `SAVEPOINT ${savepoint}`);
+    return (commit: boolean) => {
+      depth--;
+      if (depth === 0) db.run(commit ? "COMMIT" : "ROLLBACK");
+      else if (commit) db.run(`RELEASE ${savepoint}`);
+      else {
+        db.run(`ROLLBACK TO ${savepoint}`);
+        db.run(`RELEASE ${savepoint}`);
+      }
+    };
+  };
+
+  const storage: DurableObjectStorageLike & {
+    transaction<R>(closure: () => Promise<R>): Promise<R>;
+  } = {
     sql: {
       exec(query: string, ...bindings: unknown[]) {
         if (fault) throw fault;
@@ -69,13 +87,27 @@ export function createFakeStorage() {
     },
     transactionSync(closure) {
       if (fault) throw fault;
-      db.run("BEGIN IMMEDIATE");
+      const end = begin();
       try {
         const result = closure();
-        db.run("COMMIT");
+        end(true);
         return result;
       } catch (err) {
-        db.run("ROLLBACK");
+        end(false);
+        throw err;
+      }
+    },
+    // The asynchronous transaction of workerd. The closure must not wait for
+    // I/O, because another call would then run inside the transaction.
+    async transaction(closure) {
+      if (fault) throw fault;
+      const end = begin();
+      try {
+        const result = await closure();
+        end(true);
+        return result;
+      } catch (err) {
+        end(false);
         throw err;
       }
     },

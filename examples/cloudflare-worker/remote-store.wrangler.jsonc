@@ -1,0 +1,13 @@
+// The Worker of a remote store. Run it with
+// `wrangler dev -c remote-store.wrangler.jsonc --var STATE_TOKEN:<token>`, or
+// deploy it and set the token with `wrangler secret put STATE_TOKEN`.
+{
+  "name": "durable-example-remote-store",
+  "main": "remote-store.ts",
+  "compatibility_date": "2026-10-15",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [{ "name": "STATE_DO", "class_name": "State" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["State"] }]
+}

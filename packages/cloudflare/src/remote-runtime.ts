@@ -9,9 +9,17 @@ import {
   prepareEffectBegin,
   prepareEffectSettle,
   prepareEffectWatch,
+  prepareExecutionAdmission,
+  prepareExecutionListRequest,
   prepareExecutionStart,
+  decodeWorkflowRunOutcome,
+  encodeWorkflowRunOutcome,
+  ReadOnlyMap,
   type EffectClient,
   type ExecutionClient,
+  type ExecutionLease,
+  type ExecutionListPage,
+  type ExecutionRecord,
   type HeapClient,
   type HeapRecord,
   type JoinClient,
@@ -29,7 +37,7 @@ import {
 // compare-and-swap methods of `CasStoreClient`. The SQLite store client
 // declares them protected, but `protected` exists only in TypeScript, so
 // `serveRuntime` can still call them.
-const METHODS = {
+export const DELIVERY_METHODS = {
   executions: ["start"],
   effects: ["begin", "settle", "watch", "getEffect"],
   heap: ["readStep", "writeStep", "recordCancellation"],
@@ -46,7 +54,39 @@ const METHODS = {
   ],
 } as const;
 
-type ClientName = keyof typeof METHODS;
+/**
+ * Every method of the five runtime clients, for a process that uses a remote
+ * store as its whole runtime.
+ */
+export const RUNTIME_METHODS = {
+  ...DELIVERY_METHODS,
+  executions: [
+    "admit",
+    "get",
+    "list",
+    "start",
+    "cancel",
+    "requestWake",
+    "claimDue",
+    "renew",
+    "release",
+    "acknowledge",
+  ],
+} as const;
+
+/**
+ * The methods that a runtime object serves: `RUNTIME_METHODS`, and
+ * `heap.readSteps`, which returns the latest record of each step of one
+ * execution as `StepRecords`.
+ */
+export const SERVED_METHODS = {
+  ...RUNTIME_METHODS,
+  heap: [...RUNTIME_METHODS.heap, "readSteps"],
+} as const;
+
+export type ClientName = keyof typeof DELIVERY_METHODS;
+
+export type RuntimeMethods = { readonly [Client in ClientName]: readonly string[] };
 
 export type RuntimeReply = { ok: true; value: string } | ({ ok: false } & EncodedError);
 
@@ -95,33 +135,95 @@ function decode(canonical: string, what: string): unknown {
   return decoding.value;
 }
 
+function refusal(methods: RuntimeMethods, name: string) {
+  return methods === DELIVERY_METHODS
+    ? `A delivery cannot call "${name}" on the runtime`
+    : `The remote runtime cannot call "${name}"`;
+}
+
 /**
  * Returns a `RuntimeCall` that runs each call on `runtime`. A `RemoteRuntime`
- * in another isolate sends its calls to this function.
+ * in another isolate sends its calls to this function. `methods` lists the
+ * methods that the call may run.
  */
-export function serveRuntime(runtime: Runtime): RuntimeCall {
+export function serveRuntime(
+  runtime: Runtime,
+  methods: RuntimeMethods = DELIVERY_METHODS
+): RuntimeCall {
   return async (client, method, args) => {
     try {
       const name = `${client}.${method}`;
-      const methods: readonly string[] | undefined = Object.hasOwn(METHODS, client)
-        ? METHODS[client]
+      const allowed: readonly string[] | undefined = Object.hasOwn(methods, client)
+        ? methods[client]
         : undefined;
-      if (!methods?.includes(method)) {
-        throw new Error(`A delivery cannot call "${name}" on the runtime`);
+      if (!allowed?.includes(method)) throw new Error(refusal(methods, name));
+      if (name === "heap.readSteps") {
+        const [executionId] = decode(args, `The call to ${name}`) as [string];
+        const records = (runtime.heap as unknown as StepReader).readSteps(executionId);
+        return { ok: true, value: encode(collectSteps(records), `The result of ${name}`) };
       }
       const target = runtime[client] as unknown as Record<
         string,
         (...args: unknown[]) => unknown
       >;
-      const value = await target[method](...(decode(args, `The call to ${name}`) as unknown[]));
-      return { ok: true, value: encode(value, `The result of ${name}`) };
+      const decoded = decode(args, `The call to ${name}`) as unknown[];
+      // The `onDeliveryLimit` callback cannot be sent. The caller sends
+      // `true` in its place, and the reply carries the events.
+      const limited: { executionId: string; deliveries: number }[] = [];
+      if (name === "executions.claimDue" && (decoded[0] as ClaimRequest)?.onDeliveryLimit) {
+        decoded[0] = {
+          ...(decoded[0] as object),
+          onDeliveryLimit: (event: (typeof limited)[number]) => limited.push(event),
+        };
+      }
+      let value = await target[method](...decoded);
+      if (name === "executions.claimDue") value = { leases: value, limited };
+      return { ok: true, value: encode(toWire(value), `The result of ${name}`) };
     } catch (err) {
       return { ok: false, ...encodeError(err) };
     }
   };
 }
 
-async function invoke(call: RuntimeCall, client: ClientName, method: string, args: unknown[]) {
+type ClaimRequest = { onDeliveryLimit?: unknown } | undefined;
+
+type StepReader = { readSteps(executionId: string): Iterable<[string, HeapRecord]> };
+
+/**
+ * The maximum total length, in characters, of the step records that
+ * `collectSteps` returns. Each record beyond this limit is `null`, and the
+ * reader reads it with a separate call.
+ */
+const MAX_STEP_RECORD_CHARACTERS = 1_000_000;
+
+export function collectSteps(records: Iterable<[string, HeapRecord]>): StepRecords {
+  const steps: StepRecords = {};
+  let characters = 0;
+  for (const [stepKey, record] of records) {
+    characters += record.stepResponseJson.length;
+    steps[stepKey] = characters <= MAX_STEP_RECORD_CHARACTERS ? record : null;
+  }
+  return steps;
+}
+
+// An execution record holds its context as a `ReadOnlyMap`, which the codec
+// does not encode. It is sent as a `Map`, and `withContext` wraps it again.
+function toWire(value: unknown): unknown {
+  if (value instanceof ReadOnlyMap) return new Map(value.entries());
+  if (Array.isArray(value)) return value.map(toWire);
+  if (value && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype) {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, toWire(item)]));
+  }
+  return value;
+}
+
+function withContext<Record extends { context: unknown } | undefined>(record: Record): Record {
+  return record && record.context instanceof Map
+    ? { ...record, context: new ReadOnlyMap(record.context) }
+    : record;
+}
+
+export async function invoke(call: RuntimeCall, client: ClientName, method: string, args: unknown[]) {
   const name = `${client}.${method}`;
   const reply = await call(client, method, encode(args, `The call to ${name}`));
   if (reply.ok) return decode(reply.value, `The result of ${name}`);
@@ -133,10 +235,11 @@ async function invoke(call: RuntimeCall, client: ClientName, method: string, arg
 // the call.
 function remoteClient<Client extends object>(
   call: RuntimeCall,
+  allowedMethods: RuntimeMethods,
   client: ClientName,
   methods: Partial<Client> = {}
 ): Client {
-  const allowed: readonly string[] = METHODS[client];
+  const allowed: readonly string[] = allowedMethods[client];
   return new Proxy(methods, {
     get: (target, method, receiver) => {
       if (typeof method !== "string" || Reflect.has(target, method)) {
@@ -148,8 +251,11 @@ function remoteClient<Client extends object>(
       if (allowed.includes(method)) {
         return (...args: unknown[]) => invoke(call, client, method, args);
       }
+      // A full runtime has no other methods. Code that checks whether a
+      // client has a method, such as `heap.readSteps`, must see none.
+      if (allowedMethods !== DELIVERY_METHODS) return undefined;
       return async () => {
-        throw new Error(`A delivery cannot call "${client}.${method}" on the runtime`);
+        throw new Error(refusal(allowedMethods, `${client}.${method}`));
       };
     },
   }) as Client;
@@ -286,10 +392,11 @@ class RemoteStoreClient extends CasStoreClient {
 }
 
 /**
- * A runtime for a delivery that runs in a different isolate from the
- * runtime's database. Its clients send each call through `call`. It supports
- * only the methods that a delivery calls. Claiming, acknowledging and the
- * other methods of a dispatcher or an SDK reject.
+ * A runtime whose clients send each call through `call`. By default it is
+ * the runtime of a delivery that runs in a different isolate from the
+ * runtime's database. It then supports only the methods that a delivery
+ * calls. Claiming, acknowledging and the other methods of a dispatcher or an
+ * SDK reject. With `methods: RUNTIME_METHODS`, it supports every method.
  */
 export class RemoteRuntime extends Runtime {
   readonly clock: () => number;
@@ -307,22 +414,62 @@ export class RemoteRuntime extends Runtime {
        * client reads these steps without a call to the runtime.
        */
       steps?: { executionId: string; records: StepRecords };
+      /** The methods that the runtime sends. @default DELIVERY_METHODS */
+      methods?: RuntimeMethods;
     } = {}
   ) {
     super();
     this.clock = options.clock ?? (() => Date.now());
+    const methods = options.methods ?? DELIVERY_METHODS;
     const send = <Result>(client: ClientName, method: string, request: unknown) =>
       invoke(call, client, method, [request]) as Promise<Result>;
     // Run the runtime's request checks here, before encoding. An invalid
     // request may fail to encode, and would then give a different error
     // from the one that a local runtime gives.
-    this.executions = remoteClient<ExecutionClient>(call, "executions", {
+    this.executions = remoteClient<ExecutionClient>(call, methods, "executions", {
+      async admit(request) {
+        const prepared = prepareExecutionAdmission(request);
+        if (!prepared.ok) {
+          return { status: "rejected", code: prepared.code, message: prepared.message };
+        }
+        return send("executions", "admit", request);
+      },
+      async get(executionId) {
+        return withContext(
+          (await invoke(call, "executions", "get", [executionId])) as ExecutionRecord | undefined
+        );
+      },
+      async list(request) {
+        prepareExecutionListRequest(request);
+        const page = (await invoke(
+          call,
+          "executions",
+          "list",
+          request === undefined ? [] : [request]
+        )) as ExecutionListPage;
+        return { ...page, executions: page.executions.map(withContext) };
+      },
+      async acknowledge(request) {
+        // Encode the outcome as the local runtime does, so that an outcome
+        // that cannot be stored fails here with the same error.
+        const outcome = decodeWorkflowRunOutcome(encodeWorkflowRunOutcome(request.outcome));
+        return send("executions", "acknowledge", { ...request, outcome });
+      },
+      async claimDue(request) {
+        const { onDeliveryLimit, ...rest } = request;
+        const reply = await send<{
+          leases: ExecutionLease[];
+          limited: { executionId: string; deliveries: number }[];
+        }>("executions", "claimDue", { ...rest, ...(onDeliveryLimit ? { onDeliveryLimit: true } : {}) });
+        for (const event of reply.limited) onDeliveryLimit?.(event);
+        return reply.leases;
+      },
       async start(request) {
         const prepared = prepareExecutionStart(request);
         return prepared.ok ? send("executions", "start", request) : prepared.result;
       },
     });
-    this.effects = remoteClient<EffectClient>(call, "effects", {
+    this.effects = remoteClient<EffectClient>(call, methods, "effects", {
       async begin(request) {
         prepareEffectBegin(request);
         return send("effects", "begin", request);
@@ -336,10 +483,10 @@ export class RemoteRuntime extends Runtime {
         return send("effects", "watch", request);
       },
     });
-    const heap = remoteClient<HeapClient>(call, "heap");
+    const heap = remoteClient<HeapClient>(call, methods, "heap");
     const { steps } = options;
     this.heap = steps ? cachedHeap(heap, steps.executionId, steps.records) : heap;
-    this.joins = remoteClient<JoinClient>(call, "joins");
+    this.joins = remoteClient<JoinClient>(call, methods, "joins");
     this.stores = new RemoteStoreClient(call);
   }
 }

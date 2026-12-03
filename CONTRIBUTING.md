@@ -27,7 +27,7 @@ Each folder in `packages/` is a private workspace package named `@durable/<folde
 - `packages/sdk` – The workflow API, the step runner, and the local and HTTP SDKs
 - `packages/http-server` – HTTP route handlers and middleware
 - `packages/sqlite-runtime` – `SqliteRuntime`, with the Bun and Node drivers
-- `packages/cloudflare` – The SQLite driver for Durable Object storage, the dispatcher that claims on its alarm, the four destinations, and the remote runtime and delivery protocol that a delivery uses when it runs outside the dispatcher
+- `packages/cloudflare` – The SQLite driver for Durable Object storage, the dispatcher that claims on its alarm, the four destinations, and the remote runtime and delivery protocol that a delivery uses when it runs outside the dispatcher, and the runtime object of a remote store with its client (`src/remote.ts`, published as `@notation/durable/remote`)
 - `packages/worker-invoker` – The invoker that runs each delivery in a worker process, and the worker
 - `packages/runtime-conformance` – Qualification suites for runtimes
 - `packages/load-test` – The load suite: workflows every host mounts, and a driver that triggers them through an SDK
@@ -137,18 +137,21 @@ A step function may run in another instance than the object that admitted its ex
 
 `evict-many` runs `evict` on ten objects with delays from 5 to 60 minutes (`E2E_EVICT_DELAYS_MS`). A run fails unless a different instance ran the step after the delay, so it does not pass on local workerd, which keeps the object in memory. `deploy` needs a `wrangler deploy` with a changed `padding.ts` about 20 seconds after it starts. Each `run.ts` process uses a new object unless `E2E_OBJECT` names one, so scenarios can run at the same time in separate processes.
 
-Four more suites run inside workerd with `@cloudflare/vitest-plugin`, on real Durable Object storage and alarms. They need no Cloudflare account and no build, and CI runs them in the `workerd` job. `test/cloudflare-e2e/conformance` runs the runtime conformance suites. `test/cloudflare-e2e/host` runs the workflow object's scenarios; its alarms are the ones workerd fires. Local workerd puts every instance of a class in one isolate and has no CPU limit, so the suite covers the calls between an object and the instances that run its deliveries, and the deployed scenarios cover the isolation.
+Five more suites run inside workerd with `@cloudflare/vitest-plugin`, on real Durable Object storage and alarms. They need no Cloudflare account and no build, and CI runs them in the `workerd` job. `test/cloudflare-e2e/conformance` runs the runtime conformance suites. `test/cloudflare-e2e/host` runs the workflow object's scenarios; its alarms are the ones workerd fires. Local workerd puts every instance of a class in one isolate and has no CPU limit, so the suite covers the calls between an object and the instances that run its deliveries, and the deployed scenarios cover the isolation.
 
 ```sh
 node ./node_modules/vitest/vitest.mjs run --root test/cloudflare-e2e/conformance
 node ./node_modules/vitest/vitest.mjs run --root test/cloudflare-e2e/host
 node ./node_modules/vitest/vitest.mjs run --root test/cloudflare-e2e/service
 node ./node_modules/vitest/vitest.mjs run --root test/cloudflare-e2e/destinations
+node ./node_modules/vitest/vitest.mjs run --root test/cloudflare-e2e/remote
 ```
 
 `test/cloudflare-e2e/service` runs a dispatcher with `toService` and a second Worker script with a `WorkflowService` entrypoint. The plugin runs a second script only as JavaScript, so `vitest.config.mts` bundles `deliveries.ts` with esbuild before the suite starts.
 
 `test/cloudflare-e2e/destinations` runs one set of workflow tests against a dispatcher of each destination: `inDispatcher`, `toDurableObject`, `toService` and `toQueue`. The tests make every kind of call that workflow code makes to the runtime: steps, retries, delays, children and joins, stores, effects, `step.all` and cancellation. For the three destinations outside the dispatcher, each call crosses workerd's RPC. It is set up as the `service` suite is, with a second script for `WorkflowService`, and the Queue consumer in the script under test. A change to the delivery protocol or to a destination should pass it for all four.
+
+`test/cloudflare-e2e/remote` tests the runtime object of a remote store (`RuntimeObject` and `runtimeFetch`) and its client (`connectRemoteRuntime`). The runtime conformance suites run over real WebSockets through the Worker. `rollback.workerd.mts` makes each runtime method that writes fail after its writes, once by making the write of its reply row throw and once by making the commit fail, and checks that the method's writes are gone. `test/remote-store.test.ts` and `test/remote-store-conformance.test.ts` run the same client against the object's host over a fake socket, in `pok test bun`. They cover reconnects, calls that are sent again, confirmations and wakes.
 
 `pok test isolated` runs the whole suite again with `DURABLE_TEST_DELIVERIES=isolated`. `vitest.config.ts` then replaces `@durable/test-invoker` with `test/isolated-test-invoker.ts`, which runs each delivery as a delivery outside the Cloudflare dispatcher runs: the request, each call and the report are encoded, and the workflow reaches the runtime through the remote runtime. A test that depends on a delivery running in the dispatcher's process is skipped in this mode with `test.skipIf(ISOLATED_DELIVERIES)`, and a comment says why.
 

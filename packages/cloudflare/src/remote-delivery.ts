@@ -10,7 +10,6 @@ import {
   type EncodedWorkflowRunOutcome,
   type ExecutionCancellation,
   type ExecutionLease,
-  type HeapRecord,
   type WorkflowEvent,
   type WorkflowRouter,
 } from "@durable/core";
@@ -20,6 +19,7 @@ import type { Delivery, DeliveryReport } from "./destination";
 import type { DurableObjectNamespaceLike } from "./storage";
 import {
   RemoteRuntime,
+  collectSteps,
   decodeError,
   encodeError,
   serveRuntime,
@@ -28,6 +28,8 @@ import {
   type RuntimeReply,
   type StepRecords,
 } from "./remote-runtime";
+
+export { collectSteps };
 
 /**
  * The version of the calls between the dispatcher and a delivery that runs
@@ -196,23 +198,6 @@ export interface DispatcherDeliveryMethods {
   durableRenewDelivery(lease: DeliveryLease): Promise<LeaseStatus>;
   /** Reports how the delivery under `lease` ended. */
   durableReportDelivery(lease: DeliveryLease, reply: DeliveryReply): Promise<void>;
-}
-
-/**
- * The maximum total length, in characters, of the step records in a start
- * request. The delivery reads each record beyond this limit with a separate
- * call to the runtime.
- */
-const MAX_STEP_RECORD_CHARACTERS = 1_000_000;
-
-export function collectSteps(records: Iterable<[string, HeapRecord]>): StepRecords {
-  const steps: StepRecords = {};
-  let characters = 0;
-  for (const [stepKey, record] of records) {
-    characters += record.stepResponseJson.length;
-    steps[stepKey] = characters <= MAX_STEP_RECORD_CHARACTERS ? record : null;
-  }
-  return steps;
 }
 
 /**
