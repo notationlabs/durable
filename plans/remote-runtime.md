@@ -27,7 +27,9 @@ const runtime = await connectRemoteRuntime({
 
 The dispatcher does not poll every 10 ms against a remote runtime. The store tells each connected process when an execution became due, and the dispatcher claims then. A wake that arrives while a claim is in flight makes the dispatcher claim again when that claim ends. The dispatcher also claims at the wake time of a `step.delay`. A slow poll remains, for a wake that was lost with a dropped connection.
 
-A caller that waits for the execution with `createExecutionObserver` also sets a slow `pollInterval`, because the default reads the record every 25 ms. The dispatcher in the same process signals the end of the execution to the observer, so the wait still ends at once.
+When a delivery starts, the local process reads the step records of its execution in a single call. It answers later step reads from that copy and from its own writes, as `cachedHeap` does for a delivery on Cloudflare.
+
+A caller that waits for the execution with `createExecutionObserver` also sets a slow `pollInterval`, because the default reads the record every 25 ms. The dispatcher in the same process signals the end of the execution to the observer, so the wait still ends immediately.
 
 ### On Cloudflare
 
@@ -54,9 +56,9 @@ Each deployment has its own runtime object. The object's name is the deployment 
 
 The local process holds a WebSocket to the runtime object. Each runtime call, such as `executions.claimDue`, is a message, and the object answers it with a reply. The object accepts the socket with the Hibernation API, so Cloudflare does not bill it while the socket is idle.
 
-A connection can drop after a call has committed and before its reply arrives. The local process then sends the call again, and the call must not run again. So the object stores each reply, in the same commit as the call's writes, until the process confirms that it received the reply. A repeated call gets the stored reply.
+A connection can drop after a call has committed and before its reply arrives. The local process then sends the call again, and the call must not run again. So the object stores the reply of each call that writes, in the same commit as the call's writes, until the process confirms that it received the reply. A repeated call gets the stored reply. A call that only reads is safe to repeat, and its reply is not stored. This also keeps a large store state out of the reply table, where a row can hold 2 MB.
 
-A Durable Object commits together the writes that it makes without waiting for I/O in between. So the object must not wait for I/O between a call's writes and the write of its reply. A test in workerd makes the commit of the reply row fail, and checks that the call's writes are gone too. It does this for each runtime method, so a method that later starts to wait for I/O fails the test.
+A Durable Object commits together the writes that it makes without waiting for I/O in between. So the object must not wait for I/O between a call's writes and the write of its reply. A statement that fails does not undo the earlier writes of the same commit. So when the write of the reply throws, the object must undo the call's writes itself, for example with a transaction around the call and the reply. A test in workerd makes the write of the reply row throw, and makes its commit fail, and checks each time that the call's writes are gone too. It does this for each runtime method that writes, so a method that later starts to wait for I/O fails the test.
 
 A process sends its protocol version when it connects. The object refuses a process whose version differs from its own.
 
@@ -87,9 +89,11 @@ Notation creates the Worker with a bootstrap command, which runs a Notation depl
 
 **A Durable Object, not D1.** A local process can call D1 through its REST API, so D1 does not need a Worker. But each `SqliteRuntime` method reads, decides in JavaScript and writes in the same transaction, and D1's API cannot keep a transaction open between a read and a later write. A Durable Object runs `SqliteRuntime` unchanged, with the driver that `packages/cloudflare` already has, and it already passes the conformance suites.
 
-**A WebSocket, not HTTP requests.** A pushed wake starts a waiting deploy when the hold is released, not at the next poll. A call costs less: the Worker is invoked for the connection and not for each call, and Cloudflare bills 20 incoming messages as a single request. The stored replies would be needed with HTTP too, because a reply can be lost on a WebSocket and on an HTTP request.
+**A WebSocket, not HTTP requests.** A pushed wake starts a waiting deploy when the hold is released, not at the next poll. A call costs less: the Worker is invoked for the connection and not for each call, and Cloudflare bills 20 incoming messages as a single request. A call is also a little faster: a median of 62 ms against 70 ms, measured from London against a deployed object. The stored replies would be needed with HTTP too, because a reply can be lost on a WebSocket and on an HTTP request.
 
 **Stored replies, not a rule for each method.** Most runtime methods are safe to repeat, but `claimDue` is not. A repeated `claimDue` returns an empty list, because the earlier call holds the lease, and the execution waits for that lease to expire. Storing replies covers every method, including methods added later.
+
+**A call takes about 60 ms, so the local process avoids calls.** With a SQLite file, a call is a local write. Against a deployed object, a call that writes took a median of 62 ms. A Notation deploy makes about 30 calls for each resource that it creates and about 18 for each resource that does not change, and about a third of them are step reads. With the copy of the step records, the calls add about 1.5 s for each created resource and about 0.8 s for each unchanged resource. The measurements are in `probes/cloudflare/ws-probe/RESULTS.md`.
 
 **The dispatcher takes the wake time from the delivery's outcome.** A delivery that ends at a `step.delay` reports its wake time to the dispatcher, so the dispatcher can set a timer for it. The alternative is that the runtime returns the next claim time with each claim, which changes `ExecutionClient` for every runtime. An execution that becomes due for another reason, such as a store commit, is covered by the pushed wake. An expired lease is covered by the slow poll.
 
