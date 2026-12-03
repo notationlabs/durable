@@ -293,7 +293,7 @@ function createHost(
     try {
       while (requested || loop.waiting > 0) {
         requested = false;
-        await loop.tick(false);
+        await loop.tick();
         // The tick has claimed what it could, so nothing is about to claim an
         // execution that is still due, unless a write has asked for another.
         arm(!requested);
@@ -411,7 +411,7 @@ function createHost(
         // start call is made in the handler's first turn.
         alarmClaiming = true;
         try {
-          await loop.tick(true);
+          await loop.tick({ remote: true });
         } finally {
           alarmClaiming = false;
         }

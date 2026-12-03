@@ -144,9 +144,9 @@ export function createClaimLoop(params: {
     return true;
   };
 
-  // The `count` lowest slots that no lease holds.
-  const freeSlotNumbers = (count: number) => {
-    const used = new Set<number>();
+  // The `count` lowest slots that no lease holds and that are not in `skip`.
+  const freeSlotNumbers = (count: number, skip: ReadonlySet<number>) => {
+    const used = new Set(skip);
     for (const entry of held.values()) if (entry.slot !== undefined) used.add(entry.slot);
     const slots: number[] = [];
     for (let slot = 0; slots.length < count; slot++) if (!used.has(slot)) slots.push(slot);
@@ -163,16 +163,23 @@ export function createClaimLoop(params: {
     return count;
   };
 
-  // Drops the leases that expired without a report, and tells their
-  // destinations. Their slots are free already, as `leasedBy` does not count
-  // them, so the claim that follows the sweep in `tick` takes them.
+  // Drops the leases that expired without a report, tells their
+  // destinations, and returns the slot numbers of those leases.
+  //
+  // `tick` does not give these slots to the claim that follows the sweep.
+  // `ended` sends a stop to the slot and does not wait for it, so the stop
+  // and a start in the same slot can reach the instance in either order. A
+  // stop that arrives first aborts the instance, and the start can then fail.
   const sweep = () => {
     const now = runtime.clock();
+    const freed = new Set<number>();
     for (const [executionId, entry] of held) {
       if (entry.expiresAt <= now) {
+        if (entry.slot !== undefined) freed.add(entry.slot);
         forget({ executionId, token: entry.token, expiresAt: entry.expiresAt }, "expired");
       }
     }
+    return freed;
   };
 
   // Drops a lease whose delivery `dispatch` did not start, without telling
@@ -236,7 +243,7 @@ export function createClaimLoop(params: {
       token: lease.token,
       expiresAt: result.lease.expiresAt,
       route,
-      ...(slot !== undefined ? { slot } : {}),
+      slot,
     });
     return result;
   };
@@ -268,7 +275,7 @@ export function createClaimLoop(params: {
         token: lease.token,
         expiresAt: lease.expiresAt,
         route,
-        ...(slot !== null && route.started.usesSlots ? { slot } : {}),
+        slot: slot !== null && route.started.usesSlots ? slot : undefined,
       });
     }
   }
@@ -299,7 +306,7 @@ export function createClaimLoop(params: {
     },
     lease,
     ...(record.cancellation ? { cancellation: record.cancellation } : {}),
-    ...(slot !== undefined ? { slot } : {}),
+    slot,
   });
 
   // Reads the record of a claimed execution and starts its delivery.
@@ -335,12 +342,14 @@ export function createClaimLoop(params: {
     }
   };
 
-  const claim = async (route: ConnectedRoute) => {
+  // Claims what is due for `route`. A destination with `usesSlots` gets no
+  // slot number that is in `swept`.
+  const claim = async (route: ConnectedRoute, swept: ReadonlySet<number>) => {
     const slots = freeSlots(route);
     if (slots <= 0) return 0;
     route.claiming += slots;
     const { deliveryLimitHint } = route.destination;
-    const numbers = route.started.usesSlots ? freeSlotNumbers(slots) : undefined;
+    const numbers = route.started.usesSlots ? freeSlotNumbers(slots, swept) : undefined;
     let leases: ExecutionLease[];
     try {
       leases = await executions.claimDue({
@@ -361,13 +370,12 @@ export function createClaimLoop(params: {
         token: lease.token,
         expiresAt: lease.expiresAt,
         route,
-        ...(slot !== undefined ? { slot } : {}),
+        slot,
       });
       const task: Promise<void> = dispatch(route, lease, slot);
-      if (route.started.outlivesDispatcher) {
-        params.ctx.waitUntil(task);
-        return;
-      }
+      // `dispatch` catches its errors, so the task can float. In a Durable
+      // Object, `ctx.waitUntil` would make no difference.
+      if (route.started.outlivesDispatcher) return;
       const tracked = task.finally(() => {
         local.delete(tracked);
       });
@@ -380,17 +388,18 @@ export function createClaimLoop(params: {
     /**
      * Drops the leases that have expired, then claims what is due for every
      * route with a free slot and starts the deliveries. The routes whose
-     * deliveries run outside the dispatcher claim only with `remote`.
+     * deliveries run outside the dispatcher claim only with `remote: true`.
      * Resolves with the number of executions claimed, without waiting for
      * their deliveries.
      *
-     * With `remote`, every start call is made before the first await on I/O.
+     * With `remote: true`, every start call is made before the first await
+     * on I/O.
      */
-    async tick(remote: boolean) {
-      sweep();
+    async tick({ remote = false }: { remote?: boolean } = {}) {
+      const swept = sweep();
       let claimed = 0;
       for (const route of routes) {
-        if (remote || !route.started.outlivesDispatcher) claimed += await claim(route);
+        if (remote || !route.started.outlivesDispatcher) claimed += await claim(route, swept);
       }
       return claimed;
     },

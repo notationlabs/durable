@@ -229,7 +229,7 @@ test("each delivery gets the lowest free slot, and a new instance reads the slot
   expect(remote.started[2].slot).toBe(1);
 });
 
-test("a slot whose lease expired is given to the next delivery at once", async () => {
+test("a slot whose lease expired is not given to a delivery that starts in the same tick, and later ticks reuse it", async () => {
   const ended: [string, string, number | undefined][] = [];
   const remote = createRemote(
     { concurrency: 1, leaseDuration: 200 },
@@ -245,7 +245,13 @@ test("a slot whose lease expired is given to the next delivery at once", async (
   await sdk.trigger({ workflowId: "workflow", executionId: "next" });
   await expect.poll(() => startedIds(remote), { timeout: 3_000 }).toEqual(["expires", "next"]);
   expect(ended).toEqual([["expires", "expired", 0]]);
-  expect(remote.started.map((delivery) => delivery.slot)).toEqual([0, 0]);
+  // The stop for slot 0 may still be on its way, so "next" gets slot 1.
+  expect(remote.started.map((delivery) => delivery.slot)).toEqual([0, 1]);
+
+  await remote.settle(remote.started[1], "done");
+  await sdk.trigger({ workflowId: "workflow", executionId: "last" });
+  await expect.poll(() => startedIds(remote)).toEqual(["expires", "next", "last"]);
+  expect(remote.started[2].slot).toBe(0);
 }, 10_000);
 
 test("a delivery that never reports is started again after its lease expires", async () => {
