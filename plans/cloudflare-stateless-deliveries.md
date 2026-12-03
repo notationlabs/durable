@@ -5,11 +5,11 @@ samepage:
 ---
 # Design: deliveries on Cloudflare that the dispatcher does not wait for
 
-Today a Durable Object waits while workflow code runs, and Cloudflare bills it for the wait. This design changes where workflow code runs and who waits for it. It is built on the branch `cloudflare-durable-object` (PR 64). Section 7 lists the branches.
+Cloudflare bills a Durable Object for every second that it waits. So in this design the dispatcher, the Durable Object that holds the executions, never waits while workflow code runs elsewhere. The design says where workflow code runs and how a delivery reports back to the dispatcher.
 
 ## Terms
 
-- **Dispatcher** – The Durable Object that holds the execution records and the alarm, claims the executions that are due and starts their deliveries. Today's docs call it the object.
+- **Dispatcher** – The Durable Object that holds the execution records and the alarm, claims the executions that are due and starts their deliveries.
 - **Delivery** – One run of a workflow's code, from where the execution resumes until it finishes or reaches a `step.delay` or a wait.
 - **Destination** – Where a delivery runs. There are four.
 - **Lease** – The dispatcher's record that one delivery of an execution is running. When a lease expires without an outcome, the dispatcher starts another delivery of that execution.
@@ -357,33 +357,19 @@ What a step can rely on as a service delivery:
 - **15 to 29 s** – Finishes, and may run twice. If Cloudflare stops the delivery during the step, the next delivery starts with that step and has the full 30 s.
 - **Over 30 s** – Never finishes. After three deliveries the execution fails with a `DeliveryLimitError` that says to give the workflow another destination.
 
-### Changes to the code in PR 64
-
-The Cloudflare package is not on `main` yet. It is in PR 64, so this design changes names and options before their first release, and no published API breaks.
-
-| In PR 64 now | Becomes |
-| :--- | :--- |
-| `WorkflowObject`, the class of the dispatcher | `DispatcherObject` |
-| `WorkflowObject({ router })` | `DispatcherObject({ workflows: toDurableObject(binding) })` and a `WorkflowObject` class |
-| `isolateDeliveries: false` | `workflows: inDispatcher(router)` |
-| `router` on the dispatcher's class | `router` on the class that runs the workflow, or the argument of `inDispatcher` |
-| `concurrency`, `leaseDuration`, `maxExpiredDeliveries` on the dispatcher's class | The same options on each destination |
-| The objects that run deliveries are instances of the dispatcher's class | They are instances of a `WorkflowObject` class, with its own binding and migration |
-| `createWorkflowObject`, for a dispatcher class written by hand | `createDispatcherObject`. It runs every delivery in the dispatcher and keeps its options |
-
 ## 2. Cost
 
 US dollars for one million executions, beyond the monthly allowances of the Workers Paid plan, without storage.
 
-| Workflow | `inDispatcher` | `toDurableObject` in PR 67 | `toDurableObject` in this design | `toService` | `toQueue` | Cloudflare Workflows |
+| Workflow | `inDispatcher` | `toDurableObject`, dispatcher waits | `toDurableObject` | `toService` | `toQueue` | Cloudflare Workflows |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | One step, no wait | $11.2 | $11.4 | $14.0 | $13.8 | $18.5 | $8.30 |
 | 10 steps that each wait 1 s | $37.0 | $56 | $41.5 | $24.7 | $29.5 | $80.4 |
 | One step that waits 30 s | $63.2 | $116 | $65.4 | not possible | $21.8 | $8.30 |
 | 5 sleeps of 1 s | $59.5 | $61 | $65.7 | $64.1 | $92.2 | $88.3 |
 
-- **Measured on 2026-12-03** on deployed Workers, at commit f32efa1: every column except `toDurableObject` in PR 67. The method is the one of PR 67 and of the run on 2026-12-01. Each dispatcher counts its own requests, rows, alarm writes and active time. Each call from a delivery to the dispatcher is one request. A `WorkflowObject` instance is billed for the wall time of its delivery. `toService` pays no request charge for a call through a service binding. `toQueue` pays $1.20 for each message and $0.30 for each consumer invocation. The CPU time of the service Worker and the Queue consumer comes from Cloudflare's analytics. The raw output is `bench/cloudflare/results/2026-12-03-raw.md`, and the summary is `bench/cloudflare/results/2026-12-03.md`.
-- **`toDurableObject` in PR 67** is the figure from that PR. The code that it measured, a dispatcher that waits for each delivery, is gone, so it was not run again.
+- **Measured on 2026-12-03** on deployed Workers, at commit f32efa1: every column except "`toDurableObject`, dispatcher waits". The method is the one of the run on 2026-12-01. Each dispatcher counts its own requests, rows, alarm writes and active time. Each call from a delivery to the dispatcher is one request. A `WorkflowObject` instance is billed for the wall time of its delivery. `toService` pays no request charge for a call through a service binding. `toQueue` pays $1.20 for each message and $0.30 for each consumer invocation. The CPU time of the service Worker and the Queue consumer comes from Cloudflare's analytics. The raw output is `bench/cloudflare/results/2026-12-03-raw.md`, and the summary is `bench/cloudflare/results/2026-12-03.md`.
+- **`toDurableObject`, dispatcher waits** comes from an earlier run of the benchmark, with a dispatcher that waited for each delivery. That code is not kept, so it was not run again. The column shows what the waiting costs.
 - **An execution alone costs about $2 more than on 2026-12-01** with `toDurableObject`, `toService` and `toQueue`. The dispatcher now starts these deliveries only from its alarm. For one execution alone, this writes the alarm 2 more times and adds one alarm request. With `toDurableObject` and `toService`, one step wrote 13 rows, against 11 on 2026-12-01. In a burst, many deliveries share one alarm, and the difference is smaller.
 - **The dispatcher's duration is close to 0 ms** with these three destinations. It does not wait for a start call any more, and its handlers do only SQLite work, which does not advance the clock of a Worker. Cloudflare bills the wall time of a request, which also holds the wait for storage to confirm a write. Workers Observability gave a mean wall time of 34 to 52 ms for each RPC call to these dispatchers, most of which are calls from deliveries, in a period that also held bursts. If each call were billed for that whole time, the figures would rise by about $0.06 for each call: $0.30 for one step, and $6 for 100 steps.
 - **`toService` costs the least where steps wait**, because nothing is billed while a step waits and a call through a service binding has no request charge. If Cloudflare did bill a request for each delivery, each `toService` figure would be $0.30 higher.
@@ -413,7 +399,7 @@ Medians in milliseconds, with the 90th percentile in brackets, on deployed Worke
 | One step to the next step | 0.31 (0.55) | 19 (33) | 18 (25) | 38 (44) | 27 (31) |
 | Longest delivery | no limit found (17 minutes run) | no limit found (30 minutes run) | 30 s | 15 minutes | — |
 
-- **Measured on 2026-12-03** at commit f32efa1, for the first three rows: the `start`, `sleep` and `chain` scenarios of the benchmark in `bench/cloudflare`, with the method of PR 67, over 3 dispatchers for each column. 21 measurements for the first row, 30 for the second and 12 for the third, in each column.
+- **Measured on 2026-12-03** at commit f32efa1, for the first three rows: the `start`, `sleep` and `chain` scenarios of the benchmark in `bench/cloudflare`, over 3 dispatchers for each column. 21 measurements for the first row, 30 for the second and 12 for the third, in each column.
 - **The fourth row** was not part of the benchmark. Its figures come from the probes. The Queue's 15 minutes is Cloudflare's documented limit for one consumer invocation, and is not measured.
 - **`toDurableObject` starts a delivery in a reused object.** The dispatcher's call that starts a delivery took 15 ms (90th percentile 28 ms) for an object of the pool that had run a delivery before. A new object of the pool took 206 to 270 ms (the medians of 5 bursts). On 2026-12-01, with a new object for each delivery, the first step started after 231 ms and the step after a sleep after 217 ms.
 - **`toService` and `toDurableObject` wait for the alarm.** Each trigger and each wake goes through the dispatcher's alarm before the delivery starts. The alarm probe measured 19 to 45 ms for this. It is most of the difference to `inDispatcher`: 48 and 54 ms to the first step, against 21 ms.
@@ -459,7 +445,7 @@ The cost, from the alarm probe: about 20 ms from a report to the next start, and
 
 ### One claim loop
 
-The dispatcher has one loop that claims and routes. It replaces the two that exist today: core's `ExecutionDispatcher`, which waits for each delivery, and the Queue prototype's claimer, which hands off. A destination is an object with one method that starts a delivery, and every destination reports through the same `settle` function.
+The dispatcher has one loop that claims and routes. It is used in place of core's `ExecutionDispatcher`, which waits for each delivery. A destination is an object with one method that starts a delivery, and every destination reports through the same `settle` function.
 
 ### How each destination starts and ends a delivery
 
@@ -566,21 +552,12 @@ Sizes: S is under a day, M is one to two days, L is three to four.
 | 5 | **`toQueue`.** The Queue prototype, taken from the branch `cloudflare-queue-deliveries` and moved onto the destination interface. The guard against a second start kept on the execution's row. The consumer's `namespace` becomes `dispatcher` | S |
 | 6 | **The map and the limits of each destination.** Keys typed from the router, `concurrency`, `leaseDuration` and `maxExpiredDeliveries` on each destination, a trigger without a destination rejected | M |
 | 7 | **Hand-over, limits and stopping.** In core, the runner takes a deadline and, at the first step boundary after it, ends the delivery as suspended until now. `handOverAfter`. The `DeliveryLimitError` for a service delivery names the 30 s limit. The dispatcher's replies carry "lease lost" and "cancelled" | M |
-| 8 | **Benchmark.** Rebase PR 67 onto this branch, add the destinations to its benchmark, run it deployed, and replace the estimates in sections 2 and 3 | M |
+| 8 | **Benchmark.** Add the four destinations to the benchmark against Cloudflare Workflows, run it deployed, and replace the estimates in sections 2 and 3 | M |
 | 9 | **Conformance, docs and changelog.** The conformance suite against all four destinations. `docs/core/cloudflare.md` rewritten around the destinations, with the setup, the limits and the tables. Reference entries. A changelog entry for the Cloudflare package | M |
 
 Each step from 2 on leaves the tests passing. Steps 3, 4 and 5 are independent of each other.
 
 After step 9, two probes on deployed Workers (`probes/cloudflare/pool-probe/RESULTS.md` and `probes/cloudflare/alarm-probe/RESULTS.md`) found the subrequest depth limit behind a 60 s stall in the benchmark, and measured a pool of objects against an object for each lease. The dispatcher now starts deliveries outside it only from its alarm, and `toDurableObject` uses a pool. See [Deliveries start only from the alarm](#deliveries-start-only-from-the-alarm) and **Delivery objects** in section 4.
-
-### Branches and pull requests
-
-| Branch | Pull request | What it holds | What happens to it |
-| :--- | :--- | :--- | :--- |
-| `cloudflare-durable-object` | 64, into `main` | The Cloudflare package as it is today, and this plan | The design is built here |
-| `cloudflare-queue-deliveries` | None | The Queue prototype: commit 8d8118f adds the option that sends each delivery to a Queue, the consumer and their workerd tests. Commit fb16781 adds the advice on batch size | Step 5 takes its code. The branch is not merged |
-| `cloudflare-bench` | 67, into `cloudflare-durable-object` | The benchmark against Cloudflare Workflows | Needs a rebase after step 2, and the new names in its Worker. Step 8 does this |
-| `load-suite` | 66, into `cloudflare-durable-object` | The load suite for every runtime | Needs a rebase after step 2, and the new names where it sets up the Cloudflare object |
 
 The code and the result files of the probes in section 6 are lost. Section 6 is the only record of their findings. The pool probe and the alarm probe ran after step 9. Their code and results are in `probes/cloudflare`.
 
