@@ -198,6 +198,11 @@ export function createFakeObject<Host extends { alarm(): Promise<void> }>(
     }
   };
   const fire = async () => {
+    // A Node timer can fire a millisecond or more before `Date.now()` reaches
+    // its time. Cloudflare calls the handler with the clock at or after the
+    // alarm time. A handler that read an earlier clock would find nothing
+    // due and set the alarm to its own scheduled time, which fires late.
+    if (fake.alarmAt !== null && Date.now() < fake.alarmAt) return schedule();
     running = true;
     const scheduled = fake.beginAlarm(fake.alarmAt === null ? retry?.scheduled : undefined);
     alarms.push(scheduled);
