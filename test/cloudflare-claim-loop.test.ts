@@ -1,6 +1,7 @@
 import pino from "pino";
 import { afterEach, expect, test } from "vitest";
 import {
+  DELIVERY_PROTOCOL,
   DispatcherObject,
   inDispatcher,
   toDurableObject,
@@ -18,11 +19,18 @@ import type {
   Destination,
   DispatcherContext,
 } from "../packages/cloudflare/src/destination";
-import { encodeWorkflowRunOutcome, type WorkflowRouter } from "@durable/core";
+import {
+  encodeWorkflowRunOutcome,
+  type ExecutionLease,
+  type WorkflowRouter,
+} from "@durable/core";
 import { createHttpSdkFactory, createWorkflow } from "@durable/sdk";
 import { createFakeObject, createFakeStorage, type FakeStorage } from "./durable-object-storage";
 
 const logger = pino({ level: "silent" });
+
+// The lease as a delivery sends it, with its protocol version.
+const sent = (lease: ExecutionLease) => ({ ...lease, protocol: DELIVERY_PROTOCOL });
 const stops: (() => void)[] = [];
 
 afterEach(() => {
@@ -135,7 +143,7 @@ test("a report only sets the alarm, and the alarm starts the next delivery in it
   // On Cloudflare, a start made while the dispatcher handles the report
   // would be part of the report's chain of calls, which Cloudflare limits
   // to about 15 calls.
-  await object.host.durable.deliveries.durableReportDelivery(remote.started[0].lease, {
+  await object.host.durable.deliveries.durableReportDelivery(sent(remote.started[0].lease), {
     status: "outcome",
     outcome: encodeWorkflowRunOutcome({ status: "completed", result: "done" }),
   });
@@ -307,7 +315,7 @@ test("a lease that is renewed after it expired counts against concurrency again"
   // redelivery delay, so the renewal finds the lease still current.
   await new Promise((resolve) => setTimeout(resolve, 300));
   const { deliveries } = object.host.durable;
-  expect(await deliveries.durableRenewDelivery(remote.started[0].lease)).toBe("current");
+  expect(await deliveries.durableRenewDelivery(sent(remote.started[0].lease))).toBe("current");
 
   await sdk.trigger({ workflowId: "workflow", executionId: "next" });
   await new Promise((resolve) => setTimeout(resolve, 50));
@@ -345,7 +353,7 @@ test("a delivery that begins after its execution has finished frees its slot", a
   await sdk.cancel("cancelled", { force: true });
   await sdk.trigger({ workflowId: "workflow", executionId: "next" });
 
-  expect(await object.host.durable.deliveries.durableBeginDelivery(remote.started[0].lease)).toBeNull();
+  expect(await object.host.durable.deliveries.durableBeginDelivery(sent(remote.started[0].lease))).toBeNull();
   await expect.poll(() => remote.started.map((d) => d.event.executionId)).toEqual([
     "cancelled",
     "next",

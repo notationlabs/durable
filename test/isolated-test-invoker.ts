@@ -12,6 +12,7 @@ import {
   type WorkflowRunner,
 } from "@durable/core";
 import {
+  DELIVERY_PROTOCOL,
   collectSteps,
   runRemoteDelivery,
   type DeliveryReply,
@@ -112,6 +113,7 @@ export function createWorkflowInvoker(params: {
           },
         };
         const request = structuredClone({
+          protocol: DELIVERY_PROTOCOL,
           dispatcherId: "dispatcher",
           event: { ...event, ...encodeExecutionEvent(event) },
           lease,

@@ -2,11 +2,20 @@ import type { Logger } from "pino";
 import type { ExecutionLease, WorkflowRouter } from "@durable/core";
 import type { DestinationLimits, WorkflowDestination } from "./destination";
 import { consoleLogger } from "./logger";
-import { runRemoteDelivery, type DispatcherDeliveryMethods } from "./remote-delivery";
+import {
+  DELIVERY_PROTOCOL,
+  DeliveryProtocolError,
+  checkStartProtocol,
+  runRemoteDelivery,
+  type DispatcherDeliveryMethods,
+} from "./remote-delivery";
+import { encodeError } from "./remote-runtime";
 import { requireBinding, type DurableObjectNamespaceLike } from "./storage";
 
 /** The body of a message that asks the queue's consumer to run one delivery. */
 export type DeliveryMessage = {
+  /** The `DELIVERY_PROTOCOL` of the dispatcher that sent the message. */
+  protocol: number;
   /** The ID of the dispatcher that claimed the delivery. */
   dispatcherId: string;
   lease: ExecutionLease;
@@ -51,7 +60,7 @@ export function toQueue<Router extends WorkflowRouter = WorkflowRouter>(
       return {
         outlivesDispatcher: true,
         async start({ lease }) {
-          await binding.send({ dispatcherId, lease });
+          await binding.send({ protocol: DELIVERY_PROTOCOL, dispatcherId, lease });
         },
       };
     },
@@ -85,6 +94,12 @@ type QueueMessageLike = {
  * The handler acknowledges a message once its delivery has run, whatever the
  * outcome. A delivery that stops is delivered again when its lease expires,
  * not when the Queue retries the message.
+ *
+ * A message from a dispatcher with another `DELIVERY_PROTOCOL` runs nothing.
+ * The handler logs a `DeliveryProtocolError`, reports the error to the
+ * dispatcher, which releases the lease, and acknowledges the message. The
+ * dispatcher delivers the execution again later. The handler does the same
+ * when the dispatcher refuses the call that begins the delivery.
  */
 export function workflowQueueConsumer<Env = any>(options: {
   router: WorkflowRouter;
@@ -115,7 +130,16 @@ export function workflowQueueConsumer<Env = any>(options: {
     const dispatcher = namespace.get(
       namespace.idFromString(body.dispatcherId)
     ) as DispatcherDeliveryMethods;
-    const request = await dispatcher.durableBeginDelivery(body.lease);
+    const lease = { ...body.lease, protocol: DELIVERY_PROTOCOL };
+    try {
+      checkStartProtocol(body, logger);
+    } catch (error) {
+      // The error report releases the lease. A dispatcher with another
+      // version refuses the report, and that refusal releases it too.
+      await dispatcher.durableReportDelivery(lease, { status: "error", ...encodeError(error) });
+      return;
+    }
+    const request = await dispatcher.durableBeginDelivery(lease);
     if (request) {
       await runRemoteDelivery(request, { router: options.router, namespace, logger, handOverAfter });
     }
@@ -133,6 +157,12 @@ export function workflowQueueConsumer<Env = any>(options: {
           await run(message.body as DeliveryMessage, namespace);
           message.ack();
         } catch (err) {
+          // The dispatcher has released the lease. A retry would be refused again.
+          if (DeliveryProtocolError.is(err)) {
+            logger.error({ err }, (err as Error).message);
+            message.ack();
+            return;
+          }
           // Only the call that begins the delivery rejects here. The
           // dispatcher begins each lease once, so a retry runs nothing if the
           // first call began the delivery and only its reply was lost. In that

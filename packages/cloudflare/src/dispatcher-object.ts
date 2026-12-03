@@ -3,7 +3,6 @@ import { DurableObject } from "cloudflare:workers";
 import type { Logger } from "pino";
 import {
   REDELIVERY_DELAY_BASE,
-  type ExecutionLease,
   type MiddlewareFunction,
   type WorkflowInvoker,
   type WorkflowRouter,
@@ -16,6 +15,7 @@ import { SqliteRuntime } from "@durable/sqlite-runtime";
 import { createClaimLoop, toRoutes, type Route } from "./claim-loop";
 import {
   serveDeliveries,
+  type DeliveryLease,
   type DeliveryReply,
   type DispatcherDeliveryMethods,
 } from "./remote-delivery";
@@ -523,19 +523,19 @@ export function DispatcherObject<Router extends WorkflowRouter>(
       return this.durable.alarm();
     }
 
-    durableBeginDelivery(lease: ExecutionLease) {
+    durableBeginDelivery(lease: DeliveryLease) {
       return this.durable.deliveries.durableBeginDelivery(lease);
     }
 
-    durableDeliveryCall(lease: ExecutionLease, ...args: Parameters<RuntimeCall>) {
+    durableDeliveryCall(lease: DeliveryLease, ...args: Parameters<RuntimeCall>) {
       return this.durable.deliveries.durableDeliveryCall(lease, ...args);
     }
 
-    durableRenewDelivery(lease: ExecutionLease) {
+    durableRenewDelivery(lease: DeliveryLease) {
       return this.durable.deliveries.durableRenewDelivery(lease);
     }
 
-    durableReportDelivery(lease: ExecutionLease, reply: DeliveryReply) {
+    durableReportDelivery(lease: DeliveryLease, reply: DeliveryReply) {
       return this.durable.deliveries.durableReportDelivery(lease, reply);
     }
   }

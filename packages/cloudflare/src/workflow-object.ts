@@ -3,7 +3,12 @@ import type { Logger } from "pino";
 import type { ExecutionLease, WorkflowRouter } from "@durable/core";
 import type { DestinationLimits, WorkflowDestination } from "./destination";
 import { consoleLogger } from "./logger";
-import { createStartRequest, runRemoteDelivery, type StartDeliveryRequest } from "./remote-delivery";
+import {
+  checkStartProtocol,
+  createStartRequest,
+  runRemoteDelivery,
+  type StartDeliveryRequest,
+} from "./remote-delivery";
 import { requireBinding, type DurableObjectNamespaceLike } from "./storage";
 
 /** The reason a `WorkflowObject` instance aborts with when the dispatcher stops its delivery. */
@@ -136,6 +141,11 @@ export type WorkflowObjectClass = new (ctx: any, env: any) => DurableObject & Wo
  * delivery there before has reported, or that its lease has expired or been
  * lost. The start aborts that delivery's signal, so workflow code that still
  * runs stops at its next step.
+ *
+ * A start from a dispatcher with another `DELIVERY_PROTOCOL` rejects with a
+ * `DeliveryProtocolError`, runs nothing and leaves the delivery that runs now
+ * alone. The dispatcher then releases the lease, and delivers the execution
+ * again later.
  */
 export function WorkflowObject<Router extends WorkflowRouter>(
   options: WorkflowObjectOptions<Router>
@@ -151,6 +161,8 @@ export function WorkflowObject<Router extends WorkflowRouter>(
         "idFromString",
         "The dispatcher namespace of WorkflowObject"
       );
+      // Checked before the delivery that runs now is aborted.
+      checkStartProtocol(request, logger);
       // A delivery that has reported, and waits only for the reply, ignores
       // the abort.
       this.#current?.stop.abort();

@@ -407,6 +407,30 @@ export function createClaimLoop(params: {
     settle,
 
     /**
+     * Refuses a call from the delivery under `lease`, such as one with
+     * another protocol version: logs `error`, stops counting the lease, and
+     * releases it without running anything for the call. A released lease
+     * does not count towards `maxExpiredDeliveries`, and the execution is
+     * delivered again after the redelivery delay.
+     */
+    async refuse(lease: ExecutionLease, error: Error) {
+      logger.error({ executionId: lease.executionId, err: error }, error.message);
+      // "lost" sends a stop to the delivery's instance, which may still run.
+      forget(lease, "lost");
+      try {
+        const released = await executions.release({ lease });
+        if (released.status === "lost") warnLeaseLost(logger, lease);
+      } catch (err) {
+        logger.error(
+          { executionId: lease.executionId, err },
+          "Failed to release a refused lease; it will expire and the execution will be redelivered"
+        );
+      } finally {
+        onSlotFreed();
+      }
+    },
+
+    /**
      * Extends `lease` by the lease duration of its route, and resolves with
      * whether the lease is still current. The route is the one that holds the
      * lease, or else the route of the execution's workflow.

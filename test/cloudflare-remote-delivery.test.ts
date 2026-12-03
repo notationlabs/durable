@@ -1,6 +1,7 @@
 import pino from "pino";
 import { afterEach, expect, test } from "vitest";
 import {
+  DELIVERY_PROTOCOL,
   DispatcherObject,
   toService,
   type DestinationLimits,
@@ -17,6 +18,9 @@ import {
 import { createFakeObject } from "./durable-object-storage";
 
 const logger = pino({ level: "silent" });
+
+// The lease as a delivery sends it, with its protocol version.
+const sent = (lease: ExecutionLease) => ({ ...lease, protocol: DELIVERY_PROTOCOL });
 const stops: (() => void)[] = [];
 
 afterEach(() => {
@@ -194,8 +198,8 @@ test("the reply to a call after a forced cancel says cancelled, and the delivery
   await sdk.cancel(executionId, { force: true });
   const [{ lease }] = service.started;
 
-  expect(await deliveries.durableRenewDelivery(lease)).toBe("cancelled");
-  expect(await deliveries.durableDeliveryCall(lease, "heap", "readStep", readStepArgs(executionId))).toMatchObject({
+  expect(await deliveries.durableRenewDelivery(sent(lease))).toBe("cancelled");
+  expect(await deliveries.durableDeliveryCall(sent(lease), "heap", "readStep", readStepArgs(executionId))).toMatchObject({
     ok: false,
     infrastructure: true,
     lease: "cancelled",
@@ -220,12 +224,12 @@ test("the replies to a delivery whose lease another claim took say lost", async 
   await expect.poll(() => service.started.length, { timeout: 5_000 }).toBe(2);
   const [first, second] = service.started;
 
-  expect(await deliveries.durableRenewDelivery(first.lease)).toBe("lost");
-  expect(await deliveries.durableDeliveryCall(first.lease, "heap", "readStep", readStepArgs(executionId))).toMatchObject({
+  expect(await deliveries.durableRenewDelivery(sent(first.lease))).toBe("lost");
+  expect(await deliveries.durableDeliveryCall(sent(first.lease), "heap", "readStep", readStepArgs(executionId))).toMatchObject({
     ok: false,
     lease: "lost",
   });
-  expect(await deliveries.durableDeliveryCall(second.lease, "heap", "readStep", readStepArgs(executionId))).toMatchObject({
+  expect(await deliveries.durableDeliveryCall(sent(second.lease), "heap", "readStep", readStepArgs(executionId))).toMatchObject({
     ok: true,
     lease: "current",
   });

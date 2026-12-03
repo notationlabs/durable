@@ -35,6 +35,7 @@ export {
   type DeliveryMessage,
   type QueueLike,
 } from "./queue";
+export { DELIVERY_PROTOCOL, DeliveryProtocolError } from "./remote-delivery";
 export type {
   DurableObjectNamespaceLike,
   DurableObjectStateLike,

@@ -4,6 +4,7 @@ import type { WorkflowRouter } from "@durable/core";
 import type { DestinationLimits, WorkflowDestination } from "./destination";
 import { consoleLogger } from "./logger";
 import {
+  checkStartProtocol,
   createStartRequest,
   runRemoteDelivery,
   type DeliveryStarter,
@@ -122,6 +123,10 @@ export type WorkflowServiceClass = new (ctx: any, env: any) => WorkerEntrypoint 
  * Cloudflare stops it after 30 s. A delivery that is stopped reports
  * nothing, and the dispatcher starts the execution again when its lease
  * expires. To run past 30 s, a delivery hands over after `handOverAfter`.
+ *
+ * A start from a dispatcher with another `DELIVERY_PROTOCOL` rejects with a
+ * `DeliveryProtocolError` and runs nothing. The dispatcher then releases the
+ * lease, and delivers the execution again later.
  */
 export function WorkflowService<Router extends WorkflowRouter>(
   options: WorkflowServiceOptions<Router>
@@ -137,14 +142,16 @@ export function WorkflowService<Router extends WorkflowRouter>(
 
   class WorkflowService extends WorkerEntrypoint implements DeliveryStarter {
     async durableStartDelivery(request: StartDeliveryRequest) {
+      const namespace = requireBinding(
+        options.dispatcher(this.env),
+        "idFromString",
+        "The dispatcher namespace of WorkflowService"
+      );
+      checkStartProtocol(request, logger);
       this.ctx.waitUntil(
         runRemoteDelivery(request, {
           router: options.router,
-          namespace: requireBinding(
-            options.dispatcher(this.env),
-            "idFromString",
-            "The dispatcher namespace of WorkflowService"
-          ),
+          namespace,
           logger,
           handOverAfter,
         })
