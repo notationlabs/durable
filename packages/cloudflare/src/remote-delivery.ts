@@ -42,9 +42,18 @@ import {
  * released, so the execution is delivered again later.
  *
  * So that two versions can still release a lease, every version keeps these
- * shapes: the first argument of each call from a delivery is the lease with
- * `protocol` on it, a Queue message has `dispatcherId` and `lease`, and
- * `durableReportDelivery` with an error report releases the lease.
+ * shapes and rules:
+ *
+ * - The first argument of each call from a delivery is the lease with
+ *   `protocol` on it.
+ * - A Queue message has `dispatcherId` and `lease`. The Queue's consumer
+ *   reads nothing else from it, and calls `durableBeginDelivery` with its own
+ *   version.
+ * - The dispatcher releases the lease of every call that it refuses, except
+ *   a refused `durableBeginDelivery` when a delivery under the lease has
+ *   begun already.
+ * - The message of a `DeliveryProtocolError` starts with
+ *   "Delivery protocol mismatch:".
  */
 export const DELIVERY_PROTOCOL = 1;
 
@@ -76,9 +85,8 @@ export class DeliveryProtocolError extends Error {
 export type DeliveryLease = ExecutionLease & { protocol: number };
 
 /**
- * Throws a `DeliveryProtocolError` and logs it when `request`, a start
- * request or a Queue message, comes from a dispatcher with another protocol
- * version.
+ * Throws a `DeliveryProtocolError` and logs it when the start request
+ * `request` comes from a dispatcher with another protocol version.
  */
 export function checkStartProtocol(
   request: { protocol?: unknown; lease?: Partial<ExecutionLease> },
@@ -163,6 +171,10 @@ export interface DispatcherDeliveryMethods {
    * lease, such as a Queue. Resolves with the delivery to run, which renews
    * its lease. Resolves with null when a delivery under this lease has begun
    * already, when the lease is lost, or when the execution has finished.
+   *
+   * When the protocol versions differ, the call rejects and releases the
+   * lease only if no delivery under it has begun. A delivery that began from
+   * another copy of the Queue message keeps its lease.
    */
   durableBeginDelivery(lease: DeliveryLease): Promise<StartDeliveryRequest | null>;
   /**
@@ -174,7 +186,7 @@ export interface DispatcherDeliveryMethods {
     ...args: Parameters<RuntimeCall>
   ): Promise<DeliveryCallReply>;
   /**
-   * Extends `lease` by its destination's lease duration. Resolves with
+   * Extends `lease` by the duration that its claim stored. Resolves with
    * `current` when it did, and otherwise with why the lease is not current.
    */
   durableRenewDelivery(lease: DeliveryLease): Promise<LeaseStatus>;
@@ -227,19 +239,20 @@ export function serveDeliveries(
 ): DispatcherDeliveryMethods {
   const call = serveRuntime(runtime);
   // Returns the lease without the protocol version, or refuses the lease and
-  // throws when the version is not this dispatcher's.
-  const accept = async (sent: DeliveryLease): Promise<ExecutionLease> => {
+  // throws when the version is not this dispatcher's. `begin` says that the
+  // call is the one that begins the delivery.
+  const accept = async (sent: DeliveryLease, begin = false): Promise<ExecutionLease> => {
     const { protocol, ...lease } = sent;
     if (protocol === DELIVERY_PROTOCOL) return lease;
     const error = new DeliveryProtocolError({ dispatcher: DELIVERY_PROTOCOL, delivery: protocol });
     if (typeof lease.executionId === "string" && typeof lease.token === "number") {
-      await loop.refuse(lease, error);
+      await loop.refuse(lease, error, { begin });
     }
     throw error;
   };
   return {
     async durableBeginDelivery(sent) {
-      const lease = await accept(sent);
+      const lease = await accept(sent, true);
       const begun = await loop.begin(lease);
       if (!begun) return null;
       return {

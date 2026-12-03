@@ -490,23 +490,25 @@ function createQueued() {
   };
 }
 
-test("the Queue's consumer acknowledges a message with another protocol version, runs nothing, and the dispatcher sends the execution again", async () => {
+test("a refused begin from a second copy of a Queue message leaves the lease to the delivery that began from the first copy", async () => {
   const queued = createQueued();
+  closeGate();
 
   const { executionId } = await queued.sdk.trigger({ workflowId: "gated" });
   await expect.poll(() => queued.messages.length).toBe(1);
-  expect(queued.messages[0].protocol).toBe(DELIVERY_PROTOCOL);
+  const [message] = queued.messages;
+  const first = queued.deliver(message);
+  await entered;
 
-  expect(await queued.deliver({ ...queued.messages[0], protocol: OTHER_PROTOCOL })).toBe("ack");
-  expect(ran).toEqual([]);
-  await expect.poll(() => queued.messages.length, { timeout: 3_000 }).toBe(2);
-  expect(await queued.object.host.durable.runtime.executions.get(executionId)).toMatchObject({
-    expiredDeliveryCount: 0,
-  });
+  queued.refuse = true;
+  expect(await queued.deliver(message)).toBe("ack");
+  queued.refuse = false;
+  openGate();
 
-  expect(await queued.deliver(queued.messages[1])).toBe("ack");
+  expect(await first).toBe("ack");
   expect(await queued.sdk.wait(executionId, { timeout: 1_000 })).toMatchObject({ status: "completed" });
   expect(ran).toEqual(["wait", "after"]);
+  expect(queued.messages).toHaveLength(1);
 }, 10_000);
 
 test("the Queue's consumer acknowledges a message whose begin the dispatcher refuses, and the dispatcher sends the execution again", async () => {

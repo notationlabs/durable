@@ -262,6 +262,57 @@ test("a slot whose lease expired is not given to a delivery that starts in the s
   expect(remote.started[2].slot).toBe(0);
 }, 10_000);
 
+test("a slot whose delivery the dispatcher refuses is not given to the next claim", async () => {
+  const ended: [string, string, number | undefined][] = [];
+  const remote = createRemote(
+    { concurrency: 1 },
+    {
+      ended(lease, reason, slot) {
+        ended.push([lease.executionId, reason, slot]);
+      },
+    }
+  );
+  const { object, sdk } = createDispatcher(remote.destination);
+
+  await sdk.trigger({ workflowId: "workflow", executionId: "refused" });
+  await expect.poll(() => startedIds(remote)).toEqual(["refused"]);
+  await sdk.trigger({ workflowId: "workflow", executionId: "next" });
+  const refused = object.host.durable.deliveries.durableRenewDelivery({
+    ...remote.started[0].lease,
+    protocol: DELIVERY_PROTOCOL + 1,
+  });
+  await expect(refused).rejects.toThrow("Delivery protocol mismatch");
+
+  await expect.poll(() => startedIds(remote)).toEqual(["refused", "next"]);
+  expect(ended).toEqual([["refused", "lost", 0]]);
+  // The stop for slot 0 may still be on its way, so "next" gets slot 1.
+  expect(remote.started[1].slot).toBe(1);
+});
+
+test("a slot whose lease a renewal finds lost is not given to the next claim", async () => {
+  const ended: [string, string, number | undefined][] = [];
+  const remote = createRemote(
+    { concurrency: 1 },
+    {
+      ended(lease, reason, slot) {
+        ended.push([lease.executionId, reason, slot]);
+      },
+    }
+  );
+  const { object, sdk } = createDispatcher(remote.destination);
+
+  await sdk.trigger({ workflowId: "workflow", executionId: "cancelled" });
+  await expect.poll(() => startedIds(remote)).toEqual(["cancelled"]);
+  await sdk.cancel("cancelled", { force: true });
+  await sdk.trigger({ workflowId: "workflow", executionId: "next" });
+  const { deliveries } = object.host.durable;
+  expect(await deliveries.durableRenewDelivery(sent(remote.started[0].lease))).not.toBe("current");
+
+  await expect.poll(() => startedIds(remote)).toEqual(["cancelled", "next"]);
+  expect(ended).toEqual([["cancelled", "lost", 0]]);
+  expect(remote.started[1].slot).toBe(1);
+});
+
 test("a delivery that never reports is started again after its lease expires", async () => {
   const remote = createRemote();
   const { sdk } = createDispatcher(remote.destination, { concurrency: 1, leaseDuration: 200 });
