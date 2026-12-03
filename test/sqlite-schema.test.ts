@@ -79,7 +79,11 @@ test("an update of an execution sets only the columns whose value changes", asyn
     // trigger `OF` a column fires for the same updates. Each trigger records
     // an update that set its column to the value the column had.
     db.run(`CREATE TEMP TABLE repeated (column_name TEXT NOT NULL)`);
-    const columns = db.query<{ name: string }>(`PRAGMA table_info(executions)`).all();
+    // A claim always sets `lease_slot`, which has no index.
+    const columns = db
+      .query<{ name: string }>(`PRAGMA table_info(executions)`)
+      .all()
+      .filter(({ name }) => name !== "lease_slot");
     expect(columns.length).toBeGreaterThan(20);
     for (const { name } of columns) {
       db.run(`
@@ -91,6 +95,28 @@ test("an update of an execution sets only the columns whose value changes", asyn
 
     expect(await runParent(db)).toMatchObject({ status: "completed", result: 3 });
     expect(db.query(`SELECT DISTINCT column_name FROM repeated`).all()).toEqual([]);
+  } finally {
+    db.close();
+  }
+});
+
+test("a claim without slots clears the slot that an earlier claim stored on the row", async () => {
+  const db = createSqliteDb({ path: ":memory:", wal: false });
+  try {
+    let now = 1_000;
+    const { executions } = new SqliteRuntime(db, { clock: () => now });
+    await executions.admit({
+      executionId: "a",
+      workflowId: "workflow",
+      params: undefined,
+      context: new Map(),
+    });
+    expect(await executions.claimDue({ limit: 1, duration: 100, slots: [3] })).toHaveLength(1);
+    expect(executions.liveLeases().map(({ slot }) => slot)).toEqual([3]);
+
+    now += 60_000;
+    expect(await executions.claimDue({ limit: 1, duration: 100 })).toHaveLength(1);
+    expect(executions.liveLeases().map(({ slot }) => slot)).toEqual([null]);
   } finally {
     db.close();
   }

@@ -342,10 +342,10 @@ export class ExecutionsDao {
    * out, and a transition that changes no column runs no statement. The
    * parent link is never written: it is immutable.
    *
-   * `leaseSlot` is written to `lease_slot` in the same statement. The column
-   * has no index, so it adds no row written.
+   * `leaseSlot` is written to `lease_slot` in the same statement, and null
+   * clears it. The column has no index, so it adds no row written.
    */
-  updateState(before: ExecutionState, after: ExecutionState, leaseSlot?: number) {
+  updateState(before: ExecutionState, after: ExecutionState, leaseSlot?: number | null) {
     const previous = toBindings(before);
     const next = toBindings(after);
     const changed = UPDATED_COLUMNS.filter(

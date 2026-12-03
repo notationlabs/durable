@@ -238,7 +238,8 @@ export class SqliteExecutionClient implements ExecutionClient {
   /**
    * Claims up to `limit` executions that are due. With `slots`, which holds
    * `limit` numbers, the claim stores `slots[i]` on the row of the lease at
-   * index `i` of the result. `liveLeases` reads the slots back.
+   * index `i` of the result. Without `slots`, the claim clears the slot on
+   * the row. `liveLeases` reads the slots back.
    */
   async claimDue(request: {
     limit: number;
@@ -276,7 +277,7 @@ export class SqliteExecutionClient implements ExecutionClient {
         this.executionsDao.updateState(
           state,
           claimed.state,
-          claimed.lease ? slots?.[leases.length] : undefined
+          claimed.lease ? (slots?.[leases.length] ?? null) : undefined
         );
         if (claimed.lease === null) {
           this.onEndedOutsideDelivery(executionId);
