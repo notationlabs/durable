@@ -375,19 +375,20 @@ The Cloudflare package is not on `main` yet. It is in PR 64, so this design chan
 
 US dollars for one million executions, beyond the monthly allowances of the Workers Paid plan, without storage.
 
-| Workflow | `inDispatcher` | `toDurableObject` today | `toDurableObject` in this design | `toService` | `toQueue` | Cloudflare Workflows |
+| Workflow | `inDispatcher` | `toDurableObject` in PR 67 | `toDurableObject` in this design | `toService` | `toQueue` | Cloudflare Workflows |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| One step, no wait | $11.2 | $11.4 | \~$12 | \~$12.5 | \~$14 | $8.30 |
-| 10 steps that each wait 1 s | $39 | $56 | \~$40 | \~$26 | \~$28 | $80 |
-| One step that waits 30 s | $68 | $116 | \~$62 | not possible | \~$17 | $8.30 |
-| 5 sleeps of 1 s | $59 | $61 | \~$62 | \~$63 | \~$71 | $88 |
+| One step, no wait | $11.2 | $11.4 | $14.0 | $13.8 | $18.5 | $8.30 |
+| 10 steps that each wait 1 s | $37.0 | $56 | $41.5 | $24.7 | $29.5 | $80.4 |
+| One step that waits 30 s | $63.2 | $116 | $65.4 | not possible | $21.8 | $8.30 |
+| 5 sleeps of 1 s | $59.5 | $61 | $65.7 | $64.1 | $92.2 | $88.3 |
 
-- **Measured:** `inDispatcher`, `toDurableObject` today and Cloudflare Workflows, from the benchmark in PR 67.
-- **Estimated:** the other three columns. The probes confirmed the part that matters: for 40 deliveries of 25 s each, the dispatcher was active for 1.7 s when it did not wait and 1003 s when it did.
-- **`toDurableObject` gets cheaper** because today two objects are billed while a step waits, the dispatcher and the delivery's object. In this design only the delivery's object is.
-- **`toService` adds about $1** to an execution: one Worker invocation ($0.30) and the calls back to the dispatcher.
-- **`toQueue` adds about $2.50:** the message ($1.20) and the calls back to the dispatcher. The figures assume the lease rules in section 4, which need one row for every 30 s that a delivery runs.
-- **Sleeps** cost the same in every Durable column, because their cost is rows written (7 for each sleep) and not waiting.
+- **Measured on 2026-12-03** on deployed Workers, at commit f32efa1: every column except `toDurableObject` in PR 67. The method is the one of PR 67 and of the run on 2026-12-01. Each dispatcher counts its own requests, rows, alarm writes and active time. Each call from a delivery to the dispatcher is one request. A `WorkflowObject` instance is billed for the wall time of its delivery. `toService` pays no request charge for a call through a service binding. `toQueue` pays $1.20 for each message and $0.30 for each consumer invocation. The CPU time of the service Worker and the Queue consumer comes from Cloudflare's analytics. The raw output is `test/cloudflare-e2e/bench/results.md` on the branch `cloudflare-bench-stateless`.
+- **`toDurableObject` in PR 67** is the figure from that PR. The code that it measured, a dispatcher that waits for each delivery, is gone, so it was not run again.
+- **An execution alone costs about $2 more than on 2026-12-01** with `toDurableObject`, `toService` and `toQueue`. The dispatcher now starts these deliveries only from its alarm. For one execution alone, this writes the alarm 2 more times and adds one alarm request. With `toDurableObject` and `toService`, one step wrote 13 rows, against 11 on 2026-12-01. In a burst, many deliveries share one alarm, and the difference is smaller.
+- **The dispatcher's duration is close to 0 ms** with these three destinations. It does not wait for a start call any more, and its handlers do only SQLite work, which does not advance the clock of a Worker. Cloudflare bills the wall time of a request, which also holds the wait for storage to confirm a write. Workers Observability gave a mean wall time of 34 to 52 ms for each RPC call to these dispatchers, most of which are calls from deliveries, in a period that also held bursts. If each call were billed for that whole time, the figures would rise by about $0.06 for each call: $0.30 for one step, and $6 for 100 steps.
+- **`toService` costs the least where steps wait**, because nothing is billed while a step waits and a call through a service binding has no request charge. If Cloudflare did bill a request for each delivery, each `toService` figure would be $0.30 higher.
+- **`toQueue` is the dearest for sleeps** ($92.2). Each of the 6 deliveries costs a message ($1.20) and an invocation ($0.30), and each delivery writes 3 more rows than with `toService`.
+- **Sleeps** cost about the same with `inDispatcher`, `toDurableObject` and `toService`, because their cost is rows written (about 7 for each sleep) and not waiting.
 
 The prices behind the figures:
 
@@ -403,21 +404,21 @@ The prices behind the figures:
 
 ## 3. Speed
 
-Medians, in milliseconds, on deployed Workers with the dispatcher in London.
+Medians in milliseconds, with the 90th percentile in brackets, on deployed Workers with the dispatcher in London. The Queue was created with `--jurisdiction eu`.
 
 | Measure | `inDispatcher` | `toDurableObject` | `toService` | `toQueue` | Cloudflare Workflows |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| Trigger to the first step starting | 9 | 18 | \~20 | 1,337 | 682 |
-| Sleep ends to the next step starting | 8 | 28 | \~10 | 580 | 27 |
-| One step to the next step | under 1 | 13 | \~10 | 146 | 25 |
-| Longest delivery | no limit found (17 minutes run) | same | 30 s | 15 minutes | — |
+| Trigger to the first step starting | 21 (30) | 48 (60) | 54 (71) | 454 (688) | 634 (790) |
+| Sleep ends to the next step starting | 9.0 (14) | 52 (99) | 53 (66) | 495 (582) | 37 (60) |
+| One step to the next step | 0.31 (0.55) | 19 (33) | 18 (25) | 38 (44) | 27 (31) |
+| Longest delivery | no limit found (17 minutes run) | no limit found (30 minutes run) | 30 s | 15 minutes | — |
 
-- **Measured with the engine:** `inDispatcher`, `toDurableObject` and `toQueue`, from the Queue probe (12 runs of each). Cloudflare Workflows is from PR 67.
-- **Estimated:** `toService`, from probe Workers without the engine. The delivery's first line ran 9 to 10 ms after the alarm's scheduled time in 20 of 20 runs, and a write to the dispatcher from another script took 10 ms.
-- **The Queue's spread is wide.** After a sleep the next step started a median 580 ms late, 2.8 s at the 90th percentile and 7.1 s at worst.
-- **The Queue's 146 ms between steps** is distance. The consumers ran in Los Angeles and San Jose, so every write crossed to London and back. Step 1 of the build finds out whether that can be changed.
-- **The Queue's 15 minutes** is Cloudflare's documented limit for one consumer invocation. It is not measured.
-- **Many at once:** a dispatcher started 1,000 service deliveries in 342 ms.
+- **Measured on 2026-12-03** at commit f32efa1, for the first three rows: the `start`, `sleep` and `chain` scenarios of the benchmark in `test/cloudflare-e2e/bench`, with the method of PR 67, over 3 dispatchers for each column. 21 measurements for the first row, 30 for the second and 12 for the third, in each column.
+- **The fourth row** was not part of the benchmark. Its figures come from the probes. The Queue's 15 minutes is Cloudflare's documented limit for one consumer invocation, and is not measured.
+- **`toDurableObject` starts a delivery in a reused object.** The dispatcher's call that starts a delivery took 15 ms (90th percentile 28 ms) for an object of the pool that had run a delivery before. A new object of the pool took 206 to 270 ms (the medians of 5 bursts). On 2026-12-01, with a new object for each delivery, the first step started after 231 ms and the step after a sleep after 217 ms.
+- **`toService` and `toDurableObject` wait for the alarm.** Each trigger and each wake goes through the dispatcher's alarm before the delivery starts. The alarm probe measured 19 to 45 ms for this. It is most of the difference to `inDispatcher`: 48 and 54 ms to the first step, against 21 ms.
+- **The Queue is late and uneven.** A step after a sleep started 495 ms late at the median and 582 ms at the 90th percentile. A second run of the `start` scenario gave 724 ms to the first step.
+- **Many at once:** with one more Durable Object in front of the dispatcher, at concurrency 10, every destination ran bursts of 300 and 1,000 three-step executions with no expired lease and no depth error. 1,000 executions finished in 10 s with `inDispatcher`, 30 s with `toDurableObject`, 25 to 30 s with `toService`, and 56 to 66 s with `toQueue`. On 2026-12-01, before the alarm start and the pool, a burst of 100 with `toDurableObject` stalled for 60 s.
 
 ## 4. Architecture
 
@@ -503,7 +504,7 @@ The HTTP routes, the SDKs, the records, the alarm rules and workflow code do not
 | A | A `WorkflowObject` may not keep running once its method has returned and the dispatcher has gone idle. If so, the object runs the delivery from its own alarm, which costs one more row for each delivery | Step 1 |
 | B | The first deploy has a cycle: the dispatcher binds the delivery Worker, and the delivery Worker binds the dispatcher's class. The probes deployed one script without its binding first | Step 1 |
 | C | The Queue's consumers ran far from the dispatcher | Step 1 |
-| D | The cost and speed figures for the three new columns are estimates | Step 8 |
+| D | The cost and speed figures for the three new columns are estimates | Step 8. Measured on 2026-12-03 |
 
 ## 6. What the probes found
 

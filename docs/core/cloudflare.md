@@ -49,6 +49,17 @@ A delivery in the dispatcher's own isolate (`inDispatcher`) goes through the sam
 
 **Why deliveries outside the dispatcher start only from the alarm.** Cloudflare limits how deep a chain of calls between Workers and Durable Objects can go. In tests on deployed Workers, the 15th call in a chain failed with `Subrequest depth limit exceeded`. A call that the dispatcher makes while it handles a call from a delivery, such as a report, is part of that delivery's chain. If the dispatcher started the next delivery inside the report, each delivery in a row would make the chain two calls deeper, and after about 7 deliveries a call would fail. When the failed call is a report, the slot stays busy until the lease expires. So a report, a step result, a renewal or a trigger only sets the alarm, one millisecond ahead. The alarm handler claims and calls `start` before it waits for anything, and does not claim again in the same run. This costs about 20 ms from a report to the next start, and 20 to 45 ms from a trigger to its first start. In a burst, many reports share one alarm.
 
+In a test on deployed Workers in December 2026, each destination ran bursts of 300 and 1,000 three-step executions at the default `concurrency` of 10. Each trigger came through one more Durable Object in front of the dispatcher, which makes every chain of calls one call deeper. No lease expired, no execution was delivered twice, and Workers Observability logged no depth error and no failed delivery:
+
+| `workflows` | 300 executions, last one done after | 1,000 executions, last one done after |
+| :--- | ---: | ---: |
+| `inDispatcher` | 2.5 to 3.8 s | 10 s |
+| `toDurableObject` | 8.4 to 9.9 s | 30 s |
+| `toService` | 5.8 to 9.2 s | 25 to 30 s |
+| `toQueue` | 26 s | 56 to 66 s |
+
+Each row is 3 runs of 300 and 2 runs of 1,000, each with a new dispatcher.
+
 ## Choosing a destination
 
 | `workflows` | Workflow code runs in | Start | Longest delivery | Billed while a step waits |
@@ -67,18 +78,21 @@ What each one is for:
 
 ### Cost
 
-US dollars for one million executions, beyond the monthly allowances of the Workers Paid plan, without storage. A figure with `~` is an estimate.
+US dollars for one million executions, beyond the monthly allowances of the Workers Paid plan, without storage.
 
 | Workflow | `inDispatcher` | `toDurableObject` | `toService` | `toQueue` | Cloudflare Workflows |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| One step, no wait | $11.2 | \~$12 | \~$12.5 | \~$14 | $8.30 |
-| 10 steps that each wait 1 s | $39 | \~$40 | \~$26 | \~$28 | $80 |
-| One step that waits 30 s | $68 | \~$62 | not possible | \~$17 | $8.30 |
-| 5 sleeps of 1 s | $59 | \~$62 | \~$63 | \~$71 | $88 |
+| One step, no wait | $11.2 | $14.0 | $13.8 | $18.5 | $8.30 |
+| 10 steps that each wait 1 s | $37.0 | $41.5 | $24.7 | $29.5 | $80.4 |
+| One step that waits 30 s | $63.2 | $65.4 | not possible | $21.8 | $8.30 |
+| 5 sleeps of 1 s | $59.5 | $65.7 | $64.1 | $92.2 | $88.3 |
 
-- **Measured** on deployed Workers: `inDispatcher` and Cloudflare Workflows.
-- **Estimated** from the prices below: `toDurableObject`, `toService` and `toQueue`. A service delivery adds about $1 to an execution: one Worker request ($0.30) and the calls back to the dispatcher. A Queue delivery adds about $2.50: the message ($1.20), the calls back to the dispatcher, and the lease renewals, which write one row each.
-- **Sleeps** cost about the same for every destination, because their cost is rows written (7 for each sleep) and not waiting.
+- **Measured** on deployed Workers in December 2026, for every column. Each dispatcher counted its own requests, rows written and active time. Each call from a delivery to the dispatcher counts as one request. A `WorkflowObject` instance is billed for the wall time of its delivery. The CPU time of the service Worker and of the Queue consumer comes from Cloudflare's analytics.
+- **A service delivery has no request charge**, because Cloudflare does not bill a call through a service binding as a request. If it did, each `toService` figure would be $0.30 higher.
+- **A Queue delivery costs a message and an invocation:** $1.20 for the message, and $0.30 for the consumer's invocation, which is counted as one Worker request.
+- **The alarm costs about $2 for one execution alone** with `toDurableObject`, `toService` and `toQueue`. The dispatcher starts these deliveries from its alarm. For one execution alone, that writes the alarm 2 more times and adds one alarm request. In a burst, many deliveries share one alarm, and the cost for each execution is smaller.
+- **The dispatcher's duration is counted from its own clock**, which does not move while it does only SQLite work. So the figures leave out the time each call waits for storage to confirm a write. With `toDurableObject`, `toService` and `toQueue`, the dispatcher's counted duration was close to 0 ms. If each call from a delivery were billed for its whole wall time in the tests, 34 to 52 ms, each call would add about $0.06 to a million executions.
+- **Sleeps** cost about the same with `inDispatcher`, `toDurableObject` and `toService`, because their cost is rows written (about 7 for each sleep) and not waiting. With `toQueue`, each wake is a new delivery with its own message.
 
 The prices behind the figures:
 
@@ -94,19 +108,20 @@ The prices behind the figures:
 
 ### Speed
 
-Medians, in milliseconds, on deployed Workers with the dispatcher in London. A figure with `~` is an estimate.
+Medians in milliseconds, with the 90th percentile in brackets, on deployed Workers with the dispatcher in London.
 
 | Measure | `inDispatcher` | `toDurableObject` | `toService` | `toQueue` | Cloudflare Workflows |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| Trigger to the first step starting | 9 | 18 | \~20 | 1,337 | 682 |
-| Sleep ends to the next step starting | 8 | 28 | \~10 | 580 | 27 |
-| One step to the next step | under 1 | 13 | \~10 | 146 | 25 |
+| Trigger to the first step starting | 21 (30) | 48 (60) | 54 (71) | 454 (688) | 634 (790) |
+| Sleep ends to the next step starting | 9.0 (14) | 52 (99) | 53 (66) | 495 (582) | 37 (60) |
+| One step to the next step | 0.31 (0.55) | 19 (33) | 18 (25) | 38 (44) | 27 (31) |
 | Longest delivery | no limit found (17 minutes run) | no limit found (30 minutes run) | 30 s | 15 minutes | — |
 
-- **Estimated:** `toService`, from test Workers without Durable. The first line of a delivery ran 9 to 10 ms after the alarm's scheduled time in 20 of 20 runs, and a write to the dispatcher from another Worker took 10 ms.
-- **The Queue's spread is wide.** After a sleep, the next step started a median of 580 ms late, 2.8 s late at the 90th percentile and 7.1 s late at worst.
-- **The Queue's 146 ms between steps** came from a Queue without a jurisdiction, whose consumers ran in the USA. Each step crossed to London and back. A Queue created in the EU jurisdiction had its consumers in central Europe, 21 ms from the dispatcher. See [Create the Queue in the dispatcher's jurisdiction](#create-the-queue-in-the-dispatchers-jurisdiction).
-- **The Queue's 15 minutes** is Cloudflare's documented limit for one consumer invocation. It is not measured.
+- **Measured** on deployed Workers in December 2026, for the first three rows, with the Queue created in the EU jurisdiction. Each figure comes from 12 to 30 measurements, spread over 3 dispatchers.
+- **The last row** comes from separate tests. The Queue's 15 minutes is Cloudflare's documented limit for one consumer invocation. It is not measured.
+- **`toDurableObject` and `toService` start from the alarm.** A trigger and the end of a sleep each wait for the dispatcher's alarm before the delivery starts. This adds about 20 to 45 ms, which is most of the difference to `inDispatcher`.
+- **A reused instance starts at once.** The dispatcher's call that starts a delivery took 15 ms (90th percentile 28 ms) for an instance of the pool that had run a delivery before, and 206 to 270 ms for a new instance.
+- **The Queue's spread is wide.** In another run of the same test, the first step started a median of 724 ms after the trigger. The Queue must be in the dispatcher's jurisdiction, or its consumers can run far from the dispatcher. See [Create the Queue in the dispatcher's jurisdiction](#create-the-queue-in-the-dispatchers-jurisdiction).
 
 ## Setup
 
@@ -220,7 +235,7 @@ export default {
 
 How the `Workflows` instances behave:
 
-- **A pool of instances** – The dispatcher names each instance after its own ID and a slot number, such as `<dispatcher ID>/3`. Each delivery gets the lowest slot that no other delivery holds, so a delivery usually runs in an instance that ran an earlier one. In tests on deployed Workers, a reused instance started a delivery in about 22 ms, and a new one in about 250 ms. An idle instance had no invocations and no wall time between deliveries. All the `toDurableObject` destinations of a dispatcher take slot numbers from one shared set, so the pool of one namespace can grow to the sum of their `concurrency`. For a while, the pool can grow beyond that, because the dispatcher can hold one lease more than `concurrency`, and because a claim does not give a delivery the slot of a lease that expired in the same alarm. When a stop aborts an instance, the next delivery in that slot starts in a new instance, which takes about 250 ms. The dispatcher stores each lease's slot on the execution's row, so a new instance of the dispatcher knows which slots are busy. A dispatcher in a jurisdiction creates its instances in the same jurisdiction.
+- **A pool of instances** – The dispatcher names each instance after its own ID and a slot number, such as `<dispatcher ID>/3`. Each delivery gets the lowest slot that no other delivery holds, so a delivery usually runs in an instance that ran an earlier one. In tests on deployed Workers, the dispatcher's call that starts a delivery took 12 to 20 ms for a reused instance, and 206 to 270 ms for a new one. An idle instance had no invocations and no wall time between deliveries. All the `toDurableObject` destinations of a dispatcher take slot numbers from one shared set, so the pool of one namespace can grow to the sum of their `concurrency`. For a while, the pool can grow beyond that, because the dispatcher can hold one lease more than `concurrency`, and because a claim does not give a delivery the slot of a lease that expired in the same alarm. When a stop aborts an instance, the next delivery in that slot starts in a new instance, which takes about 250 ms. The dispatcher stores each lease's slot on the execution's row, so a new instance of the dispatcher knows which slots are busy. A dispatcher in a jurisdiction creates its instances in the same jurisdiction.
 - **Its own isolate** – In a test on a deployed Worker, five steps that waited at the same time ran in five isolates, and none of them ran in the dispatcher's isolate.
 - **No storage** – An instance sends each step result, store update and effect to the dispatcher, which writes it to SQLite. The instance writes nothing to its own storage.
 - **Kept running by its lease renewals** – The dispatcher's call to start the delivery returns at once, and the instance runs the delivery under `ctx.waitUntil`. The delivery renews its lease every third of `leaseDuration`, which is every 20 s by default. Cloudflare ends a Durable Object call that has had nothing happen in it for 15 minutes, and these renewals are what keep a long step running. In tests on deployed Workers, an instance that ran a timer every 60 s ran a delivery for 30 minutes. Intervals longer than 60 s were not tested, so keep `leaseDuration` of `toDurableObject` at 180 s or less.
@@ -670,7 +685,7 @@ One dispatcher holds every execution in one database, and claims every delivery:
 | Limit | Value |
 | :--- | :--- |
 | Deliveries at once | `concurrency` of each destination, 10 by default |
-| Throughput | A three-minute test on a deployed Worker, with deliveries in Durable Objects and a dispatcher that waited for each one, kept up with 50 triggers per second: executions finished a median of 0.4 seconds and at most 4.6 seconds behind schedule. At 100 per second it fell behind, with a median of 13 seconds. With `inDispatcher`, a two-minute test kept up with 100 per second, a median of 25 ms behind. A dispatcher started 1,000 service deliveries in 342 ms |
+| Throughput | A three-minute test on a deployed Worker, with deliveries in Durable Objects and a dispatcher that waited for each one, kept up with 50 triggers per second: executions finished a median of 0.4 seconds and at most 4.6 seconds behind schedule. At 100 per second it fell behind, with a median of 13 seconds. With `inDispatcher`, a two-minute test kept up with 100 per second, a median of 25 ms behind. A burst of 1,000 three-step executions at the default `concurrency` finished in 10 s with `inDispatcher`, 30 s with `toDurableObject`, 25 to 30 s with `toService`, and 56 to 66 s with `toQueue`. See [How a delivery runs](#how-a-delivery-runs) |
 | Storage | Cloudflare limits a SQLite-backed Durable Object to 10 GB. Finished executions stay in the database. A one-hour test stored about 1.3 KB per execution |
 
 For more throughput or storage, use more than one dispatcher. Each name of the dispatcher's class is an independent dispatcher, with its own records, alarm and limits, so the Worker's `fetch` handler can choose one for each tenant with `env.DISPATCHER_DO.getByName(tenantId)`. Every delivery carries the ID of the dispatcher that claimed it, so one `WorkflowService` Worker or Queue consumer serves any number of dispatchers.
