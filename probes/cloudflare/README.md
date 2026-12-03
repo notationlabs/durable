@@ -18,6 +18,16 @@ The probes are not part of `pok test` or CI. To run a probe, you need a Cloudfla
 - That deliveries started in the first turn of the dispatcher's alarm handler do not hit the depth limit.
 - How late Cloudflare fires an alarm, and what happens to an alarm that is set while the alarm handler runs.
 
+`ws-probe` ran on 2026-12-03. It observes:
+
+- The latency of a message with a SQL write on a hibernating WebSocket, against an HTTP POST, and the time to open the socket.
+- That a Worker sees the `Authorization` header of a WebSocket upgrade from Node 22 and Bun.
+- Which of a data row and a reply row are committed when the object is reset or a statement fails.
+- That a message reaches a hibernated object, and that the object can send to its other sockets.
+- That an object with idle sockets records no active time.
+
+`ws-probe` keeps its raw output in `ws-probe/out`. Deploy it with `wrangler deploy --var KEY:<key>`, and put `<account-id>` in `gql.sh`.
+
 ## Before you deploy
 
 The scripts and the Wrangler configs hold two placeholders:
