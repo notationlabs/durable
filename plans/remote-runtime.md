@@ -44,7 +44,7 @@ export default {
 };
 ```
 
-The runtime object holds a `SqliteRuntime` on its own SQLite storage and answers runtime calls. It does not run workflow code, set an alarm or claim executions. `DispatcherObject` and the destinations are not part of this.
+The runtime object holds a `SqliteRuntime` on its own SQLite storage and answers runtime calls. It does not run workflow code, set an alarm or claim executions. `DispatcherObject` and the destinations are not part of this. A delivery of `DispatcherObject` can still call only the methods that it can call today.
 
 Each deployment has its own runtime object. The object's name is the deployment ID, which is the path of the URL. The Worker checks the token before a request reaches an object. The same token protects every object of the Worker.
 
