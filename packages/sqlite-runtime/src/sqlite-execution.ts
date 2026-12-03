@@ -239,7 +239,9 @@ export class SqliteExecutionClient implements ExecutionClient {
    * Claims up to `limit` executions that are due. With `slots`, which holds
    * `limit` numbers, the claim stores `slots[i]` on the row of the lease at
    * index `i` of the result. Without `slots`, the claim clears the slot on
-   * the row. `liveLeases` reads the slots back.
+   * the row. The claim also stores `duration` on the row of each lease.
+   * `liveLeases` reads the slots and durations back, and `leaseDuration`
+   * reads the duration of one lease.
    */
   async claimDue(request: {
     limit: number;
@@ -277,7 +279,9 @@ export class SqliteExecutionClient implements ExecutionClient {
         this.executionsDao.updateState(
           state,
           claimed.state,
-          claimed.lease ? (slots?.[leases.length] ?? null) : undefined
+          claimed.lease
+            ? { slot: slots?.[leases.length] ?? null, duration: request.duration }
+            : undefined
         );
         if (claimed.lease === null) {
           this.onEndedOutsideDelivery(executionId);
@@ -342,13 +346,29 @@ export class SqliteExecutionClient implements ExecutionClient {
   }
 
   /**
-   * The leases that have not expired, with the workflow and the slot of each
-   * execution. A host that counts the deliveries in flight reads them when it
-   * starts, to count the leases that an earlier instance handed out and to
-   * know which slots they hold.
+   * The leases that have not expired, with the workflow of each execution
+   * and the slot and duration that the claim stored. A host that counts the
+   * deliveries in flight reads them when it starts, to count the leases that
+   * an earlier instance handed out and to know which slots they hold. The
+   * duration is null for a lease that a claim made before the runtime stored
+   * durations.
    */
-  liveLeases(): (ExecutionLease & { workflowId: string; slot: number | null })[] {
+  liveLeases(): (ExecutionLease & {
+    workflowId: string;
+    slot: number | null;
+    duration: number | null;
+  })[] {
     return this.executionsDao.getLiveLeases(this.clock());
+  }
+
+  /**
+   * The duration that the claim of `lease` stored on the execution's row.
+   * Null when `lease` is not the execution's lease, or when a claim made
+   * before the runtime stored durations took it. A host whose leases can
+   * outlive a change of their duration renews each lease by this duration.
+   */
+  leaseDuration(lease: ExecutionLease): number | null {
+    return this.executionsDao.getLeaseDuration(lease.executionId, lease.token);
   }
 
   /**

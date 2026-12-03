@@ -470,6 +470,72 @@ test("after a workflow moves between two toDurableObject destinations, its live 
   await expect.poll(() => ended, { timeout: 3_000 }).toContainEqual(["moved", "expired", 0]);
 }, 10_000);
 
+test("after a workflow moves from toDurableObject into the dispatcher, the slot of its live lease stays busy, and the lease does not count against the dispatcher's route", async () => {
+  const pool = createRemote<Mapped>({ concurrency: 2 }, {});
+  const local = inDispatcher<Mapped>(
+    { first: workflow, second: workflow, third: workflow },
+    { concurrency: 1 }
+  );
+  const { object, sdk, redeploy } = createRedeployed({
+    first: pool.destination,
+    second: pool.destination,
+    third: pool.destination,
+  });
+
+  await sdk.trigger({ workflowId: "first", executionId: "moved" });
+  await expect.poll(() => startedIds(pool)).toEqual(["moved"]);
+  expect(pool.started[0].slot).toBe(0);
+
+  // The instance in slot 0 still runs "moved" after the deploy.
+  redeploy({ first: local, second: pool.destination, third: pool.destination });
+  await sdk.trigger({ workflowId: "second", executionId: "stays" });
+  await expect.poll(() => startedIds(pool)).toEqual(["moved", "stays"]);
+  // A start in slot 0 would abort the delivery of "moved", whose lease is current.
+  expect(pool.started[1].slot).toBe(1);
+
+  // A renewal does not make the lease count against the dispatcher's route.
+  const { deliveries } = object.host.durable;
+  expect(await deliveries.durableRenewDelivery(sent(pool.started[0].lease))).toBe("current");
+  await sdk.trigger({ workflowId: "first", executionId: "runs" });
+  expect(await sdk.wait("runs", { timeout: 1_000 })).toMatchObject({
+    status: "completed",
+    result: "never runs here",
+  });
+
+  await deliveries.durableReportDelivery(sent(pool.started[0].lease), {
+    status: "outcome",
+    outcome: encodeWorkflowRunOutcome({ status: "completed", result: "reported" }),
+  });
+  expect(await sdk.wait("moved", { timeout: 1_000 })).toMatchObject({ result: "reported" });
+  await pool.settle(pool.started[1], "done");
+  await sdk.trigger({ workflowId: "second", executionId: "reuses" });
+  await expect.poll(() => startedIds(pool)).toEqual(["moved", "stays", "reuses"]);
+  expect(pool.started[2].slot).toBe(0);
+});
+
+test("after a workflow moves to a destination with a shorter lease, a renewal extends its live lease by the duration of its claim", async () => {
+  const before = createRemote<Mapped>({ concurrency: 1, leaseDuration: 5_000 }, {});
+  const after = createRemote<Mapped>({ concurrency: 1, leaseDuration: 200 });
+  const { object, sdk, redeploy } = createRedeployed({
+    first: before.destination,
+    second: before.destination,
+    third: before.destination,
+  });
+
+  await sdk.trigger({ workflowId: "first", executionId: "moved" });
+  await expect.poll(() => startedIds(before)).toEqual(["moved"]);
+  const { lease } = before.started[0];
+
+  redeploy({ first: after.destination, second: after.destination, third: after.destination });
+  const { deliveries, runtime } = object.host.durable;
+  expect(await deliveries.durableRenewDelivery(sent(lease))).toBe("current");
+  const [live] = runtime.executions.liveLeases();
+  expect(live.executionId).toBe("moved");
+  // The delivery renews every third of 5 s. A lease of 200 ms would expire
+  // between two renewals, and the execution would be delivered again.
+  expect(live.expiresAt - Date.now()).toBeGreaterThan(4_000);
+});
+
 test("a trigger of a workflow that has no entry in the map is rejected", async () => {
   const remote = createRemote<Mapped>();
   const { sdk } = createDispatcher<Mapped>({

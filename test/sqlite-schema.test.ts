@@ -79,11 +79,11 @@ test("an update of an execution sets only the columns whose value changes", asyn
     // trigger `OF` a column fires for the same updates. Each trigger records
     // an update that set its column to the value the column had.
     db.run(`CREATE TEMP TABLE repeated (column_name TEXT NOT NULL)`);
-    // A claim always sets `lease_slot`, which has no index.
+    // A claim always sets `lease_slot` and `lease_duration`, which have no index.
     const columns = db
       .query<{ name: string }>(`PRAGMA table_info(executions)`)
       .all()
-      .filter(({ name }) => name !== "lease_slot");
+      .filter(({ name }) => name !== "lease_slot" && name !== "lease_duration");
     expect(columns.length).toBeGreaterThan(20);
     for (const { name } of columns) {
       db.run(`
@@ -117,6 +117,40 @@ test("a claim without slots clears the slot that an earlier claim stored on the 
     now += 60_000;
     expect(await executions.claimDue({ limit: 1, duration: 100 })).toHaveLength(1);
     expect(executions.liveLeases().map(({ slot }) => slot)).toEqual([null]);
+  } finally {
+    db.close();
+  }
+});
+
+test("a claim stores its duration on the row, and a lease from before the column existed has none", async () => {
+  const db = createSqliteDb({ path: ":memory:", wal: false });
+  try {
+    let now = 1_000;
+    const clock = () => now;
+    const earlier = new SqliteRuntime(db, { clock }).executions;
+    for (const executionId of ["old", "new"]) {
+      await earlier.admit({ executionId, workflowId: "workflow", params: undefined, context: new Map() });
+    }
+    const [old] = await earlier.claimDue({ limit: 1, duration: 100, filter: { executionIds: ["old"] } });
+    // The table as an earlier version left it, with a live lease on it.
+    db.run(`ALTER TABLE executions DROP COLUMN lease_duration`);
+
+    const { executions } = new SqliteRuntime(db, { clock });
+    const [claimed] = await executions.claimDue({ limit: 1, duration: 250 });
+    expect(claimed.executionId).toBe("new");
+    expect(
+      executions
+        .liveLeases()
+        .map(({ executionId, duration }) => ({ executionId, duration }))
+        .sort((x, y) => x.executionId.localeCompare(y.executionId))
+    ).toEqual([
+      { executionId: "new", duration: 250 },
+      { executionId: "old", duration: null },
+    ]);
+    expect(executions.leaseDuration(claimed)).toBe(250);
+    expect(executions.leaseDuration(old)).toBeNull();
+    // A lease that is not the row's lease has no duration.
+    expect(executions.leaseDuration({ ...claimed, token: claimed.token + 1 })).toBeNull();
   } finally {
     db.close();
   }

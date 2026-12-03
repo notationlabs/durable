@@ -108,6 +108,7 @@ export class ExecutionsDao {
       "cancellation_delivered_at INTEGER",
       "begun_lease_token INTEGER",
       "lease_slot INTEGER",
+      "lease_duration INTEGER",
     ];
     const missing = () => {
       const existing = new Set(
@@ -197,9 +198,11 @@ export class ExecutionsDao {
         Pick<ExecutionRow, "execution_id" | "workflow_id" | "lease_token"> & {
           lease_expires_at: number;
           lease_slot: number | null;
+          lease_duration: number | null;
         }
       >(
-        `SELECT execution_id, workflow_id, lease_token, lease_expires_at, lease_slot
+        `SELECT execution_id, workflow_id, lease_token, lease_expires_at, lease_slot,
+           lease_duration
          FROM executions
          WHERE next_claim_at IS NOT NULL AND lease_expires_at > $now`
       )
@@ -210,7 +213,22 @@ export class ExecutionsDao {
         token: Number(row.lease_token),
         expiresAt: Number(row.lease_expires_at),
         slot: toNumberOrNull(row.lease_slot),
+        duration: toNumberOrNull(row.lease_duration),
       }));
+  }
+
+  /**
+   * The `lease_duration` of the execution's row when lease `token` is the
+   * row's lease, or else null.
+   */
+  getLeaseDuration(executionId: string, token: number): number | null {
+    const row = this.db
+      .query<{ lease_duration: number | null }>(
+        `SELECT lease_duration FROM executions
+         WHERE execution_id = $executionId AND lease_token = $token`
+      )
+      .get({ $executionId: executionId, $token: token });
+    return toNumberOrNull(row?.lease_duration ?? null);
   }
 
   /**
@@ -342,10 +360,15 @@ export class ExecutionsDao {
    * out, and a transition that changes no column runs no statement. The
    * parent link is never written: it is immutable.
    *
-   * `leaseSlot` is written to `lease_slot` in the same statement, and null
-   * clears it. The column has no index, so it adds no row written.
+   * `claim` is written to `lease_slot` and `lease_duration` in the same
+   * statement, and a null slot clears `lease_slot`. The columns have no
+   * index, so they add no row written.
    */
-  updateState(before: ExecutionState, after: ExecutionState, leaseSlot?: number | null) {
+  updateState(
+    before: ExecutionState,
+    after: ExecutionState,
+    claim?: { slot: number | null; duration: number }
+  ) {
     const previous = toBindings(before);
     const next = toBindings(after);
     const changed = UPDATED_COLUMNS.filter(
@@ -354,9 +377,10 @@ export class ExecutionsDao {
     const bindings: SqliteParameters = { $executionId: after.executionId };
     for (const [parameter] of changed) bindings[parameter] = next[parameter];
     const columns = changed.map(([parameter, column]) => `${column} = ${parameter}`);
-    if (leaseSlot !== undefined) {
-      bindings.$leaseSlot = leaseSlot;
-      columns.push("lease_slot = $leaseSlot");
+    if (claim) {
+      bindings.$leaseSlot = claim.slot;
+      bindings.$leaseDuration = claim.duration;
+      columns.push("lease_slot = $leaseSlot", "lease_duration = $leaseDuration");
     }
     if (columns.length === 0) return;
     this.db

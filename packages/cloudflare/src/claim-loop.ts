@@ -96,7 +96,18 @@ function toRoute(destination: WorkflowDestination<any>, workflowIds?: string[]):
 
 type ConnectedRoute = Route & { started: Destination; claiming: number };
 
-type Held = { token: number; expiresAt: number; route: ConnectedRoute; slot?: number };
+type Held = {
+  token: number;
+  expiresAt: number;
+  /**
+   * The route that counts the lease against its `concurrency`. Undefined for
+   * a lease that only keeps its slot busy.
+   */
+  route?: ConnectedRoute;
+  slot?: number;
+  /** The duration that the claim stored on the row, which each renewal extends the lease by. */
+  duration?: number;
+};
 
 export type ClaimLoop = ReturnType<typeof createClaimLoop>;
 
@@ -112,7 +123,13 @@ export type ClaimLoop = ReturnType<typeof createClaimLoop>;
  * A delivery in another isolate can outlive the instance of the dispatcher
  * that started it. So the loop starts by counting every lease on the records
  * that has not expired, with its slot, for the destinations whose deliveries
- * outlive it.
+ * outlive it. It also keeps busy the slot of every other lease that has not
+ * expired, such as the lease of a workflow that a deploy moved from
+ * `toDurableObject` into the dispatcher.
+ *
+ * A renewal extends a lease by the duration that its claim stored on the
+ * row, so a lease that a deploy moved to another destination keeps the
+ * duration that its delivery renews for.
  *
  * `tick` claims for the destinations whose deliveries run outside the
  * dispatcher only when asked to. The dispatcher asks only from its alarm.
@@ -140,7 +157,7 @@ export function createClaimLoop(params: {
     const entry = held.get(lease.executionId);
     if (!entry || entry.token !== lease.token) return false;
     held.delete(lease.executionId);
-    entry.route.started.ended?.(lease, reason, entry.slot);
+    entry.route?.started.ended?.(lease, reason, entry.slot);
     return true;
   };
 
@@ -220,8 +237,17 @@ export function createClaimLoop(params: {
     }
   };
 
-  // Extends `lease` by the lease duration of `route`. A lease that is renewed
-  // counts against `route` again, even if it had expired.
+  // The duration that the claim of `lease` stored, or the lease duration of
+  // `route` for a lease that a claim made before the runtime stored durations.
+  const durationOf = (route: ConnectedRoute, lease: ExecutionLease) => {
+    const entry = held.get(lease.executionId);
+    if (entry?.token === lease.token && entry.duration !== undefined) return entry.duration;
+    return executions.leaseDuration(lease) ?? route.limits.leaseDuration;
+  };
+
+  // Extends `lease` by the duration that its claim stored. A held lease keeps
+  // its route. A lease that is not held counts against `route`, even if it
+  // had expired.
   //
   // This can put more than `concurrency` leases on `route` for a while. If
   // `sweep` drops an expired lease and a claim takes its slot, a renewal of
@@ -231,19 +257,21 @@ export function createClaimLoop(params: {
   // A lease that `sweep` dropped comes back without a slot, as its slot may
   // hold another delivery already.
   const renewOn = async (route: ConnectedRoute, lease: ExecutionLease) => {
-    const result = await executions.renew({ lease, duration: route.limits.leaseDuration });
+    const duration = durationOf(route, lease);
+    const result = await executions.renew({ lease, duration });
     if (result.status === "lost") {
       warnLeaseLost(logger, lease);
       if (forget(lease, "lost")) onSlotFreed();
       return result;
     }
     const entry = held.get(lease.executionId);
-    const slot = entry?.token === lease.token ? entry.slot : undefined;
+    const same = entry?.token === lease.token;
     held.set(lease.executionId, {
       token: lease.token,
       expiresAt: result.lease.expiresAt,
-      route,
-      slot,
+      route: same ? entry.route : route,
+      slot: same ? entry.slot : undefined,
+      duration,
     });
     return result;
   };
@@ -267,20 +295,25 @@ export function createClaimLoop(params: {
   const routeFor = (workflowId: string) =>
     routes.find((route) => route.workflowIds?.includes(workflowId) ?? true);
 
-  for (const { workflowId, slot, ...lease } of executions.liveLeases()) {
+  for (const { workflowId, slot, duration, ...lease } of executions.liveLeases()) {
     const route = routeFor(workflowId);
+    const outlives = route?.started.outlivesDispatcher === true;
     // A delivery in the dispatcher's isolate stopped with the earlier instance.
-    if (route?.started.outlivesDispatcher) {
-      held.set(lease.executionId, {
-        token: lease.token,
-        expiresAt: lease.expiresAt,
-        route,
-        // Kept even when the route has no slots now, as after a deploy that
-        // moved the workflow from `toDurableObject`: the instance in this
-        // slot still runs the delivery, and a start there would abort it.
-        slot: slot ?? undefined,
-      });
-    }
+    // A lease with a slot comes from `toDurableObject`, whose instance in
+    // that slot may still run the delivery, wherever the workflow's route is
+    // now. A start in that slot would abort the delivery.
+    if (!outlives && slot === null) continue;
+    held.set(lease.executionId, {
+      token: lease.token,
+      expiresAt: lease.expiresAt,
+      // A route in the dispatcher's isolate does not count the lease. Its
+      // pump waits only for the deliveries in this isolate, so a route that
+      // all such leases fill, with an execution due, would set the alarm
+      // 1 ms ahead again and again until the leases end.
+      ...(outlives ? { route } : {}),
+      slot: slot ?? undefined,
+      duration: duration ?? route?.limits.leaseDuration,
+    });
   }
 
   // The earliest time that `route` can claim. A route whose deliveries
@@ -374,6 +407,7 @@ export function createClaimLoop(params: {
         expiresAt: lease.expiresAt,
         route,
         slot,
+        duration: route.limits.leaseDuration,
       });
       const task: Promise<void> = dispatch(route, lease, slot);
       // `dispatch` catches its errors, so the task can float. In a Durable
@@ -434,9 +468,8 @@ export function createClaimLoop(params: {
     },
 
     /**
-     * Extends `lease` by the lease duration of its route, and resolves with
-     * whether the lease is still current. The route is the one that holds the
-     * lease, or else the route of the execution's workflow.
+     * Extends `lease` by the duration that its claim stored, and resolves
+     * with whether the lease is still current.
      */
     async renew(lease: ExecutionLease): Promise<LeaseStatus> {
       let route = held.get(lease.executionId)?.route;
@@ -452,10 +485,10 @@ export function createClaimLoop(params: {
 
     /**
      * Begins the delivery under `lease` for a destination that sends only the
-     * lease, and renews the lease. Resolves with the delivery and the lease
-     * duration of its route. Resolves with undefined when a delivery under
-     * this lease has begun already, when the lease is lost, or when the
-     * execution has finished.
+     * lease, and renews the lease. Resolves with the delivery and the
+     * duration that the lease's claim stored. Resolves with undefined when a
+     * delivery under this lease has begun already, when the lease is lost,
+     * or when the execution has finished.
      */
     async begin(lease: ExecutionLease) {
       const record = await executions.get(lease.executionId);
@@ -468,9 +501,10 @@ export function createClaimLoop(params: {
       }
       // A queue can deliver the same message more than once.
       if (!executions.beginDelivery(lease)) return undefined;
+      const leaseDuration = durationOf(route, lease);
       const renewed = await renewOn(route, lease);
       if (renewed.status === "lost") return undefined;
-      return { delivery: toDelivery(record, renewed.lease), leaseDuration: route.limits.leaseDuration };
+      return { delivery: toDelivery(record, renewed.lease), leaseDuration };
     },
 
     /**
