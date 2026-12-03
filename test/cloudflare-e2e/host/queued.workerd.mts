@@ -34,7 +34,11 @@ function createDispatcher(binding: "QUEUED" | "CAPTURED") {
   const alarms = () =>
     runInDurableObject(namespace.get(id) as never, (instance: CapturedWorkflows) => instance.alarms);
   const evict = () => evictDurableObject(namespace.get(id) as never);
-  return { sdk, take, alarms, evict };
+  const record = (executionId: string) =>
+    runInDurableObject(namespace.get(id) as never, (instance: CapturedWorkflows) =>
+      instance.durable.runtime.executions.get(executionId)
+    );
+  return { sdk, take, alarms, evict, record };
 }
 
 // Hands messages to the consumer as a queue would, and reports what it did with each.
@@ -108,6 +112,24 @@ test("a message delivered again after the dispatcher is evicted does not begin a
 
   expect(await execution.waitForResult()).toBe("held");
   expect(held.starts.get(key)).toBe(1);
+});
+
+test("a message with another protocol version is acknowledged, and the execution is sent again without counting an expired delivery", async () => {
+  const { sdk, take, record } = createDispatcher("CAPTURED");
+
+  const execution = await sdk.trigger({ workflowId: "double", params: { n: 4 } });
+  await expect.poll(() => captured.length).toBeGreaterThan(0);
+  const [message] = take();
+
+  expect(await deliver([{ ...message, protocol: message.protocol + 1 }])).toEqual(["ack"]);
+  await expect.poll(() => captured.length, { timeout: 5_000 }).toBeGreaterThan(0);
+  const messages = take();
+  expect(messages.map((next) => next.lease.token)).toEqual([message.lease.token + 1]);
+  // The consumer's report released the lease. A lease left to expire would count.
+  expect(await record(execution.executionId)).toMatchObject({ expiredDeliveryCount: 0 });
+
+  expect(await deliver(messages)).toEqual(["ack"]);
+  expect(await execution.waitForResult()).toBe(9);
 });
 
 test("a delivery whose message is lost runs again after its lease expires", async () => {
