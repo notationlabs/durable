@@ -70,7 +70,7 @@ A process sends its protocol version when it connects. The object refuses a proc
 
 Notation must decide these cases itself:
 
-- **The process that holds the deployment hold stops and never returns.** Another user's deploy then waits for it. The holder's execution record shows that it has no live lease, so Notation can offer a takeover. If the old process was only slow, the fencing token stops it at its next write.
+- **The process that holds the deployment hold stops and does not return.** Another user's deploy then waits for it. The holder's execution record shows that its lease has ended, so Notation can offer a takeover. If the old process was only slow, the fencing token stops it at its next write.
 - **Another machine resumes an execution with different workflow code.** Replay needs the code that the execution started with.
 
 ### Bootstrap
@@ -81,13 +81,13 @@ Notation creates the Worker with a bootstrap command, which runs a Notation depl
 
 **The seam is `Runtime`, not a destination.** An earlier idea was another destination next to `toQueue`: a dispatcher on Cloudflare that claims executions and hands deliveries to a local process. But Notation already runs its own dispatcher in the CLI and claims only its own execution. Cloudflare does not need to decide when an execution runs. It only needs to store the records. `Runtime` is also where other stores plug in.
 
-**A Durable Object, not D1.** D1 has a REST API and needs no Worker. But each `SqliteRuntime` method reads, decides in JavaScript and writes in the same transaction, and D1's API has no transaction that spans a read and a later write. A Durable Object runs `SqliteRuntime` unchanged, with the driver that `packages/cloudflare` already has, and it already passes the conformance suites.
+**A Durable Object, not D1.** A local process can call D1 through its REST API, so D1 does not need a Worker. But each `SqliteRuntime` method reads, decides in JavaScript and writes in the same transaction, and D1's API cannot keep a transaction open between a read and a later write. A Durable Object runs `SqliteRuntime` unchanged, with the driver that `packages/cloudflare` already has, and it already passes the conformance suites.
 
-**A WebSocket, not HTTP requests.** A pushed wake starts a waiting deploy when the hold is released, not at the next poll. A call costs less: the Worker is invoked for the connection and not for each call, and Cloudflare bills 20 incoming messages as a single request. The stored replies would be needed with HTTP too, because a reply can be lost on either.
+**A WebSocket, not HTTP requests.** A pushed wake starts a waiting deploy when the hold is released, not at the next poll. A call costs less: the Worker is invoked for the connection and not for each call, and Cloudflare bills 20 incoming messages as a single request. The stored replies would be needed with HTTP too, because a reply can be lost on a WebSocket and on an HTTP request.
 
 **Stored replies, not a rule for each method.** Most runtime methods are safe to repeat, but `claimDue` is not. A repeated `claimDue` returns an empty list, because the earlier call holds the lease, and the execution waits for that lease to expire. Storing replies covers every method, including methods added later.
 
-**An object for each deployment.** Deploys of different deployments never wait for each other, and each deployment has its own 10 GB of storage.
+**An object for each deployment.** A deploy does not wait for a deploy of a different deployment, and each deployment has its own 10 GB of storage.
 
 **The lease is not released when the socket closes.** A dropped connection is not a stopped process. The lease expires as it does today.
 
