@@ -42,10 +42,6 @@ jobs:
           node-version: 26
           cache: pnpm
       - run: pnpm install --frozen-lockfile --filter '!@notation/durable-docs'
-      # Outside the pnpm workspace. It adds workerd and the Vitest plugin; the
-      # suites import the private packages' source, so nothing is built.
-      - run: npm install
-        working-directory: test/cloudflare-e2e
       - run: node ./node_modules/vitest/vitest.mjs run --root test/cloudflare-e2e/conformance
       - run: node ./node_modules/vitest/vitest.mjs run --root test/cloudflare-e2e/host
       - run: node ./node_modules/vitest/vitest.mjs run --root test/cloudflare-e2e/service
