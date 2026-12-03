@@ -25,7 +25,7 @@ const runtime = await connectRemoteRuntime({
 
 `ExecutionDispatcher`, `WorkflowRunner`, the claim filter on the execution ID and the store handles take this runtime as they take a `SqliteRuntime`.
 
-The dispatcher does not poll every 10 ms against a remote runtime. The store tells each connected process when an execution became due, and the dispatcher claims then. It also claims at the wake time of a `step.delay`. A slow poll remains, for a wake that was lost with a dropped connection.
+The dispatcher does not poll every 10 ms against a remote runtime. The store tells each connected process when an execution became due, and the dispatcher claims then. A wake that arrives while a claim is in flight makes the dispatcher claim again when that claim ends. The dispatcher also claims at the wake time of a `step.delay`. A slow poll remains, for a wake that was lost with a dropped connection.
 
 ### On Cloudflare
 
@@ -88,6 +88,8 @@ Notation creates the Worker with a bootstrap command, which runs a Notation depl
 **A WebSocket, not HTTP requests.** A pushed wake starts a waiting deploy when the hold is released, not at the next poll. A call costs less: the Worker is invoked for the connection and not for each call, and Cloudflare bills 20 incoming messages as a single request. The stored replies would be needed with HTTP too, because a reply can be lost on a WebSocket and on an HTTP request.
 
 **Stored replies, not a rule for each method.** Most runtime methods are safe to repeat, but `claimDue` is not. A repeated `claimDue` returns an empty list, because the earlier call holds the lease, and the execution waits for that lease to expire. Storing replies covers every method, including methods added later.
+
+**The dispatcher takes the wake time from the delivery's outcome.** A delivery that ends at a `step.delay` reports its wake time to the dispatcher, so the dispatcher can set a timer for it. The alternative is that the runtime returns the next claim time with each claim, which changes `ExecutionClient` for every runtime. An execution that becomes due for another reason, such as a store commit, is covered by the pushed wake. An expired lease is covered by the slow poll.
 
 **An object for each deployment.** A deploy does not wait for a deploy of a different deployment, and each deployment has its own 10 GB of storage.
 
