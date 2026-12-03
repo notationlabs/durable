@@ -498,7 +498,15 @@ So the executions outside the dispatcher pause from the first deploy to the seco
 
 ### Changing a workflow's destination
 
-A workflow can move to another destination in a deploy, such as from `inDispatcher` to `toService`, or between two `toDurableObject` bindings. The deliveries that run at the time of the deploy behave as follows:
+**Move a workflow to another destination only when none of its deliveries is running.** For example, stop triggering the workflow, wait until its running steps finish, deploy, and then trigger it again. Executions that sleep or wait for a signal hold no lease, so they can stay. A deploy that moves a workflow while its deliveries run can run a step twice, and the second run can overlap the first:
+
+- **From `toDurableObject` to `inDispatcher`**, when another workflow still uses the pool: a new delivery can take the slot of a running delivery and stop it. The step runs again from the start, and the execution's count towards `maxExpiredDeliveries` goes up by one.
+- **To a destination with a shorter lease**, such as `toService` after a `leaseDuration` above 105 s: the lease can expire while the old delivery runs. The dispatcher starts a second delivery, and both run the same step at the same time until the old delivery's next call.
+- **Any move**: for as long as the old deliveries run, the old destination can run more deliveries than its `concurrency`.
+
+`step.effect` still runs its operation once in all of these cases. A `step.run` body must already be safe to run twice. See [When a step runs again](#when-a-step-runs-again).
+
+The deliveries that run at the time of the deploy behave as follows:
 
 - **A delivery that runs outside the dispatcher keeps running where it started.** Its step results, renewals and report still reach the dispatcher, because the dispatcher checks the lease and not the destination.
 - **The new instance of the dispatcher counts these leases against the new destination's `concurrency`** until they end, when the new destination runs outside the dispatcher. The old destination does not count them, so it can hold more deliveries than its `concurrency` for a while.
