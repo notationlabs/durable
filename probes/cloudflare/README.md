@@ -26,7 +26,7 @@ The probes are not part of `pok test` or CI. To run a probe, you need a Cloudfla
 - That a message reaches a hibernated object, and that the object can send to its other sockets.
 - That an object with idle sockets records no active time.
 
-`ws-probe` keeps its raw output in `ws-probe/out`. Deploy it with `wrangler deploy --var KEY:<key>`, and put `<account-id>` in `gql.sh`.
+The raw output of `ws-probe` was not kept either, but `ws-probe/RESULTS.md` holds its numbers. Deploy it with `wrangler deploy --var KEY:<key>`, and put `<account-id>` in `gql.sh`.
 
 ## Before you deploy
 
