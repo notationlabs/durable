@@ -303,7 +303,12 @@ function createHost(
           nudge = resolve;
           void loop.returned().then(resolve);
           // A route with every slot busy claims when a delivery returns or settles.
-          const at = loop.claimTimes().free;
+          // While the alarm handler waits here, no alarm can fire, so the
+          // wait also ends when a route outside the dispatcher can claim.
+          // The `arm` that follows then ends the handler's wait.
+          const { free, remote } = loop.claimTimes();
+          const at =
+            endAlarmWait && remote !== null && (free === null || remote < free) ? remote : free;
           if (at !== null) {
             timer = setTimeout(resolve, Math.max(MIN_CLAIM_DELAY, at - Date.now()));
           }

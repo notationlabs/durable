@@ -477,9 +477,10 @@ export function createClaimLoop(params: {
      * - `free` is the earliest claim time of the routes with a free slot
      *   whose deliveries run in the dispatcher's isolate: when the pump can
      *   claim next.
-     * - `remote` is the earliest claim time of the routes with a free slot
-     *   whose deliveries run outside the dispatcher: when the alarm must
-     *   fire to claim them.
+     * - `remote` is the earliest claim time of the routes whose deliveries
+     *   run outside the dispatcher: when the alarm must fire to claim them.
+     *   For a route that holds every slot, it is the end of its earliest
+     *   lease.
      */
     claimTimes(): { next: number | null; free: number | null; remote: number | null } {
       const earlier = (a: number | null, b: number | null) =>
@@ -490,9 +491,13 @@ export function createClaimLoop(params: {
       for (const route of routes) {
         const at = nextClaimFor(route);
         next = earlier(next, at);
-        if (freeSlots(route) <= 0) continue;
-        if (route.started.outlivesDispatcher) remote = earlier(remote, at);
-        else free = earlier(free, at);
+        if (route.started.outlivesDispatcher) {
+          // With no claim in flight, a route without a free slot holds every
+          // slot, and `at` is the end of its earliest lease.
+          if (route.claiming === 0) remote = earlier(remote, at);
+        } else if (freeSlots(route) > 0) {
+          free = earlier(free, at);
+        }
       }
       return { next, free, remote };
     },

@@ -187,6 +187,31 @@ test("a dispatcher with routes in and outside it starts the remote deliveries wh
   expect(await sdk.wait("slow", { timeout: 1_000 })).toMatchObject({ result: "released" });
 });
 
+test("an alarm handler that waits for a local delivery returns when a remote execution becomes due by the clock", async () => {
+  let release = () => {};
+  const blocked = new Promise<void>((resolve) => (release = resolve));
+  const slow = createWorkflow(async function* (step) {
+    return yield* step.run(() => blocked.then(() => "released"));
+  });
+  const router = { slow, workflow };
+  const remote = createRemote<typeof router>({ concurrency: 1, leaseDuration: 200 });
+  const { sdk } = createDispatcher<typeof router>({
+    slow: inDispatcher({ slow }),
+    workflow: remote.destination,
+  });
+
+  await sdk.trigger({ workflowId: "slow", executionId: "slow" });
+  await sdk.trigger({ workflowId: "workflow", executionId: "lost" });
+  await expect.poll(() => startedIds(remote)).toEqual(["lost"]);
+
+  // No write happens while the lease of `lost` expires. The pump that the
+  // alarm handler waits in must wake at the time the remote route can claim
+  // again, so that the handler returns and the next alarm claims.
+  await expect.poll(() => startedIds(remote), { timeout: 5_000 }).toEqual(["lost", "lost"]);
+  release();
+  expect(await sdk.wait("slow", { timeout: 1_000 })).toMatchObject({ result: "released" });
+}, 10_000);
+
 test("each delivery gets the lowest free slot, and a new instance reads the slots of the leases on the rows", async () => {
   const remote = createRemote({ concurrency: 2 }, {});
   const { object, sdk } = createDispatcher(remote.destination);
