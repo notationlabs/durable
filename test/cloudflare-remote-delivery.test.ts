@@ -2,18 +2,30 @@ import pino from "pino";
 import { afterEach, expect, test } from "vitest";
 import {
   DELIVERY_PROTOCOL,
+  DeliveryProtocolError,
   DispatcherObject,
+  WorkflowObject,
+  WorkflowService,
+  toQueue,
   toService,
+  workflowQueueConsumer,
+  type DeliveryMessage,
   type DestinationLimits,
   type WorkflowDestination,
 } from "@durable/cloudflare";
-import { durableValueCodec, type ExecutionLease, type WorkflowRouter } from "@durable/core";
+import {
+  durableValueCodec,
+  encodeWorkflowRunOutcome,
+  type ExecutionLease,
+  type WorkflowRouter,
+} from "@durable/core";
 import { createHttpSdkFactory, createWorkflow } from "@durable/sdk";
 import type { Delivery } from "../packages/cloudflare/src/destination";
 import {
   createStartRequest,
   runRemoteDelivery,
   type DispatcherDeliveryMethods,
+  type StartDeliveryRequest,
 } from "../packages/cloudflare/src/remote-delivery";
 import { createFakeObject } from "./durable-object-storage";
 
@@ -94,6 +106,9 @@ function inProcessService(
     renewEvery?: number;
     // Called before each renewal reaches the dispatcher. The renewal waits for it.
     beforeRenew?: () => Promise<void>;
+    // The protocol version that the delivery at `index` sends, as a delivery
+    // of another release would. @default DELIVERY_PROTOCOL
+    protocolOf?: (index: number) => number;
   } = {}
 ) {
   const started: Delivery[] = [];
@@ -111,15 +126,18 @@ function inProcessService(
             ...createStartRequest(dispatcher.runtime, dispatcher.ctx.id.toString(), delivery),
             renewEvery: options.renewEvery,
           };
+          const protocol = options.protocolOf?.(started.length - 1) ?? DELIVERY_PROTOCOL;
+          const as = (lease: ExecutionLease) => ({ ...lease, protocol });
           const stub = (): DispatcherDeliveryMethods => ({
-            ...methods(),
+            durableBeginDelivery: (lease) => methods().durableBeginDelivery(as(lease)),
+            durableDeliveryCall: (lease, ...args) => methods().durableDeliveryCall(as(lease), ...args),
             async durableRenewDelivery(lease) {
               await options.beforeRenew?.();
-              return methods().durableRenewDelivery(lease);
+              return methods().durableRenewDelivery(as(lease));
             },
             async durableReportDelivery(lease, reply) {
               reports.push(lease);
-              return methods().durableReportDelivery(lease, reply);
+              return methods().durableReportDelivery(as(lease), reply);
             },
           });
           void runRemoteDelivery(request, {
@@ -144,8 +162,8 @@ function inProcessService(
   };
 }
 
-function createDispatcher(destination: WorkflowDestination<Router>) {
-  const Dispatcher = DispatcherObject<Router>({ workflows: destination, logger, basePath: "/durable" });
+function createDispatcher(destination: WorkflowDestination<Router>, log = logger) {
+  const Dispatcher = DispatcherObject<Router>({ workflows: destination, logger: log, basePath: "/durable" });
   const object = createFakeObject((ctx) => new Dispatcher(ctx, {}));
   stops.push(object.stop);
   const sdk = createHttpSdkFactory<Router>()({
@@ -301,3 +319,211 @@ test("the DeliveryLimitError of a service delivery names the 30 s limit", () => 
   expect(deliveryLimitHint).toMatch(/after 30 s/);
   expect(deliveryLimitHint).toMatch(/another destination/);
 });
+
+// A protocol version that is not this release's, as another release would send.
+const OTHER_PROTOCOL = DELIVERY_PROTOCOL + 1;
+
+// Limits under which one expired lease fails the execution, so a test shows
+// that a refused call did not count as an expired delivery.
+const ONE_EXPIRY = { leaseDuration: 10_000, maxExpiredDeliveries: 1 };
+
+// A logger that keeps the records it writes at error level.
+function errorLog() {
+  const lines: { level: number; msg: string }[] = [];
+  const log = pino({ level: "error" }, { write: (line: string) => void lines.push(JSON.parse(line)) });
+  return { log, lines };
+}
+
+const completed = (result: unknown) => ({
+  status: "outcome" as const,
+  outcome: encodeWorkflowRunOutcome({ status: "completed", result }),
+});
+
+test("the dispatcher refuses a call with another protocol version, writes nothing for it, and delivers the execution again", async () => {
+  const started: Delivery[] = [];
+  const { log, lines } = errorLog();
+  const { object, sdk } = createDispatcher(
+    {
+      limits: ONE_EXPIRY,
+      connect: () => ({
+        outlivesDispatcher: true,
+        async start(delivery) {
+          started.push(delivery);
+        },
+      }),
+    },
+    log
+  );
+  const { deliveries, runtime } = object.host.durable;
+
+  const { executionId } = await sdk.trigger({ workflowId: "gated" });
+  await expect.poll(() => started.length).toBe(1);
+  const [first] = started;
+  const refused = deliveries.durableReportDelivery(
+    { ...first.lease, protocol: OTHER_PROTOCOL },
+    completed("from another release")
+  );
+  await expect(refused).rejects.toThrow(DeliveryProtocolError);
+  await expect(refused).rejects.toThrow(
+    `the dispatcher uses version ${DELIVERY_PROTOCOL}, and the delivery uses version ${OTHER_PROTOCOL}`
+  );
+  expect(lines).toContainEqual(
+    expect.objectContaining({ level: 50, msg: expect.stringMatching(/^Delivery protocol mismatch/) })
+  );
+
+  // The report was not recorded, and the lease was released.
+  expect(await deliveries.durableRenewDelivery(sent(first.lease))).toBe("lost");
+  // A lease left to expire would start the execution again only after 10 s,
+  // and would fail it with a `DeliveryLimitError`.
+  await expect.poll(() => started.length, { timeout: 3_000 }).toBe(2);
+  expect(await runtime.executions.get(executionId)).toMatchObject({ expiredDeliveryCount: 0 });
+
+  await deliveries.durableReportDelivery(sent(started[1].lease), completed("done"));
+  expect(await sdk.wait(executionId, { timeout: 1_000 })).toMatchObject({
+    status: "completed",
+    result: "done",
+  });
+}, 10_000);
+
+test("a delivery whose calls the dispatcher refuses stops without a report, and the next delivery carries on", async () => {
+  const service = inProcessService({
+    limits: ONE_EXPIRY,
+    protocolOf: (index) => (index === 0 ? OTHER_PROTOCOL : DELIVERY_PROTOCOL),
+  });
+  const { object, sdk } = createDispatcher(service.destination);
+  service.connect(() => object.host.durable.deliveries);
+
+  const execution = await sdk.trigger({ workflowId: "steps" });
+
+  // Every step that counts ran in the second delivery.
+  expect(await execution.waitForResult()).toBe(1);
+  expect(service.started).toHaveLength(2);
+  expect(service.stopped).toBe(1);
+  expect(service.reports.map((lease) => lease.token)).toEqual([service.started[1].lease.token]);
+  expect(await object.host.durable.runtime.executions.get(execution.executionId)).toMatchObject({
+    expiredDeliveryCount: 0,
+  });
+}, 10_000);
+
+test("WorkflowService and WorkflowObject refuse a start with another protocol version and run nothing", async () => {
+  const { log, lines } = errorLog();
+  let waited = 0;
+  const aborts: unknown[] = [];
+  const ctx = { waitUntil: () => void waited++, abort: (reason: unknown) => void aborts.push(reason) };
+  const env = {
+    DISPATCHER_DO: {
+      idFromString: (id: string) => id,
+      idFromName: (name: string) => name,
+      get: () => {
+        throw new Error("A refused start calls nothing");
+      },
+    },
+  };
+  const options = { router, dispatcher: (env: any) => env.DISPATCHER_DO, logger: log };
+  const request: StartDeliveryRequest = {
+    protocol: OTHER_PROTOCOL,
+    dispatcherId: "dispatcher",
+    event: { workflowId: "gated", executionId: "refused", params: "[]", context: "{}" },
+    lease: { executionId: "refused", token: 1, expiresAt: Date.now() + 10_000 },
+  };
+  const message = `the dispatcher uses version ${OTHER_PROTOCOL}, and the delivery uses version ${DELIVERY_PROTOCOL}`;
+
+  const Service = WorkflowService(options);
+  await expect(new Service(ctx, env).durableStartDelivery(request)).rejects.toThrow(message);
+  const Workflows = WorkflowObject(options);
+  await expect(new Workflows(ctx, env).durableStartDelivery(request)).rejects.toThrow(message);
+
+  expect(waited).toBe(0);
+  expect(aborts).toEqual([]);
+  expect(lines.map((line) => line.level)).toEqual([50, 50]);
+});
+
+// A dispatcher with `toQueue`, the Queue's messages, and a consumer that
+// takes them. With `refuse`, the consumer reaches the dispatcher as if the
+// two used different protocol versions.
+function createQueued() {
+  const messages: DeliveryMessage[] = [];
+  const { object, sdk } = createDispatcher(
+    toQueue(
+      () => ({
+        async send(message) {
+          messages.push(structuredClone(message));
+        },
+      }),
+      ONE_EXPIRY
+    )
+  );
+  let refuse = false;
+  const deliveries = (): DispatcherDeliveryMethods => {
+    const methods = object.host.durable.deliveries;
+    if (!refuse) return methods;
+    const as = (lease: ExecutionLease) => ({ ...lease, protocol: OTHER_PROTOCOL });
+    return {
+      durableBeginDelivery: (lease) => methods.durableBeginDelivery(as(lease)),
+      durableDeliveryCall: (lease, ...args) => methods.durableDeliveryCall(as(lease), ...args),
+      durableRenewDelivery: (lease) => methods.durableRenewDelivery(as(lease)),
+      durableReportDelivery: (lease, reply) => methods.durableReportDelivery(as(lease), reply),
+    };
+  };
+  const consume = workflowQueueConsumer({
+    router,
+    logger,
+    dispatcher: () => ({ idFromString: (id) => id, idFromName: (name) => name, get: deliveries }),
+  });
+  // Hands one message to the consumer, and returns what the consumer did with it.
+  const deliver = async (body: DeliveryMessage) => {
+    let result = "pending";
+    await consume(
+      { messages: [{ body, ack: () => (result = "ack"), retry: () => (result = "retry") }] },
+      {}
+    );
+    return result;
+  };
+  return {
+    object,
+    sdk,
+    messages,
+    deliver,
+    set refuse(value: boolean) {
+      refuse = value;
+    },
+  };
+}
+
+test("the Queue's consumer acknowledges a message with another protocol version, runs nothing, and the dispatcher sends the execution again", async () => {
+  const queued = createQueued();
+
+  const { executionId } = await queued.sdk.trigger({ workflowId: "gated" });
+  await expect.poll(() => queued.messages.length).toBe(1);
+  expect(queued.messages[0].protocol).toBe(DELIVERY_PROTOCOL);
+
+  expect(await queued.deliver({ ...queued.messages[0], protocol: OTHER_PROTOCOL })).toBe("ack");
+  expect(ran).toEqual([]);
+  await expect.poll(() => queued.messages.length, { timeout: 3_000 }).toBe(2);
+  expect(await queued.object.host.durable.runtime.executions.get(executionId)).toMatchObject({
+    expiredDeliveryCount: 0,
+  });
+
+  expect(await queued.deliver(queued.messages[1])).toBe("ack");
+  expect(await queued.sdk.wait(executionId, { timeout: 1_000 })).toMatchObject({ status: "completed" });
+  expect(ran).toEqual(["wait", "after"]);
+}, 10_000);
+
+test("the Queue's consumer acknowledges a message whose begin the dispatcher refuses, and the dispatcher sends the execution again", async () => {
+  const queued = createQueued();
+
+  const { executionId } = await queued.sdk.trigger({ workflowId: "gated" });
+  await expect.poll(() => queued.messages.length).toBe(1);
+
+  queued.refuse = true;
+  expect(await queued.deliver(queued.messages[0])).toBe("ack");
+  expect(ran).toEqual([]);
+  await expect.poll(() => queued.messages.length, { timeout: 3_000 }).toBe(2);
+
+  queued.refuse = false;
+  expect(await queued.deliver(queued.messages[1])).toBe("ack");
+  expect(await queued.sdk.wait(executionId, { timeout: 1_000 })).toMatchObject({ status: "completed" });
+  expect(await queued.object.host.durable.runtime.executions.get(executionId)).toMatchObject({
+    expiredDeliveryCount: 0,
+  });
+}, 10_000);
