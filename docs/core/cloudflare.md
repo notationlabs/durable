@@ -62,19 +62,32 @@ Each row is 3 runs of 300 and 2 runs of 1,000, each with a new dispatcher.
 
 ## Choosing a destination
 
-| `workflows` | Workflow code runs in | Start | Longest delivery | Billed while a step waits |
+Start with `inDispatcher`. It needs only the dispatcher class, it starts steps the fastest, and it costs the least when steps do not wait for long. Give a workflow another destination when one of these conditions applies to it:
+
+| Condition | Destination | Reason |
+| :--- | :--- | :--- |
+| A step can compute for a long time without awaiting | `toDurableObject`, `toService` or `toQueue` | With `inDispatcher`, a step that passes the CPU limit resets the dispatcher and every delivery in it. See [CPU-bound steps](#cpu-bound-steps) |
+| A forced cancellation must stop a step at the `await` it is waiting on | `toDurableObject` | With the other destinations, the step function runs to its end. See [Stopping a delivery](#stopping-a-delivery) |
+| Each step waits a few seconds for another service | `toService` | Nothing is billed while a step waits. 10 steps that each wait 1 s cost $24.7 for a million executions, against $37.0 with `inDispatcher` and $41.5 with `toDurableObject` |
+| A step waits for longer than 15 s | `toQueue` | Nothing is billed while a step waits. One step that waits 30 s costs $21.8, against $63.2 with `inDispatcher` and $65.4 with `toDurableObject`. `toService` cannot run a step of over 30 s, and can run a step of 15 to 30 s twice. See [Hand-over](#hand-over) |
+| A step runs for longer than 15 minutes | `toDurableObject` or `inDispatcher` | Cloudflare stops a Queue delivery after 15 minutes. No limit was found for `toDurableObject` or `inDispatcher` |
+
+**`toDurableObject` always costs a little more than `inDispatcher`**: $14.0 against $11.2 for one step, and $65.7 against $59.5 for 5 sleeps. It is also slower: 48 ms from the trigger to the first step against 21 ms, and 19 ms from one step to the next against 0.31 ms. In exchange, each delivery gets its own isolate and its own CPU limit, and a forced cancellation stops the step at its `await`.
+
+**`toService` and `toQueue` cost more than `inDispatcher` when steps do not wait**: $13.8 and $18.5 against $11.2 for one step. They are cheaper only when steps wait, because they bill CPU time and not wall time. A service Worker also has limits that its deliveries share. See [Shared limits of a service Worker](#shared-limits-of-a-service-worker).
+
+Each workflow can have its own destination, so a router can keep most workflows in the dispatcher and send a few elsewhere. See [A different destination for each workflow](#a-different-destination-for-each-workflow).
+
+The four destinations side by side:
+
+| `workflows` | Workflow code runs in | First step starts after the trigger | Longest delivery | Billed while a step waits |
 | :--- | :--- | :--- | :--- | :--- |
-| `inDispatcher(router)` | The dispatcher's own isolate | On time | No limit found | The dispatcher, once for all its deliveries |
-| `toDurableObject(binding)` | A pool of `WorkflowObject` instances, one for each delivery in flight | On time | No limit found | The delivery's instance |
-| `toService(binding)` | A stateless Worker, called through a service binding | On time | 30 s, then the delivery hands over | Nothing |
-| `toQueue(binding)` | A stateless Worker that consumes a Queue | About 0.3 to 0.6 s late, several seconds at worst | 15 minutes, then the delivery hands over | Nothing |
+| `inDispatcher(router)` | The dispatcher's own isolate | About 20 ms | No limit found | The dispatcher, once for all its deliveries |
+| `toDurableObject(binding)` | A pool of `WorkflowObject` instances, one for each delivery in flight | About 50 ms, from the dispatcher's alarm | No limit found | The delivery's instance |
+| `toService(binding)` | A stateless Worker, called through a service binding | About 50 ms, from the dispatcher's alarm | 30 s, then the delivery hands over | Nothing |
+| `toQueue(binding)` | A stateless Worker that consumes a Queue | About 0.5 s (medians of 454 and 724 ms in two runs) | 15 minutes, then the delivery hands over | Nothing |
 
-What each one is for:
-
-- **`inDispatcher`** – Workflows whose steps are short and wait on other services. It is the fastest and needs one class. In exchange, the deliveries share one isolate and one CPU limit with the dispatcher. See [CPU-bound steps](#cpu-bound-steps).
-- **`toDurableObject`** – Steps of any length that need their own isolate and CPU limit, and that a forced cancellation can stop.
-- **`toService`** – Many short steps, where nothing should be billed while a step waits. A delivery can run for 30 s at most, so it hands over to a new delivery after 15 s. See [Hand-over](#hand-over).
-- **`toQueue`** – Steps of up to 15 minutes where nothing should be billed while a step waits, and where a late start of a second or so does not matter.
+**Cloudflare Workflows** is Cloudflare's own product for durable workflows, and the tables below include it for comparison. Cloudflare bills it for each step and not for time. So Cloudflare Workflows is the cheaper choice for a workflow with one step, or with one step that waits for a long time: $8.30 in both cases, against at least $11.2 for one step and $21.8 for a 30 s wait. It is the dearer choice for many steps or for steps that wait: $80.4 for 10 steps that each wait 1 s, against $24.7 to $41.5, and $88.3 for 5 sleeps, against $59.5 to $65.7 with every destination except `toQueue`. Cloudflare Workflows takes 634 ms from the trigger to the first step, the slowest start in the tests. Between steps it takes 27 ms, and 37 ms from the end of a sleep, which is about as fast as `toDurableObject` and `toService`.
 
 ### Cost
 
