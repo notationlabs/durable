@@ -513,6 +513,28 @@ test("after a workflow moves from toDurableObject into the dispatcher, the slot 
   expect(pool.started[2].slot).toBe(0);
 });
 
+test("after a workflow moves from a destination without slots into the dispatcher, a renewal of its live lease does not count against the dispatcher's route", async () => {
+  const queue = createRemote<Mapped>({ concurrency: 1 });
+  const local = inDispatcher<Mapped>(
+    { first: workflow, second: workflow, third: workflow },
+    { concurrency: 1 }
+  );
+  const { object, sdk, redeploy } = createRedeployed({
+    first: queue.destination,
+    second: queue.destination,
+    third: queue.destination,
+  });
+
+  await sdk.trigger({ workflowId: "first", executionId: "moved" });
+  await expect.poll(() => startedIds(queue)).toEqual(["moved"]);
+
+  redeploy({ first: local, second: local, third: local });
+  const { deliveries } = object.host.durable;
+  expect(await deliveries.durableRenewDelivery(sent(queue.started[0].lease))).toBe("current");
+  await sdk.trigger({ workflowId: "second", executionId: "runs" });
+  expect(await sdk.wait("runs", { timeout: 1_000 })).toMatchObject({ status: "completed" });
+});
+
 test("after a workflow moves to a destination with a shorter lease, a renewal extends its live lease by the duration of its claim", async () => {
   const before = createRemote<Mapped>({ concurrency: 1, leaseDuration: 5_000 }, {});
   const after = createRemote<Mapped>({ concurrency: 1, leaseDuration: 200 });
