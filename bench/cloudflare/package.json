@@ -1,0 +1,9 @@
+{
+  "name": "durable-bench-cloudflare",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "tsx": "4.23.15",
+    "wrangler": "4.165.0"
+  }
+}

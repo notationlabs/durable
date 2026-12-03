@@ -5,5 +5,6 @@ export const command = defineCommand({
   run: async (r) => {
     await r.exec("pnpm exec tsc -p .");
     await r.exec("pnpm exec tsc -p test");
+    await r.exec("pnpm exec tsc -p bench/cloudflare");
   },
 });
