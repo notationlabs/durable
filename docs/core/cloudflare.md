@@ -472,6 +472,51 @@ With a map:
 - **A trigger of a workflow without an entry is rejected** with `400 INVALID_EXECUTION_EVENT`, and `step.start` of such a workflow throws a `WorkflowStartError` with code `INVALID_START_PARAMETERS`.
 - **Each entry has its own limits**, such as `concurrency: 50` above. Entries that hold the same destination object share its limits.
 
+## Deploying changes
+
+A deploy can stop a running step, which then runs again and counts as one expired delivery. A release of the package that changes `DELIVERY_PROTOCOL` also pauses the executions outside the dispatcher until the dispatcher and the deliveries run the same release. Then they carry on.
+
+### Running steps
+
+A deploy stops the steps that are still running when the old code stops. The old code keeps running for a while first, so short steps finish. A step that is stopped runs again from the start on the new code, after its lease expires. Each of these deliveries counts towards `maxExpiredDeliveries`. See [When a step runs again](#when-a-step-runs-again) and [Limiting redelivery](#limiting-redelivery).
+
+### Upgrading the package across separately deployed Workers
+
+With `toService` and `toQueue`, the dispatcher's Worker and the delivery Worker are deployed separately, so for a while they can run different releases of the package. With `toDurableObject`, both are in one script, but the old `WorkflowObject` instances keep running against the new dispatcher for a while after the deploy.
+
+Every call between the dispatcher and a delivery carries [`DELIVERY_PROTOCOL`](../reference/cloudflare.md#delivery_protocol), a version number in the package. A release changes this number only when it changes these calls, and the changelog says so. When the numbers on the two sides are equal, as they are after most upgrades, the order of the deploys does not matter and no execution pauses.
+
+When the numbers differ, the side that receives a call refuses it:
+
+- **Nothing runs and nothing is written** for the call. A delivery Worker does not start the delivery. The dispatcher does not record a step result or a report from a delivery of the other release, and that delivery stops.
+- **The lease is released**, so the execution is delivered again after the redelivery delay. A released lease does not count towards `maxExpiredDeliveries`, so a slow rollout does not fail executions. A Queue consumer acknowledges the message, so the Queue does not retry it.
+- **The logs show a [`DeliveryProtocolError`](../reference/cloudflare.md#deliveryprotocolerror)** at error level, with both versions, such as `Delivery protocol mismatch: the dispatcher uses version 2, and the delivery uses version 1`.
+
+So the executions outside the dispatcher pause from the first deploy to the second, and then carry on. The redelivery delay doubles with each refused delivery, up to five minutes, so an execution can wait up to five minutes after the second deploy.
+
+**The order of the two deploys does not matter.** Whichever Worker is deployed first refuses the calls of the other until the other is deployed too. Deploy both one right after the other. With `toDurableObject` there is only one deploy. The deliveries that still run in old instances are refused at their next call, and are delivered again on the new code. A new service binding can take about a minute to reach the new delivery code (see [The first deploy](#the-first-deploy)), and the deliveries that fail to start in that minute are delivered again in the same way.
+
+### Changing a workflow's destination
+
+A workflow can move to another destination in a deploy, such as from `inDispatcher` to `toService`, or between two `toDurableObject` bindings. The deliveries that run at the time of the deploy behave as follows:
+
+- **A delivery that runs outside the dispatcher keeps running where it started.** Its step results, renewals and report still reach the dispatcher, because the dispatcher checks the lease and not the destination.
+- **The new instance of the dispatcher counts these leases against the new destination's `concurrency`** until they end, when the new destination runs outside the dispatcher. The old destination does not count them, so it can hold more deliveries than its `concurrency` for a while.
+- **A lease that runs in a `WorkflowObject` instance keeps its slot** until it ends, so no other delivery starts in that instance. This is not so when the workflow moves to `inDispatcher`. Then a workflow that still uses the pool can start a delivery in that instance, which stops the earlier delivery. Its lease expires, and counts towards `maxExpiredDeliveries`.
+- **After a move between two `toDurableObject` bindings**, the dispatcher sends the stop for an old lease to the instance in the new namespace. The delivery in the old namespace then stops at the reply to its next call or renewal.
+- **A delivery in the dispatcher's isolate stops** when the deploy resets the dispatcher, as in any deploy. When the new destination runs outside the dispatcher, the lease of that delivery counts against the new destination until it expires.
+- **A delivery that renews its lease** extends it by the new destination's `leaseDuration`, every third of the old one. If the new lease is shorter than that interval, the lease can expire between renewals, and the execution is delivered again while the old delivery runs.
+
+No execution waits forever: each old lease ends with a report or expires.
+
+### Changing workflow code under running executions
+
+A new delivery replays the finished steps of an execution by their step keys, with the new code. [Changing workflows across deploys](./steps.md#changing-workflows-across-deploys) says what happens when a deploy adds, removes or renames steps. [Child workflows](./child-workflows.md#deploy-changes) and [External effects](./external-effects.md) say what happens when a deploy changes a start request or an effect. On Cloudflare, the code that runs is the code in the Worker of the workflow's destination, so a change to a workflow takes effect when that Worker is deployed.
+
+### Gradual deployments
+
+Gradual deployments of Cloudflare are not tested with this package. During a gradual deployment, two versions of the delivery Worker run at the same time, and Cloudflare chooses the version for each call. If the two versions have the same `DELIVERY_PROTOCOL`, this changes nothing. If they differ, the starts that reach the version that does not match the dispatcher are refused and delivered again, each time after a longer delay. Executions do not fail, but they slow down until the deployment reaches 100%. So deploy a release that changes `DELIVERY_PROTOCOL` to 100% at once.
+
 ## Limits of each destination
 
 Each destination takes its limits as its last argument, such as `toService(binding, { concurrency: 50 })`:

@@ -483,6 +483,15 @@ The dispatcher has one loop that claims and routes. It replaces the two that exi
 - **The slot on the row.** The claim writes each lease's slot to the `lease_slot` column of the execution's row, in the same statement as the lease. A new instance of the dispatcher reads the slots of the leases that have not expired, so it knows which slots are busy and can stop the object of any lease.
 - **One delivery in one object.** An object keeps only its current delivery. Because the dispatcher knows the slots of all live leases, a new start in a slot means that the earlier delivery there has reported, or that its lease has expired or been lost. The start aborts the earlier delivery's signal, so its workflow code stops at its next step. A delivery that has reported and waits only for the reply is not affected. `durableStopDelivery(lease)` aborts the object only when `lease` is the current delivery's lease, and otherwise does nothing.
 
+### Protocol version
+
+Every call between the dispatcher and a delivery outside it carries `DELIVERY_PROTOCOL`, a number that changes by hand only when the shape or the meaning of the calls changes. The package version is not used, because it changes on every release, and every deploy would then refuse the deliveries in flight.
+
+- **Dispatcher to delivery.** The start request of `toDurableObject` and `toService` and the Queue message carry the dispatcher's version. `WorkflowObject` and `WorkflowService` check it before they start anything, and reject the start. The dispatcher then settles the lease with an error, which releases it, as for any failed start. The Queue consumer checks the message, reports an error to the dispatcher, which releases the lease, and acknowledges the message.
+- **Delivery to dispatcher.** Each call carries the delivery's version on the lease: `durableBeginDelivery`, `durableDeliveryCall`, `durableRenewDelivery` and `durableReportDelivery`. On a mismatch the dispatcher runs nothing for the call, stops counting the lease, sends a stop to a `WorkflowObject` instance, releases the lease and rejects the call with a `DeliveryProtocolError`. The delivery stops without a report.
+- **Counting.** A released lease adds to the redelivery delay, not to `maxExpiredDeliveries`, so a slow rollout pauses executions and does not fail them.
+- **What every version keeps.** So that two versions can still release a lease, the first argument of each call from a delivery stays the lease with `protocol` on it, a Queue message keeps `dispatcherId` and `lease`, and an error report releases the lease. `durableStopDelivery` carries no version: it takes only a lease, and a stop is safe whatever the version.
+
 ### More than one dispatcher
 
 Each instance name of the dispatcher's class is an independent dispatcher with its own records, alarm and limits. This needs nothing new:

@@ -126,7 +126,7 @@ export function WorkflowObject<Router extends WorkflowRouter>(options: {
 
 Returns the Durable Object class that runs the deliveries of `toDurableObject`. `router` holds the workflows that it runs, and `dispatcher` returns the namespace of the dispatcher's class from this class's `env`. An instance stores nothing: every step result goes to the dispatcher. The delivery runs under `ctx.waitUntil` after the call that started it has returned.
 
-The class has two methods, `durableStartDelivery(request)` and `durableStopDelivery(lease)`, which the dispatcher calls. A subclass must not define methods with these names. An instance runs one delivery at a time. The dispatcher knows the slot of every lease that has not expired, so a new start in a slot means that the earlier delivery there has reported, or that its lease has expired or been lost. `durableStartDelivery` throws a `TypeError` when `dispatcher` returns no namespace, and the dispatcher then delivers the execution again after the redelivery delay.
+The class has two methods, `durableStartDelivery(request)` and `durableStopDelivery(lease)`, which the dispatcher calls. A subclass must not define methods with these names. An instance runs one delivery at a time. The dispatcher knows the slot of every lease that has not expired, so a new start in a slot means that the earlier delivery there has reported, or that its lease has expired or been lost. `durableStartDelivery` throws a `TypeError` when `dispatcher` returns no namespace, and a [`DeliveryProtocolError`](#deliveryprotocolerror) when the dispatcher has another `DELIVERY_PROTOCOL`. In both cases the dispatcher delivers the execution again after the redelivery delay.
 
 `WorkflowObject` has no `handOverAfter`: a delivery in an instance runs until it ends.
 
@@ -166,7 +166,7 @@ Returns the `WorkerEntrypoint` class that runs the deliveries of `toService`. Ex
 | `handOverAfter` | `15_000` | Milliseconds after which the delivery ends at its next step boundary as suspended until now, so that the dispatcher starts another delivery that carries on. Must be at least `0` and less than `30_000`, or `WorkflowService` throws a `RangeError` |
 | `logger` | writes to `console` | A pino-compatible logger |
 
-The class has one method, `durableStartDelivery`, which passes the delivery to `ctx.waitUntil` and returns. It throws a `TypeError` when `dispatcher` returns no namespace. A subclass must not define a method with this name. One Worker serves the deliveries of any number of dispatchers, because each delivery carries the ID of its dispatcher.
+The class has one method, `durableStartDelivery`, which passes the delivery to `ctx.waitUntil` and returns. It throws a `TypeError` when `dispatcher` returns no namespace, and a [`DeliveryProtocolError`](#deliveryprotocolerror) when the dispatcher has another `DELIVERY_PROTOCOL`. A subclass must not define a method with this name. One Worker serves the deliveries of any number of dispatchers, because each delivery carries the ID of its dispatcher.
 
 ## toQueue
 
@@ -181,6 +181,7 @@ export interface QueueLike {
 }
 
 export type DeliveryMessage = {
+  protocol: number;
   dispatcherId: string;
   lease: ExecutionLease;
 };
@@ -188,7 +189,7 @@ export type DeliveryMessage = {
 
 Sends one message for each delivery to a Queue, and does not wait for the delivery. `queue` returns the Queue's producer binding from the dispatcher's `env`. A Worker that consumes the Queue with [`workflowQueueConsumer`](#workflowqueueconsumer) runs the delivery.
 
-- **Message** – The message holds only the dispatcher's ID and the lease. The consumer calls the dispatcher to begin the delivery, and the reply carries the event and the step records.
+- **Message** – The message holds only the dispatcher's [`DELIVERY_PROTOCOL`](#delivery_protocol), the dispatcher's ID and the lease. The consumer calls the dispatcher to begin the delivery, and the reply carries the event and the step records.
 - **Begun once** – A Queue delivers a message at least once. The dispatcher begins each lease once, and a second message for the same lease runs nothing.
 - **Lease** – The delivery renews its lease every third of `leaseDuration`.
 - **Stopping** – As with `toService`, the replies to the delivery's calls and renewals stop it.
@@ -213,9 +214,40 @@ Returns the `queue` handler of the Worker that consumes the Queue of `toQueue`.
 | `handOverAfter` | `600_000` | Milliseconds after which the delivery ends at its next step boundary as suspended until now. Must be at least `0` and less than `900_000`, or `workflowQueueConsumer` throws a `RangeError` |
 | `logger` | writes to `console` | A pino-compatible logger |
 
-The handler runs every message of the batch at once, in one invocation, and acknowledges each message once its delivery has run, whatever the outcome. It calls `retry` on a message only when the call that begins the delivery fails. A delivery that stops part way is delivered again when its lease expires, not when the Queue retries the message. The handler throws a `TypeError` when `dispatcher` returns no namespace.
+The handler runs every message of the batch at once, in one invocation, and acknowledges each message once its delivery has run, whatever the outcome. It calls `retry` on a message only when the call that begins the delivery fails, and not when the dispatcher refuses it with a [`DeliveryProtocolError`](#deliveryprotocolerror). A delivery that stops part way is delivered again when its lease expires, not when the Queue retries the message. The handler throws a `TypeError` when `dispatcher` returns no namespace.
 
 Set `max_batch_timeout` to `0` on the consumer and leave `max_batch_size` above `1`. Create the Queue in the dispatcher's jurisdiction, such as with `wrangler queues create my-app-deliveries --jurisdiction eu`, because only the jurisdiction moves the consumers near the dispatcher.
+
+## DELIVERY_PROTOCOL
+
+```ts [@notation/durable/cloudflare]
+export const DELIVERY_PROTOCOL: number;
+```
+
+The version of the calls between the dispatcher and a delivery outside it: the start of `toDurableObject` and `toService`, the message of `toQueue`, and every call from a delivery to the dispatcher. Each of these carries the version of the package that sent it. A release changes the version only when it changes the shape or the meaning of these calls, and the changelog says so. Other releases keep it, so a deploy of them stops no delivery.
+
+A dispatcher and a delivery work together only when their versions are equal. See [Deploying changes](../core/cloudflare.md#deploying-changes).
+
+## DeliveryProtocolError
+
+```ts [@notation/durable/cloudflare]
+export class DeliveryProtocolError extends Error {
+  constructor(versions: { dispatcher: unknown; delivery: unknown });
+  static is(error: unknown): boolean;
+}
+```
+
+Thrown when the dispatcher and a delivery have different values of `DELIVERY_PROTOCOL`. The message starts with `Delivery protocol mismatch:` and names both versions, such as `the dispatcher uses version 2, and the delivery uses version 1`. The side that receives the call throws it and logs it at error level:
+
+| Received by | What happens |
+| :--- | :--- |
+| `WorkflowObject` or `WorkflowService`, on a start | The start rejects and runs nothing. The dispatcher releases the lease |
+| `workflowQueueConsumer`, on a message | The consumer runs nothing, reports the error to the dispatcher, which releases the lease, and acknowledges the message |
+| The dispatcher, on a call from a delivery | The dispatcher runs and writes nothing for the call, releases the lease, and rejects the call. The delivery stops without a report. A `WorkflowObject` instance also gets a stop |
+
+A released lease does not count towards `maxExpiredDeliveries`. The execution is delivered again after the redelivery delay, which doubles with each refused delivery, from one second up to five minutes.
+
+An error loses its class when it crosses a call between Workers, so `DeliveryProtocolError.is` checks the start of the message.
 
 ## createDispatcherObject
 
