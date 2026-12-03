@@ -4,13 +4,11 @@ samepage:
 ---
 # A runtime whose records are kept in a remote store
 
-A temporary plan. It records what we want and why. It does not say how to build it.
-
 ## What we want
 
-A Node or Bun process runs the dispatcher and the workflow code, as it does today with a SQLite file. The records are kept in a store that many machines share. The first store is a Durable Object on Cloudflare.
+A Node or Bun process runs the dispatcher and the workflow code, as it does today with a SQLite file. The records are kept in a store that many machines share. The store that we build now is a Durable Object on Cloudflare.
 
-The first user is Notation. Its `deploy` runs as a workflow in the CLI, on a laptop or in a GitHub Action, and its resource state and deployment holds are durable stores. With a remote store, a team and its CI share one state.
+We build this for Notation. Its `deploy` runs as a workflow in the CLI, on a laptop or in a GitHub Action, and its resource state and deployment holds are durable stores. With a remote store, a team and its CI share the same state.
 
 ### The local process
 
@@ -31,7 +29,7 @@ The dispatcher does not poll every 10 ms against a remote runtime. The store tel
 
 ### On Cloudflare
 
-One Worker and one Durable Object class, the runtime object:
+A Worker with a Durable Object class, the runtime object:
 
 ```ts
 import { RuntimeObject, runtimeFetch } from "@notation/durable/cloudflare";
@@ -46,50 +44,50 @@ export default {
 };
 ```
 
-The runtime object holds a `SqliteRuntime` on its own SQLite storage and answers runtime calls. It runs no workflow code, has no alarm and claims nothing. `DispatcherObject` and the destinations are not part of this.
+The runtime object holds a `SqliteRuntime` on its own SQLite storage and answers runtime calls. It does not run workflow code, set an alarm or claim executions. `DispatcherObject` and the destinations are not part of this.
 
-There is one runtime object for each deployment. Its name is the deployment ID, which is the path of the URL. The Worker checks the token before a request reaches an object. One token protects every object of the Worker.
+Each deployment has its own runtime object. The object's name is the deployment ID, which is the path of the URL. The Worker checks the token before a request reaches an object. The same token protects every object of the Worker.
 
 ### The connection
 
-The local process holds one WebSocket to the runtime object. Each runtime call, such as `executions.claimDue`, is one message and one reply. The object accepts the socket with the Hibernation API, so Cloudflare does not bill it while the socket is idle.
+The local process holds a WebSocket to the runtime object. Each runtime call, such as `executions.claimDue`, is a message, and the object answers it with a reply. The object accepts the socket with the Hibernation API, so Cloudflare does not bill it while the socket is idle.
 
-A connection can drop after a call has committed and before its reply arrives. The local process then sends the call again, and the call must not run twice. So the object stores each reply, in the same commit as the call's writes, until the process confirms that it received the reply. A repeated call gets the stored reply.
+A connection can drop after a call has committed and before its reply arrives. The local process then sends the call again, and the call must not run again. So the object stores each reply, in the same commit as the call's writes, until the process confirms that it received the reply. A repeated call gets the stored reply.
 
-The first message of a connection carries a protocol version. The object refuses a process whose version differs from its own.
+A process sends its protocol version when it connects. The object refuses a process whose version differs from its own.
 
-### What holds when two users deploy at the same time
+### What holds when several users deploy at the same time
 
 | Guarantee | Provided by |
 | :--- | :--- |
 | A process runs only its own execution | The claim filter on the execution ID |
-| An execution has one live lease, across all machines | Each claim is one transaction in one single-threaded object |
+| The lease of an execution has a single holder, across all machines | The object runs each claim as a transaction, and runs its requests in sequence |
 | A process that lost its lease cannot write | The fencing token, checked in the transaction of each write |
-| A wrong local clock does not give a lease to two processes | Lease times are read from the object's clock only |
-| Two deploys of one deployment run one after another | Notation's deployment hold store. The release wakes the waiting execution in the same transaction |
+| A wrong local clock does not change who holds a lease | Lease times are read from the object's clock only |
+| Deploys of the same deployment run in sequence | Notation's deployment hold store. The release wakes the waiting execution in the same transaction |
 | A resource record is not overwritten by a deploy that read an older version | The store's compare-and-swap |
-| A repeated call runs once | The stored replies |
+| A repeated call does not run again | The stored replies |
 
-Notation must decide two cases itself:
+Notation must decide these cases itself:
 
-- **The process that holds the deployment hold stops and never returns.** Another user's deploy then waits for it. The holder's execution record shows that it has no live lease, so Notation can offer a takeover. The fencing token stops the old process at its next write if it was only slow.
+- **The process that holds the deployment hold stops and never returns.** Another user's deploy then waits for it. The holder's execution record shows that it has no live lease, so Notation can offer a takeover. If the old process was only slow, the fencing token stops it at its next write.
 - **Another machine resumes an execution with different workflow code.** Replay needs the code that the execution started with.
 
 ### Bootstrap
 
-Notation creates the Worker with a bootstrap command, which runs a Notation deployment against a local SQLite file. The Worker's URL goes in the config in source control. The token comes from the environment. This package provides the two exports above and an example Worker.
+Notation creates the Worker with a bootstrap command, which runs a Notation deployment against a local SQLite file. The Worker's URL goes in the config in source control. The token comes from the environment. This package provides `RuntimeObject`, `runtimeFetch` and an example Worker.
 
 ## Why we landed here
 
-**The seam is `Runtime`, not a destination.** The first idea was a fifth destination next to `toQueue`: a dispatcher on Cloudflare that claims executions and hands deliveries to a local process. But Notation already runs its own dispatcher in the CLI and claims only its own execution. Nothing on Cloudflare needs to decide when anything runs. It only needs to store. `Runtime` is also where other stores plug in.
+**The seam is `Runtime`, not a destination.** An earlier idea was another destination next to `toQueue`: a dispatcher on Cloudflare that claims executions and hands deliveries to a local process. But Notation already runs its own dispatcher in the CLI and claims only its own execution. Cloudflare does not need to decide when an execution runs. It only needs to store the records. `Runtime` is also where other stores plug in.
 
-**A Durable Object, not D1.** D1 has a REST API and needs no Worker. But each `SqliteRuntime` method reads, decides in JavaScript and writes in one transaction, and D1's API has no transaction that spans a read and a later write. A Durable Object runs `SqliteRuntime` unchanged, with the driver that this branch already has, and it already passes the conformance suites.
+**A Durable Object, not D1.** D1 has a REST API and needs no Worker. But each `SqliteRuntime` method reads, decides in JavaScript and writes in the same transaction, and D1's API has no transaction that spans a read and a later write. A Durable Object runs `SqliteRuntime` unchanged, with the driver that `packages/cloudflare` already has, and it already passes the conformance suites.
 
-**A WebSocket, not HTTP requests.** A pushed wake starts a waiting deploy when the hold is released, not at the next poll. A call costs less: the Worker is invoked once for the connection, and Cloudflare bills 20 incoming messages as one request. The stored replies would be needed with HTTP too, because a reply can be lost on either.
+**A WebSocket, not HTTP requests.** A pushed wake starts a waiting deploy when the hold is released, not at the next poll. A call costs less: the Worker is invoked for the connection and not for each call, and Cloudflare bills 20 incoming messages as a single request. The stored replies would be needed with HTTP too, because a reply can be lost on either.
 
-**Stored replies, not a rule for each method.** Most runtime methods are safe to repeat, but `claimDue` is not: the repeat returns nothing, because the first call holds the lease, and the execution waits for that lease to expire. Storing replies covers every method, including methods added later.
+**Stored replies, not a rule for each method.** Most runtime methods are safe to repeat, but `claimDue` is not. A repeated `claimDue` returns an empty list, because the earlier call holds the lease, and the execution waits for that lease to expire. Storing replies covers every method, including methods added later.
 
-**One object for each deployment.** Deploys of different deployments never wait for each other, and each deployment has its own 10 GB.
+**An object for each deployment.** Deploys of different deployments never wait for each other, and each deployment has its own 10 GB of storage.
 
 **The lease is not released when the socket closes.** A dropped connection is not a stopped process. The lease expires as it does today.
 
