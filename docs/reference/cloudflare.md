@@ -181,7 +181,6 @@ export interface QueueLike {
 }
 
 export type DeliveryMessage = {
-  protocol: number;
   dispatcherId: string;
   lease: ExecutionLease;
 };
@@ -189,7 +188,7 @@ export type DeliveryMessage = {
 
 Sends one message for each delivery to a Queue, and does not wait for the delivery. `queue` returns the Queue's producer binding from the dispatcher's `env`. A Worker that consumes the Queue with [`workflowQueueConsumer`](#workflowqueueconsumer) runs the delivery.
 
-- **Message** – The message holds only the dispatcher's [`DELIVERY_PROTOCOL`](#delivery_protocol), the dispatcher's ID and the lease. The consumer calls the dispatcher to begin the delivery, and the reply carries the event and the step records.
+- **Message** – The message holds only the dispatcher's ID and the lease. The consumer calls the dispatcher to begin the delivery, with the consumer's [`DELIVERY_PROTOCOL`](#delivery_protocol), and the reply carries the event and the step records.
 - **Begun once** – A Queue delivers a message at least once. The dispatcher begins each lease once, and a second message for the same lease runs nothing.
 - **Lease** – The delivery renews its lease every third of `leaseDuration`.
 - **Stopping** – As with `toService`, the replies to the delivery's calls and renewals stop it.
@@ -214,7 +213,7 @@ Returns the `queue` handler of the Worker that consumes the Queue of `toQueue`.
 | `handOverAfter` | `600_000` | Milliseconds after which the delivery ends at its next step boundary as suspended until now. Must be at least `0` and less than `900_000`, or `workflowQueueConsumer` throws a `RangeError` |
 | `logger` | writes to `console` | A pino-compatible logger |
 
-The handler runs every message of the batch at once, in one invocation, and acknowledges each message once its delivery has run, whatever the outcome. It calls `retry` on a message only when the call that begins the delivery fails, and not when the dispatcher refuses it with a [`DeliveryProtocolError`](#deliveryprotocolerror). A delivery that stops part way is delivered again when its lease expires, not when the Queue retries the message. The handler throws a `TypeError` when `dispatcher` returns no namespace.
+The handler runs every message of the batch at once, in one invocation, and acknowledges each message once its delivery has run, whatever the outcome. It calls `retry` on a message only when the call that begins the delivery fails, and not when the dispatcher refuses the call with a [`DeliveryProtocolError`](#deliveryprotocolerror). A delivery that stops part way is delivered again when its lease expires, not when the Queue retries the message. The handler throws a `TypeError` when `dispatcher` returns no namespace.
 
 Set `max_batch_timeout` to `0` on the consumer and leave `max_batch_size` above `1`. Create the Queue in the dispatcher's jurisdiction, such as with `wrangler queues create my-app-deliveries --jurisdiction eu`, because only the jurisdiction moves the consumers near the dispatcher.
 
@@ -224,7 +223,7 @@ Set `max_batch_timeout` to `0` on the consumer and leave `max_batch_size` above 
 export const DELIVERY_PROTOCOL: number;
 ```
 
-The version of the calls between the dispatcher and a delivery outside it: the start of `toDurableObject` and `toService`, the message of `toQueue`, and every call from a delivery to the dispatcher. Each of these carries the version of the package that sent it. A release changes the version only when it changes the shape or the meaning of these calls, and the changelog says so. Other releases keep it, so a deploy of them stops no delivery.
+The version of the calls between the dispatcher and a delivery outside it: the start of `toDurableObject` and `toService`, and every call from a delivery to the dispatcher, including the call with which the consumer of `toQueue` begins a delivery. Each of these carries the version of the package that sent it. A release changes the version only when it changes the shape or the meaning of these calls, and the changelog says so. Other releases keep it, so a deploy of them stops no delivery.
 
 A dispatcher and a delivery work together only when their versions are equal. See [Deploying changes](../core/cloudflare.md#deploying-changes).
 
@@ -242,8 +241,8 @@ Thrown when the dispatcher and a delivery have different values of `DELIVERY_PRO
 | Received by | What happens |
 | :--- | :--- |
 | `WorkflowObject` or `WorkflowService`, on a start | The start rejects and runs nothing. The dispatcher releases the lease |
-| `workflowQueueConsumer`, on a message | The consumer runs nothing, reports the error to the dispatcher, which releases the lease, and acknowledges the message |
 | The dispatcher, on a call from a delivery | The dispatcher runs and writes nothing for the call, releases the lease, and rejects the call. The delivery stops without a report. A `WorkflowObject` instance also gets a stop |
+| The dispatcher, on the call that begins a Queue delivery | The dispatcher rejects the call, and `workflowQueueConsumer` runs nothing and acknowledges the message. The dispatcher releases the lease, unless a delivery under the lease runs already from another copy of the message. That delivery keeps its lease |
 
 A released lease does not count towards `maxExpiredDeliveries`. The execution is delivered again after the redelivery delay, which doubles with each refused delivery, from one second up to five minutes.
 

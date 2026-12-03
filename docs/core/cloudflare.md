@@ -490,6 +490,7 @@ When the numbers differ, the side that receives a call refuses it:
 
 - **Nothing runs and nothing is written** for the call. A delivery Worker does not start the delivery. The dispatcher does not record a step result or a report from a delivery of the other release, and that delivery stops.
 - **The lease is released**, so the execution is delivered again after the redelivery delay. A released lease does not count towards `maxExpiredDeliveries`, so a slow rollout does not fail executions. A Queue consumer acknowledges the message, so the Queue does not retry it.
+- **A delivery that runs already keeps its lease.** A Queue can deliver a message more than once. When one copy of the message runs on a consumer of the dispatcher's release, and the dispatcher refuses another copy from a consumer of the other release, the dispatcher does not release the lease, and the delivery that runs carries on.
 - **The logs show a [`DeliveryProtocolError`](../reference/cloudflare.md#deliveryprotocolerror)** at error level, with both versions, such as `Delivery protocol mismatch: the dispatcher uses version 2, and the delivery uses version 1`.
 
 So the executions outside the dispatcher pause from the first deploy to the second, and then carry on. The redelivery delay doubles with each refused delivery, up to five minutes, so an execution can wait up to five minutes after the second deploy.
