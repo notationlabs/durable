@@ -27,6 +27,8 @@ const runtime = await connectRemoteRuntime({
 
 The dispatcher does not poll every 10 ms against a remote runtime. The store tells each connected process when an execution became due, and the dispatcher claims then. A wake that arrives while a claim is in flight makes the dispatcher claim again when that claim ends. The dispatcher also claims at the wake time of a `step.delay`. A slow poll remains, for a wake that was lost with a dropped connection.
 
+A caller that waits for the execution with `createExecutionObserver` also sets a slow `pollInterval`, because the default reads the record every 25 ms. The dispatcher in the same process signals the end of the execution to the observer, so the wait still ends at once.
+
 ### On Cloudflare
 
 A Worker with a Durable Object class, the runtime object:
