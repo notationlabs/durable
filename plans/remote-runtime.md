@@ -54,6 +54,8 @@ The local process holds a WebSocket to the runtime object. Each runtime call, su
 
 A connection can drop after a call has committed and before its reply arrives. The local process then sends the call again, and the call must not run again. So the object stores each reply, in the same commit as the call's writes, until the process confirms that it received the reply. A repeated call gets the stored reply.
 
+A Durable Object commits together the writes that it makes without waiting for I/O in between. So the object must not wait for I/O between a call's writes and the write of its reply. A test in workerd makes the commit of the reply row fail, and checks that the call's writes are gone too. It does this for each runtime method, so a method that later starts to wait for I/O fails the test.
+
 A process sends its protocol version when it connects. The object refuses a process whose version differs from its own.
 
 ### What holds when several users deploy at the same time
