@@ -40,18 +40,22 @@ export interface WorkflowObjectMethods {
  * The dispatcher keeps a pool of instances, named after the dispatcher's ID
  * and a slot number, such as `<dispatcher ID>/3`. Each delivery gets the
  * lowest slot that no other delivery holds, and the instances are reused.
- * The pool has `concurrency` slots and sometimes one more, as the
- * dispatcher can hold one lease more than `concurrency` for a while. A
- * reused instance
- * starts a delivery in about 22 ms, a new one in about 250 ms, and an idle
- * instance is not billed. The claim stores the slot on the execution's row,
+ * Every `toDurableObject` route of the dispatcher takes slot numbers from
+ * one shared set, so the pool of one namespace can grow to the sum of the
+ * routes' `concurrency`. For a while it can grow beyond that, as the
+ * dispatcher can hold one lease more than `concurrency`, and a claim does
+ * not take the slot of a lease that expired in the same tick. A reused
+ * instance starts a delivery in about 22 ms, a new one in about 250 ms, and
+ * an idle instance is not billed. The claim stores the slot on the execution's row,
  * so a new instance of the dispatcher knows the slot of each delivery that
  * an earlier instance started, and can stop it.
  *
  * When the dispatcher finds that the lease of a delivery is lost or
  * cancelled, or that it expired, it sends a stop to the delivery's instance
- * and does not wait for it. The slot can take the next delivery at once,
- * and that start also stops the earlier delivery. The instance also stops
+ * and does not wait for it. The slot of a lost or cancelled lease can take
+ * the next delivery at once, and that start also stops the earlier
+ * delivery. A stop aborts the instance, so the next delivery in that slot
+ * starts in a new instance. The instance also stops
  * the delivery itself when a reply from the dispatcher says that its lease
  * is lost or cancelled.
  */
