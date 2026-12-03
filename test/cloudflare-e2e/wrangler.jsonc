@@ -15,6 +15,10 @@
       { "name": "LIMITED_DELIVERIES", "class_name": "LimitedWorkflowDeliveries" }
     ]
   },
+  // `@durable/load-test` imports the SDK as `@durable/sdk`. The rest of this
+  // Worker imports the built package. The alias points both at the built
+  // package, so the Worker holds one copy of the SDK classes.
+  "alias": { "@durable/sdk": "../../packages/durable/dist/index.js" },
   "migrations": [
     {
       "tag": "v1",

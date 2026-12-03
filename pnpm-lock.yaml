@@ -205,6 +205,15 @@ importers:
         specifier: ^22.20.5
         version: 22.20.5
 
+  packages/load-test:
+    dependencies:
+      '@durable/core':
+        specifier: workspace:*
+        version: link:../core
+      '@durable/sdk':
+        specifier: workspace:*
+        version: link:../sdk
+
   packages/runtime-conformance:
     dependencies:
       '@durable/core':
@@ -318,6 +327,9 @@ importers:
       '@durable/http-server':
         specifier: workspace:*
         version: link:../packages/http-server
+      '@durable/load-test':
+        specifier: workspace:*
+        version: link:../packages/load-test
       '@durable/runtime-conformance':
         specifier: workspace:*
         version: link:../packages/runtime-conformance

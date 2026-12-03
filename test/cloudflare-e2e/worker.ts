@@ -103,6 +103,40 @@ const tagObject = (binding: Binding): MiddlewareFunction => async (req, event, n
   return next();
 };
 
+// Wraps `ctx` so that every SQL query adds its `rowsWritten` to `counter`.
+// A cursor's `rowsWritten` is final only after the cursor is read to the end.
+// The runtime reads every cursor with `toArray`, so the count is taken there.
+function countRows(ctx: State, counter: { rows: number }): State {
+  const { storage } = ctx;
+  return {
+    storage: {
+      sql: {
+        exec: (query, ...bindings) => {
+          const cursor = storage.sql.exec(query, ...bindings);
+          return {
+            toArray: () => {
+              const rows = cursor.toArray();
+              counter.rows += cursor.rowsWritten ?? 0;
+              return rows;
+            },
+          };
+        },
+        get databaseSize() {
+          return storage.sql.databaseSize;
+        },
+      },
+      transactionSync: (closure) => storage.transactionSync(closure),
+      setAlarm: (at) => storage.setAlarm(at),
+      deleteAlarm: () => storage.deleteAlarm(),
+      getAlarm: () => storage.getAlarm(),
+      sync: () => storage.sync(),
+    },
+    waitUntil: (promise) => ctx.waitUntil(promise),
+    abort: (reason) => ctx.abort(reason),
+    id: ctx.id,
+  };
+}
+
 function createClass(binding: Binding, limits: { maxExpiredDeliveries?: number } = {}) {
   const deliveries = DELIVERIES[binding as keyof typeof DELIVERIES];
   const Base = DispatcherObject({
@@ -119,9 +153,18 @@ function createClass(binding: Binding, limits: { maxExpiredDeliveries?: number }
     private constructedAt = Date.now();
     private alarms = 0;
     private ready = false;
+    // The state without the row counter. The e2e scenarios write their own
+    // tables through it, so their rows are not counted.
+    private readonly state: State;
+    private readonly written = { rows: 0 };
 
-    private get state() {
-      return this.ctx as unknown as State;
+    constructor(ctx: State, env: unknown) {
+      super(ctx, env);
+      this.state = ctx;
+      // The workerd base class accepts only the real state. So `ctx` is
+      // replaced after `super()` with a copy that counts the rows the runtime
+      // writes. The host reads `ctx` for the first time after the constructor.
+      Object.defineProperty(this, "ctx", { value: countRows(ctx, this.written) });
     }
 
     private enter<R>(fn: () => R): R {
@@ -188,6 +231,7 @@ function createClass(binding: Binding, limits: { maxExpiredDeliveries?: number }
             alarm: await storage.getAlarm(),
             nextClaimAt: this.durable.runtime.executions.nextClaimAt(),
             databaseSize: storage.sql.databaseSize,
+            rowsWritten: this.written.rows,
             live,
           });
         case "/debug/sql": {

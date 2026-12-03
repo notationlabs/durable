@@ -1,6 +1,9 @@
 import { spawn } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHttpSdkFactory } from "../../packages/durable/dist/client.js";
+import { formatLoadReport, runLoad } from "../../packages/load-test/src/driver";
 import type { Router } from "./workflows";
 
 // Usage: E2E_URL=http://localhost:8799 [E2E_SECRET=...] tsx run.ts [scenario ...]
@@ -1052,6 +1055,64 @@ Object.assign(scenarios, {
       atEnd,
       later,
     };
+  },
+});
+
+Object.assign(scenarios, {
+  // Runs the load suite against a new Durable Object, so that the executions
+  // of earlier scenarios are not in the table that the suite measures.
+  async load() {
+    const env = process.env;
+    const name = env.E2E_LOAD_OBJECT ?? `load-${Date.now()}`;
+    const loadMode = env.E2E_MODE ?? "inline";
+    const withObject = (input: string) => {
+      const url = new URL(input);
+      url.searchParams.set("object", name);
+      url.searchParams.set("mode", loadMode);
+      return url.toString();
+    };
+    // Without a time limit, a request that never answers would stop the stage
+    // from ending. The limit is longer than the 8 s that the server allows a
+    // `/wait` request.
+    const send = (input: string, init: RequestInit = {}) =>
+      originalFetch(withObject(input), { ...init, signal: init.signal ?? AbortSignal.timeout(30_000) });
+    const loadSdk = createHttpSdkFactory<Router>()({
+      url: `${base}/durable`,
+      fetchOptions: { headers },
+      fetch: send,
+    });
+    const probe = async () => {
+      const res = await send(`${base}/debug/state`, { headers });
+      if (!res.ok) throw new Error(`/debug/state answered ${res.status}: ${(await res.text()).slice(0, 200)}`);
+      const state = (await res.json()) as { rowsWritten: number; databaseSize: number; constructedAt: number };
+      return {
+        rowsWritten: state.rowsWritten,
+        databaseKb: Math.round(state.databaseSize / 1024),
+        constructedAt: state.constructedAt,
+      };
+    };
+    const report = await runLoad(
+      { sdk: loadSdk, probe, instanceKey: "constructedAt" },
+      {
+        stages: env.E2E_LOAD_STAGES?.split(",").map(Number) ?? [1, 5, 20, 50],
+        stageMs: Number(env.E2E_LOAD_STAGE_MS ?? 10_000),
+        settleTimeoutMs: Number(env.E2E_LOAD_SETTLE_MS ?? 60_000),
+        ...(env.E2E_LOAD_MAX_LAG_MS ? { maxLagMs: Number(env.E2E_LOAD_MAX_LAG_MS) } : {}),
+        // On Cloudflare, `lagMs` reads 0 for an execution that ends within one
+        // request or alarm. So the client times a sample of executions.
+        waitEvery: Number(env.E2E_LOAD_WAIT_EVERY ?? 20),
+        prefill: Number(env.E2E_LOAD_PREFILL ?? 0),
+        prefillConcurrency: Number(env.E2E_LOAD_PREFILL_CONCURRENCY ?? 50),
+        listLimit: Number(env.E2E_LOAD_LIST_LIMIT ?? 1000),
+        log: (message) => console.error(message),
+      }
+    );
+    const out = env.E2E_LOAD_OUT ?? join(import.meta.dirname, "..", "load", "reports", `cloudflare-${name}.json`);
+    mkdirSync(dirname(out), { recursive: true });
+    writeFileSync(out, JSON.stringify({ runtime: "cloudflare", base, object: name, mode: loadMode, ...report }, null, 2));
+    console.log(`\nload (object ${name}, mode ${loadMode})\n\n${formatLoadReport(report)}\nReport: ${out}\n`);
+    check(report.ok, "some executions did not end in their expected status");
+    return { object: name, mode: loadMode, report: out, stoppedEarly: report.stoppedEarly };
   },
 });
 
