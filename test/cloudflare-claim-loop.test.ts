@@ -13,10 +13,14 @@ import {
   type WorkflowDestination,
   type WorkflowDestinations,
 } from "@durable/cloudflare";
-import type { Delivery, DispatcherContext } from "../packages/cloudflare/src/destination";
-import type { WorkflowRouter } from "@durable/core";
+import type {
+  Delivery,
+  Destination,
+  DispatcherContext,
+} from "../packages/cloudflare/src/destination";
+import { encodeWorkflowRunOutcome, type WorkflowRouter } from "@durable/core";
 import { createHttpSdkFactory, createWorkflow } from "@durable/sdk";
-import { createFakeObject } from "./durable-object-storage";
+import { createFakeObject, createFakeStorage, type FakeStorage } from "./durable-object-storage";
 
 const logger = pino({ level: "silent" });
 const stops: (() => void)[] = [];
@@ -32,8 +36,17 @@ type Router = { workflow: typeof workflow };
 
 // A destination that starts each delivery and does not wait for it, as a
 // destination outside the dispatcher does. The test settles the deliveries.
-function createRemote<R extends WorkflowRouter = Router>(limits?: DestinationLimits) {
+// With `slots`, each delivery gets a slot, and `slots.ended` is called when a
+// lease ends.
+function createRemote<R extends WorkflowRouter = Router>(
+  limits?: DestinationLimits,
+  slots?: Pick<Destination, "ended">
+) {
   const started: Delivery[] = [];
+  // For each start, whether it was made in the first turn of the alarm
+  // handler of the storage that `watch` was given.
+  const inFirstTurn: boolean[] = [];
+  let storage: FakeStorage | undefined;
   let dispatcher!: DispatcherContext;
   const destination: WorkflowDestination<R> = {
     limits,
@@ -41,8 +54,10 @@ function createRemote<R extends WorkflowRouter = Router>(limits?: DestinationLim
       dispatcher = context;
       return {
         outlivesDispatcher: true,
+        ...(slots ? { usesSlots: true, ended: slots.ended } : {}),
         async start(delivery) {
           started.push(delivery);
+          inFirstTurn.push(storage?.inFirstTurn ?? false);
         },
       };
     },
@@ -50,6 +65,10 @@ function createRemote<R extends WorkflowRouter = Router>(limits?: DestinationLim
   return {
     destination,
     started,
+    inFirstTurn,
+    watch: (fake: FakeStorage) => {
+      storage = fake;
+    },
     settle: (delivery: Delivery, result: unknown) =>
       dispatcher.settle(delivery.lease, {
         status: "outcome",
@@ -67,13 +86,20 @@ function createDispatcher<R extends WorkflowRouter = Router>(
     logger,
     basePath: "/durable",
   });
-  const object = createFakeObject((ctx) => new Dispatcher(ctx, {}));
+  const fake = createFakeStorage();
+  const alarmWrites: number[] = [];
+  const { setAlarm } = fake.storage;
+  fake.storage.setAlarm = (at) => {
+    alarmWrites.push(Number(at));
+    return setAlarm(at);
+  };
+  const object = createFakeObject((ctx) => new Dispatcher(ctx, {}), fake);
   stops.push(object.stop);
   const sdk = createHttpSdkFactory<R>()({
     url: "http://object/durable",
     fetch: (input, init) => object.host.fetch(new Request(input, init)),
   });
-  return { object, sdk };
+  return { object, sdk, alarmWrites };
 }
 
 test("a destination that does not wait holds a slot until its delivery settles", async () => {
@@ -94,6 +120,116 @@ test("a destination that does not wait holds a slot until its delivery settles",
   });
   await expect.poll(() => remote.started.map((d) => d.event.executionId)).toEqual(["a", "b", "c"]);
 });
+
+test("a report only sets the alarm, and the alarm starts the next delivery in its first turn", async () => {
+  const remote = createRemote();
+  const { object, sdk } = createDispatcher(remote.destination, { concurrency: 1 });
+  remote.watch(object.fake);
+
+  await sdk.trigger({ workflowId: "workflow", executionId: "first" });
+  await expect.poll(() => startedIds(remote)).toEqual(["first"]);
+  await sdk.trigger({ workflowId: "workflow", executionId: "second" });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(startedIds(remote)).toEqual(["first"]);
+
+  // On Cloudflare, a start made while the dispatcher handles the report
+  // would be part of the report's chain of calls, which Cloudflare limits
+  // to about 15 calls.
+  await object.host.durable.deliveries.durableReportDelivery(remote.started[0].lease, {
+    status: "outcome",
+    outcome: encodeWorkflowRunOutcome({ status: "completed", result: "done" }),
+  });
+  expect(object.fake.alarmAt).toBeLessThanOrEqual(Date.now() + 1);
+  await expect.poll(() => startedIds(remote)).toEqual(["first", "second"]);
+  expect(remote.inFirstTurn).toEqual([true, true]);
+});
+
+test("the claim in the alarm handler does not write the alarm, and the handler writes it once", async () => {
+  const remote = createRemote();
+  const { object, sdk, alarmWrites } = createDispatcher(remote.destination, { concurrency: 1 });
+
+  await sdk.trigger({ workflowId: "workflow", executionId: "a" });
+  await sdk.trigger({ workflowId: "workflow", executionId: "b" });
+  expect(remote.started).toEqual([]);
+  expect(alarmWrites).toHaveLength(1);
+  await expect.poll(() => startedIds(remote)).toEqual(["a"]);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(object.alarms).toHaveLength(1);
+  // The triggers share one write. The handler writes the end of the lease.
+  expect(alarmWrites).toEqual([expect.any(Number), remote.started[0].lease.expiresAt]);
+});
+
+test("a dispatcher with routes in and outside it starts the remote deliveries while the alarm handler waits for a local one", async () => {
+  let release = () => {};
+  const blocked = new Promise<void>((resolve) => (release = resolve));
+  const slow = createWorkflow(async function* (step) {
+    return yield* step.run(() => blocked.then(() => "released"));
+  });
+  const router = { slow, workflow };
+  const remote = createRemote<typeof router>({ concurrency: 1 });
+  const { object, sdk } = createDispatcher<typeof router>({
+    slow: inDispatcher({ slow }),
+    workflow: remote.destination,
+  });
+  remote.watch(object.fake);
+
+  await sdk.trigger({ workflowId: "slow", executionId: "slow" });
+  await sdk.trigger({ workflowId: "workflow", executionId: "a" });
+  await expect.poll(() => startedIds(remote)).toEqual(["a"]);
+  await sdk.trigger({ workflowId: "workflow", executionId: "b" });
+  await remote.settle(remote.started[0], "done");
+
+  // The alarm that started `a` waits for `slow`. It returns when `b` can be
+  // claimed, so that the next alarm claims it.
+  await expect.poll(() => startedIds(remote)).toEqual(["a", "b"]);
+  expect(remote.inFirstTurn).toEqual([true, true]);
+  release();
+  expect(await sdk.wait("slow", { timeout: 1_000 })).toMatchObject({ result: "released" });
+});
+
+test("each delivery gets the lowest free slot, and a new instance reads the slots of the leases on the rows", async () => {
+  const remote = createRemote({ concurrency: 2 }, {});
+  const { object, sdk } = createDispatcher(remote.destination);
+
+  await sdk.trigger({ workflowId: "workflow", executionId: "a" });
+  await sdk.trigger({ workflowId: "workflow", executionId: "b" });
+  await expect.poll(() => startedIds(remote)).toEqual(["a", "b"]);
+  expect(remote.started.map((delivery) => delivery.slot)).toEqual([0, 1]);
+
+  object.restart();
+  await remote.settle(remote.started[1], "done");
+  await sdk.trigger({ workflowId: "workflow", executionId: "c" });
+  await expect.poll(() => startedIds(remote)).toEqual(["a", "b", "c"]);
+  // Slot 0 is still held by the lease that the earlier instance handed out.
+  expect(remote.started[2].slot).toBe(1);
+});
+
+test("a slot is not given to another delivery until the ended call of its last lease settles", async () => {
+  let stopped = () => {};
+  const ended: [string, string, number | undefined][] = [];
+  const remote = createRemote(
+    { concurrency: 1, leaseDuration: 200 },
+    {
+      ended(lease, reason, slot) {
+        ended.push([lease.executionId, reason, slot]);
+        if (reason === "settled") return;
+        return new Promise<void>((resolve) => (stopped = resolve));
+      },
+    }
+  );
+  const { sdk } = createDispatcher(remote.destination);
+
+  await sdk.trigger({ workflowId: "workflow", executionId: "expires" });
+  await sdk.trigger({ workflowId: "workflow", executionId: "next" });
+  await expect.poll(() => startedIds(remote), { timeout: 3_000 }).toEqual(["expires", "next"]);
+  expect(ended).toEqual([["expires", "expired", 0]]);
+  expect(remote.started[1].slot).toBe(1);
+
+  stopped();
+  await remote.settle(remote.started[1], "done");
+  await expect.poll(() => startedIds(remote), { timeout: 3_000 }).toEqual(["expires", "next", "expires"]);
+  expect(remote.started[2].slot).toBe(0);
+}, 10_000);
 
 test("a delivery that never reports is started again after its lease expires", async () => {
   const remote = createRemote();
@@ -274,16 +410,15 @@ test("a destination outside the dispatcher with every slot held sets the alarm t
   });
 
   await sdk.trigger({ workflowId: "first", executionId: "held" });
-  await sdk.trigger({ workflowId: "first", executionId: "due" });
   await expect.poll(() => startedIds(busy)).toEqual(["held"]);
+  await sdk.trigger({ workflowId: "first", executionId: "due" });
   await new Promise((resolve) => setTimeout(resolve, 50));
   // The due execution cannot be claimed before the lease ends, so an alarm
-  // at the clock would fire again and again. The alarm that the admission
-  // set one lease ahead covers the lease, and it is a millisecond early when
-  // the clock moved between the admission and the claim.
-  expect(object.fake.alarmAt).toBeLessThanOrEqual(busy.started[0].lease.expiresAt);
-  expect(object.fake.alarmAt).toBeGreaterThanOrEqual(busy.started[0].lease.expiresAt - 5);
-  expect(object.alarms).toEqual([]);
+  // at the clock would fire again and again. The alarm handler that started
+  // the first delivery set the alarm to the end of its lease, and the second
+  // trigger leaves it there.
+  expect(object.fake.alarmAt).toBe(busy.started[0].lease.expiresAt);
+  expect(object.alarms).toHaveLength(1);
   expect(startedIds(busy)).toEqual(["held"]);
 });
 

@@ -139,9 +139,10 @@ class WorkflowNamespace {
           this.live.delete(id.toString());
         }
       },
-      durableStopDelivery: async () => {
-        const { instance } = this.instanceOf(id);
-        await instance.durableStopDelivery();
+      durableStopDelivery: async (lease: unknown) => {
+        // An instance that is not in memory runs no delivery.
+        const live = this.live.get(id.toString());
+        await live?.instance.durableStopDelivery(structuredClone(lease));
       },
     };
   }
@@ -209,13 +210,14 @@ test("each delivery runs in an instance of the WorkflowObject class, which write
     count: 2,
     at: new Date(86_400_000),
   });
-  // Each of the parent's two deliveries and the child's two ran in its own
-  // instance, named after the dispatcher, the execution and the lease token.
+  // The parent's two deliveries and the child's two ran in the instances of
+  // a pool, named after the dispatcher and a slot, and the instances were
+  // used again.
   expect(namespace.deliveriesOf(execution.executionId)).toBe(2);
-  expect(namespace.runners).toHaveLength(4);
-  for (const { name, deliveries } of namespace.runners) {
-    expect(deliveries).toHaveLength(1);
-    expect(name).toMatch(new RegExp(`^workflows:${DISPATCHER_ID}/${deliveries[0]}/\\d+$`));
+  expect(namespace.runners.flatMap((runner) => runner.deliveries)).toHaveLength(4);
+  expect(namespace.runners.length).toBeLessThan(4);
+  for (const { name } of namespace.runners) {
+    expect(name).toMatch(new RegExp(`^workflows:${DISPATCHER_ID}/\\d+$`));
   }
   expect(namespace.runners.map((runner) => runner.statements)).toEqual(
     namespace.runners.map(() => 0)

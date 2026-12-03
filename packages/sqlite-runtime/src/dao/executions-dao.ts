@@ -107,6 +107,7 @@ export class ExecutionsDao {
       "cancellation_requested_at INTEGER",
       "cancellation_delivered_at INTEGER",
       "begun_lease_token INTEGER",
+      "lease_slot INTEGER",
     ];
     const missing = () => {
       const existing = new Set(
@@ -195,9 +196,11 @@ export class ExecutionsDao {
       .query<
         Pick<ExecutionRow, "execution_id" | "workflow_id" | "lease_token"> & {
           lease_expires_at: number;
+          lease_slot: number | null;
         }
       >(
-        `SELECT execution_id, workflow_id, lease_token, lease_expires_at FROM executions
+        `SELECT execution_id, workflow_id, lease_token, lease_expires_at, lease_slot
+         FROM executions
          WHERE next_claim_at IS NOT NULL AND lease_expires_at > $now`
       )
       .all({ $now: now })
@@ -206,7 +209,22 @@ export class ExecutionsDao {
         workflowId: row.workflow_id,
         token: Number(row.lease_token),
         expiresAt: Number(row.lease_expires_at),
+        slot: toNumberOrNull(row.lease_slot),
       }));
+  }
+
+  /**
+   * The slot that the claim of lease `token` stored, or null when the claim
+   * stored none or `token` is not the current lease.
+   */
+  getLeaseSlot(executionId: string, token: number): number | null {
+    const row = this.db
+      .query<{ lease_slot: number | null }>(
+        `SELECT lease_slot FROM executions
+         WHERE execution_id = $executionId AND lease_token = $token`
+      )
+      .get({ $executionId: executionId, $token: token });
+    return toNumberOrNull(row?.lease_slot ?? null);
   }
 
   /**
@@ -337,20 +355,27 @@ export class ExecutionsDao {
    * index entry as a row written. So a column that keeps its value is left
    * out, and a transition that changes no column runs no statement. The
    * parent link is never written: it is immutable.
+   *
+   * `leaseSlot` is written to `lease_slot` in the same statement. The column
+   * has no index, so it adds no row written.
    */
-  updateState(before: ExecutionState, after: ExecutionState) {
+  updateState(before: ExecutionState, after: ExecutionState, leaseSlot?: number) {
     const previous = toBindings(before);
     const next = toBindings(after);
     const changed = UPDATED_COLUMNS.filter(
       ([parameter]) => previous[parameter] !== next[parameter]
     );
-    if (changed.length === 0) return;
     const bindings: SqliteParameters = { $executionId: after.executionId };
     for (const [parameter] of changed) bindings[parameter] = next[parameter];
+    const columns = changed.map(([parameter, column]) => `${column} = ${parameter}`);
+    if (leaseSlot !== undefined) {
+      bindings.$leaseSlot = leaseSlot;
+      columns.push("lease_slot = $leaseSlot");
+    }
+    if (columns.length === 0) return;
     this.db
       .query(
-        `UPDATE executions SET
-           ${changed.map(([parameter, column]) => `${column} = ${parameter}`).join(", ")}
+        `UPDATE executions SET ${columns.join(", ")}
          WHERE execution_id = $executionId`
       )
       .run(bindings);

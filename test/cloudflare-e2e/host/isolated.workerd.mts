@@ -7,6 +7,7 @@ type Stub = {
   fetch(request: Request): Promise<Response>;
   double(n: number): Promise<string>;
   tables(): Promise<string[]>;
+  deliveries(): Promise<number>;
 };
 type Namespace = {
   newUniqueId(): { toString(): string };
@@ -73,16 +74,18 @@ test("a step that is not cancelled runs to its end", async () => {
   expect(held.finished.has(key)).toBe(true);
 });
 
-test("the instance that runs a delivery is named after the dispatcher and the lease, and stores nothing", async () => {
+test("deliveries one after another run in one instance, named after the dispatcher and slot 0, which stores nothing", async () => {
   const id = namespace.newUniqueId();
   const sdk = createObject(id);
 
-  const execution = await sdk.trigger({ workflowId: "double", params: { n: 4 } });
-  expect(await execution.waitForResult()).toBe(9);
+  for (const n of [4, 5]) {
+    const execution = await sdk.trigger({ workflowId: "double", params: { n } });
+    expect(await execution.waitForResult()).toBe(n * 2 + 1);
+  }
 
   expect(await namespace.get(id).tables()).toContain("executions");
-  // The first claim of an execution has the token 1.
-  const runner = deliveries.get(deliveries.idFromName(`${id.toString()}/${execution.executionId}/1`));
+  const runner = deliveries.get(deliveries.idFromName(`${id.toString()}/0`));
+  expect(await runner.deliveries()).toBe(2);
   expect(await runner.tables()).toEqual([]);
 });
 

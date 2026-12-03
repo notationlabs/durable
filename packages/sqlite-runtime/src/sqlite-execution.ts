@@ -235,6 +235,12 @@ export class SqliteExecutionClient implements ExecutionClient {
     }
   }
 
+  /**
+   * Claims up to `limit` executions that are due. With `slots`, the claim
+   * stores `slots[i]` on the row of the lease at index `i` of the result,
+   * and claims at most `slots.length` executions. `liveLeases` reads the
+   * slots back.
+   */
   async claimDue(request: {
     limit: number;
     duration: number;
@@ -242,9 +248,12 @@ export class SqliteExecutionClient implements ExecutionClient {
     maxExpiredDeliveries?: number;
     onDeliveryLimit?: (event: { executionId: string; deliveries: number }) => void;
     deliveryLimitHint?: string;
+    slots?: readonly number[];
   }): Promise<ExecutionLease[]> {
     const { executionIds, workflowIds } = request.filter ?? {};
-    if (request.limit <= 0 || executionIds?.length === 0 || workflowIds?.length === 0) return [];
+    const { slots } = request;
+    const limit = slots ? Math.min(request.limit, slots.length) : request.limit;
+    if (limit <= 0 || executionIds?.length === 0 || workflowIds?.length === 0) return [];
     const failed: { executionId: string; deliveries: number }[] = [];
     // The IMMEDIATE transaction holds the write lock, so concurrent claims from
     // any process sharing the file see each other's leases.
@@ -254,7 +263,7 @@ export class SqliteExecutionClient implements ExecutionClient {
 
       for (const executionId of this.executionsDao.getClaimableIds(
         now,
-        request.limit,
+        limit,
         request.filter
       )) {
         const state = this.executionsDao.getState(executionId);
@@ -266,7 +275,11 @@ export class SqliteExecutionClient implements ExecutionClient {
           maxExpiredDeliveries: request.maxExpiredDeliveries,
           deliveryLimitHint: request.deliveryLimitHint,
         });
-        this.executionsDao.updateState(state, claimed.state);
+        this.executionsDao.updateState(
+          state,
+          claimed.state,
+          claimed.lease ? slots?.[leases.length] : undefined
+        );
         if (claimed.lease === null) {
           this.onEndedOutsideDelivery(executionId);
           failed.push({ executionId, deliveries: expiredDeliveryCountAt(state, now) });
@@ -330,12 +343,18 @@ export class SqliteExecutionClient implements ExecutionClient {
   }
 
   /**
-   * The leases that have not expired, with the workflow of each execution. A
-   * host that counts the deliveries in flight reads them when it starts, to
-   * count the leases that an earlier instance handed out.
+   * The leases that have not expired, with the workflow and the slot of each
+   * execution. A host that counts the deliveries in flight reads them when it
+   * starts, to count the leases that an earlier instance handed out and to
+   * know which slots they hold.
    */
-  liveLeases(): (ExecutionLease & { workflowId: string })[] {
+  liveLeases(): (ExecutionLease & { workflowId: string; slot: number | null })[] {
     return this.executionsDao.getLiveLeases(this.clock());
+  }
+
+  /** The slot that the claim of `lease` stored, or null when it stored none or the lease is not current. */
+  leaseSlot(lease: ExecutionLease): number | null {
+    return this.executionsDao.getLeaseSlot(lease.executionId, lease.token);
   }
 
   /**

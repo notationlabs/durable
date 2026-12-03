@@ -233,6 +233,11 @@ export async function runRemoteDelivery(
      * its Durable Object, does that here.
      */
     onStopped?: () => void;
+    /**
+     * Stops the delivery when it aborts, as a reply that says that the lease
+     * is lost does, but without calling `onStopped`.
+     */
+    signal?: AbortSignal;
   }
 ): Promise<void> {
   const { event, lease, cancellation } = request;
@@ -253,6 +258,11 @@ export async function runRemoteDelivery(
     controller.abort(new LeaseLostError(lease.executionId));
     options.onStopped?.();
   };
+  options.signal?.addEventListener(
+    "abort",
+    () => controller.abort(new LeaseLostError(lease.executionId)),
+    { once: true }
+  );
   const call: RuntimeCall = async (client, method, args) => {
     const reply = await dispatcher().durableDeliveryCall(lease, client, method, args);
     stopUnlessCurrent(reply.lease);

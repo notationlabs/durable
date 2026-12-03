@@ -1,7 +1,8 @@
 import { env } from "cloudflare:test";
 import { describe, expect, test } from "vitest";
 import { createHttpSdkFactory } from "@durable/sdk";
-import type { Router } from "./workflows";
+import { CONCURRENCY, type Router } from "./workflows";
+import { alarmRuns } from "./worker";
 
 type Stub = { fetch(request: Request): Promise<Response> };
 type Namespace = { newUniqueId(): unknown; get(id: unknown): Stub };
@@ -18,14 +19,16 @@ const destinations = [
   ["toQueue", "TO_QUEUE"],
 ] as const;
 
-describe.each(destinations)("%s", (_, binding) => {
+describe.each(destinations)("%s", (name, binding) => {
   const namespace = (env as unknown as Record<string, Namespace>)[binding];
+  let id: { toString(): string };
 
   function createDispatcher() {
-    const id = namespace.newUniqueId();
+    const dispatcherId = namespace.newUniqueId() as { toString(): string };
+    id = dispatcherId;
     return createHttpSdkFactory<Router>()({
       url: "http://dispatcher/durable",
-      fetch: (input, init) => namespace.get(id).fetch(new Request(input, init)),
+      fetch: (input, init) => namespace.get(dispatcherId).fetch(new Request(input, init)),
     });
   }
 
@@ -137,6 +140,23 @@ describe.each(destinations)("%s", (_, binding) => {
     await sdk.cancel(executionId, { force: true });
 
     expect(await sdk.wait(executionId, { timeout: 5_000 })).toMatchObject({ status: "cancelled" });
+  });
+
+  // A delivery outside the dispatcher calls the dispatcher back. On
+  // Cloudflare, a delivery started inside one of those calls would make the
+  // chain of calls deeper, so these deliveries start only from the alarm. An
+  // inDispatcher delivery makes no calls back, and a write starts it.
+  test.skipIf(name === "inDispatcher")("a delivery starts from the alarm, also after a report frees a slot", async () => {
+    const sdk = createDispatcher();
+
+    const executions = await Promise.all(
+      Array.from({ length: CONCURRENCY + 1 }, () =>
+        sdk.trigger({ workflowId: "hold", params: { ms: 100 } })
+      )
+    );
+    await Promise.all(executions.map((execution) => execution.waitForResult()));
+
+    expect(alarmRuns.get(id.toString())).toBeGreaterThanOrEqual(2);
   });
 
   test("more executions than the concurrency all finish", async () => {

@@ -96,7 +96,7 @@ function toRoute(destination: WorkflowDestination<any>, workflowIds?: string[]):
 
 type ConnectedRoute = Route & { started: Destination; claiming: number };
 
-type Held = { token: number; expiresAt: number; route: ConnectedRoute };
+type Held = { token: number; expiresAt: number; route: ConnectedRoute; slot?: number };
 
 export type ClaimLoop = ReturnType<typeof createClaimLoop>;
 
@@ -111,7 +111,11 @@ export type ClaimLoop = ReturnType<typeof createClaimLoop>;
  *
  * A delivery in another isolate can outlive the instance of the dispatcher
  * that started it. So the loop starts by counting every lease on the records
- * that has not expired, for the destinations whose deliveries outlive it.
+ * that has not expired, with its slot, for the destinations whose deliveries
+ * outlive it.
+ *
+ * `tick` claims for the destinations whose deliveries run outside the
+ * dispatcher only when asked to. The dispatcher asks only from its alarm.
  */
 export function createClaimLoop(params: {
   ctx: DurableObjectStateLike;
@@ -125,8 +129,11 @@ export function createClaimLoop(params: {
   const { runtime, logger, emitter, onSlotFreed } = params;
   const { executions } = runtime;
   const held = new Map<string, Held>();
-  // The promises of `start` that have not resolved: the deliveries that the
-  // dispatcher stays in memory for.
+  // The slots whose `ended` call has not settled.
+  const ending = new Set<number>();
+  // The promises of `start` of the deliveries in the dispatcher's isolate
+  // that have not resolved: the deliveries that the dispatcher stays in
+  // memory for.
   const local = new Set<Promise<void>>();
 
   // Drops the lease of an execution if it is the one held, tells its
@@ -135,8 +142,25 @@ export function createClaimLoop(params: {
     const entry = held.get(lease.executionId);
     if (!entry || entry.token !== lease.token) return false;
     held.delete(lease.executionId);
-    entry.route.started.ended?.(lease, reason);
+    const { slot } = entry;
+    const ended = entry.route.started.ended?.(lease, reason, slot);
+    if (slot !== undefined && ended) {
+      ending.add(slot);
+      void ended.then(
+        () => ending.delete(slot),
+        () => ending.delete(slot)
+      );
+    }
     return true;
+  };
+
+  // The `count` lowest slots that no lease and no `ended` call holds.
+  const freeSlotNumbers = (count: number) => {
+    const used = new Set(ending);
+    for (const entry of held.values()) if (entry.slot !== undefined) used.add(entry.slot);
+    const slots: number[] = [];
+    for (let slot = 0; slots.length < count; slot++) if (!used.has(slot)) slots.push(slot);
+    return slots;
   };
 
   // Counts the leases held by `route`, or by every route. A lease that
@@ -206,6 +230,9 @@ export function createClaimLoop(params: {
   // `sweep` drops an expired lease and a claim takes its slot, a renewal of
   // the old lease that succeeds late puts the old lease back in `held`. The
   // route then holds `concurrency + 1` leases until one of them ends.
+  //
+  // A lease that `sweep` dropped has lost its slot from `held`, so the slot
+  // is read from the row again.
   const renewOn = async (route: ConnectedRoute, lease: ExecutionLease) => {
     const result = await executions.renew({ lease, duration: route.limits.leaseDuration });
     if (result.status === "lost") {
@@ -213,7 +240,19 @@ export function createClaimLoop(params: {
       if (forget(lease, "lost")) onSlotFreed();
       return result;
     }
-    held.set(lease.executionId, { token: lease.token, expiresAt: result.lease.expiresAt, route });
+    const entry = held.get(lease.executionId);
+    const slot =
+      entry?.token === lease.token
+        ? entry.slot
+        : route.started.usesSlots
+          ? (executions.leaseSlot(lease) ?? undefined)
+          : undefined;
+    held.set(lease.executionId, {
+      token: lease.token,
+      expiresAt: result.lease.expiresAt,
+      route,
+      ...(slot !== undefined ? { slot } : {}),
+    });
     return result;
   };
 
@@ -236,11 +275,16 @@ export function createClaimLoop(params: {
   const routeFor = (workflowId: string) =>
     routes.find((route) => route.workflowIds?.includes(workflowId) ?? true);
 
-  for (const { workflowId, ...lease } of executions.liveLeases()) {
+  for (const { workflowId, slot, ...lease } of executions.liveLeases()) {
     const route = routeFor(workflowId);
     // A delivery in the dispatcher's isolate stopped with the earlier instance.
     if (route?.started.outlivesDispatcher) {
-      held.set(lease.executionId, { token: lease.token, expiresAt: lease.expiresAt, route });
+      held.set(lease.executionId, {
+        token: lease.token,
+        expiresAt: lease.expiresAt,
+        route,
+        ...(slot !== null && route.started.usesSlots ? { slot } : {}),
+      });
     }
   }
 
@@ -261,7 +305,7 @@ export function createClaimLoop(params: {
     return executions.nextClaimAt(route.workflowIds && { workflowIds: route.workflowIds });
   };
 
-  const toDelivery = (record: ExecutionRecord, lease: ExecutionLease): Delivery => ({
+  const toDelivery = (record: ExecutionRecord, lease: ExecutionLease, slot?: number): Delivery => ({
     event: {
       workflowId: record.workflowId,
       executionId: record.executionId,
@@ -270,10 +314,11 @@ export function createClaimLoop(params: {
     },
     lease,
     ...(record.cancellation ? { cancellation: record.cancellation } : {}),
+    ...(slot !== undefined ? { slot } : {}),
   });
 
   // Reads the record of a claimed execution and starts its delivery.
-  const dispatch = async (route: ConnectedRoute, lease: ExecutionLease) => {
+  const dispatch = async (route: ConnectedRoute, lease: ExecutionLease, slot?: number) => {
     const { executionId } = lease;
     let record;
     try {
@@ -298,7 +343,7 @@ export function createClaimLoop(params: {
       return;
     }
     try {
-      await route.started.start(toDelivery(record, lease));
+      await route.started.start(toDelivery(record, lease, slot));
     } catch (error) {
       // Released, so the execution is delivered again after the redelivery delay.
       await settle(lease, { status: "error", error });
@@ -310,10 +355,12 @@ export function createClaimLoop(params: {
     if (slots <= 0) return 0;
     route.claiming += slots;
     const { deliveryLimitHint } = route.destination;
+    const numbers = route.started.usesSlots ? freeSlotNumbers(slots) : undefined;
     let leases: ExecutionLease[];
     try {
       leases = await executions.claimDue({
         limit: slots,
+        ...(numbers ? { slots: numbers } : {}),
         duration: route.limits.leaseDuration,
         filter: route.workflowIds && { workflowIds: route.workflowIds },
         maxExpiredDeliveries: route.limits.maxExpiredDeliveries,
@@ -323,26 +370,43 @@ export function createClaimLoop(params: {
     } finally {
       route.claiming -= slots;
     }
-    for (const lease of leases) {
-      held.set(lease.executionId, { token: lease.token, expiresAt: lease.expiresAt, route });
-      const task: Promise<void> = dispatch(route, lease).finally(() => {
-        local.delete(task);
+    leases.forEach((lease, index) => {
+      const slot = numbers?.[index];
+      held.set(lease.executionId, {
+        token: lease.token,
+        expiresAt: lease.expiresAt,
+        route,
+        ...(slot !== undefined ? { slot } : {}),
       });
-      local.add(task);
-    }
+      const task: Promise<void> = dispatch(route, lease, slot);
+      if (route.started.outlivesDispatcher) {
+        params.ctx.waitUntil(task);
+        return;
+      }
+      const tracked = task.finally(() => {
+        local.delete(tracked);
+      });
+      local.add(tracked);
+    });
     return leases.length;
   };
 
   return {
     /**
      * Drops the leases that have expired, then claims what is due for every
-     * route with a free slot and starts the deliveries. Resolves with the
-     * number of executions claimed, without waiting for their deliveries.
+     * route with a free slot and starts the deliveries. The routes whose
+     * deliveries run outside the dispatcher claim only with `remote`.
+     * Resolves with the number of executions claimed, without waiting for
+     * their deliveries.
+     *
+     * With `remote`, every start call is made before the first await on I/O.
      */
-    async tick() {
+    async tick(remote: boolean) {
       sweep();
       let claimed = 0;
-      for (const route of routes) claimed += await claim(route);
+      for (const route of routes) {
+        if (remote || !route.started.outlivesDispatcher) claimed += await claim(route);
+      }
       return claimed;
     },
 
@@ -410,21 +474,31 @@ export function createClaimLoop(params: {
      *   deliveries run in the dispatcher's isolate adds the claim times of
      *   its executions even when its slots are all held, as the pump waits
      *   for those deliveries anyway.
-     * - `free` is the earliest claim time of the routes with a free slot:
-     *   when a tick can claim next.
+     * - `free` is the earliest claim time of the routes with a free slot
+     *   whose deliveries run in the dispatcher's isolate: when the pump can
+     *   claim next.
+     * - `remote` is the earliest claim time of the routes with a free slot
+     *   whose deliveries run outside the dispatcher: when the alarm must
+     *   fire to claim them.
      */
-    claimTimes(): { next: number | null; free: number | null } {
+    claimTimes(): { next: number | null; free: number | null; remote: number | null } {
       const earlier = (a: number | null, b: number | null) =>
         a === null ? b : b === null ? a : Math.min(a, b);
       let next: number | null = null;
       let free: number | null = null;
+      let remote: number | null = null;
       for (const route of routes) {
         const at = nextClaimFor(route);
         next = earlier(next, at);
-        if (freeSlots(route) > 0) free = earlier(free, at);
+        if (freeSlots(route) <= 0) continue;
+        if (route.started.outlivesDispatcher) remote = earlier(remote, at);
+        else free = earlier(free, at);
       }
-      return { next, free };
+      return { next, free, remote };
     },
+
+    /** Whether a route runs its deliveries in the dispatcher's isolate. */
+    hasLocalRoutes: routes.some((route) => !route.started.outlivesDispatcher),
 
     /** The deliveries that the dispatcher stays in memory for. */
     get waiting() {

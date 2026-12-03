@@ -105,6 +105,10 @@ export function createFakeStorage() {
     get alarmAt() {
       return alarmAt;
     },
+    /** Whether the alarm handler runs and has not yet waited for a timer. */
+    get inFirstTurn() {
+      return handler !== undefined && !handler.clockMoved;
+    },
     /** Whether the alarm set is one that Cloudflare fires late. */
     get slow() {
       return slow;

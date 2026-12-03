@@ -21,6 +21,8 @@ export type Delivery = {
   lease: ExecutionLease;
   /** The cancellation request on the record when the dispatcher claimed the execution. */
   cancellation?: ExecutionCancellation;
+  /** The delivery's slot, for a destination with `usesSlots`. */
+  slot?: number;
 };
 
 export type { DeliveryReport };
@@ -53,13 +55,27 @@ export interface DispatcherContext {
 /** Starts the deliveries of the workflows that run in one place. */
 export interface Destination {
   /**
-   * Whether a delivery keeps running after the instance of the dispatcher
-   * that started it has stopped, as a delivery in another Worker does. A new
-   * instance of the dispatcher then counts the lease of every such delivery
-   * against `concurrency` until it settles or expires.
+   * Whether a delivery runs outside the dispatcher's isolate, as a delivery
+   * in another Worker does. Such a delivery keeps running after the instance
+   * of the dispatcher that started it has stopped, so a new instance counts
+   * its lease against `concurrency` until it settles or expires.
+   *
+   * Such a delivery also calls the dispatcher back. Cloudflare limits how
+   * deep a chain of calls between Workers can go, so the dispatcher starts
+   * these deliveries only from its alarm, never inside a call from another
+   * delivery.
    * @default false
    */
   readonly outlivesDispatcher?: boolean;
+  /**
+   * Whether each delivery gets a slot number. The dispatcher gives a
+   * delivery the lowest number that no other lease of a destination with
+   * `usesSlots` holds, and that no `ended` call still holds. The claim
+   * stores the number on the execution's row, so a new instance of the
+   * dispatcher knows the slot of every lease that has not expired.
+   * @default false
+   */
+  readonly usesSlots?: boolean;
   /**
    * Starts one delivery. The delivery reports through `settle`, or its lease
    * expires. The returned promise resolves when the dispatcher no longer has
@@ -72,9 +88,11 @@ export interface Destination {
    * Called when the dispatcher stops counting a lease, so that the
    * destination can free what the delivery held. The lease may be one that
    * `start` was not given, such as one held by a delivery that an earlier
-   * instance of the dispatcher started. It must not throw.
+   * instance of the dispatcher started. It must not throw. When it returns a
+   * promise, the lease's slot is not given to another delivery until the
+   * promise settles.
    */
-  ended?(lease: ExecutionLease, reason: LeaseEnd): void;
+  ended?(lease: ExecutionLease, reason: LeaseEnd, slot?: number): void | Promise<unknown>;
 }
 
 /**

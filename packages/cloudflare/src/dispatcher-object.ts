@@ -88,11 +88,26 @@ const MAX_ALARM_RETRY_DELAY = 60_000;
  *
  * The object does not poll. After every write to the runtime it makes sure
  * the object's alarm covers the earliest time an execution can be claimed, in
- * the same turn as the write, and claims what is due. While deliveries are in
- * flight it claims again when one settles, when a write changes that time,
- * and when that time arrives. When none is in flight it stops, and the alarm
- * starts it again. If the object is evicted during a delivery, the delivery's
- * lease expires and the alarm delivers the execution again.
+ * the same turn as the write. If the object is evicted during a delivery, the
+ * delivery's lease expires and the alarm delivers the execution again.
+ *
+ * Deliveries outside the dispatcher's isolate start only from the alarm
+ * handler. Such a delivery calls the dispatcher back, and Cloudflare fails a
+ * call when its chain of calls is about 15 calls deep. A delivery that the
+ * dispatcher starts while it handles a call from another delivery is part
+ * of that call's chain, so each delivery started that way makes the chain
+ * two calls deeper. Cloudflare also counts a call as part of the newest
+ * request that is still open in the object, whatever code made the call. So
+ * the alarm handler claims and calls `start` in its first turn, before it
+ * waits for any I/O, and does not claim for these routes again. Every other
+ * path only sets the alarm, one millisecond ahead when an execution is due
+ * and its route has a free slot.
+ *
+ * Deliveries in the dispatcher's isolate make no calls back, so a pump
+ * claims them in the same turn as the write. While they are in flight the
+ * pump claims again when one settles, when a write changes the claim time,
+ * and when that time arrives. When none is in flight it stops, and the
+ * alarm starts it again.
  *
  * With nothing left to claim, an alarm that is at most a lease ahead is left
  * to fire once. `alarm` then finds nothing to claim and sets no other alarm.
@@ -149,7 +164,13 @@ function createHost(
     routes,
     // A delivery that settles frees a slot, which no write to the runtime
     // reports when the settle fails.
-    onSlotFreed: () => start(),
+    onSlotFreed: () => {
+      try {
+        wake(true);
+      } catch (err) {
+        logger.error({ err }, "Failed to set the alarm after a slot was freed");
+      }
+    },
   });
   const httpRoutes = createRoutes({
     basePath: options.basePath,
@@ -172,6 +193,13 @@ function createHost(
   let requested = false;
   let nudge: (() => void) | undefined;
   let pumping: Promise<void> | undefined;
+  // True while the alarm handler claims. The handler sets the alarm once
+  // after the claim, so the claim's commit does not.
+  let alarmClaiming = false;
+  // Ends the alarm handler's wait for the deliveries in this isolate. A
+  // second alarm runs only after the handler returns, so the handler stops
+  // waiting when a route outside the dispatcher can claim.
+  let endAlarmWait: (() => void) | undefined;
 
   // Makes the alarm cover the earliest claim time, and returns whether that
   // time has changed since the last call. Each alarm write is billed as a row
@@ -190,10 +218,16 @@ function createHost(
   //   route has no free slot, nothing here is about to claim and the alarm
   //   is set to the clock. The alarm handler then waits in the pump for the
   //   deliveries in this isolate.
+  // - An execution due now on a route whose deliveries run outside the
+  //   dispatcher, with a free slot, is claimed only by the alarm handler, so
+  //   the alarm is set to the clock. An alarm already at or behind the clock
+  //   covers it, so many writes in a row share one alarm. A handler that
+  //   waits for the deliveries in this isolate stops waiting, so that the
+  //   next alarm can run.
   // - A route whose deliveries run outside the dispatcher and that holds
   //   every slot cannot claim before one of its leases ends, so its claim
   //   time is the end of its earliest lease. A delivery that settles before
-  //   then claims again through `onSlotFreed`.
+  //   then sets the alarm through `onSlotFreed`.
   // - With nothing to claim, an alarm that fires within `linger` is left to
   //   fire and find nothing: that costs a request, which is less than the
   //   write that deletes it, and it covers the next execution to arrive.
@@ -203,7 +237,7 @@ function createHost(
   // a minute late, and the clock in the handler often reads that time. One
   // millisecond later fires on time.
   const arm = (strict = false) => {
-    const { next: at, free } = loop.claimTimes();
+    const { next: at, free, remote } = loop.claimTimes();
     const changed = at !== claimAt;
     claimAt = at;
     const now = Date.now();
@@ -212,8 +246,15 @@ function createHost(
       return changed;
     }
     const due = at <= now;
+    const remoteDue = remote !== null && remote <= now;
+    if (remoteDue) endAlarmWait?.();
     const claiming =
-      due && !strict && (changed || pumping !== undefined) && free !== null && free <= now;
+      due &&
+      !strict &&
+      !remoteDue &&
+      (changed || pumping !== undefined) &&
+      free !== null &&
+      free <= now;
     const target = Math.max(
       due ? now + (claiming ? shortestLease : 1) : at,
       now + 1,
@@ -252,7 +293,7 @@ function createHost(
     try {
       while (requested || loop.waiting > 0) {
         requested = false;
-        await loop.tick();
+        await loop.tick(false);
         // The tick has claimed what it could, so nothing is about to claim an
         // execution that is still due, unless a write has asked for another.
         arm(!requested);
@@ -298,10 +339,16 @@ function createHost(
     );
   };
 
-  // The hook is attached after the runtime has created its tables.
-  db.onCommit = () => {
-    if (arm()) start();
+  // Makes the alarm cover the claim time after a write or a freed slot, and
+  // runs the pump for the deliveries in this isolate when the claim time
+  // changed, or with `always`.
+  const wake = (always = false) => {
+    if (alarmClaiming) return;
+    if ((arm() || always) && loop.hasLocalRoutes) start();
   };
+
+  // The hook is attached after the runtime has created its tables.
+  db.onCommit = () => wake();
 
   // A new instance does not know the alarm time. If an alarm write failed
   // before an eviction, executions are due and no alarm is set, and without
@@ -339,8 +386,12 @@ function createHost(
     },
 
     /**
-     * Claims what is due, and resolves when no delivery is in flight or after
-     * `MAX_ALARM_WAIT`, so the object stays in memory while deliveries run.
+     * Claims what is due and starts the deliveries, without waiting for the
+     * deliveries outside the dispatcher's isolate. With routes in the
+     * dispatcher's isolate, it then runs the pump, so that the object stays
+     * in memory while their deliveries run. It resolves when none is in
+     * flight, when a route outside the dispatcher can claim, or after
+     * `MAX_ALARM_WAIT`.
      *
      * Cloudflare runs a rejected alarm handler again six times and then drops
      * the alarm. So a failure here is logged and the alarm is set to a later
@@ -351,12 +402,23 @@ function createHost(
       armedAt = null;
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        await Promise.race([
-          pump(),
-          new Promise<void>((resolve) => {
-            timer = setTimeout(resolve, MAX_ALARM_WAIT);
-          }),
-        ]);
+        // The claim reads and writes SQLite without waiting for I/O, so every
+        // start call is made in the handler's first turn.
+        alarmClaiming = true;
+        try {
+          await loop.tick(true);
+        } finally {
+          alarmClaiming = false;
+        }
+        if (loop.hasLocalRoutes) {
+          await Promise.race([
+            new Promise<void>((resolve) => {
+              endAlarmWait = resolve;
+              timer = setTimeout(resolve, MAX_ALARM_WAIT);
+            }),
+            pump(),
+          ]);
+        }
         retryAt = 0;
         alarmFailures = 0;
         arm(true);
@@ -371,6 +433,7 @@ function createHost(
         armedAt = undefined;
         await storage.setAlarm(retryAt);
       } finally {
+        endAlarmWait = undefined;
         clearTimeout(timer);
       }
     },

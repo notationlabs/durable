@@ -206,14 +206,28 @@ export class IsolatedWorkflows extends DispatcherObject({
   }
 }
 
-export class IsolatedDeliveries extends WorkflowObject({
+const WorkflowObjectBase = WorkflowObject({
   router,
   dispatcher: (env) => env.ISOLATED,
   logger: silent,
-}) {
+});
+
+export class IsolatedDeliveries extends WorkflowObjectBase {
+  // The deliveries that this instance has started.
+  started = 0;
+
   constructor(ctx: DurableObjectStateLike, env: unknown) {
     super(ctx, env);
     isolated.constructed++;
+  }
+
+  durableStartDelivery(request: Parameters<InstanceType<typeof WorkflowObjectBase>["durableStartDelivery"]>[0]) {
+    this.started++;
+    return super.durableStartDelivery(request);
+  }
+
+  deliveries() {
+    return this.started;
   }
 
   // Whether this instance has anything in its own storage.

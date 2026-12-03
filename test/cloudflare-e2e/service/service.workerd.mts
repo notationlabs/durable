@@ -2,6 +2,7 @@ import { env } from "cloudflare:test";
 import { expect, test } from "vitest";
 import { createHttpSdkFactory } from "@durable/sdk";
 import type { Router } from "./workflows";
+import { alarmRuns } from "./worker";
 
 type Stub = { fetch(request: Request): Promise<Response> };
 type Namespace = {
@@ -83,10 +84,15 @@ test("deliveries that wait run at the same time, up to the concurrency", async (
 });
 
 test("a delivery hands over after handOverAfter, and the next delivery carries on", async () => {
-  const sdk = createDispatcher();
+  const id = namespace.newUniqueId();
+  const sdk = createDispatcher(id);
 
   const execution = await sdk.trigger({ workflowId: "steps" });
 
   // handOverAfter is 1 s, so each delivery runs three steps of 400 ms.
   expect(await execution.waitForResult()).toBe(2);
+  // Each of the two deliveries starts from an alarm. The report of the
+  // hand-over only sets the alarm: on Cloudflare, a delivery started inside
+  // the report call would make the report's chain of calls deeper.
+  expect(alarmRuns.get(String(id))).toBeGreaterThanOrEqual(2);
 });
