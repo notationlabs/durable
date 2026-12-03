@@ -452,7 +452,7 @@ So, for the destinations outside the dispatcher:
 - Every other path only sets the alarm, to now + 1 ms when an execution is due and its destination has a free slot: the trigger's `fetch`, a step write, a renewal, `durableBeginDelivery`, a report and a freed slot.
 - The claim's commit inside the handler does not write the alarm. The handler writes it once after the claim.
 
-`inDispatcher` deliveries make no calls back, so their pump still claims in the same turn as a write. Starting them from the alarm too would add an alarm, about 20 to 45 ms, before each trigger and each next delivery. In a dispatcher with both kinds of route, an alarm handler that waits for `inDispatcher` deliveries returns when a destination outside the dispatcher can claim, because the next alarm runs only after the handler returns.
+`inDispatcher` deliveries make no calls back, so their pump still claims in the same turn as a write. Starting them from the alarm too would add an alarm, about 20 to 45 ms, before each trigger and each next delivery. In a dispatcher with both kinds of route, an alarm handler that waits for `inDispatcher` deliveries returns when a destination outside the dispatcher can claim, because the next alarm runs only after the handler returns. A write can make that destination able to claim, and so can the clock, such as when a retry delay or a lease ends. So while the handler waits, the pump's timer fires at the earlier of the claim times of the two kinds of route.
 
 The cost, from the alarm probe: about 20 ms from a report to the next start, and 20 to 45 ms from a trigger to its start. In a burst, many reports share one alarm write.
 
@@ -478,9 +478,9 @@ The dispatcher has one loop that claims and routes. It replaces the two that exi
 **Delivery objects.** A dispatcher runs its deliveries in a pool of `WorkflowObject` instances, named after the dispatcher's ID and a slot number. The class is separate from the dispatcher's class, so the dispatcher's class no longer plays both parts.
 
 - **Why a pool.** In the pool probe, the first call to a new object took about 250 ms, and a call to a reused object about 22 ms, also after it had hibernated. An idle object had no invocations and no wall time between deliveries.
-- **Slots.** Each delivery gets the lowest slot that no other lease holds. The pool has `concurrency` slots and a few more: the claim loop can hold one lease more than `concurrency` for a while (see `renewOn`), and a slot whose delivery is being stopped stays busy until the stop call returns.
+- **Slots.** Each delivery gets the lowest slot that no other lease holds. The pool has `concurrency` slots and sometimes one more: the claim loop can hold one lease more than `concurrency` for a while (see `renewOn`). A slot is free as soon as its lease ends. The stop call to the slot's object is sent without waiting for it.
 - **The slot on the row.** The claim writes each lease's slot to the `lease_slot` column of the execution's row, in the same statement as the lease. A new instance of the dispatcher reads the slots of the leases that have not expired, so it knows which slots are busy and can stop the object of any lease.
-- **Two deliveries in one object.** A new instance of the dispatcher does not know the slot of a lease that has expired, so it can give that slot to a new delivery while the old one still runs. The object then runs both for a short while. When one of them must stop, the object aborts only that delivery's signal, and aborts itself only when it runs that one delivery.
+- **One delivery in one object.** An object keeps only its current delivery. Because the dispatcher knows the slots of all live leases, a new start in a slot means that the earlier delivery there has reported, or that its lease has expired or been lost. The start aborts the earlier delivery's signal, so its workflow code stops at its next step. A delivery that has reported and waits only for the reply is not affected. `durableStopDelivery(lease)` aborts the object only when `lease` is the current delivery's lease, and otherwise does nothing.
 
 ### More than one dispatcher
 
