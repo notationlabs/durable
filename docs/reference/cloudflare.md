@@ -1,6 +1,6 @@
 # @notation/durable/cloudflare
 
-`@notation/durable/cloudflare` runs the SQLite runtime on a Durable Object's SQLite storage and claims executions on the object's alarm. This object is the dispatcher. The `workflows` option chooses where each delivery runs: in the dispatcher (`inDispatcher`), in a Durable Object for each delivery (`toDurableObject` and `WorkflowObject`), in a Worker called through a service binding (`toService` and `WorkflowService`), or in a Worker that consumes a Queue (`toQueue` and `workflowQueueConsumer`). See [Cloudflare Workers](../core/cloudflare.md) for setup.
+`@notation/durable/cloudflare` runs the SQLite runtime on a Durable Object's SQLite storage and claims executions on the object's alarm. This object is the dispatcher. The `workflows` option chooses where each delivery runs: in the dispatcher (`inDispatcher`), in a pool of Durable Objects (`toDurableObject` and `WorkflowObject`), in a Worker called through a service binding (`toService` and `WorkflowService`), or in a Worker that consumes a Queue (`toQueue` and `workflowQueueConsumer`). See [Cloudflare Workers](../core/cloudflare.md) for setup.
 
 ```ts [src/worker.ts]
 import { DispatcherObject, inDispatcher } from "@notation/durable/cloudflare";
@@ -49,9 +49,11 @@ Returns a Durable Object class that extends `DurableObject` from `cloudflare:wor
 | :--- | :--- |
 | `durable` | The host, such as `this.durable.runtime` for the local SDK. It has the members that [`createDispatcherObject`](#createdispatcherobject) returns. The first read creates the runtime's tables |
 | `fetch` | Serves the [HTTP routes](./http.md). Responds `404` to other paths and `405` to methods other than `POST`. A subclass can override it to serve other paths, and call `super.fetch` for the routes |
-| `alarm` | Claims due executions, and resolves when no delivery in the object's isolate is in flight or after five minutes. If claiming fails, it sets the alarm to run again; it rejects only when it cannot set the alarm |
+| `alarm` | Claims due executions and starts their deliveries. With `inDispatcher`, it then resolves when no delivery in the object's isolate is in flight, when a destination outside the dispatcher can claim, or after five minutes. It does not wait for deliveries outside the dispatcher. If claiming fails, it sets the alarm to run again; it rejects only when it cannot set the alarm |
 
 The class also has four RPC methods that deliveries outside the dispatcher call: `durableBeginDelivery`, `durableDeliveryCall`, `durableRenewDelivery` and `durableReportDelivery`. A subclass must not define methods with these names.
+
+**When deliveries start.** The dispatcher starts deliveries of `toDurableObject`, `toService` and `toQueue` only in `alarm`, in the handler's first turn, before it waits for any I/O. It claims for these destinations once in each run of `alarm`. A trigger, a step result, a renewal, a begin, a report or a freed slot only sets the alarm, one millisecond ahead when an execution is due and its destination has a free slot. Cloudflare fails a call when its chain of calls is about 15 calls deep, and a delivery started inside a call from another delivery would join that call's chain. With `inDispatcher`, a write starts the deliveries in the same turn.
 
 `DispatcherObject` throws a `RangeError` when a destination's limit is out of range. The first read of `durable`, which the first request or alarm makes, throws a `TypeError` when a destination's binding is missing from `env` or lacks the method that the destination calls.
 
@@ -106,9 +108,9 @@ export function toDurableObject<Router extends WorkflowRouter>(
 
 Runs each delivery in an instance of a [`WorkflowObject`](#workflowobject) class. `binding` returns the namespace of that class from the dispatcher's `env`. The dispatcher calls the instance once to start the delivery and does not wait for it.
 
-- **Names** – Each delivery runs in its own instance. The dispatcher gets the instance with `idFromName` from its own ID, the execution's ID and the lease token. A dispatcher in a jurisdiction creates its instances in the same one.
+- **Names** – The dispatcher keeps a pool of instances, and gets each one with `idFromName` from its own ID and a slot number: `` `${dispatcherId}/${slot}` ``. Each delivery gets the lowest slot that no other delivery holds. The claim stores the slot in the `lease_slot` column of the execution's row, so a new instance of the dispatcher knows which slots are busy. The pool has `concurrency` slots and a few more: the dispatcher can hold one lease more than `concurrency` for a while, and a slot whose delivery is being stopped stays busy until the stop returns. A dispatcher in a jurisdiction creates its instances in the same one.
 - **Lease** – The delivery renews its lease every third of `leaseDuration`. These calls also keep the instance running while a step waits: Cloudflare ends a call in which nothing has happened for 15 minutes. Renewals every 60 s or less were tested, so keep `leaseDuration` at `180_000` or less.
-- **Stopping** – When a reply from the dispatcher says that the lease is lost or that the execution was cancelled, the instance aborts itself. The dispatcher also aborts the instance of a delivery whose lease it finds lost, cancelled or expired.
+- **Stopping** – When a reply from the dispatcher says that the lease is lost or that the execution was cancelled, the instance stops the delivery and aborts itself. The dispatcher also calls `durableStopDelivery` with the lease of a delivery that it finds lost, cancelled or expired, and the instance stops that delivery and aborts. An instance that runs a second delivery at that moment does not abort: it aborts only the stopped delivery's signal, and that delivery's workflow code stops at its next step.
 - **Step records** – The dispatcher sends the execution's step records with each delivery, up to one million characters of them, so the instance replays finished steps without a call. It reads the records beyond that from the dispatcher, one call each.
 - **A reset** – When Cloudflare resets an instance, such as after a CPU limit, its delivery reports nothing. The lease expires, which counts towards `maxExpiredDeliveries`.
 
@@ -124,7 +126,7 @@ export function WorkflowObject<Router extends WorkflowRouter>(options: {
 
 Returns the Durable Object class that runs the deliveries of `toDurableObject`. `router` holds the workflows that it runs, and `dispatcher` returns the namespace of the dispatcher's class from this class's `env`. An instance stores nothing: every step result goes to the dispatcher. The delivery runs under `ctx.waitUntil` after the call that started it has returned.
 
-The class has two methods, `durableStartDelivery` and `durableStopDelivery`, which the dispatcher calls. A subclass must not define methods with these names. `durableStartDelivery` throws a `TypeError` when `dispatcher` returns no namespace, and the dispatcher then delivers the execution again after the redelivery delay.
+The class has two methods, `durableStartDelivery(request)` and `durableStopDelivery(lease)`, which the dispatcher calls. A subclass must not define methods with these names. An instance usually runs one delivery at a time. It runs two for a short while when the dispatcher gives its slot to the next delivery before the last one has ended, such as after a new instance of the dispatcher has lost track of an expired lease. `durableStartDelivery` throws a `TypeError` when `dispatcher` returns no namespace, and the dispatcher then delivers the execution again after the redelivery delay.
 
 `WorkflowObject` has no `handOverAfter`: a delivery in an instance runs until it ends.
 

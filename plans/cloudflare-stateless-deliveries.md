@@ -83,9 +83,9 @@ export default {
 }
 ```
 
-### 1.2 In a Durable Object for each delivery
+### 1.2 In a pool of Durable Objects
 
-One Worker and two Durable Object classes. The dispatcher sends each delivery to an object of the `Workflows` class. Durable creates those objects. They store nothing: every step result goes to the dispatcher.
+One Worker and two Durable Object classes. The dispatcher sends each delivery to an object of the `Workflows` class, from a pool that it reuses. Durable creates those objects. They store nothing: every step result goes to the dispatcher.
 
 ```ts [src/worker.ts]
 import { WorkflowObject, DispatcherObject, toDurableObject } from "@notation/durable/cloudflare";
@@ -432,13 +432,29 @@ Medians, in milliseconds, on deployed Workers with the dispatcher in London.
 └──────────────────┘                            └──────────────────────┘
 ```
 
-1. **Claim.** The dispatcher's alarm fires, or a trigger arrives. For each destination with a free slot, the dispatcher finds the executions that are due and writes a lease on each.
+1. **Claim.** The dispatcher's alarm fires. For each destination with a free slot, the dispatcher finds the executions that are due and writes a lease on each. For `inDispatcher`, a trigger or another write also claims.
 2. **Start the delivery.** The dispatcher hands each lease to its destination and returns. Nothing in the dispatcher waits.
 3. **Run.** The delivery runs the workflow's code from where the execution resumes.
 4. **Write and report.** Each step result is one call to the dispatcher. At the end the delivery reports its outcome in one call: completed, failed, cancelled, or suspended until a time. The dispatcher is active only during these calls.
 5. **Alarm.** The dispatcher sets its alarm to the earliest of the next due time and the end of the earliest lease. If a delivery never reports, the alarm fires at the end of its lease and the dispatcher starts another delivery.
 
 A workflow that runs `inDispatcher` goes through the same five steps. Steps 2 and 4 are function calls in the dispatcher's isolate instead of calls across a binding.
+
+### Deliveries start only from the alarm
+
+Cloudflare fails a call when its chain of calls is about 15 calls deep (`Subrequest depth limit exceeded`). A call that the dispatcher makes while it handles a call from a delivery is part of that delivery's chain. When the dispatcher started the next delivery inside a report, each delivery in a row made the chain two calls deeper, and after about 7 deliveries a call failed. A failed report left its slot busy until the lease expired. `toDurableObject` and `toService` reached the limit in tests on deployed Workers. `toQueue` did not, because a Queue consumer starts a new chain, but it follows the same rule.
+
+Cloudflare also counts a call as part of the newest request that is still open in the object, not as part of the code that made it. An alarm handler that claimed again after it had waited for start calls still failed now and then.
+
+So, for the destinations outside the dispatcher:
+
+- The alarm handler claims and calls `start` in its first turn, before it waits for any I/O. It does not claim again in the same run, and it does not wait for the start calls to return. A failed start settles the lease, and the settle only sets the alarm.
+- Every other path only sets the alarm, to now + 1 ms when an execution is due and its destination has a free slot: the trigger's `fetch`, a step write, a renewal, `durableBeginDelivery`, a report and a freed slot.
+- The claim's commit inside the handler does not write the alarm. The handler writes it once after the claim.
+
+`inDispatcher` deliveries make no calls back, so their pump still claims in the same turn as a write. Starting them from the alarm too would add an alarm, about 20 to 45 ms, before each trigger and each next delivery. In a dispatcher with both kinds of route, an alarm handler that waits for `inDispatcher` deliveries returns when a destination outside the dispatcher can claim, because the next alarm runs only after the handler returns.
+
+The cost, from the alarm probe: about 20 ms from a report to the next start, and 20 to 45 ms from a trigger to its start. In a burst, many reports share one alarm write.
 
 ### One claim loop
 
@@ -453,13 +469,18 @@ The dispatcher has one loop that claims and routes. It replaces the two that exi
 | The same delivery started twice | Cannot happen: the dispatcher makes one call | Can happen: a Queue delivers at least once. The dispatcher refuses to begin a lease twice, with a token kept on the execution's row | Cannot happen |
 | Hand-over | After 15 s | After 10 minutes | None |
 | Cloudflare stops the delivery | At 30 s | At 15 minutes | When the object is evicted or exceeds its CPU limit |
-| Isolate | Shared by the deliveries from one dispatcher | Shared by a batch | One for each delivery |
+| Isolate | Shared by the deliveries from one dispatcher | Shared by a batch | One for each delivery in flight |
 
-**Hand-over.** A delivery that has run for `handOverAfter` ends at the next step boundary with the outcome "suspended until now". The dispatcher claims the execution again at once and starts a new delivery, which replays the recorded steps and carries on. This is how a workflow with many short steps runs past 30 s as service deliveries.
+**Hand-over.** A delivery that has run for `handOverAfter` ends at the next step boundary with the outcome "suspended until now". The dispatcher sets its alarm, claims the execution again when the alarm fires, and starts a new delivery, which replays the recorded steps and carries on. This is how a workflow with many short steps runs past 30 s as service deliveries.
 
-**Stopping a delivery.** The dispatcher's reply to each call says whether the lease is still current and whether the execution was cancelled. The delivery aborts its signal when it is not, and runs no more workflow code. The dispatcher also stops a `WorkflowObject` instance directly, as it does today.
+**Stopping a delivery.** The dispatcher's reply to each call says whether the lease is still current and whether the execution was cancelled. The delivery aborts its signal when it is not, and runs no more workflow code. The dispatcher also stops the delivery in its `WorkflowObject` instance directly, with the delivery's lease.
 
-**Delivery objects.** A dispatcher runs each delivery in its own `WorkflowObject` instance, named after the dispatcher, the execution and the lease token. The class is separate from the dispatcher's class, so the dispatcher's class no longer plays both parts.
+**Delivery objects.** A dispatcher runs its deliveries in a pool of `WorkflowObject` instances, named after the dispatcher's ID and a slot number. The class is separate from the dispatcher's class, so the dispatcher's class no longer plays both parts.
+
+- **Why a pool.** In the pool probe, the first call to a new object took about 250 ms, and a call to a reused object about 22 ms, also after it had hibernated. An idle object had no invocations and no wall time between deliveries.
+- **Slots.** Each delivery gets the lowest slot that no other lease holds. The pool has `concurrency` slots and a few more: the claim loop can hold one lease more than `concurrency` for a while (see `renewOn`), and a slot whose delivery is being stopped stays busy until the stop call returns.
+- **The slot on the row.** The claim writes each lease's slot to the `lease_slot` column of the execution's row, in the same statement as the lease. A new instance of the dispatcher reads the slots of the leases that have not expired, so it knows which slots are busy and can stop the object of any lease.
+- **Two deliveries in one object.** A new instance of the dispatcher does not know the slot of a lease that has expired, so it can give that slot to a new delivery while the old one still runs. The object then runs both for a short while. When one of them must stop, the object aborts only that delivery's signal, and aborts itself only when it runs that one delivery.
 
 ### More than one dispatcher
 
@@ -539,6 +560,8 @@ Sizes: S is under a day, M is one to two days, L is three to four.
 | 9 | **Conformance, docs and changelog.** The conformance suite against all four destinations. `docs/core/cloudflare.md` rewritten around the destinations, with the setup, the limits and the tables. Reference entries. A changelog entry for the Cloudflare package | M |
 
 Each step from 2 on leaves the tests passing. Steps 3, 4 and 5 are independent of each other.
+
+After step 9, two probes on deployed Workers (`/tmp/pool-probe/RESULTS.md` and `/tmp/alarm-probe/RESULTS.md`) found the subrequest depth limit behind a 60 s stall in the benchmark, and measured a pool of objects against an object for each lease. The dispatcher now starts deliveries outside it only from its alarm, and `toDurableObject` uses a pool. See [Deliveries start only from the alarm](#deliveries-start-only-from-the-alarm) and **Delivery objects** in section 4.
 
 ### Branches and pull requests
 

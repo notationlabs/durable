@@ -1,6 +1,6 @@
 # Cloudflare Workers
 
-On Cloudflare, Notation Durable keeps every execution record in one Durable Object, the **dispatcher**. The workflow code can run in four places, called **destinations**: in the dispatcher itself, in a Durable Object for each delivery, in a stateless Worker that the dispatcher calls through a service binding, or in a stateless Worker that consumes a Queue. Workflow and router files are the same as on Bun and Node, and they are the same for every destination.
+On Cloudflare, Notation Durable keeps every execution record in one Durable Object, the **dispatcher**. The workflow code can run in four places, called **destinations**: in the dispatcher itself, in a pool of Durable Objects with one delivery in each, in a stateless Worker that the dispatcher calls through a service binding, or in a stateless Worker that consumes a Queue. Workflow and router files are the same as on Bun and Node, and they are the same for every destination.
 
 ## Terms
 
@@ -37,8 +37,8 @@ The dispatcher does not wait for workflow code that runs outside it. It claims a
 └──────────────────┘                            └──────────────────────┘
 ```
 
-1. **Claim.** The alarm fires, or a trigger arrives. For each destination with a free slot, the dispatcher finds the executions that are due and writes a lease on each one.
-2. **Start.** The dispatcher hands each lease to its destination and returns.
+1. **Claim.** The alarm fires. For each destination with a free slot, the dispatcher finds the executions that are due and writes a lease on each one. With `inDispatcher`, a trigger or another write also claims.
+2. **Start.** The dispatcher hands each lease to its destination and returns. It does not wait for the start calls to return.
 3. **Run.** The delivery runs the workflow code from where the execution resumes. The dispatcher sends the execution's step records with the delivery, so the delivery replays finished steps without a call.
 4. **Write and report.** Each step result is one call to the dispatcher. At the end, the delivery reports its outcome in one call: completed, failed, cancelled, or suspended until a time. The dispatcher is active only while it answers these calls.
 5. **Alarm.** The dispatcher sets its alarm to the earliest of the next due time and the end of the earliest lease. If a delivery never reports, the alarm fires when its lease ends, and the dispatcher starts another delivery.
@@ -47,12 +47,14 @@ The dispatcher does not wait for workflow code that runs outside it. It claims a
 
 A delivery in the dispatcher's own isolate (`inDispatcher`) goes through the same five steps. Steps 2 and 4 are then function calls instead of calls across a binding.
 
+**Why deliveries outside the dispatcher start only from the alarm.** Cloudflare limits how deep a chain of calls between Workers and Durable Objects can go. In tests on deployed Workers, the 15th call in a chain failed with `Subrequest depth limit exceeded`. A call that the dispatcher makes while it handles a call from a delivery, such as a report, is part of that delivery's chain. If the dispatcher started the next delivery inside the report, each delivery in a row would make the chain two calls deeper, and after about 7 deliveries a call would fail. When the failed call is a report, the slot stays busy until the lease expires. So a report, a step result, a renewal or a trigger only sets the alarm, one millisecond ahead. The alarm handler claims and calls `start` before it waits for anything, and does not claim again in the same run. This costs about 20 ms from a report to the next start, and 20 to 45 ms from a trigger to its first start. In a burst, many reports share one alarm.
+
 ## Choosing a destination
 
 | `workflows` | Workflow code runs in | Start | Longest delivery | Billed while a step waits |
 | :--- | :--- | :--- | :--- | :--- |
 | `inDispatcher(router)` | The dispatcher's own isolate | On time | No limit found | The dispatcher, once for all its deliveries |
-| `toDurableObject(binding)` | A `WorkflowObject` instance for each delivery | On time | No limit found | The delivery's instance |
+| `toDurableObject(binding)` | A pool of `WorkflowObject` instances, one for each delivery in flight | On time | No limit found | The delivery's instance |
 | `toService(binding)` | A stateless Worker, called through a service binding | On time | 30 s, then the delivery hands over | Nothing |
 | `toQueue(binding)` | A stateless Worker that consumes a Queue | About 0.3 to 0.6 s late, several seconds at worst | 15 minutes, then the delivery hands over | Nothing |
 
@@ -174,7 +176,7 @@ export default {
 
 ::
 
-### In a Durable Object for each delivery
+### In a pool of Durable Objects
 
 One Worker and two Durable Object classes. The dispatcher starts each delivery in an instance of the `Workflows` class:
 
@@ -218,7 +220,7 @@ export default {
 
 How the `Workflows` instances behave:
 
-- **One instance for each delivery** – The dispatcher names each instance after its own ID, the execution's ID and the lease token, so every delivery gets a new instance. A dispatcher in a jurisdiction creates its instances in the same jurisdiction.
+- **A pool of instances** – The dispatcher names each instance after its own ID and a slot number, such as `<dispatcher ID>/3`. Each delivery gets the lowest slot that no other delivery holds, so a delivery usually runs in an instance that ran an earlier one. In tests on deployed Workers, a reused instance started a delivery in about 22 ms, and a new one in about 250 ms. An idle instance had no invocations and no wall time between deliveries. The pool has `concurrency` instances and a few more, because the dispatcher can hold one lease more than `concurrency` for a while, and a slot whose delivery is being stopped stays busy until the stop returns. The dispatcher stores each lease's slot on the execution's row, so a new instance of the dispatcher knows which slots are busy. A dispatcher in a jurisdiction creates its instances in the same jurisdiction.
 - **Its own isolate** – In a test on a deployed Worker, five steps that waited at the same time ran in five isolates, and none of them ran in the dispatcher's isolate.
 - **No storage** – An instance sends each step result, store update and effect to the dispatcher, which writes it to SQLite. The instance writes nothing to its own storage.
 - **Kept running by its lease renewals** – The dispatcher's call to start the delivery returns at once, and the instance runs the delivery under `ctx.waitUntil`. The delivery renews its lease every third of `leaseDuration`, which is every 20 s by default. Cloudflare ends a Durable Object call that has had nothing happen in it for 15 minutes, and these renewals are what keep a long step running. In tests on deployed Workers, an instance that ran a timer every 60 s ran a delivery for 30 minutes. Intervals longer than 60 s were not tested, so keep `leaseDuration` of `toDurableObject` at 180 s or less.
@@ -467,7 +469,7 @@ How each destination starts, renews and ends a delivery:
 | Lease | 60 s, renewed every 20 s | 60 s, renewed every 20 s | 35 s, not renewed | 60 s, renewed every 20 s |
 | Hand-over | None | None | After 15 s | After 10 minutes |
 | Cloudflare stops the delivery | When the dispatcher is reset | When the instance is reset | 30 s after the start | After 15 minutes |
-| Isolate | The dispatcher's | One for each delivery | Shared by the deliveries from one dispatcher | Shared by the messages of a batch |
+| Isolate | The dispatcher's | One for each delivery in flight | Shared by the deliveries from one dispatcher | Shared by the messages of a batch |
 
 ### Hand-over
 
@@ -475,7 +477,7 @@ Cloudflare stops a service delivery 30 s after the call that started it, and a Q
 
 1. The delivery has run for `handOverAfter`.
 2. Before it starts the next step that has no finished record, it ends with the outcome "suspended until now".
-3. The dispatcher claims the execution again at once and starts a new delivery.
+3. The dispatcher sets its alarm, claims the execution again when the alarm fires, and starts a new delivery.
 4. The new delivery replays the recorded steps and carries on.
 
 This is how a workflow with many short steps runs for longer than 30 s as service deliveries.
@@ -548,20 +550,22 @@ export class Dispatcher extends DispatcherObject<Router>({
 }
 ```
 
-Another Worker then calls `env.DISPATCHER_DO.getByName("default").startOnboarding(email)`. The local SDK writes to the runtime directly and runs no middleware. Any write to the runtime, from a route or from the local SDK, sets the alarm and starts deliveries, so there is nothing else to call.
+Another Worker then calls `env.DISPATCHER_DO.getByName("default").startOnboarding(email)`. The local SDK writes to the runtime directly and runs no middleware. Any write to the runtime, from a route or from the local SDK, sets the alarm, and the deliveries start, so there is nothing else to call.
 
 ## When the dispatcher claims
 
-The dispatcher does not poll. It claims executions at three moments:
+The dispatcher does not poll. After every write, such as a trigger, a cancel, a store commit, an effect settlement or a step result, it makes sure in the same turn that its alarm covers the earliest time any execution is due. It also does this when a delivery settles and frees a slot.
 
-1. **After a write.** A trigger, a cancel, a store commit, an effect settlement or a step result commits to SQLite. In the same turn, the dispatcher makes sure its alarm covers the earliest time any execution is due, and claims what is due now.
-2. **When a delivery settles.** A settled delivery frees a slot, so the dispatcher claims again.
-3. **When the alarm fires.** The alarm starts the dispatcher again at the next due time, such as the end of a `step.delay`, or when a lease ends.
+When it claims depends on the destination:
+
+- **Outside the dispatcher** (`toDurableObject`, `toService`, `toQueue`) – Only the alarm handler claims, in its first turn, and it calls `start` for each lease before it waits for anything. It does not claim again in the same run, and it does not wait for the start calls to return. A write or a freed slot only sets the alarm, one millisecond ahead when an execution is due and its destination has a free slot. [How a delivery runs](#how-a-delivery-runs) says why.
+- **`inDispatcher`** – The dispatcher claims what is due in the same turn as the write, and claims again when a delivery settles. These deliveries make no calls back to the dispatcher, so they cannot make a chain of calls deeper.
 
 Cloudflare bills each alarm write as a row written, so the dispatcher writes the alarm only when it has to:
 
-- **An execution that is due now** – The dispatcher claims it at once, and needs the alarm only in case it stops first. It sets the alarm one lease ahead, which is also where the alarm must be while the delivery runs.
-- **An execution that is due while every slot is busy** – A destination outside the dispatcher cannot claim before one of its leases ends, so the dispatcher sets the alarm to the end of the earliest lease. A delivery that settles before then frees a slot, and the dispatcher claims at once. With `inDispatcher`, the dispatcher sets the alarm to the current time, and the alarm handler waits for the deliveries in the dispatcher.
+- **An execution that is due now, outside the dispatcher** – The dispatcher sets the alarm one millisecond ahead. An alarm that is already due covers it, so many writes in a row share one alarm write. The alarm handler then claims, and writes the alarm once, to the end of the lease. The claim itself does not write the alarm.
+- **An execution that is due now, with `inDispatcher`** – The dispatcher claims it at once, and needs the alarm only in case it stops first. It sets the alarm one lease ahead, which is also where the alarm must be while the delivery runs.
+- **An execution that is due while every slot is busy** – A destination outside the dispatcher cannot claim before one of its leases ends, so the dispatcher sets the alarm to the end of the earliest lease. A delivery that settles before then frees a slot, and the dispatcher sets the alarm one millisecond ahead. With `inDispatcher`, the dispatcher sets the alarm to the current time, and the alarm handler waits for the deliveries in the dispatcher. If a destination outside the dispatcher can claim while the handler waits, the handler returns, so that the next alarm can claim for it.
 - **An execution that is due later** – The dispatcher sets the alarm to that time.
 - **Nothing left to claim** – The dispatcher leaves an alarm that is at most a lease ahead. The alarm fires once, finds nothing, and sets no other alarm. That call to `alarm` costs less than the write that would delete the alarm, and an execution that arrives before it fires needs no alarm write. The dispatcher deletes an alarm that is further ahead.
 
@@ -598,7 +602,7 @@ A delivery must stop when its lease is lost, such as after a forced cancellation
 | Destination | What stops the delivery | A step function that is waiting |
 | :--- | :--- | :--- |
 | `inDispatcher` | The delivery's signal aborts at its next lease renewal | Runs to its end |
-| `toDurableObject` | The dispatcher aborts the instance when it learns that the lease is lost, at the latest at the delivery's next renewal. The instance also aborts itself when a reply from the dispatcher says so | Stops at the `await` it is waiting on |
+| `toDurableObject` | The dispatcher stops the delivery in its instance when it learns that the lease is lost, at the latest at the delivery's next renewal, and gives the slot to no other delivery until the stop returns. The instance then aborts. If the instance runs a second delivery at that moment, only the delivery's signal aborts. The instance also stops the delivery itself when a reply from the dispatcher says so | Stops at the `await` it is waiting on |
 | `toService` | The dispatcher cannot reach the delivery. The reply to the delivery's next call says that the lease is lost or cancelled, and the delivery stops | Runs to its end, and its result is not written |
 | `toQueue` | As `toService`. The delivery also renews its lease every 20 s, and a renewal's reply stops it | Runs to its end, and its result is not written |
 
