@@ -1,6 +1,6 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { formatLoadReport, type LoadOptions, type LoadReport } from "@durable/runtime-load";
+import { formatLoadReport, type LoadOptions, type LoadReport } from "@durable/load-test";
 
 const numbers = (value: string | undefined) => value?.split(",").map(Number);
 

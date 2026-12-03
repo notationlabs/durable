@@ -1,8 +1,8 @@
 import { createWorkflowRouter, workflow } from "@durable/sdk";
 import { LOAD_DELAY_MS, type LoadWorkflowId } from "./kinds";
 
-// Every step has an explicit key, so the workflows stay safe to replay after
-// a deploy changes the code around them.
+// Every step has an explicit key. A step without a key is identified by its
+// call site, and a deploy that moves the code would change that identity.
 
 const single = workflow(async function* (step) {
   return yield* step.run("only", () => 1);

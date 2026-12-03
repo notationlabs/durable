@@ -30,7 +30,7 @@ Each folder in `packages/` is a private workspace package named `@durable/<folde
 - `packages/cloudflare` – The SQLite driver for Durable Object storage, the dispatcher that claims on its alarm, the four destinations, and the remote runtime and delivery protocol that a delivery uses when it runs outside the dispatcher
 - `packages/worker-invoker` – The invoker that runs each delivery in a worker process, and the worker
 - `packages/runtime-conformance` – Qualification suites for runtimes
-- `packages/runtime-load` – The load suite: workflows every host mounts, and a driver that triggers them through an SDK
+- `packages/load-test` – The load suite: workflows every host mounts, and a driver that triggers them through an SDK
 - `packages/test-runtime` – `MemoryRuntime`, which keeps its records in memory
 - `packages/test-invoker` – An invoker that runs deliveries in the current process
 - `packages/test-utils` – `createTestSdk`, and the repository's test helpers
@@ -208,7 +208,7 @@ The `Bench` Durable Object drives each measurement and is its clock. A step func
 
 ### Load Suite
 
-The load suite measures how long executions take to end as the trigger rate rises. It reports numbers and is not part of `pok test` or CI. `packages/runtime-load` holds the workflows (`loadRouter`) and the driver (`runLoad`). Each runtime has a caller:
+The load suite measures how long executions take to end as the trigger rate rises. It reports numbers and is not part of `pok test` or CI. `packages/load-test` holds the workflows (`loadRouter`) and the driver (`runLoad`). Each runtime has a caller:
 
 ```sh
 pok load memory   # the in-memory runtime, in one process

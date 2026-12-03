@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { createHttpSdkFactory } from "@durable/sdk";
-import { runLoad, type LoadRouter } from "@durable/runtime-load";
+import { runLoad, type LoadRouter } from "@durable/load-test";
 import { finish, loadOptions } from "./options";
 
 // Usage: bun test/load/sqlite.ts bun|node
@@ -15,9 +15,10 @@ if (runtime !== "bun" && runtime !== "node") {
 
 const dir = mkdtempSync(join(tmpdir(), "durable-load-"));
 const env: Record<string, string | undefined> = { ...process.env, LOAD_DB: join(dir, "load.sqlite") };
-// Both runtimes run the server and every worker from a bundle, so that no
-// process spends its start-up loading TypeScript source. Each bundle leaves
-// out the other runtime's SQLite driver, which its runtime cannot load.
+// The server and every worker run from a bundle, so that no process spends
+// its start-up time loading TypeScript source. The bundle leaves out the
+// SQLite driver of the other runtime, because the target runtime cannot load
+// that driver.
 const build = await Bun.build({
   entrypoints: ["sqlite-server.ts", "sqlite-worker.ts"].map((file) => join(import.meta.dirname, file)),
   outdir: join(dir, "build"),

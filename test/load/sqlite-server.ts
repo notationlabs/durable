@@ -11,7 +11,7 @@ const logger = pino({ level: process.env.LOAD_LOG_LEVEL ?? "error" });
 const db = await openDb();
 const runtime = new SqliteRuntime(db);
 const invoker = createWorkflowInvoker({
-  // The Node caller points this at the bundled worker.
+  // `sqlite.ts` sets this to the bundled worker.
   workerPath: process.env.LOAD_WORKER_PATH ?? new URL("sqlite-worker.ts", import.meta.url).href,
   logger,
 });

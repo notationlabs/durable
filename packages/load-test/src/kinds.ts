@@ -1,7 +1,6 @@
 /** How long the `delay` kind waits between its two steps, in milliseconds. */
 export const LOAD_DELAY_MS = 1000;
 
-/** The IDs the load router mounts its workflows under. */
 export type LoadWorkflowId =
   | "load-single"
   | "load-ten"
@@ -13,9 +12,10 @@ export type LoadWorkflowId =
 export type LoadKind = "single" | "ten" | "delay" | "parent" | "fail" | "child";
 
 /**
- * What the driver expects of each kind: the workflow it triggers, the status
- * it must end in, and how long its delays take by design. The driver does not
- * trigger `child` itself; `parent` starts two of them.
+ * For each kind: the workflow to trigger, the status the execution must end
+ * in, and the total time of its delays. `runLoad` takes `delayMs` off the lag.
+ * `runLoad` does not trigger `child`. Each `parent` execution starts two
+ * `child` executions.
  */
 export const loadKinds: Record<
   LoadKind,

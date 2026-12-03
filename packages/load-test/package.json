@@ -1,5 +1,5 @@
 {
-  "name": "@durable/runtime-load",
+  "name": "@durable/load-test",
   "version": "0.9.0",
   "private": true,
   "type": "module",

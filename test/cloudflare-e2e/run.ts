@@ -3,7 +3,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHttpSdkFactory } from "../../packages/durable/dist/client.js";
-import { formatLoadReport, runLoad } from "../../packages/runtime-load/src/driver";
+import { formatLoadReport, runLoad } from "../../packages/load-test/src/driver";
 import type { Router } from "./workflows";
 
 // Usage: E2E_URL=http://localhost:8799 [E2E_SECRET=...] tsx run.ts [scenario ...]
@@ -1059,10 +1059,8 @@ Object.assign(scenarios, {
 });
 
 Object.assign(scenarios, {
-  // Runs the load suite against its own object, so earlier scenarios do not
-  // add to the table it measures. `E2E_LOAD_OBJECT` names the object. The
-  // deliveries run in the dispatcher (`inline` mode) unless `E2E_MODE` picks
-  // another class. See CONTRIBUTING.md for the `E2E_LOAD_*` options.
+  // Runs the load suite against a new Durable Object, so that the executions
+  // of earlier scenarios are not in the table that the suite measures.
   async load() {
     const env = process.env;
     const name = env.E2E_LOAD_OBJECT ?? `load-${Date.now()}`;
@@ -1073,8 +1071,9 @@ Object.assign(scenarios, {
       url.searchParams.set("mode", loadMode);
       return url.toString();
     };
-    // A request that never answers would hold up the end of a stage, so each
-    // one has a time limit. It is longer than the server's 8 s cap on /wait.
+    // Without a time limit, a request that never answers would stop the stage
+    // from ending. The limit is longer than the 8 s that the server allows a
+    // `/wait` request.
     const send = (input: string, init: RequestInit = {}) =>
       originalFetch(withObject(input), { ...init, signal: init.signal ?? AbortSignal.timeout(30_000) });
     const loadSdk = createHttpSdkFactory<Router>()({
@@ -1099,8 +1098,8 @@ Object.assign(scenarios, {
         stageMs: Number(env.E2E_LOAD_STAGE_MS ?? 10_000),
         settleTimeoutMs: Number(env.E2E_LOAD_SETTLE_MS ?? 60_000),
         ...(env.E2E_LOAD_MAX_LAG_MS ? { maxLagMs: Number(env.E2E_LOAD_MAX_LAG_MS) } : {}),
-        // Lag read from the object's own timestamps is 0 on Cloudflare, so a
-        // sample is timed from here instead.
+        // On Cloudflare, `lagMs` reads 0 for an execution that ends within one
+        // request or alarm. So the client times a sample of executions.
         waitEvery: Number(env.E2E_LOAD_WAIT_EVERY ?? 20),
         prefill: Number(env.E2E_LOAD_PREFILL ?? 0),
         prefillConcurrency: Number(env.E2E_LOAD_PREFILL_CONCURRENCY ?? 50),

@@ -205,6 +205,15 @@ importers:
         specifier: ^22.20.5
         version: 22.20.5
 
+  packages/load-test:
+    dependencies:
+      '@durable/core':
+        specifier: workspace:*
+        version: link:../core
+      '@durable/sdk':
+        specifier: workspace:*
+        version: link:../sdk
+
   packages/runtime-conformance:
     dependencies:
       '@durable/core':
@@ -214,15 +223,6 @@ importers:
       vitest:
         specifier: ^4.1.12
         version: 4.1.12(@types/node@22.20.5)(vite@8.3.5(@types/node@22.20.5)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
-
-  packages/runtime-load:
-    dependencies:
-      '@durable/core':
-        specifier: workspace:*
-        version: link:../core
-      '@durable/sdk':
-        specifier: workspace:*
-        version: link:../sdk
 
   packages/sdk:
     dependencies:
@@ -327,12 +327,12 @@ importers:
       '@durable/http-server':
         specifier: workspace:*
         version: link:../packages/http-server
+      '@durable/load-test':
+        specifier: workspace:*
+        version: link:../packages/load-test
       '@durable/runtime-conformance':
         specifier: workspace:*
         version: link:../packages/runtime-conformance
-      '@durable/runtime-load':
-        specifier: workspace:*
-        version: link:../packages/runtime-load
       '@durable/sdk':
         specifier: workspace:*
         version: link:../packages/sdk

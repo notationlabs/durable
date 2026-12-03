@@ -1,6 +1,6 @@
 import pino from "pino";
 import { WorkflowRunner } from "@durable/core";
-import { loadRouter } from "@durable/runtime-load";
+import { loadRouter } from "@durable/load-test";
 import { SqliteRuntime } from "@durable/sqlite-runtime";
 import { createWorkflowWorker } from "@durable/worker-invoker";
 import { openDb } from "./sqlite-db";

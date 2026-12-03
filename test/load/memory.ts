@@ -1,4 +1,4 @@
-import { loadRouter, runLoad } from "@durable/runtime-load";
+import { loadRouter, runLoad } from "@durable/load-test";
 import { createTestSdk } from "@durable/test-utils";
 import { finish, loadOptions } from "./options";
 

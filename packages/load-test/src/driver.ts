@@ -31,10 +31,10 @@ export type LoadTarget = {
    */
   probe?: () => Promise<Record<string, number>>;
   /**
-   * A probe key whose value changes when the runtime restarts, such as the
-   * time the instance was constructed. The report marks a stage where it
-   * changed as `restarted`, because counters held in memory start again from
-   * zero there.
+   * The name of a probe value that changes when the runtime restarts, such as
+   * the time the instance was constructed. If the value differs before and
+   * after a stage, the report marks the stage as `restarted`. Counters held in
+   * memory start again from zero after a restart.
    */
   instanceKey?: string;
 };
@@ -65,15 +65,17 @@ export type LoadOptions = {
    */
   maxLagMs?: number;
   /**
-   * Times every nth triggered execution from the client: from sending the
-   * trigger until `wait` returns it terminal. Use it where the runtime's own
-   * timestamps cannot show lag, as on Cloudflare. When set, `maxLagMs` applies
-   * to this measure. Each timed execution adds `wait` requests to the load.
+   * Times every nth triggered execution from the client. The time runs from
+   * sending the trigger until `wait` returns a terminal status. Use this option
+   * where the runtime's own timestamps cannot show lag, as on Cloudflare. When
+   * it is set, `maxLagMs` applies to this time instead of `lagMs`. Each timed
+   * execution adds `wait` requests to the load.
    */
   waitEvery?: number;
   /**
-   * Single-step executions to run to the end before the first stage, so the
-   * stages run against a runtime that already holds finished executions.
+   * The number of single-step executions to run to the end before the first
+   * stage. Use it to measure the stages against a runtime that already holds
+   * many finished executions.
    * @default 0
    */
   prefill?: number;
@@ -120,9 +122,10 @@ export type LoadStageReport = {
   lagMs: Distribution;
   lagMsByKind: Partial<Record<LoadKind, Distribution>>;
   /**
-   * With `waitEvery`: time from sending the trigger until `wait` returned the
-   * execution terminal, less the time its delays take by design. Includes the
-   * network time of the trigger request and of the last `wait` response.
+   * Set only with `waitEvery`. The time from sending the trigger until `wait`
+   * returned a terminal status, less the time its delays take by design. It
+   * includes the network time of the trigger request and of the last `wait`
+   * response.
    */
   waitedLagMs?: Distribution;
   /** Time from the stage's last trigger until every execution ended or the settle timeout passed. */
@@ -192,11 +195,15 @@ class Errors {
 }
 
 /**
- * Triggers the load router's workflows through `target.sdk` at each rate in
- * `options.stages`, and reads the outcome of every execution back through
- * `list`. Each stage waits for its executions to end before the next starts.
- * The ramp stops early after a stage that does not settle, whose lag p50 is
- * above `maxLagMs`, or in which more than a tenth of triggers rejected.
+ * Triggers the workflows of `loadRouter` through `target.sdk`, one stage for
+ * each rate in `options.stages`. After each stage, it reads the outcome of
+ * every execution with `list`, and waits for the executions to end before the
+ * next stage starts.
+ *
+ * The ramp stops early after a stage if:
+ * - executions were still open at the settle timeout,
+ * - lag p50 was above `maxLagMs`, or
+ * - more than a tenth of triggers rejected.
  */
 export async function runLoad(target: LoadTarget, options: LoadOptions): Promise<LoadReport> {
   const { sdk, instanceKey } = target;
@@ -311,8 +318,8 @@ export async function runLoad(target: LoadTarget, options: LoadOptions): Promise
     const triggerMs: number[] = [];
     const pending = new Set<Promise<void>>();
     const waitedLags: number[] = [];
-    // Kept apart from `pending`, so that settle time counts from the last
-    // trigger and not from the end of the timed waits.
+    // The timed waits are not in `pending`. If they were, settle time would
+    // count from the end of the timed waits and not from the last trigger.
     const timed: Promise<void>[] = [];
     const waitDeadline = Date.now() + options.stageMs + settleTimeoutMs;
 
@@ -462,10 +469,11 @@ async function collect(sdk: LoadSdk, roots: Map<string, LoadKind>, limit: number
 }
 
 /**
- * Lists until every root and child is terminal, or `deadline` passes.
- * Between listings it waits on the newest open execution: by the time it
- * ends, the older ones have usually ended too, so the driver lists the stage
- * only a few times. A failed call is recorded and tried again after a pause.
+ * Lists the executions until every root and child is terminal, or until
+ * `deadline` passes. Between listings, `settle` waits on the newest open
+ * execution. When that execution ends, the older executions have usually ended
+ * too, so the stage is listed only a few times. A failed call is added to
+ * `errors` and tried again after a pause.
  */
 async function settle(
   sdk: LoadSdk,
@@ -476,8 +484,8 @@ async function settle(
 ) {
   let views: Seen = new Map();
   if (!roots.size) return { views, settled: true, read: true };
-  // Whether the latest listing succeeded, so a timeout can be told apart
-  // from a runtime that could not be read.
+  // `read` is false when the latest listing failed. The caller uses it to
+  // tell a slow runtime apart from a runtime that could not be listed.
   let read = false;
   while (true) {
     let open: { view: ExecutionView }[] = [];

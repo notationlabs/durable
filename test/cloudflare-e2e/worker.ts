@@ -103,9 +103,9 @@ const tagObject = (binding: Binding): MiddlewareFunction => async (req, event, n
   return next();
 };
 
-// Returns `ctx` with an SQL handle that adds each cursor's `rowsWritten` to
-// `counter`. The runtime reads every cursor to the end with `toArray`, after
-// which the cursor's `rowsWritten` is final.
+// Wraps `ctx` so that every SQL query adds its `rowsWritten` to `counter`.
+// A cursor's `rowsWritten` is final only after the cursor is read to the end.
+// The runtime reads every cursor with `toArray`, so the count is taken there.
 function countRows(ctx: State, counter: { rows: number }): State {
   const { storage } = ctx;
   return {
@@ -153,17 +153,17 @@ function createClass(binding: Binding, limits: { maxExpiredDeliveries?: number }
     private constructedAt = Date.now();
     private alarms = 0;
     private ready = false;
-    // The object's own state. The e2e tables are written here, and their rows
-    // are not counted.
+    // The state without the row counter. The e2e scenarios write their own
+    // tables through it, so their rows are not counted.
     private readonly state: State;
     private readonly written = { rows: 0 };
 
     constructor(ctx: State, env: unknown) {
       super(ctx, env);
       this.state = ctx;
-      // workerd's base class accepts only the real state, so the copy that
-      // counts the rows that the runtime writes replaces `ctx` afterwards.
-      // The host reads `ctx` when it is first used, after this.
+      // The workerd base class accepts only the real state. So `ctx` is
+      // replaced after `super()` with a copy that counts the rows the runtime
+      // writes. The host reads `ctx` for the first time after the constructor.
       Object.defineProperty(this, "ctx", { value: countRows(ctx, this.written) });
     }
 

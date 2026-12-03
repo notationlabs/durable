@@ -15,9 +15,9 @@
       { "name": "LIMITED_DELIVERIES", "class_name": "LimitedWorkflowDeliveries" }
     ]
   },
-  // The load router imports the SDK by its workspace name. In this Worker it
-  // must load the built package, so the workflows and the object share one
-  // copy of the classes.
+  // `@durable/load-test` imports the SDK as `@durable/sdk`. The rest of this
+  // Worker imports the built package. The alias points both at the built
+  // package, so the Worker holds one copy of the SDK classes.
   "alias": { "@durable/sdk": "../../packages/durable/dist/index.js" },
   "migrations": [
     {
