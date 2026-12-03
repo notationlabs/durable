@@ -275,7 +275,10 @@ export function createClaimLoop(params: {
         token: lease.token,
         expiresAt: lease.expiresAt,
         route,
-        slot: slot !== null && route.started.usesSlots ? slot : undefined,
+        // Kept even when the route has no slots now, as after a deploy that
+        // moved the workflow from `toDurableObject`: the instance in this
+        // slot still runs the delivery, and a start there would abort it.
+        slot: slot ?? undefined,
       });
     }
   }

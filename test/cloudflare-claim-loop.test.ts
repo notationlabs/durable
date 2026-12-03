@@ -392,6 +392,84 @@ test("each destination of a map claims only its own workflows, within its own co
   await expect.poll(() => startedIds(fast)).toEqual(["f1", "f2", "f3"]);
 });
 
+// A dispatcher whose class changes on `redeploy`, as a deploy that changes
+// the `workflows` option does. The new instance reads the same storage.
+function createRedeployed(before: WorkflowDestinations<Mapped>) {
+  const classOf = (workflows: WorkflowDestinations<Mapped>) =>
+    DispatcherObject<Mapped>({ workflows, logger, basePath: "/durable" });
+  let Current = classOf(before);
+  const object = createFakeObject((ctx) => new Current(ctx, {}));
+  stops.push(object.stop);
+  const sdk = createHttpSdkFactory<Mapped>()({
+    url: "http://object/durable",
+    fetch: (input, init) => object.host.fetch(new Request(input, init)),
+  });
+  const redeploy = (after: WorkflowDestinations<Mapped>) => {
+    Current = classOf(after);
+    object.restart();
+  };
+  return { object, sdk, redeploy };
+}
+
+test("after a workflow moves from toDurableObject to a destination without slots, its live lease keeps its slot, counts against the new destination, and its report lands", async () => {
+  const pool = createRemote<Mapped>({ concurrency: 2 }, {});
+  const service = createRemote<Mapped>({ concurrency: 1 });
+  const { object, sdk, redeploy } = createRedeployed({
+    first: pool.destination,
+    second: pool.destination,
+    third: pool.destination,
+  });
+
+  await sdk.trigger({ workflowId: "first", executionId: "moved" });
+  await expect.poll(() => startedIds(pool)).toEqual(["moved"]);
+  expect(pool.started[0].slot).toBe(0);
+
+  // The instance in slot 0 still runs "moved" after the deploy.
+  redeploy({ first: service.destination, second: pool.destination, third: pool.destination });
+  await sdk.trigger({ workflowId: "second", executionId: "stays" });
+  await sdk.trigger({ workflowId: "first", executionId: "waits" });
+  await expect.poll(() => startedIds(pool)).toEqual(["moved", "stays"]);
+  // A start in slot 0 would abort the delivery of "moved", whose lease is current.
+  expect(pool.started[1].slot).toBe(1);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  // The lease of "moved" holds the only slot of the new destination.
+  expect(startedIds(service)).toEqual([]);
+
+  await object.host.durable.deliveries.durableReportDelivery(sent(pool.started[0].lease), {
+    status: "outcome",
+    outcome: encodeWorkflowRunOutcome({ status: "completed", result: "reported" }),
+  });
+  expect(await sdk.wait("moved", { timeout: 1_000 })).toMatchObject({ result: "reported" });
+  await expect.poll(() => startedIds(service)).toEqual(["waits"]);
+});
+
+test("after a workflow moves between two toDurableObject destinations, its live lease keeps its slot, and the stop for it goes to the new destination", async () => {
+  const ended: [string, string, number | undefined][] = [];
+  const before = createRemote<Mapped>({ concurrency: 2, leaseDuration: 500 }, {});
+  const after = createRemote<Mapped>(
+    { concurrency: 2, leaseDuration: 200 },
+    { ended: (lease, reason, slot) => void ended.push([lease.executionId, reason, slot]) }
+  );
+  const { sdk, redeploy } = createRedeployed({
+    first: before.destination,
+    second: before.destination,
+    third: before.destination,
+  });
+
+  await sdk.trigger({ workflowId: "first", executionId: "moved" });
+  await expect.poll(() => startedIds(before)).toEqual(["moved"]);
+
+  redeploy({ first: after.destination, second: after.destination, third: after.destination });
+  await sdk.trigger({ workflowId: "second", executionId: "new" });
+  await expect.poll(() => startedIds(after)).toEqual(["new"]);
+  expect(after.started[0].slot).toBe(1);
+
+  // The lease of "moved" expires without a report. The new destination is
+  // told, with the slot, though the delivery runs in an instance of the
+  // earlier one.
+  await expect.poll(() => ended, { timeout: 3_000 }).toContainEqual(["moved", "expired", 0]);
+}, 10_000);
+
 test("a trigger of a workflow that has no entry in the map is rejected", async () => {
   const remote = createRemote<Mapped>();
   const { sdk } = createDispatcher<Mapped>({
