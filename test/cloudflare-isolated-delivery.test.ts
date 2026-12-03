@@ -330,6 +330,94 @@ test("after the dispatcher restarts, a forced cancellation stops the instance of
   expect(finished).toBe(false);
 }, 10_000);
 
+test("a new start in an instance stops the delivery that ran there before, and a stop of that delivery's lease does nothing", async () => {
+  let release = () => {};
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  let entered = false;
+  let secondRan = false;
+  const workflow = createWorkflow(async function* (step, event: { params: { wait: boolean } }) {
+    yield* step.run("first", async () => {
+      if (!event.params.wait) return;
+      entered = true;
+      await gate;
+    });
+    yield* step.run("second", () => {
+      if (event.params.wait) secondRan = true;
+    });
+    return "done";
+  });
+  // The dispatcher hands each start request to the test, which runs both
+  // deliveries in one instance of the class.
+  const requests: any[] = [];
+  const Dispatcher = DispatcherObject({
+    workflows: toDurableObject((env) => env.WORKFLOW_DO, { concurrency: 2, leaseDuration: 10_000 }),
+    logger,
+    basePath: "/durable",
+  });
+  const capture = {
+    idFromName: (name: string) => ({ toString: () => name }),
+    get: () => ({
+      durableStartDelivery: async (request: unknown) => void requests.push(structuredClone(request)),
+      durableStopDelivery: async () => {},
+    }),
+  };
+  const object = createFakeObject(
+    (ctx) => new Dispatcher({ ...ctx, id: { toString: () => DISPATCHER_ID } }, { WORKFLOW_DO: capture })
+  );
+  stops.push(object.stop);
+  const sdk = createHttpSdkFactory<{ workflow: typeof workflow }>()({
+    url: "http://object/durable",
+    fetch: (input, init) => object.host.fetch(new Request(input, init)),
+  });
+  const deliveries = object.host as unknown as DispatcherDeliveryMethods;
+  const call =
+    (method: keyof DispatcherDeliveryMethods) =>
+    async (...args: unknown[]) =>
+      structuredClone(await (deliveries[method] as Function)(...structuredClone(args)));
+  const dispatcher = {
+    idFromString: (id: string) => ({ toString: () => id }),
+    idFromName: () => {
+      throw new Error("A delivery reaches its dispatcher by ID");
+    },
+    get: () => ({
+      durableBeginDelivery: call("durableBeginDelivery"),
+      durableDeliveryCall: call("durableDeliveryCall"),
+      durableRenewDelivery: call("durableRenewDelivery"),
+      durableReportDelivery: call("durableReportDelivery"),
+    }),
+  };
+  const aborts: (string | undefined)[] = [];
+  const Workflows = WorkflowObject({ router: { workflow }, dispatcher: (env) => env.DISPATCHER_DO, logger });
+  const instance = new Workflows(
+    {
+      id: { toString: () => "workflows" },
+      waitUntil() {},
+      abort: (reason?: string) => void aborts.push(reason),
+    },
+    { DISPATCHER_DO: dispatcher }
+  );
+
+  await sdk.trigger({ workflowId: "workflow", executionId: "stale", params: { wait: true } });
+  await sdk.trigger({ workflowId: "workflow", executionId: "next", params: { wait: false } });
+  await expect.poll(() => requests.length).toBe(2);
+  const requestOf = (executionId: string) =>
+    requests.find((request) => request.event.executionId === executionId);
+  const stale = requestOf("stale");
+  const next = requestOf("next");
+
+  await instance.durableStartDelivery(stale);
+  await expect.poll(() => entered).toBe(true);
+  await instance.durableStartDelivery(next);
+  expect(await sdk.wait("next", { timeout: 2_000 })).toMatchObject({ status: "completed" });
+
+  await instance.durableStopDelivery(stale.lease);
+  expect(aborts).toEqual([]);
+  release();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(secondRan).toBe(false);
+  expect((await sdk.poll("stale"))?.status).toBe("running");
+});
+
 test("with inDispatcher, deliveries run in the object and need no namespace", async () => {
   const workflow = createWorkflow(async function* (step) {
     yield* step.delay(60);

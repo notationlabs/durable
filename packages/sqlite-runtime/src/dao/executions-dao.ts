@@ -214,20 +214,6 @@ export class ExecutionsDao {
   }
 
   /**
-   * The slot that the claim of lease `token` stored, or null when the claim
-   * stored none or `token` is not the current lease.
-   */
-  getLeaseSlot(executionId: string, token: number): number | null {
-    const row = this.db
-      .query<{ lease_slot: number | null }>(
-        `SELECT lease_slot FROM executions
-         WHERE execution_id = $executionId AND lease_token = $token`
-      )
-      .get({ $executionId: executionId, $token: token });
-    return toNumberOrNull(row?.lease_slot ?? null);
-  }
-
-  /**
    * Records that the delivery under lease `token` has begun. Returns false
    * when `token` is not the current lease, or when a delivery under it or a
    * later lease has begun already.

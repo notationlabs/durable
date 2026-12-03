@@ -17,15 +17,12 @@ export interface WorkflowObjectMethods {
    */
   durableStartDelivery(request: StartDeliveryRequest): Promise<void>;
   /**
-   * Stops the delivery under `lease` if the instance runs it. When it is the
-   * only delivery in the instance, the instance aborts, which stops the
-   * workflow code at once, a step that is waiting included. Otherwise the
-   * delivery's signal aborts, and its workflow code stops at its next step.
+   * Stops the delivery under `lease` if it is the delivery that the instance
+   * runs now. The instance aborts, which stops the workflow code at once, a
+   * step that is waiting included. For any other lease it does nothing.
    */
   durableStopDelivery(lease: ExecutionLease): Promise<void>;
 }
-
-const leaseKey = (lease: ExecutionLease) => `${lease.executionId}/${lease.token}`;
 
 /**
  * Runs each delivery in an instance of a `WorkflowObject` class, with an
@@ -43,19 +40,20 @@ const leaseKey = (lease: ExecutionLease) => `${lease.executionId}/${lease.token}
  * The dispatcher keeps a pool of instances, named after the dispatcher's ID
  * and a slot number, such as `<dispatcher ID>/3`. Each delivery gets the
  * lowest slot that no other delivery holds, and the instances are reused.
- * The pool has `concurrency` slots and a few more: the dispatcher can hold
- * one lease more than `concurrency` for a while, and a slot whose delivery
- * is being stopped stays busy until the stop returns. A reused instance
+ * The pool has `concurrency` slots and sometimes one more, as the
+ * dispatcher can hold one lease more than `concurrency` for a while. A
+ * reused instance
  * starts a delivery in about 22 ms, a new one in about 250 ms, and an idle
  * instance is not billed. The claim stores the slot on the execution's row,
  * so a new instance of the dispatcher knows the slot of each delivery that
  * an earlier instance started, and can stop it.
  *
  * When the dispatcher finds that the lease of a delivery is lost or
- * cancelled, or that it expired, it stops the delivery in its instance, and
- * gives the slot to no other delivery until that call returns. The instance
- * also stops the delivery itself when a reply from the dispatcher says that
- * its lease is lost or cancelled.
+ * cancelled, or that it expired, it sends a stop to the delivery's instance
+ * and does not wait for it. The slot can take the next delivery at once,
+ * and that start also stops the earlier delivery. The instance also stops
+ * the delivery itself when a reply from the dispatcher says that its lease
+ * is lost or cancelled.
  */
 export function toDurableObject<Router extends WorkflowRouter = WorkflowRouter>(
   // Returns the namespace of the `WorkflowObject` class from the dispatcher's `env`.
@@ -91,11 +89,10 @@ export function toDurableObject<Router extends WorkflowRouter = WorkflowRouter>(
         },
         ended(lease, reason, slot) {
           if (reason === "settled" || slot === undefined) return;
-          return Promise.resolve()
-            .then(() => instance(slot).durableStopDelivery(lease))
-            .catch(() => {
-              // Rejects when the stop aborts the instance.
-            });
+          // Rejects when the stop aborts the instance.
+          void instance(slot)
+            .durableStopDelivery(lease)
+            .catch(() => {});
         },
       };
     },
@@ -130,10 +127,11 @@ export type WorkflowObjectClass = new (ctx: any, env: any) => DurableObject & Wo
  * returned. Its lease renewals are calls to the dispatcher, and they keep
  * the instance running while a step waits.
  *
- * An instance runs any delivery that it is given. It usually runs one at a
- * time. It runs two for a short while when the dispatcher gives its slot to
- * the next delivery before the last one has ended, such as after a lease
- * that expired.
+ * An instance runs one delivery at a time. The dispatcher knows the slot of
+ * every lease that has not expired, so a new start in a slot means that the
+ * delivery there before has reported, or that its lease has expired or been
+ * lost. The start aborts that delivery's signal, so workflow code that still
+ * runs stops at its next step.
  */
 export function WorkflowObject<Router extends WorkflowRouter>(
   options: WorkflowObjectOptions<Router>
@@ -141,8 +139,7 @@ export function WorkflowObject<Router extends WorkflowRouter>(
   const logger = options.logger ?? consoleLogger;
 
   class WorkflowObject extends DurableObject implements WorkflowObjectMethods {
-    // The deliveries that this instance runs, by lease.
-    #deliveries = new Map<string, AbortController>();
+    #current: { lease: ExecutionLease; stop: AbortController } | undefined;
 
     async durableStartDelivery(request: StartDeliveryRequest) {
       const namespace = requireBinding(
@@ -150,33 +147,34 @@ export function WorkflowObject<Router extends WorkflowRouter>(
         "idFromString",
         "The dispatcher namespace of WorkflowObject"
       );
-      const key = leaseKey(request.lease);
-      const stop = new AbortController();
-      this.#deliveries.set(key, stop);
+      // A delivery that has reported, and waits only for the reply, ignores
+      // the abort.
+      this.#current?.stop.abort();
+      const current = { lease: request.lease, stop: new AbortController() };
+      this.#current = current;
       this.ctx.waitUntil(
         runRemoteDelivery(request, {
           router: options.router,
           namespace,
           logger,
-          signal: stop.signal,
-          onStopped: () => this.#abortIfAlone(),
+          signal: current.stop.signal,
+          onStopped: () => {
+            if (this.#current === current) this.ctx.abort?.(DELIVERY_STOPPED);
+          },
         }).finally(() => {
-          if (this.#deliveries.get(key) === stop) this.#deliveries.delete(key);
+          if (this.#current === current) this.#current = undefined;
         })
       );
     }
 
     async durableStopDelivery(lease: ExecutionLease) {
-      const stop = this.#deliveries.get(leaseKey(lease));
-      if (!stop) return;
-      stop.abort();
-      this.#abortIfAlone();
-    }
-
-    // Aborting the instance stops the workflow code at once, but it would
-    // also stop the other delivery in the instance. `ctx.abort` throws.
-    #abortIfAlone() {
-      if (this.#deliveries.size <= 1) this.ctx.abort?.(DELIVERY_STOPPED);
+      const current = this.#current;
+      if (current?.lease.executionId !== lease.executionId || current.lease.token !== lease.token) {
+        return;
+      }
+      current.stop.abort();
+      // Throws, and stops the workflow code at once.
+      this.ctx.abort?.(DELIVERY_STOPPED);
     }
   }
 

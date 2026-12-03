@@ -70,7 +70,7 @@ export interface Destination {
   /**
    * Whether each delivery gets a slot number. The dispatcher gives a
    * delivery the lowest number that no other lease of a destination with
-   * `usesSlots` holds, and that no `ended` call still holds. The claim
+   * `usesSlots` holds. The claim
    * stores the number on the execution's row, so a new instance of the
    * dispatcher knows the slot of every lease that has not expired.
    * @default false
@@ -88,11 +88,10 @@ export interface Destination {
    * Called when the dispatcher stops counting a lease, so that the
    * destination can free what the delivery held. The lease may be one that
    * `start` was not given, such as one held by a delivery that an earlier
-   * instance of the dispatcher started. It must not throw. When it returns a
-   * promise, the lease's slot is not given to another delivery until the
-   * promise settles.
+   * instance of the dispatcher started. It must not throw. The lease's slot
+   * can be given to another delivery as soon as it returns.
    */
-  ended?(lease: ExecutionLease, reason: LeaseEnd, slot?: number): void | Promise<unknown>;
+  ended?(lease: ExecutionLease, reason: LeaseEnd, slot?: number): void;
 }
 
 /**

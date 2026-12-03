@@ -236,10 +236,9 @@ export class SqliteExecutionClient implements ExecutionClient {
   }
 
   /**
-   * Claims up to `limit` executions that are due. With `slots`, the claim
-   * stores `slots[i]` on the row of the lease at index `i` of the result,
-   * and claims at most `slots.length` executions. `liveLeases` reads the
-   * slots back.
+   * Claims up to `limit` executions that are due. With `slots`, which holds
+   * `limit` numbers, the claim stores `slots[i]` on the row of the lease at
+   * index `i` of the result. `liveLeases` reads the slots back.
    */
   async claimDue(request: {
     limit: number;
@@ -251,8 +250,7 @@ export class SqliteExecutionClient implements ExecutionClient {
     slots?: readonly number[];
   }): Promise<ExecutionLease[]> {
     const { executionIds, workflowIds } = request.filter ?? {};
-    const { slots } = request;
-    const limit = slots ? Math.min(request.limit, slots.length) : request.limit;
+    const { limit, slots } = request;
     if (limit <= 0 || executionIds?.length === 0 || workflowIds?.length === 0) return [];
     const failed: { executionId: string; deliveries: number }[] = [];
     // The IMMEDIATE transaction holds the write lock, so concurrent claims from
@@ -350,11 +348,6 @@ export class SqliteExecutionClient implements ExecutionClient {
    */
   liveLeases(): (ExecutionLease & { workflowId: string; slot: number | null })[] {
     return this.executionsDao.getLiveLeases(this.clock());
-  }
-
-  /** The slot that the claim of `lease` stored, or null when it stored none or the lease is not current. */
-  leaseSlot(lease: ExecutionLease): number | null {
-    return this.executionsDao.getLeaseSlot(lease.executionId, lease.token);
   }
 
   /**

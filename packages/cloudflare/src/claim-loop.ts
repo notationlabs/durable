@@ -129,8 +129,6 @@ export function createClaimLoop(params: {
   const { runtime, logger, emitter, onSlotFreed } = params;
   const { executions } = runtime;
   const held = new Map<string, Held>();
-  // The slots whose `ended` call has not settled.
-  const ending = new Set<number>();
   // The promises of `start` of the deliveries in the dispatcher's isolate
   // that have not resolved: the deliveries that the dispatcher stays in
   // memory for.
@@ -142,21 +140,13 @@ export function createClaimLoop(params: {
     const entry = held.get(lease.executionId);
     if (!entry || entry.token !== lease.token) return false;
     held.delete(lease.executionId);
-    const { slot } = entry;
-    const ended = entry.route.started.ended?.(lease, reason, slot);
-    if (slot !== undefined && ended) {
-      ending.add(slot);
-      void ended.then(
-        () => ending.delete(slot),
-        () => ending.delete(slot)
-      );
-    }
+    entry.route.started.ended?.(lease, reason, entry.slot);
     return true;
   };
 
-  // The `count` lowest slots that no lease and no `ended` call holds.
+  // The `count` lowest slots that no lease holds.
   const freeSlotNumbers = (count: number) => {
-    const used = new Set(ending);
+    const used = new Set<number>();
     for (const entry of held.values()) if (entry.slot !== undefined) used.add(entry.slot);
     const slots: number[] = [];
     for (let slot = 0; slots.length < count; slot++) if (!used.has(slot)) slots.push(slot);
@@ -231,8 +221,8 @@ export function createClaimLoop(params: {
   // the old lease that succeeds late puts the old lease back in `held`. The
   // route then holds `concurrency + 1` leases until one of them ends.
   //
-  // A lease that `sweep` dropped has lost its slot from `held`, so the slot
-  // is read from the row again.
+  // A lease that `sweep` dropped comes back without a slot, as its slot may
+  // hold another delivery already.
   const renewOn = async (route: ConnectedRoute, lease: ExecutionLease) => {
     const result = await executions.renew({ lease, duration: route.limits.leaseDuration });
     if (result.status === "lost") {
@@ -241,12 +231,7 @@ export function createClaimLoop(params: {
       return result;
     }
     const entry = held.get(lease.executionId);
-    const slot =
-      entry?.token === lease.token
-        ? entry.slot
-        : route.started.usesSlots
-          ? (executions.leaseSlot(lease) ?? undefined)
-          : undefined;
+    const slot = entry?.token === lease.token ? entry.slot : undefined;
     held.set(lease.executionId, {
       token: lease.token,
       expiresAt: result.lease.expiresAt,
