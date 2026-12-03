@@ -1,0 +1,30 @@
+{
+  "name": "durable-destinations",
+  "main": "worker.ts",
+  "compatibility_date": "2026-10-15",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [
+      { "name": "IN_DISPATCHER", "class_name": "InDispatcher" },
+      { "name": "TO_DURABLE_OBJECT", "class_name": "ToDurableObject" },
+      { "name": "DELIVERY_OBJECTS", "class_name": "DeliveryObjects" },
+      { "name": "TO_SERVICE", "class_name": "ToService" },
+      { "name": "TO_QUEUE", "class_name": "ToQueue" }
+    ]
+  },
+  "services": [
+    { "binding": "WORKFLOW_SERVICE", "service": "durable-destinations-deliveries", "entrypoint": "Workflows" }
+  ],
+  "queues": {
+    "producers": [{ "binding": "WORKFLOW_QUEUE", "queue": "durable-destinations-deliveries" }],
+    "consumers": [
+      { "queue": "durable-destinations-deliveries", "max_batch_size": 10, "max_batch_timeout": 0 }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["InDispatcher", "ToDurableObject", "DeliveryObjects", "ToService", "ToQueue"]
+    }
+  ]
+}

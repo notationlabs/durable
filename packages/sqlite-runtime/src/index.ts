@@ -2,6 +2,7 @@ export { SqliteRuntime, type SqliteRuntimeOptions } from "./sqlite-runtime";
 export {
   SqliteExecutionClient,
   type SqliteExecutionClientOptions,
+  type LeaseStatus,
 } from "./sqlite-execution";
 export { SqliteEffectClient } from "./sqlite-effect";
 export { SqliteHeapClient } from "./sqlite-heap";

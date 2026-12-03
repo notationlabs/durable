@@ -1,0 +1,29 @@
+{
+  "name": "durable-host",
+  "main": "worker.ts",
+  "compatibility_date": "2026-10-15",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [
+      { "name": "WORKFLOWS", "class_name": "Workflows" },
+      { "name": "SHORT_LEASE", "class_name": "ShortLeaseWorkflows" },
+      { "name": "ISOLATED", "class_name": "IsolatedWorkflows" },
+      { "name": "ISOLATED_DELIVERIES", "class_name": "IsolatedDeliveries" },
+      { "name": "COUNTED", "class_name": "CountedWorkflows" },
+      { "name": "QUEUED", "class_name": "QueuedWorkflows" },
+      { "name": "CAPTURED", "class_name": "CapturedWorkflows" }
+    ]
+  },
+  "queues": {
+    "producers": [{ "binding": "DELIVERIES", "queue": "durable-host-deliveries" }],
+    "consumers": [{ "queue": "durable-host-deliveries", "max_batch_size": 10, "max_batch_timeout": 0 }]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["Workflows", "ShortLeaseWorkflows", "IsolatedWorkflows", "CountedWorkflows"]
+    },
+    { "tag": "v2", "new_sqlite_classes": ["QueuedWorkflows", "CapturedWorkflows"] },
+    { "tag": "v3", "new_sqlite_classes": ["IsolatedDeliveries"] }
+  ]
+}

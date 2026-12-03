@@ -27,6 +27,7 @@ Each folder in `packages/` is a private workspace package named `@durable/<folde
 - `packages/sdk` – The workflow API, the step runner, and the local and HTTP SDKs
 - `packages/http-server` – HTTP route handlers and middleware
 - `packages/sqlite-runtime` – `SqliteRuntime`, with the Bun and Node drivers
+- `packages/cloudflare` – The SQLite driver for Durable Object storage, the dispatcher that claims on its alarm, the four destinations, and the remote runtime and delivery protocol that a delivery uses when it runs outside the dispatcher
 - `packages/worker-invoker` – The invoker that runs each delivery in a worker process, and the worker
 - `packages/runtime-conformance` – Qualification suites for runtimes
 - `packages/test-runtime` – `MemoryRuntime`, which keeps its records in memory
@@ -36,6 +37,8 @@ Each folder in `packages/` is a private workspace package named `@durable/<folde
 - `packages/durable-conformance` – The published `@notation/durable-conformance` package, bundled from `runtime-conformance`
 - `examples/` – Workflow and runtime examples (HTTP server, local execution)
 - `test/` – Integration tests with Vitest
+- `bench/cloudflare/` – A benchmark and a load test of the four destinations and Cloudflare Workflows on deployed Workers. You run it by hand. It is not part of CI.
+- `probes/cloudflare/` – Probes of Cloudflare's own behaviour, with dated results. They are not tests of this repository and are not part of CI.
 
 Workspace configuration is in `pnpm-workspace.yaml`.
 
@@ -57,7 +60,7 @@ pnpm install
 pok typecheck
 ```
 
-This runs two TypeScript programs. The first checks the private packages with Node types only, so Bun-only APIs fail outside `sqlite-runtime/src/bun.ts`. The second checks `test/` with Node and Bun types.
+This runs three TypeScript programs. The first checks the private packages with Node types only, so Bun-only APIs fail outside `sqlite-runtime/src/bun.ts`. The second checks `test/` with Node and Bun types. The third checks `bench/cloudflare/` with Node types. `test/` and `bench/cloudflare/` import the built package, so run `pok build` first.
 
 ### Build
 
@@ -69,7 +72,7 @@ This runs the `build` script of each published package, then type-checks `exampl
 
 Each published package has a `tsup.config.ts` that bundles the source of the private packages it ships:
 
-- `@notation/durable` bundles `sdk`, `core`, `http-server`, `worker-invoker`, `sqlite-runtime`, and for `/testing`, `test-utils`, `test-runtime` and `test-invoker`. Each export path is one tsup entry. Code shared between entries goes into shared chunks, so every export path uses the same classes.
+- `@notation/durable` bundles `sdk`, `core`, `http-server`, `worker-invoker`, `sqlite-runtime`, `cloudflare`, and for `/testing`, `test-utils`, `test-runtime` and `test-invoker`. Each export path is one tsup entry. Code shared between entries goes into shared chunks, so every export path uses the same classes.
 - `@notation/durable-conformance` bundles `runtime-conformance`. A `paths` entry in its `tsconfig.json` resolves `@durable/core` to `src/runtime.ts`, which re-exports `@notation/durable/runtime`. The suites then use the classes in the user's copy of `@notation/durable`. This package builds after `@notation/durable`, because its declarations import the built `@notation/durable`.
 
 Both builds fail if bundled code imports a third-party package that the published `package.json` does not declare (`scripts/declared-imports.ts`).
@@ -88,6 +91,119 @@ pok test conformance
 Local development runs on Bun. Some tests start child processes that import the private packages, and Node cannot resolve the extensionless imports in their source. CI also runs the suite under Node, with `NODE_OPTIONS=--import tsx` so that the suite and its child processes load the source through tsx.
 
 `pok test conformance` builds nothing itself. Run `pok build` first. It packs both published packages, installs them in an empty project and runs every conformance suite under Node against the published SQLite runtime. It covers `@notation/durable/runtime`, `@notation/durable/sqlite/node` and `@notation/durable-conformance` as installed from the tarballs.
+
+The Cloudflare scenarios in `test/cloudflare-e2e` are not part of `pok test`. They run a test Worker on local workerd, or on a deployed Worker, against the built package:
+
+```sh
+pok build
+cd test/cloudflare-e2e
+pnpm exec wrangler dev --port 8799 --var E2E_SECRET:local
+E2E_URL=http://localhost:8799 E2E_SECRET=local node --import tsx run.ts
+```
+
+The same scenarios run against a deployed Worker. Deploy the test Worker with a secret, pass its URL and the secret to `run.ts`, and delete the Worker afterwards. Every route refuses a request without the secret:
+
+```sh
+export CLOUDFLARE_ACCOUNT_ID=... CLOUDFLARE_API_TOKEN=... E2E_SECRET=$(openssl rand -hex 16)
+pnpm exec wrangler deploy --var E2E_SECRET:$E2E_SECRET
+export E2E_URL=https://durable-e2e-test.<subdomain>.workers.dev
+
+node --import tsx run.ts                      # the quick set, about 1 minute
+node --import tsx run.ts evict-many           # ten idle evictions in parallel, about 62 minutes
+node --import tsx run.ts soak                 # one hour; E2E_SOAK_MS=86400000 E2E_SOAK_RATE=0.1 for 24 hours
+node --import tsx run.ts spin                 # a CPU-bound step
+node --import tsx run.ts spin-neighbours      # a CPU-bound step next to steps that wait, about 4 minutes
+node --import tsx run.ts spin-steps           # steps that together pass the CPU limit
+node --import tsx run.ts force-cancel         # a forced cancellation while a step waits
+node --import tsx run.ts step-cost where      # the time between two steps, and where a step runs
+node --import tsx run.ts alarm-set alarm-fail # how Cloudflare fires and retries alarms, about 12 minutes
+
+pnpm exec wrangler delete
+```
+
+`E2E_MODE` picks the class that a run uses, so one deployment compares them:
+
+| `E2E_MODE` | Deliveries run | `maxExpiredDeliveries` |
+| :--- | :--- | :--- |
+| `isolated` (default) | In instances of a `WorkflowObject` class (`workflows: toDurableObject(binding)`) | none |
+| `inline` | In the object that claims them (`workflows: inDispatcher(router)`) | none |
+| `isolated-limit` | In instances of a `WorkflowObject` class | 3 |
+| `inline-limit` | In the object that claims them | 3 |
+
+A step function may run in another instance than the object that admitted its execution. So the test workflows send their counters and log rows to that object, which the trigger middleware records in the execution's context, and the debug routes read them there.
+
+`spin-neighbours` is the comparison of the two ways to run deliveries: run it with `E2E_MODE=isolated-limit` and with `E2E_MODE=inline-limit`. `wrangler.jsonc` sets no CPU limit, so a delivery is reset after the default 30 seconds. To let a longer `spin` finish, add `"limits": { "cpu_ms": 300000 }` before deploying. `E2E_JURISDICTION=eu` creates the object in that jurisdiction, and `where` then checks that its step ran in the same one.
+
+`evict-many` runs `evict` on ten objects with delays from 5 to 60 minutes (`E2E_EVICT_DELAYS_MS`). A run fails unless a different instance ran the step after the delay, so it does not pass on local workerd, which keeps the object in memory. `deploy` needs a `wrangler deploy` with a changed `padding.ts` about 20 seconds after it starts. Each `run.ts` process uses a new object unless `E2E_OBJECT` names one, so scenarios can run at the same time in separate processes.
+
+Four more suites run inside workerd with `@cloudflare/vitest-plugin`, on real Durable Object storage and alarms. They need no Cloudflare account and no build, and CI runs them in the `workerd` job. `test/cloudflare-e2e/conformance` runs the runtime conformance suites. `test/cloudflare-e2e/host` runs the workflow object's scenarios; its alarms are the ones workerd fires. Local workerd puts every instance of a class in one isolate and has no CPU limit, so the suite covers the calls between an object and the instances that run its deliveries, and the deployed scenarios cover the isolation.
+
+```sh
+node ./node_modules/vitest/vitest.mjs run --root test/cloudflare-e2e/conformance
+node ./node_modules/vitest/vitest.mjs run --root test/cloudflare-e2e/host
+node ./node_modules/vitest/vitest.mjs run --root test/cloudflare-e2e/service
+node ./node_modules/vitest/vitest.mjs run --root test/cloudflare-e2e/destinations
+```
+
+`test/cloudflare-e2e/service` runs a dispatcher with `toService` and a second Worker script with a `WorkflowService` entrypoint. The plugin runs a second script only as JavaScript, so `vitest.config.mts` bundles `deliveries.ts` with esbuild before the suite starts.
+
+`test/cloudflare-e2e/destinations` runs one set of workflow tests against a dispatcher of each destination: `inDispatcher`, `toDurableObject`, `toService` and `toQueue`. The tests make every kind of call that workflow code makes to the runtime: steps, retries, delays, children and joins, stores, effects, `step.all` and cancellation. For the three destinations outside the dispatcher, each call crosses workerd's RPC. It is set up as the `service` suite is, with a second script for `WorkflowService`, and the Queue consumer in the script under test. A change to the delivery protocol or to a destination should pass it for all four.
+
+`pok test isolated` runs the whole suite again with `DURABLE_TEST_DELIVERIES=isolated`. `vitest.config.ts` then replaces `@durable/test-invoker` with `test/isolated-test-invoker.ts`, which runs each delivery as a delivery outside the Cloudflare dispatcher runs: the request, each call and the report are encoded, and the workflow reaches the runtime through the remote runtime. A test that depends on a delivery running in the dispatcher's process is skipped in this mode with `test.skipIf(ISOLATED_DELIVERIES)`, and a comment says why.
+
+`test/cloudflare-arm-invariant.test.ts` is part of `pok test`. It runs random sequences of triggers, cancellations, alarms and evictions against the workflow object over the fake storage, and checks that the alarm covers the earliest claim time. A failure prints its seed. `ARM_SEED=<seed>` runs that sequence again, and `ARM_RUNS` sets how many sequences run from that seed.
+
+### Benchmark on Cloudflare
+
+`bench/cloudflare` measures Notation Durable on deployed Workers. You run it by hand against a Cloudflare account. It is not part of `pok test` or CI, and it is not a test: it prints figures, and it does not pass or fail. The results of each run are in `bench/cloudflare/results/`, one file for each date. The file with `-raw` in its name holds the output of the scripts.
+
+The benchmark compares the four destinations of Notation Durable with Cloudflare Workflows. The workflows are written for both (`durable.ts` and `native.ts`). The main Worker holds a dispatcher for each destination, the `WorkflowObject` class and Cloudflare Workflows. `service.ts` is the `WorkflowService` Worker and `queue.ts` is the Queue's consumer, each in its own script. `run.ts` prints the medians and 90th percentiles as Markdown tables. The Workers import the built package, so run `pok build` first.
+
+The first deploy needs the Queue first, in the dispatcher's jurisdiction, and a placeholder with the service Worker's name, because the main Worker and the service Worker bind each other. Delete every script and the Queue afterwards:
+
+```sh
+pnpm exec pok build
+cd bench/cloudflare
+pnpm exec wrangler queues create durable-bench-deliveries --jurisdiction eu
+echo 'export default { fetch: () => new Response(null, { status: 404 }) };' > /tmp/placeholder.ts
+pnpm exec wrangler deploy /tmp/placeholder.ts --name durable-bench-service --compatibility-date 2026-10-15
+export BENCH_SECRET=$(openssl rand -hex 16)
+pnpm exec wrangler deploy -c wrangler.jsonc --var BENCH_SECRET:$BENCH_SECRET
+pnpm exec wrangler deploy -c wrangler.service.jsonc
+pnpm exec wrangler deploy -c wrangler.queue.jsonc
+export BENCH_URL=https://durable-bench.<subdomain>.workers.dev
+
+node --import tsx run.ts > results/$(date +%F)-raw.md   # the times of every scenario
+node --import tsx run.ts chain burst    # some scenarios; BENCH_REPEAT=2 doubles the measurements, BENCH_OBJECTS sets how many sets of objects share them
+node --import tsx cost.ts >> results/$(date +%F)-raw.md # what Cloudflare bills for one execution of each; COST_SYSTEMS=inline,queue runs some systems only
+node --import tsx load.ts object 1000   # a burst of 1,000 executions through the Bench object; prints the time to finish and the expired leases
+
+pnpm exec wrangler queues consumer remove durable-bench-deliveries durable-bench-queue
+pnpm exec wrangler delete -c wrangler.queue.jsonc
+pnpm exec wrangler delete -c wrangler.service.jsonc
+pnpm exec wrangler delete -c wrangler.jsonc
+pnpm exec wrangler queues delete durable-bench-deliveries
+pnpm exec wrangler workflows delete durable-bench-native
+```
+
+The scenarios and what each measures:
+
+| Scenario | Workflow | Measured |
+| :--- | :--- | :--- |
+| `start` | One step | The trigger call, the time until the step function starts, and the time until a caller in a Worker holds the result |
+| `chain` | 100 steps in sequence | The time per step |
+| `payload` | 20 steps that each return 100 KB | The time per step |
+| `sleep` | 5 sleeps of 1 s | The time beyond 1 s until the next step starts |
+| `fanout` | 20 concurrent steps that each wait 100 ms | The time beyond 100 ms until the next step starts |
+| `signal` | A wait for a signal from outside | The time from the signal to the next step starting |
+| `children` | A parent that runs 5 children | The time from starting the children to joining their results |
+| `burst` | 100 three-step executions triggered at once | The trigger calls, and the time until the median and the last execution finish |
+
+The `Bench` Durable Object drives each measurement and is its clock. A step function reports that it started by calling `mark` on that object, which records its own `Date.now()`, and the driver reads its times in the same object. So no figure compares the clocks of two machines, and none depends on the Worker's clock advancing during CPU work. A call to the clock takes 10 to 20 ms, which is as long as some of the measured times. So `mark` calls twice in a row, the time between the two arrivals gives the round trip, and the driver takes half of it off each figure that starts or ends at a step. The systems take turns within each scenario, and the first execution of each workflow is not measured.
+
+`cost.ts` runs each workflow with step functions that do nothing, and prints the cost of a million executions and the billed units behind it. It also runs four workflows whose steps wait on a timer (`WAITS` in `shared.ts`), because Durable Objects bill the time a step takes and Cloudflare Workflows does not. Each dispatcher counts its own units: requests, the calls from deliveries outside it, rows read and written, alarm writes, and the time with a request, an alarm, a call or a `waitUntil` promise in progress. The deliveries outside the dispatcher report their own units to a `Ledger` object: a `WorkflowObject` instance its wall time, and the Queue consumer its messages and invocations. The CPU time of the service and Queue Workers comes from Cloudflare's analytics. For Cloudflare Workflows, `cost.ts` reads each instance's step count from Cloudflare's API and the CPU time from Cloudflare's analytics, both with the `cf` CLI, so `cf auth login` must be signed in to the account of the Worker. The analytics sample their events, so they do not give an exact step count. The prices are constants at the top of `cost.ts`.
+
+`probes/cloudflare` holds probes of Cloudflare's own behaviour, such as the subrequest depth limit and the start latency of Durable Objects. Their results are dated observations of Cloudflare, not of this repository. `probes/cloudflare/README.md` says what each probe observes and which probes can be run again.
 
 ### Dev Workflow
 

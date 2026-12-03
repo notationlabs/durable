@@ -1,26 +1,22 @@
 import type { Logger } from "pino";
 import type { WorkflowInvoker } from "../base/invoker";
-import { WorkerExitedError } from "../base/invoker";
 import type { Runtime } from "../base/runtime";
-import type {
-  ExecutionAcknowledgeResult,
-  ExecutionClaimFilter,
-  ExecutionLease,
-  WorkflowRunOutcome,
-} from "../base/execution";
+import type { ExecutionClaimFilter, ExecutionLease } from "../base/execution";
+import { DeliveryLimitError, isTerminalExecutionStatus } from "../base/execution";
 import {
-  DeliveryLimitError,
-  LeaseLostError,
-  WorkflowCancelledError,
-  isTerminalExecutionStatus,
-} from "../base/execution";
+  ABANDONED,
+  abandonAfterAbort,
+  emitExecutionEnd,
+  renewWhileRunning,
+  settleDelivery,
+  warnLeaseLost,
+  type DeliveryReport,
+} from "./delivery-lease";
 import { DEFAULT_LEASE_DURATION } from "./execution-state";
 
 export const DEFAULT_DISPATCHER_CONCURRENCY = 10;
 
 export const DEFAULT_ABORT_GRACE_PERIOD = 1_000;
-
-const ABANDONED = Symbol("abandoned");
 
 export interface DispatcherOptions {
   invoker: WorkflowInvoker;
@@ -200,6 +196,14 @@ export class ExecutionDispatcher {
     }
   }
 
+  /**
+   * Waits for one in-flight delivery to settle and for its outcome to be
+   * acknowledged. Resolves at once when no delivery is in flight.
+   */
+  async settled() {
+    if (this.inFlight.size > 0) await Promise.race([...this.inFlight]);
+  }
+
   private schedule(delay: number) {
     if (this.timer) clearTimeout(this.timer);
     this.timer = setTimeout(() => {
@@ -229,12 +233,22 @@ export class ExecutionDispatcher {
   private async dispatch(lease: ExecutionLease) {
     const { executionId } = lease;
     const { executions } = this.runtime;
-    const renewal = this.renew(lease);
+    const { logger, keepAlive } = this;
+    const renewal = renewWhileRunning(lease, {
+      renew: async (current) => {
+        const result = await executions.renew({ lease: current, duration: this.leaseDuration });
+        if (result.status === "lost") warnLeaseLost(logger, lease);
+        return result;
+      },
+      interval: this.renewInterval,
+      logger,
+      keepAlive,
+    });
 
     try {
       const record = await executions.get(executionId);
       if (!record) {
-        this.logger.error({ executionId }, "Claimed execution has no record");
+        logger.error({ executionId }, "Claimed execution has no record");
         return;
       }
 
@@ -242,13 +256,13 @@ export class ExecutionDispatcher {
       // Reaching a terminal status ends the lease, so no lease is current
       // here and there is nothing to acknowledge.
       if (isTerminalExecutionStatus(record.status)) {
-        this.emit(executionId, record.outcome!);
+        emitExecutionEnd(this.invoker.workflowEndEmitter, executionId, record.outcome!);
         return;
       }
 
-      let outcome: WorkflowRunOutcome | typeof ABANDONED;
+      let report: DeliveryReport;
       try {
-        outcome = await this.abandonAfterAbort(
+        const outcome = await abandonAfterAbort(
           this.invoker.deliver(
             {
               workflowId: record.workflowId,
@@ -263,162 +277,35 @@ export class ExecutionDispatcher {
             }
           ),
           lease,
-          renewal.signal
+          renewal.signal,
+          { logger, gracePeriod: this.abortGracePeriod, keepAlive }
         );
-      } catch (err) {
-        const current = await renewal.stop();
-        if (!current) return;
-        if (WorkerExitedError.is(err)) {
-          // The worker may have died mid-write; let the lease expire rather
-          // than invite a new holder while its last writes may still land.
-          this.logger.error(
-            { executionId, err },
-            "Worker exited without replying; the lease will expire and the execution will be redelivered"
-          );
-          return;
-        }
-        this.logger.error(
-          { executionId, err },
-          "Delivery failed without an outcome; releasing its lease for redelivery"
-        );
-        const released = await executions.release({ lease: current });
-        if (released.status === "lost") this.warnLost(lease);
-        return;
+        // An abandoned delivery's lease was lost: there is nothing to end.
+        if (outcome === ABANDONED) return;
+        report = { status: "outcome", outcome };
+      } catch (error) {
+        report = { status: "error", error };
       }
-
-      // An abandoned delivery's lease was lost: there is nothing to end.
-      if (outcome === ABANDONED) return;
       const current = await renewal.stop();
       if (!current) return;
-      const result = await executions.acknowledge({ lease: current, outcome });
-      if (result.status === "lost") {
-        this.warnLost(lease);
-        return;
-      }
-      this.emit(executionId, result);
+      await settleDelivery(current, report, {
+        executions,
+        logger,
+        emitter: this.invoker.workflowEndEmitter,
+      });
     } catch (err) {
       // Reading the record, acknowledging or releasing threw. Leave the lease
       // to expire rather than trying to release it: expiry is safe, it counts
       // as an unacknowledged delivery so the execution is delivered again
       // after the redelivery delay, and the backend that just threw may be
       // unreachable anyway.
-      this.logger.error(
+      logger.error(
         { executionId, err },
         "Failed to dispatch execution; the lease will expire and the execution will be redelivered"
       );
     } finally {
       await renewal.stop();
     }
-  }
-
-  /**
-   * Settles with `delivery`, or with `ABANDONED` once `abortGracePeriod` has
-   * passed since `signal` aborted. An abandoned delivery's late outcome or
-   * rejection is logged and otherwise ignored, so it is never acknowledged or
-   * released and never surfaces as an unhandled rejection.
-   */
-  private abandonAfterAbort<T>(
-    delivery: Promise<T>,
-    lease: ExecutionLease,
-    signal: AbortSignal
-  ): Promise<T | typeof ABANDONED> {
-    return new Promise((resolve, reject) => {
-      let abandoned = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const onAbort = () => {
-        timer = setTimeout(() => {
-          abandoned = true;
-          this.logger.warn(
-            { executionId: lease.executionId, token: lease.token },
-            "Delivery did not stop within the abort grace period after its lease was lost; abandoning it"
-          );
-          resolve(ABANDONED);
-        }, this.abortGracePeriod);
-        if (!this.keepAlive) timer.unref?.();
-      };
-      const settle = () => {
-        clearTimeout(timer);
-        signal.removeEventListener("abort", onAbort);
-      };
-      if (signal.aborted) onAbort();
-      else signal.addEventListener("abort", onAbort, { once: true });
-
-      delivery.then(
-        (value) => {
-          settle();
-          if (abandoned) {
-            this.logger.warn(
-              { executionId: lease.executionId, token: lease.token },
-              "Abandoned delivery settled late; its outcome is ignored"
-            );
-          } else resolve(value);
-        },
-        (err) => {
-          settle();
-          if (abandoned) {
-            this.logger.warn(
-              { executionId: lease.executionId, token: lease.token, err },
-              "Abandoned delivery rejected late; ignored"
-            );
-          } else reject(err);
-        }
-      );
-    });
-  }
-
-  /**
-   * Renews `lease` every `renewInterval` until stopped. `signal` aborts, with
-   * a `LeaseLostError`, once a renewal returns `lost`. `stop` waits for any
-   * renewal in flight and resolves with the latest lease, or `undefined` once
-   * a renewal has returned `lost`.
-   */
-  private renew(lease: ExecutionLease) {
-    const controller = new AbortController();
-    let current: ExecutionLease | undefined = lease;
-    let pending: Promise<void> | undefined;
-    let stopped = false;
-    const { executions } = this.runtime;
-
-    const timer = setInterval(() => {
-      if (stopped || pending || !current) return;
-      const renewing = current;
-      pending = executions
-        .renew({ lease: renewing, duration: this.leaseDuration })
-        .then(
-          (result) => {
-            if (result.status === "lost") {
-              current = undefined;
-              clearInterval(timer);
-              this.warnLost(lease);
-              controller.abort(new LeaseLostError(lease.executionId));
-            } else if (current) {
-              current = result.lease;
-            }
-          },
-          (err) => {
-            // Keep trying: the lease stays current until another claim
-            // issues a higher token, even after it expires.
-            this.logger.error(
-              { executionId: lease.executionId, err },
-              "Failed to renew lease"
-            );
-          }
-        )
-        .finally(() => {
-          pending = undefined;
-        });
-    }, this.renewInterval);
-    if (!this.keepAlive) timer.unref?.();
-
-    return {
-      signal: controller.signal,
-      async stop() {
-        stopped = true;
-        clearInterval(timer);
-        await pending;
-        return current;
-      },
-    };
   }
 
   private onDeliveryLimit(event: { executionId: string; deliveries: number }) {
@@ -437,26 +324,6 @@ export class ExecutionDispatcher {
       this.logger.error(
         { err, executionId: event.executionId },
         "A workflowEndEmitter listener threw"
-      );
-    }
-  }
-
-  private warnLost(lease: ExecutionLease) {
-    this.logger.warn(
-      { executionId: lease.executionId, token: lease.token },
-      "Lease was lost to another claim; this delivery stops without an outcome"
-    );
-  }
-
-  private emit(executionId: string, result: ExecutionAcknowledgeResult) {
-    if (result.status === "completed") {
-      this.invoker.workflowEndEmitter.emit(executionId, result.result);
-    } else if (result.status === "failed") {
-      this.invoker.workflowEndEmitter.emit(executionId, result.error);
-    } else if (result.status === "cancelled") {
-      this.invoker.workflowEndEmitter.emit(
-        executionId,
-        new WorkflowCancelledError({ reason: result.reason, source: result.source })
       );
     }
   }

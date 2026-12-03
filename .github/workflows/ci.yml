@@ -22,9 +22,28 @@ jobs:
       - run: pnpm exec pok build
       - run: pnpm exec pok typecheck
       - run: pnpm exec pok test bun
-      # Node cannot resolve the extensionless imports in the private packages'
-      # source. tsx loads it, in the suite and in the processes the suite starts.
+      # Run the same suites again. Each delivery runs as it does in a separate
+      # Cloudflare Worker: it reaches the runtime only through encoded calls.
+      - run: pnpm exec pok test isolated
+      # The private packages' source has imports without file extensions, which
+      # Node cannot resolve. tsx can. NODE_OPTIONS also loads tsx in the child
+      # processes that the suite starts.
       - run: node ./node_modules/vitest/vitest.mjs run
         env:
           NODE_OPTIONS: --import tsx
       - run: pnpm exec pok test conformance
+
+  workerd:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --filter '!@notation/durable-docs'
+      - run: node ./node_modules/vitest/vitest.mjs run --root test/cloudflare-e2e/conformance
+      - run: node ./node_modules/vitest/vitest.mjs run --root test/cloudflare-e2e/host
+      - run: node ./node_modules/vitest/vitest.mjs run --root test/cloudflare-e2e/service
+      - run: node ./node_modules/vitest/vitest.mjs run --root test/cloudflare-e2e/destinations

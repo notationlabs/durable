@@ -154,6 +154,15 @@ export {
 export {
   readJoinTarget,
 } from "./lib/join-state";
+export type { DeliveryReport } from "./lib/delivery-lease";
+export {
+  ABANDONED,
+  abandonAfterAbort,
+  emitExecutionEnd,
+  renewWhileRunning,
+  settleDelivery,
+  warnLeaseLost,
+} from "./lib/delivery-lease";
 export type { DispatcherOptions } from "./lib/execution-dispatcher";
 export {
   DEFAULT_ABORT_GRACE_PERIOD,
@@ -273,6 +282,12 @@ export {
 export type { StepSchemaVerdict } from "./base/step";
 
 export { WorkflowRunner } from "./lib/workflow-runner";
+export type { EncodedWorkflowRunOutcome } from "./lib/outcome-codec";
+export {
+  decodeThrownValue,
+  decodeWorkflowRunOutcome,
+  encodeWorkflowRunOutcome,
+} from "./lib/outcome-codec";
 
 export { ReadOnlyMap, FreezableMap } from "./utils/map";
 export { errorWithOriginalStack } from "./utils/error";

@@ -108,6 +108,8 @@ export type ExecutionLease = {
 export type ExecutionClaimFilter = {
   /** Claims only executions whose ID is in this list. An empty list claims nothing. */
   executionIds?: readonly string[];
+  /** Claims only executions of the workflows in this list. An empty list claims nothing. */
+  workflowIds?: readonly string[];
 };
 
 /**
@@ -319,6 +321,8 @@ export interface ExecutionClient {
      * throw: the claim has committed, and a throw would lose its leases.
      */
     onDeliveryLimit?: (event: { executionId: string; deliveries: number }) => void;
+    /** Added to the message of the `DeliveryLimitError` that the claim records. */
+    deliveryLimitHint?: string;
   }): Promise<ExecutionLease[]>;
 
   /**
@@ -463,9 +467,15 @@ export class DeliveryLimitError extends Error {
   /** The number of deliveries that ended with an expired lease. */
   readonly deliveries: number;
 
-  constructor(deliveries: number) {
+  constructor(
+    deliveries: number,
+    // Text appended to the message. For example, why the destination's
+    // deliveries end, and what the user should change.
+    hint?: string
+  ) {
     super(
-      `Execution failed after ${deliveries} consecutive deliveries ended with an expired lease`
+      `Execution failed after ${deliveries} consecutive deliveries ended with an expired lease` +
+        (hint ? `. ${hint}` : "")
     );
     this.name = "DeliveryLimitError";
     this.code = "DELIVERY_LIMIT_REACHED";

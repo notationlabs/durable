@@ -19,6 +19,7 @@ import {
   type EffectDescriptor,
   type EffectLookup,
 } from "@durable/sdk";
+import { ISOLATED_DELIVERIES } from "./isolated-test-invoker";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -315,7 +316,10 @@ describe("workflow driver", () => {
     expect(provider.perform).toHaveBeenCalledTimes(1);
   });
 
-  test("an interruption after lookup returns not-found looks up again before performing", async () => {
+  // In isolated mode, the delivery's signal never aborts. On Cloudflare, the
+  // object aborts the whole instance instead. This test cannot abort an
+  // instance, because the step runs in the test's own process.
+  test.skipIf(ISOLATED_DELIVERIES)("an interruption after lookup returns not-found looks up again before performing", async () => {
     const { deliver, log, provider, beginElsewhere } = setup();
     await beginElsewhere();
     const controller = new AbortController();

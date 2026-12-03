@@ -418,6 +418,8 @@ export function claimExecution(
     duration: number;
     /** Absent for no limit. */
     maxExpiredDeliveries?: number;
+    /** Added to the message of the `DeliveryLimitError`. */
+    deliveryLimitHint?: string;
   }
 ): { state: ExecutionState; lease: ExecutionLease | null } {
   const expired = state.leaseExpiresAt !== null;
@@ -433,7 +435,7 @@ export function claimExecution(
         status: "failed",
         outcome: encodeExecutionOutcome({
           status: "failed",
-          error: new DeliveryLimitError(expiredDeliveryCount),
+          error: new DeliveryLimitError(expiredDeliveryCount, params.deliveryLimitHint),
         }),
         dueAt: null,
         claimedDueAt: null,

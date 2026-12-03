@@ -64,6 +64,24 @@ export class SqliteHeapClient implements HeapClient {
   }
 
   /**
+   * Returns the latest record of each step of an execution, by step key.
+   * These are the records that `readStep` returns. A host that runs a
+   * delivery away from the database sends these records with the delivery.
+   * The delivery can then read its steps without a call to the host.
+   */
+  readSteps(executionId: string): Map<string, HeapRecord> {
+    return new Map(
+      this.stepResponsesDao.getLatestStepResponses(executionId).map((row) => [
+        row.step_key,
+        {
+          stepResponseJson: row.step_response,
+          meta: { attempt: row.step_attempt, done: Boolean(row.step_done) },
+        },
+      ])
+    );
+  }
+
+  /**
    * Checks the lease against the `executions` row and writes the step record
    * in one IMMEDIATE transaction, so no claim can interleave between them. A
    * new record resets the execution's delivery counts in the same transaction.
@@ -98,7 +116,7 @@ export class SqliteHeapClient implements HeapClient {
       // waiter they registered.
       if (inserted && done) {
         const next = recordExecutionProgress(state);
-        if (next !== state) this.executionsDao.updateState(next);
+        if (next !== state) this.executionsDao.updateState(state, next);
         this.deleteStepWaiters(executionId, stepKey);
         for (const other of params.deleteWaitersOf ?? []) {
           this.deleteStepWaiters(executionId, other);
@@ -139,7 +157,7 @@ export class SqliteHeapClient implements HeapClient {
         return record;
       });
       // Throws, and so rolls back, when no request is recorded.
-      this.executionsDao.updateState(markCancellationDelivered(state, this.clock()));
+      this.executionsDao.updateState(state, markCancellationDelivered(state, this.clock()));
       return records;
     });
   }

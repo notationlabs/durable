@@ -1,7 +1,10 @@
 packages:
   - packages/*
   - examples
+  - examples/cloudflare-worker
   - test
+  - test/cloudflare-e2e
+  - bench/cloudflare
   - docs
 
 allowBuilds:
