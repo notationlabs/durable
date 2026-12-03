@@ -382,7 +382,7 @@ US dollars for one million executions, beyond the monthly allowances of the Work
 | One step that waits 30 s | $63.2 | $116 | $65.4 | not possible | $21.8 | $8.30 |
 | 5 sleeps of 1 s | $59.5 | $61 | $65.7 | $64.1 | $92.2 | $88.3 |
 
-- **Measured on 2026-12-03** on deployed Workers, at commit f32efa1: every column except `toDurableObject` in PR 67. The method is the one of PR 67 and of the run on 2026-12-01. Each dispatcher counts its own requests, rows, alarm writes and active time. Each call from a delivery to the dispatcher is one request. A `WorkflowObject` instance is billed for the wall time of its delivery. `toService` pays no request charge for a call through a service binding. `toQueue` pays $1.20 for each message and $0.30 for each consumer invocation. The CPU time of the service Worker and the Queue consumer comes from Cloudflare's analytics. The raw output is `test/cloudflare-e2e/bench/results.md` on the branch `cloudflare-bench-stateless`.
+- **Measured on 2026-12-03** on deployed Workers, at commit f32efa1: every column except `toDurableObject` in PR 67. The method is the one of PR 67 and of the run on 2026-12-01. Each dispatcher counts its own requests, rows, alarm writes and active time. Each call from a delivery to the dispatcher is one request. A `WorkflowObject` instance is billed for the wall time of its delivery. `toService` pays no request charge for a call through a service binding. `toQueue` pays $1.20 for each message and $0.30 for each consumer invocation. The CPU time of the service Worker and the Queue consumer comes from Cloudflare's analytics. The raw output is `bench/cloudflare/results/2026-12-03-raw.md`, and the summary is `bench/cloudflare/results/2026-12-03.md`.
 - **`toDurableObject` in PR 67** is the figure from that PR. The code that it measured, a dispatcher that waits for each delivery, is gone, so it was not run again.
 - **An execution alone costs about $2 more than on 2026-12-01** with `toDurableObject`, `toService` and `toQueue`. The dispatcher now starts these deliveries only from its alarm. For one execution alone, this writes the alarm 2 more times and adds one alarm request. With `toDurableObject` and `toService`, one step wrote 13 rows, against 11 on 2026-12-01. In a burst, many deliveries share one alarm, and the difference is smaller.
 - **The dispatcher's duration is close to 0 ms** with these three destinations. It does not wait for a start call any more, and its handlers do only SQLite work, which does not advance the clock of a Worker. Cloudflare bills the wall time of a request, which also holds the wait for storage to confirm a write. Workers Observability gave a mean wall time of 34 to 52 ms for each RPC call to these dispatchers, most of which are calls from deliveries, in a period that also held bursts. If each call were billed for that whole time, the figures would rise by about $0.06 for each call: $0.30 for one step, and $6 for 100 steps.
@@ -413,7 +413,7 @@ Medians in milliseconds, with the 90th percentile in brackets, on deployed Worke
 | One step to the next step | 0.31 (0.55) | 19 (33) | 18 (25) | 38 (44) | 27 (31) |
 | Longest delivery | no limit found (17 minutes run) | no limit found (30 minutes run) | 30 s | 15 minutes | — |
 
-- **Measured on 2026-12-03** at commit f32efa1, for the first three rows: the `start`, `sleep` and `chain` scenarios of the benchmark in `test/cloudflare-e2e/bench`, with the method of PR 67, over 3 dispatchers for each column. 21 measurements for the first row, 30 for the second and 12 for the third, in each column.
+- **Measured on 2026-12-03** at commit f32efa1, for the first three rows: the `start`, `sleep` and `chain` scenarios of the benchmark in `bench/cloudflare`, with the method of PR 67, over 3 dispatchers for each column. 21 measurements for the first row, 30 for the second and 12 for the third, in each column.
 - **The fourth row** was not part of the benchmark. Its figures come from the probes. The Queue's 15 minutes is Cloudflare's documented limit for one consumer invocation, and is not measured.
 - **`toDurableObject` starts a delivery in a reused object.** The dispatcher's call that starts a delivery took 15 ms (90th percentile 28 ms) for an object of the pool that had run a delivery before. A new object of the pool took 206 to 270 ms (the medians of 5 bursts). On 2026-12-01, with a new object for each delivery, the first step started after 231 ms and the step after a sleep after 217 ms.
 - **`toService` and `toDurableObject` wait for the alarm.** Each trigger and each wake goes through the dispatcher's alarm before the delivery starts. The alarm probe measured 19 to 45 ms for this. It is most of the difference to `inDispatcher`: 48 and 54 ms to the first step, against 21 ms.
@@ -508,7 +508,7 @@ The HTTP routes, the SDKs, the records, the alarm rules and workflow code do not
 
 ## 6. What the probes found
 
-All on deployed Workers in November 2026. Result files: `/tmp/dispatch-probe/RESULTS.md`, `/tmp/nowait-probe/RESULTS.md`.
+All on deployed Workers in November 2026. The result files of these probes are lost: `dispatch-probe`, `nowait-probe`, `queue-probe`, `workflow-probe` and `stateless-probe`. Their findings survive only as this section summarises them.
 
 ### About the design
 
@@ -562,7 +562,7 @@ Sizes: S is under a day, M is one to two days, L is three to four.
 
 Each step from 2 on leaves the tests passing. Steps 3, 4 and 5 are independent of each other.
 
-After step 9, two probes on deployed Workers (`/tmp/pool-probe/RESULTS.md` and `/tmp/alarm-probe/RESULTS.md`) found the subrequest depth limit behind a 60 s stall in the benchmark, and measured a pool of objects against an object for each lease. The dispatcher now starts deliveries outside it only from its alarm, and `toDurableObject` uses a pool. See [Deliveries start only from the alarm](#deliveries-start-only-from-the-alarm) and **Delivery objects** in section 4.
+After step 9, two probes on deployed Workers (`probes/cloudflare/pool-probe/RESULTS.md` and `probes/cloudflare/alarm-probe/RESULTS.md`) found the subrequest depth limit behind a 60 s stall in the benchmark, and measured a pool of objects against an object for each lease. The dispatcher now starts deliveries outside it only from its alarm, and `toDurableObject` uses a pool. See [Deliveries start only from the alarm](#deliveries-start-only-from-the-alarm) and **Delivery objects** in section 4.
 
 ### Branches and pull requests
 
@@ -573,7 +573,7 @@ After step 9, two probes on deployed Workers (`/tmp/pool-probe/RESULTS.md` and `
 | `cloudflare-bench` | 67, into `cloudflare-durable-object` | The benchmark against Cloudflare Workflows | Needs a rebase after step 2, and the new names in its Worker. Step 8 does this |
 | `load-suite` | 66, into `cloudflare-durable-object` | The load suite for every runtime | Needs a rebase after step 2, and the new names where it sets up the Cloudflare object |
 
-The probe Workers and their results are not in the repository. They are in `/tmp/dispatch-probe`, `/tmp/nowait-probe`, `/tmp/queue-probe` and `/tmp/workflow-probe` on the machine that ran them.
+The code and the result files of the probes in section 6 are lost. Section 6 is the only record of their findings. The pool probe and the alarm probe ran after step 9. Their code and results are in `probes/cloudflare`.
 
 ## 8. Not in this design
 
