@@ -122,9 +122,7 @@ export class ExecutionDispatcher {
   private unsubscribe: (() => void) | undefined;
   /** Set by a wake that arrives while a claim is in flight. */
   private wokenDuringClaim = false;
-  /** The `wakeAt` times of suspended deliveries, in ascending order. */
-  private wakeTimes: number[] = [];
-  private wakeTimer: ReturnType<typeof setTimeout> | undefined;
+  private wakeTimers = new Set<ReturnType<typeof setTimeout>>();
 
   constructor(runtime: Runtime, options: DispatcherOptions) {
     this.runtime = runtime;
@@ -177,9 +175,8 @@ export class ExecutionDispatcher {
     this.unsubscribe = undefined;
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
-    if (this.wakeTimer) clearTimeout(this.wakeTimer);
-    this.wakeTimer = undefined;
-    this.wakeTimes = [];
+    for (const timer of this.wakeTimers) clearTimeout(timer);
+    this.wakeTimers.clear();
     await this.drain();
   }
 
@@ -193,12 +190,8 @@ export class ExecutionDispatcher {
    * not wait for them to finish.
    */
   async tick(): Promise<number> {
-    return (await this.claim()).claimed;
-  }
-
-  private async claim(): Promise<{ claimed: number; slots: number }> {
     const slots = this.concurrency - this.inFlight.size - this.claiming;
-    if (slots <= 0) return { claimed: 0, slots: 0 };
+    if (slots <= 0) return 0;
     this.claiming += slots;
     let leases: ExecutionLease[];
     try {
@@ -211,7 +204,7 @@ export class ExecutionDispatcher {
       });
     } finally {
       this.claiming -= slots;
-      // `loop` handles this flag itself. A claim from `tick` does not.
+      // `loop` handles this flag itself. A direct call to `tick` does not.
       if (this.wokenDuringClaim && !this.looping && this.claiming === 0) {
         this.wokenDuringClaim = false;
         if (this.running) this.schedule(0);
@@ -227,7 +220,7 @@ export class ExecutionDispatcher {
       });
       this.inFlight.add(task);
     }
-    return { claimed: leases.length, slots };
+    return leases.length;
   }
 
   /** Waits for every delivery started so far to settle. */
@@ -266,38 +259,20 @@ export class ExecutionDispatcher {
     else this.schedule(0);
   }
 
-  /** Claims at `wakeAt`, a time on the runtime's clock. */
-  private wakeAt(wakeAt: number) {
+  /** Claims at `time`, a time on the runtime's clock. */
+  private wakeAt(time: number) {
     if (!this.running) return;
-    if (wakeAt <= this.runtime.clock()) {
-      this.wake();
-      return;
-    }
-    const index = this.wakeTimes.findIndex((time) => time >= wakeAt);
-    if (this.wakeTimes[index] === wakeAt) return;
-    if (index === -1) this.wakeTimes.push(wakeAt);
-    else this.wakeTimes.splice(index, 0, wakeAt);
-    if (index === 0 || this.wakeTimes.length === 1) this.armWakeTimer();
-  }
-
-  private armWakeTimer() {
-    if (this.wakeTimer) clearTimeout(this.wakeTimer);
-    this.wakeTimer = undefined;
-    const next = this.wakeTimes[0];
-    if (next === undefined || !this.running) return;
-    const delay = Math.min(Math.max(next - this.runtime.clock(), 0), MAX_TIMER_DELAY);
-    this.wakeTimer = setTimeout(() => {
-      this.wakeTimer = undefined;
-      const now = this.runtime.clock();
-      let due = 0;
-      while (due < this.wakeTimes.length && this.wakeTimes[due] <= now) due++;
-      this.wakeTimes.splice(0, due);
-      if (due > 0) this.wake();
-      // A timer can fire before the runtime's clock reaches the time, for
-      // example after a delay longer than `MAX_TIMER_DELAY`.
-      this.armWakeTimer();
-    }, delay);
-    if (!this.keepAlive) this.wakeTimer.unref?.();
+    const delay = time - this.runtime.clock();
+    if (delay <= 0) return this.wake();
+    // The timer can fire before the runtime's clock reaches `time`, for
+    // example after a delay longer than `MAX_TIMER_DELAY`. It then sets a
+    // new timer for the rest of the delay.
+    const timer = setTimeout(() => {
+      this.wakeTimers.delete(timer);
+      this.wakeAt(time);
+    }, Math.min(delay, MAX_TIMER_DELAY));
+    if (!this.keepAlive) timer.unref?.();
+    this.wakeTimers.add(timer);
   }
 
   private async loop() {
@@ -305,7 +280,7 @@ export class ExecutionDispatcher {
     this.looping = true;
     let claimed = 0;
     try {
-      ({ claimed } = await this.claim());
+      claimed = await this.tick();
     } catch (err) {
       this.logger.error({ err }, "Failed to claim due executions");
     } finally {
