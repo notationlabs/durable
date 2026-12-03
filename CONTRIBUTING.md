@@ -158,21 +158,20 @@ node ./node_modules/vitest/vitest.mjs run --root test/cloudflare-e2e/destination
 
 `bench/cloudflare` measures Notation Durable on deployed Workers. You run it by hand against a Cloudflare account. It is not part of `pok test` or CI, and it is not a test: it prints figures, and it does not pass or fail. The results of each run are in `bench/cloudflare/results/`, one file for each date. The file with `-raw` in its name holds the output of the scripts.
 
-The benchmark compares the four destinations of Notation Durable with Cloudflare Workflows. The workflows are written for both (`durable.ts` and `native.ts`). The main Worker holds a dispatcher for each destination, the `WorkflowObject` class and Cloudflare Workflows. `service.ts` is the `WorkflowService` Worker and `queue.ts` is the Queue's consumer, each in its own script. `run.ts` prints the medians and 90th percentiles as Markdown tables. The Workers import the built package, so run `pok build` first. `bench/cloudflare` is outside the pnpm workspace, so install it with npm.
+The benchmark compares the four destinations of Notation Durable with Cloudflare Workflows. The workflows are written for both (`durable.ts` and `native.ts`). The main Worker holds a dispatcher for each destination, the `WorkflowObject` class and Cloudflare Workflows. `service.ts` is the `WorkflowService` Worker and `queue.ts` is the Queue's consumer, each in its own script. `run.ts` prints the medians and 90th percentiles as Markdown tables. The Workers import the built package, so run `pok build` first.
 
 The first deploy needs the Queue first, in the dispatcher's jurisdiction, and a placeholder with the service Worker's name, because the main Worker and the service Worker bind each other. Delete every script and the Queue afterwards:
 
 ```sh
 pnpm exec pok build
 cd bench/cloudflare
-npm install
-npx wrangler queues create durable-bench-deliveries --jurisdiction eu
+pnpm exec wrangler queues create durable-bench-deliveries --jurisdiction eu
 echo 'export default { fetch: () => new Response(null, { status: 404 }) };' > /tmp/placeholder.ts
-npx wrangler deploy /tmp/placeholder.ts --name durable-bench-service --compatibility-date 2026-10-15
+pnpm exec wrangler deploy /tmp/placeholder.ts --name durable-bench-service --compatibility-date 2026-10-15
 export BENCH_SECRET=$(openssl rand -hex 16)
-npx wrangler deploy -c wrangler.jsonc --var BENCH_SECRET:$BENCH_SECRET
-npx wrangler deploy -c wrangler.service.jsonc
-npx wrangler deploy -c wrangler.queue.jsonc
+pnpm exec wrangler deploy -c wrangler.jsonc --var BENCH_SECRET:$BENCH_SECRET
+pnpm exec wrangler deploy -c wrangler.service.jsonc
+pnpm exec wrangler deploy -c wrangler.queue.jsonc
 export BENCH_URL=https://durable-bench.<subdomain>.workers.dev
 
 node --import tsx run.ts > results/$(date +%F)-raw.md   # the times of every scenario
@@ -180,12 +179,12 @@ node --import tsx run.ts chain burst    # some scenarios; BENCH_REPEAT=2 doubles
 node --import tsx cost.ts >> results/$(date +%F)-raw.md # what Cloudflare bills for one execution of each; COST_SYSTEMS=inline,queue runs some systems only
 node --import tsx load.ts object 1000   # a burst of 1,000 executions through the Bench object; prints the time to finish and the expired leases
 
-npx wrangler queues consumer remove durable-bench-deliveries durable-bench-queue
-npx wrangler delete -c wrangler.queue.jsonc
-npx wrangler delete -c wrangler.service.jsonc
-npx wrangler delete -c wrangler.jsonc
-npx wrangler queues delete durable-bench-deliveries
-npx wrangler workflows delete durable-bench-native
+pnpm exec wrangler queues consumer remove durable-bench-deliveries durable-bench-queue
+pnpm exec wrangler delete -c wrangler.queue.jsonc
+pnpm exec wrangler delete -c wrangler.service.jsonc
+pnpm exec wrangler delete -c wrangler.jsonc
+pnpm exec wrangler queues delete durable-bench-deliveries
+pnpm exec wrangler workflows delete durable-bench-native
 ```
 
 The scenarios and what each measures:
