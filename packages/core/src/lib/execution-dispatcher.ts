@@ -1,6 +1,6 @@
 import type { Logger } from "pino";
 import type { WorkflowInvoker } from "../base/invoker";
-import type { Runtime } from "../base/runtime";
+import type { Runtime, RuntimeWakes } from "../base/runtime";
 import type { ExecutionClaimFilter, ExecutionLease } from "../base/execution";
 import { DeliveryLimitError, isTerminalExecutionStatus } from "../base/execution";
 import {
@@ -18,12 +18,22 @@ export const DEFAULT_DISPATCHER_CONCURRENCY = 10;
 
 export const DEFAULT_ABORT_GRACE_PERIOD = 1_000;
 
+/** The default `pollInterval` of a dispatcher whose runtime has `wakes`. */
+export const DEFAULT_WAKE_POLL_INTERVAL = 5_000;
+
+// The longest delay that `setTimeout` accepts. A longer delay fires at once.
+const MAX_TIMER_DELAY = 2_147_483_647;
+
 export interface DispatcherOptions {
   invoker: WorkflowInvoker;
   logger: Logger;
   /** The maximum number of deliveries this dispatcher runs at once. @default 10 */
   concurrency?: number;
-  /** Milliseconds between claims when nothing is due. @default 10 */
+  /**
+   * Milliseconds between claims when nothing is due. When the runtime has
+   * `wakes`, this poll is only a fallback, for a lost wake or an expired lease.
+   * @default 10, or 5_000 when the runtime has `wakes`
+   */
   pollInterval?: number;
   /** Whether the dispatcher's timers keep the process alive. @default true */
   keepAlive?: boolean;
@@ -84,6 +94,11 @@ export interface DispatcherOptions {
  *   execution is delivered again after the redelivery delay.
  * - If reading the record, acknowledging or releasing throws, the lease is
  *   left to expire rather than released.
+ * - When the runtime has `wakes`, the dispatcher claims on each wake, and at
+ *   the `wakeAt` of each delivery that ends `suspended`. A wake during a claim
+ *   makes it claim again when that claim ends. After a claim that leaves
+ *   slots free, it waits for a wake, a wake time or the poll. Wakes for
+ *   executions outside `filter.executionIds` are ignored.
  */
 export class ExecutionDispatcher {
   private runtime: Runtime;
@@ -103,12 +118,21 @@ export class ExecutionDispatcher {
   private inFlight = new Set<Promise<void>>();
   /** Slots reserved by claims that have not returned yet. */
   private claiming = 0;
+  private wakes: RuntimeWakes | undefined;
+  private unsubscribe: (() => void) | undefined;
+  /** Set by a wake that arrives while a claim is in flight. */
+  private wokenDuringClaim = false;
+  /** The `wakeAt` times of suspended deliveries, in ascending order. */
+  private wakeTimes: number[] = [];
+  private wakeTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(runtime: Runtime, options: DispatcherOptions) {
     this.runtime = runtime;
     this.invoker = options.invoker;
     this.logger = options.logger;
-    this.pollInterval = options.pollInterval ?? 10;
+    this.wakes = runtime.wakes;
+    this.pollInterval =
+      options.pollInterval ?? (this.wakes ? DEFAULT_WAKE_POLL_INTERVAL : 10);
     this.keepAlive = options.keepAlive ?? true;
     this.concurrency = options.concurrency ?? DEFAULT_DISPATCHER_CONCURRENCY;
     this.leaseDuration = options.leaseDuration ?? DEFAULT_LEASE_DURATION;
@@ -142,14 +166,20 @@ export class ExecutionDispatcher {
   start() {
     if (this.running) return;
     this.running = true;
+    this.unsubscribe = this.wakes?.subscribe((executionId) => this.onWake(executionId));
     void this.loop();
   }
 
   /** Stops claiming and waits for in-flight deliveries to settle. */
   async stop() {
     this.running = false;
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
+    if (this.wakeTimer) clearTimeout(this.wakeTimer);
+    this.wakeTimer = undefined;
+    this.wakeTimes = [];
     await this.drain();
   }
 
@@ -163,8 +193,12 @@ export class ExecutionDispatcher {
    * not wait for them to finish.
    */
   async tick(): Promise<number> {
+    return (await this.claim()).claimed;
+  }
+
+  private async claim(): Promise<{ claimed: number; slots: number }> {
     const slots = this.concurrency - this.inFlight.size - this.claiming;
-    if (slots <= 0) return 0;
+    if (slots <= 0) return { claimed: 0, slots: 0 };
     this.claiming += slots;
     let leases: ExecutionLease[];
     try {
@@ -177,16 +211,23 @@ export class ExecutionDispatcher {
       });
     } finally {
       this.claiming -= slots;
+      // `loop` handles this flag itself. A claim from `tick` does not.
+      if (this.wokenDuringClaim && !this.looping && this.claiming === 0) {
+        this.wokenDuringClaim = false;
+        if (this.running) this.schedule(0);
+      }
     }
     for (const lease of leases) {
       const task: Promise<void> = this.dispatch(lease).finally(() => {
         this.inFlight.delete(task);
+        if (!this.running) return;
         // A slot is free: claim again now rather than at the next poll.
-        if (this.running && !this.looping) this.schedule(0);
+        if (this.wakes) this.wake();
+        else if (!this.looping) this.schedule(0);
       });
       this.inFlight.add(task);
     }
-    return leases.length;
+    return { claimed: leases.length, slots };
   }
 
   /** Waits for every delivery started so far to settle. */
@@ -213,21 +254,72 @@ export class ExecutionDispatcher {
     if (!this.keepAlive) this.timer.unref?.();
   }
 
+  private onWake(executionId?: string) {
+    if (!this.running) return;
+    const ids = this.filter?.executionIds;
+    if (executionId !== undefined && ids && !ids.includes(executionId)) return;
+    this.wake();
+  }
+
+  private wake() {
+    if (this.looping || this.claiming > 0) this.wokenDuringClaim = true;
+    else this.schedule(0);
+  }
+
+  /** Claims at `wakeAt`, a time on the runtime's clock. */
+  private wakeAt(wakeAt: number) {
+    if (!this.running) return;
+    if (wakeAt <= this.runtime.clock()) {
+      this.wake();
+      return;
+    }
+    const index = this.wakeTimes.findIndex((time) => time >= wakeAt);
+    if (this.wakeTimes[index] === wakeAt) return;
+    if (index === -1) this.wakeTimes.push(wakeAt);
+    else this.wakeTimes.splice(index, 0, wakeAt);
+    if (index === 0 || this.wakeTimes.length === 1) this.armWakeTimer();
+  }
+
+  private armWakeTimer() {
+    if (this.wakeTimer) clearTimeout(this.wakeTimer);
+    this.wakeTimer = undefined;
+    const next = this.wakeTimes[0];
+    if (next === undefined || !this.running) return;
+    const delay = Math.min(Math.max(next - this.runtime.clock(), 0), MAX_TIMER_DELAY);
+    this.wakeTimer = setTimeout(() => {
+      this.wakeTimer = undefined;
+      const now = this.runtime.clock();
+      let due = 0;
+      while (due < this.wakeTimes.length && this.wakeTimes[due] <= now) due++;
+      this.wakeTimes.splice(0, due);
+      if (due > 0) this.wake();
+      // A timer can fire before the runtime's clock reaches the time, for
+      // example after a delay longer than `MAX_TIMER_DELAY`.
+      this.armWakeTimer();
+    }, delay);
+    if (!this.keepAlive) this.wakeTimer.unref?.();
+  }
+
   private async loop() {
     if (!this.running || this.looping) return;
     this.looping = true;
     let claimed = 0;
     try {
-      claimed = await this.tick();
+      ({ claimed } = await this.claim());
     } catch (err) {
       this.logger.error({ err }, "Failed to claim due executions");
     } finally {
       this.looping = false;
     }
+    const woken = this.wokenDuringClaim;
+    this.wokenDuringClaim = false;
     if (!this.running) return;
     // When every slot is busy, the next delivery to finish schedules a claim.
     if (this.inFlight.size + this.claiming >= this.concurrency) return;
-    this.schedule(claimed > 0 ? 0 : this.pollInterval);
+    // With wakes, a claim that left slots free found nothing else due, and a
+    // later change brings a wake. Without wakes, only the poll finds it.
+    const again = woken || (!this.wakes && claimed > 0);
+    this.schedule(again ? 0 : this.pollInterval);
   }
 
   private async dispatch(lease: ExecutionLease) {
@@ -293,6 +385,14 @@ export class ExecutionDispatcher {
         logger,
         emitter: this.invoker.workflowEndEmitter,
       });
+      if (
+        this.wakes &&
+        report.status === "outcome" &&
+        report.outcome.status === "suspended" &&
+        report.outcome.wakeAt !== undefined
+      ) {
+        this.wakeAt(report.outcome.wakeAt);
+      }
     } catch (err) {
       // Reading the record, acknowledging or releasing threw. Leave the lease
       // to expire rather than trying to release it: expiry is safe, it counts

@@ -22,7 +22,17 @@ export abstract class Runtime {
   abstract readonly heap: HeapClient;
   abstract readonly joins: JoinClient;
   abstract readonly stores: StoreClient;
+  declare readonly wakes?: RuntimeWakes;
+  readStepRecords?(executionId: string): Promise<StepRecordCopy>;
 }
+
+export type ExecutionWakeListener = (executionId?: string) => void;
+
+export interface RuntimeWakes {
+  subscribe(listener: ExecutionWakeListener): () => void;
+}
+
+export type StepRecordCopy = ReadonlyMap<string, HeapRecord | null>;
 ```
 
 | Property | Contract |
@@ -33,6 +43,8 @@ export abstract class Runtime {
 | `heap` | Fenced step-record storage and waiter cleanup |
 | `joins` | Child and sibling workflow join waiter registration |
 | `stores` | Versioned durable state stores and store waiters |
+| `wakes` | Optional. Calls each listener when an execution may have become due, with the execution's ID when it is known. `subscribe` returns a function that removes the listener |
+| `readStepRecords` | Optional. Returns the latest record of each step of an execution, by step key. A `null` record was left out, and a read of that step goes to `heap` |
 
 `SqliteRuntime` and `MemoryRuntime` default `options.clock` to `Date.now`.
 
@@ -646,7 +658,7 @@ export class ExecutionDispatcher {
 Defaults and validation rules for `ExecutionDispatcher` options:
 
 - **`concurrency`** – Defaults to `10`. Throws `RangeError` if not a positive integer.
-- **`pollInterval`** – Defaults to `10` ms.
+- **`pollInterval`** – Defaults to `10` ms, or to `DEFAULT_WAKE_POLL_INTERVAL` (`5_000` ms) when the runtime has `wakes`.
 - **`keepAlive`** – Defaults to `true`.
 - **`leaseDuration`** – Defaults to `30_000` ms. Throws `RangeError` if not positive.
 - **`renewInterval`** – Defaults to `leaseDuration / 3`. Throws `RangeError` if not positive and strictly less than `leaseDuration`.
