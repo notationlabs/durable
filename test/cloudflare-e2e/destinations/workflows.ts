@@ -28,8 +28,8 @@ const steps = createWorkflow(async function* (step, event: { params: { n: number
   return b;
 });
 
-// The value is recorded in one delivery and read back from the step records
-// in the next, after the delay.
+// One delivery records the value. After the delay, the next delivery reads
+// the value back from the step records.
 const values = createWorkflow(async function* (step) {
   const value = yield* step.run("value", () => ({
     at: new Date(0),
@@ -46,8 +46,9 @@ const failing = createWorkflow(async function* (step) {
   });
 });
 
-// The attempts of each execution's step. A Worker keeps this between
-// deliveries, so it counts the attempts of a step that each run in a new delivery.
+// The number of attempts of the step, keyed by execution ID. The map stays in
+// memory between deliveries, so it also counts attempts that run in
+// different deliveries.
 const attempts = new Map<string, number>();
 
 const retried = createWorkflow(async function* (step, event) {
@@ -97,8 +98,8 @@ const opener = createWorkflow(async function* (step, event: { params: { gate: st
   });
 });
 
-// Every execution with the same `id` shares one effect, so the first to
-// perform it settles it for the others.
+// All executions with the same `id` share one effect. The first execution
+// that performs the effect settles it for the others.
 const charge = createWorkflow(async function* (step, event: { params: { id: string }; executionId: string }) {
   return yield* step.effect("charge", {
     effectId: `charge:${event.params.id}`,
@@ -155,5 +156,4 @@ export const router = {
 };
 export type Router = typeof router;
 
-/** The concurrency of every destination in this suite. */
 export const CONCURRENCY = 3;

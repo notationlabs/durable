@@ -22,9 +22,10 @@ export const SCENARIOS = [
 ] as const;
 export type Scenario = (typeof SCENARIOS)[number];
 
-// Workflows whose step functions wait, as a call to another service does.
-// Only the cost pass runs them: how long a waiting step takes says nothing
-// about either system, and what it costs does. `burst` executions start at once.
+// Workflows whose step functions wait, like a step that calls another service.
+// Only the cost pass runs these workflows. The time of a waiting step does not
+// depend on the system, but the cost does. `burst` is the number of
+// executions that start at the same time.
 export const WAITS = {
   wait: { steps: 1, ms: 1_000, burst: 1 },
   longWait: { steps: 1, ms: 30_000, burst: 1 },
@@ -38,7 +39,7 @@ export type CostScenario = Scenario | WaitScenario;
 
 export const SYSTEMS = ["native", "inline", "object", "service", "queue"] as const;
 export type SystemName = (typeof SYSTEMS)[number];
-// The systems whose dispatcher starts deliveries that run outside it.
+// The systems whose deliveries run outside the dispatcher.
 export const REMOTE_SYSTEMS: readonly SystemName[] = ["object", "service", "queue"];
 
 export const systemTitles: Record<SystemName, string> = {
@@ -69,9 +70,10 @@ export const workflowTitles: Record<CostScenario, string> = {
   waitBurst: `${WAITS.waitBurst.burst} executions at once of one step that waits ${WAITS.waitBurst.ms / 1000} s`,
 };
 
-/** The `Bench` object that drives a run, and the name of one measurement in it. */
 export type Run = {
+  /** The name of the `Bench` object that drives the run. */
   bench: string;
+  /** The name of one measurement in the `Bench` object. */
   run: string;
   /** Set by the cost pass. The step functions then make no call to the clock. */
   quiet?: boolean;
@@ -79,7 +81,7 @@ export type Run = {
 
 /** What one Durable object has been billed for since it was constructed. */
 export type Usage = {
-  /** Changes when Cloudflare starts the object again, which resets the counts. */
+  /** The ID of this instance of the object. When Cloudflare restarts the object, the ID changes and the counts start again from zero. */
   instance: string;
   /** Requests to the trigger route. */
   trigger: number;
@@ -90,14 +92,13 @@ export type Usage = {
   rpc: number;
   /** Calls from deliveries that run outside the dispatcher: begin, step reads and writes, renewals and reports. */
   deliveryCalls: number;
-  /** Deliveries that the dispatcher started. */
   started: number;
   /**
    * Leases that ended without a report from their delivery. `toDurableObject`
    * calls `durableStopDelivery` on the delivery's instance for each.
    */
   unsettled: { lost: number; expired: number };
-  /** The time with a trigger, an alarm, an RPC call, a call from a delivery or a `waitUntil` promise in progress. */
+  /** The time during which a trigger, an alarm, an RPC call, a call from a delivery or a `waitUntil` promise was in progress. */
   activeMs: number;
   rowsRead: number;
   rowsWritten: number;
@@ -105,13 +106,14 @@ export type Usage = {
   alarmWrites: number;
   storedBytes: number;
   /**
-   * The time each start call took, in the dispatcher. `fresh` holds the
-   * starts in a slot that this instance of the dispatcher had not used.
+   * The time of each start call, measured in the dispatcher. `fresh` holds
+   * the calls to a slot that this instance of the dispatcher had not used
+   * before. `reused` holds the other calls.
    */
   startMs: { fresh: number[]; reused: number[] };
 };
 
-/** What the deliveries of one dispatcher that ran outside it reported to its `Ledger`. */
+/** The counts that the remote deliveries of one dispatcher reported to the dispatcher's `Ledger`. */
 export type Remote = {
   /** `toDurableObject`: requests that started a delivery. `toService`: calls through the service binding. */
   deliveries: number;
@@ -139,17 +141,17 @@ export type Clock = {
   mark(run: string, label: string, call: 0 | 1, warmMs?: number): Promise<void>;
 };
 
-// Reports that a step function has started, by calling the `Bench` object
-// that is the clock of the run.
-// 1. A call on a new stub takes longer than the next call on it, so the first
-//    call only warms the stub. The step function times it with its own clock,
-//    which is current after an awaited call.
-// 2. The second call leaves when the first has returned, and the third when
-//    the second has returned. The time between their arrivals is one round
-//    trip to the clock.
-// The driver takes the warm-up and half a round trip off the second call's
-// arrival to find when the step function started, and adds half a round trip
-// to the third call's arrival to find when it carried on.
+// Tell the `Bench` object, which is the clock of the run, that a step
+// function has started. The function makes three calls:
+// 1. `warm`. The first call on a new stub is slower than later calls, so this
+//    call only warms the stub. The step function measures how long it took.
+//    `Date.now()` is current after an awaited call, so the measurement is valid.
+// 2. `mark` with index 0, sent after `warm` returns. It carries the warm-up time.
+// 3. `mark` with index 1, sent after call 2 returns. The time between the
+//    arrival of call 2 and call 3 is one round trip to the clock.
+// The driver computes the start of the step function as: arrival of call 2,
+// minus the warm-up time, minus half a round trip. It computes when the step
+// function continued as: arrival of call 3, plus half a round trip.
 export async function mark(env: { BENCH: Namespace<Clock> }, run: Run, label: string) {
   if (run.quiet) return;
   const stub = env.BENCH.get(env.BENCH.idFromName(run.bench));

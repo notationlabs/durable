@@ -25,7 +25,7 @@ const DISPATCHER_ID = "dispatcher:coordinator";
 
 type Runner = {
   name: string;
-  /** The executions the instance started a delivery of, in order. */
+  /** The IDs of the executions whose deliveries the instance started, in order. */
   deliveries: string[];
   /** The number of statements the instance ran on its own storage. */
   statements: number;
@@ -33,22 +33,23 @@ type Runner = {
 };
 
 /**
- * A stand-in for the namespace of a `WorkflowObject` class. Each name gets
- * an instance of the class over its own storage, which lasts until it
- * aborts, as on Cloudflare. A request is cloned, as it is between isolates.
- * After `ctx.abort`, the instance's calls to the dispatcher reject: its
- * workflow code cannot be stopped in this process.
+ * Simulates the namespace of a `WorkflowObject` class. Each name gets its own
+ * instance of the class, with its own storage. The instance lasts until it
+ * aborts, as on Cloudflare. Each request is cloned, as it is between
+ * isolates. After `ctx.abort`, the instance's calls to the dispatcher reject,
+ * because this process cannot stop the instance's workflow code.
  */
 class WorkflowNamespace {
   /** Every instance made, the aborted ones included. */
   readonly runners: Runner[] = [];
   /**
-   * Returns an error to reset the instance with, after the call that started
-   * its delivery has returned. The workflow code of the delivery then runs in
-   * this process, but its calls to the dispatcher reject.
+   * Called after the call that started a delivery has returned. If it
+   * returns an error, the delivery's instance is reset with that error. The
+   * workflow code of the delivery keeps running in this process, but its
+   * calls to the dispatcher reject.
    */
   reset: (executionId: string, attempt: number) => Error | undefined = () => undefined;
-  /** The calls that started a delivery and have returned. */
+  /** The number of calls that started a delivery and have returned. */
   returned = 0;
   private attempts = new Map<string, number>();
   private live = new Map<string, { instance: any; runner: Runner }>();
@@ -210,9 +211,9 @@ test("each delivery runs in an instance of the WorkflowObject class, which write
     count: 2,
     at: new Date(86_400_000),
   });
-  // The parent's two deliveries and the child's two ran in the instances of
-  // a pool, named after the dispatcher and a slot, and the instances were
-  // used again.
+  // The parent and the child each had two deliveries. The deliveries ran in
+  // a pool of instances. Each instance is named after the dispatcher and a
+  // slot. Some instances ran more than one delivery.
   expect(namespace.deliveriesOf(execution.executionId)).toBe(2);
   expect(namespace.runners.flatMap((runner) => runner.deliveries)).toHaveLength(4);
   expect(namespace.runners.length).toBeLessThan(4);
@@ -346,8 +347,8 @@ test("a new start in an instance stops the delivery that ran there before, and a
     });
     return "done";
   });
-  // The dispatcher hands each start request to the test, which runs both
-  // deliveries in one instance of the class.
+  // The dispatcher passes each start request to the test. The test then runs
+  // both deliveries in one instance of the class.
   const requests: any[] = [];
   const Dispatcher = DispatcherObject({
     workflows: toDurableObject((env) => env.WORKFLOW_DO, { concurrency: 2, leaseDuration: 10_000 }),

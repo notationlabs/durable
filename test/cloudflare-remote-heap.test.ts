@@ -4,8 +4,9 @@ import { SqliteRuntime } from "@durable/sqlite-runtime";
 import { RemoteRuntime, serveRuntime, type RuntimeCall } from "../packages/cloudflare/src/remote-runtime";
 import { createFakeStorage } from "./durable-object-storage";
 
-// A runtime with one leased execution that has two recorded steps, and a
-// remote runtime for its delivery that starts with `sent` of those records.
+// Creates a runtime with one leased execution that has two recorded steps,
+// and a remote runtime for the delivery of that execution. `send` takes the
+// recorded steps and returns the records that the remote runtime starts with.
 async function setup(send: (records: Record<string, unknown>) => Record<string, unknown>) {
   const fake = createFakeStorage();
   const runtime = new SqliteRuntime(createSqliteDb(fake.storage));

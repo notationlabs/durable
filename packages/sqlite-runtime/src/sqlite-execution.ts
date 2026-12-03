@@ -55,9 +55,10 @@ export type SqliteExecutionClientOptions = {
 };
 
 /**
- * Whether a delivery's lease is still the execution's current lease. `lost`:
- * another claim holds the execution, or the lease has ended. `cancelled`: the
- * execution is cancelled, as a forced cancel ends the lease.
+ * Whether a delivery's lease is still the execution's current lease. `lost`
+ * means that another claim holds the execution, or that the lease has ended.
+ * `cancelled` means that the execution is cancelled. A forced cancel ends
+ * the lease.
  */
 export type LeaseStatus = "current" | "lost" | "cancelled";
 
@@ -236,12 +237,13 @@ export class SqliteExecutionClient implements ExecutionClient {
   }
 
   /**
-   * Claims up to `limit` executions that are due. With `slots`, which holds
-   * `limit` numbers, the claim stores `slots[i]` on the row of the lease at
-   * index `i` of the result. Without `slots`, the claim clears the slot on
-   * the row. The claim also stores `duration` on the row of each lease.
-   * `liveLeases` reads the slots and durations back, and `leaseDuration`
-   * reads the duration of one lease.
+   * Claims up to `limit` executions that are due. The claim stores
+   * `duration` on the row of each lease.
+   *
+   * If `slots` is given, it must hold `limit` numbers. The claim stores
+   * `slots[i]` on the row of the lease at index `i` of the result. If
+   * `slots` is not given, the claim clears the slot on each row.
+   * `liveLeases` and `leaseDuration` read these values back.
    */
   async claimDue(request: {
     limit: number;
@@ -332,13 +334,14 @@ export class SqliteExecutionClient implements ExecutionClient {
   }
 
   /**
-   * The earliest time at which `claimDue` could return an execution, as a
-   * millisecond Unix timestamp, or null when no execution is waiting. It may
-   * be in the past. For an execution with a live lease it is the time the
-   * lease expires plus the redelivery delay. A host that claims on a timer
-   * instead of polling, such as a Durable Object alarm, sets the timer to it.
-   * With `workflowIds`, only the executions of those workflows count, and an
-   * empty list returns null.
+   * Returns the earliest time at which `claimDue` could return an
+   * execution, as a millisecond Unix timestamp. Returns null if no execution
+   * is waiting. The time may be in the past. For an execution with a live
+   * lease, the time is when the lease expires plus the redelivery delay.
+   *
+   * A host that claims on a timer instead of polling, such as a Durable
+   * Object alarm, sets the timer to this time. With `workflowIds`, only the
+   * executions of those workflows count. An empty list returns null.
    */
   nextClaimAt(filter?: { workflowIds?: readonly string[] }): number | null {
     if (filter?.workflowIds?.length === 0) return null;
@@ -346,12 +349,13 @@ export class SqliteExecutionClient implements ExecutionClient {
   }
 
   /**
-   * The leases that have not expired, with the workflow of each execution
-   * and the slot and duration that the claim stored. A host that counts the
-   * deliveries in flight reads them when it starts, to count the leases that
-   * an earlier instance handed out and to know which slots they hold. The
-   * duration is null for a lease that a claim made before the runtime stored
-   * durations.
+   * Returns the leases that have not expired. Each lease has the workflow
+   * of its execution, and the slot and duration that the claim stored.
+   *
+   * A host that counts its deliveries in flight reads these leases when it
+   * starts. The leases tell the host how many leases an earlier instance
+   * handed out, and which slots those leases hold. The duration is null for
+   * a lease that was claimed before the runtime stored durations.
    */
   liveLeases(): (ExecutionLease & {
     workflowId: string;
@@ -362,10 +366,11 @@ export class SqliteExecutionClient implements ExecutionClient {
   }
 
   /**
-   * The duration that the claim of `lease` stored on the execution's row.
-   * Null when `lease` is not the execution's lease, or when a claim made
-   * before the runtime stored durations took it. A host whose leases can
-   * outlive a change of their duration renews each lease by this duration.
+   * Returns the duration that the claim of `lease` stored on the execution's
+   * row. Returns null if `lease` is not the execution's current lease, or if
+   * the lease was claimed before the runtime stored durations. A host can
+   * change its lease duration while old leases are still held. Such a host
+   * renews each lease by the duration that this method returns.
    */
   leaseDuration(lease: ExecutionLease): number | null {
     return this.executionsDao.getLeaseDuration(lease.executionId, lease.token);
@@ -383,8 +388,8 @@ export class SqliteExecutionClient implements ExecutionClient {
 
   /**
    * Whether `lease` is still the execution's current lease. A host whose
-   * deliveries run elsewhere sends this with its replies, so that a delivery
-   * stops once its lease is not current.
+   * deliveries run in another place sends this status with each reply to a
+   * delivery. The delivery then stops once its lease is no longer current.
    */
   leaseStatus(lease: ExecutionLease): LeaseStatus {
     const state = this.executionsDao.getState(lease.executionId);

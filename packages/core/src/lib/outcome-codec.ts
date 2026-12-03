@@ -23,7 +23,8 @@ export function encodeWorkflowRunOutcome(
   if (result.status === "encoded") {
     return { status: "completed", result: result.canonical };
   }
-  // As acknowledgement would record it.
+  // A result that is not a durable value fails the execution. This is the
+  // same error that acknowledgement records for such a result.
   const error = new WorkflowValueError(
     "INVALID_STEP_VALUE",
     WORKFLOW_RESULT_STEP_KEY,

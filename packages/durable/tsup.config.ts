@@ -24,7 +24,8 @@ export default defineConfig({
   dts: true,
   splitting: true,
   clean: true,
-  // workerd provides cloudflare:workers, and only the cloudflare entry imports it.
+  // workerd provides cloudflare:workers at runtime. Only the cloudflare entry
+  // imports it.
   external: ["bun:sqlite", "cloudflare:workers"],
   // node:sqlite has no unprefixed form, so the prefix must survive the build.
   removeNodeProtocol: false,

@@ -11,10 +11,11 @@ import { SqliteRuntime, type SqliteRuntimeOptions } from "@durable/sqlite-runtim
 import { RemoteRuntime, serveRuntime } from "../packages/cloudflare/src/remote-runtime";
 import { createFakeStorage } from "./durable-object-storage";
 
-// The runtime a delivery uses when it runs in its own Durable Object: each
-// call a delivery makes is encoded, sent to the SQLite runtime and decoded
-// again. The calls that only a dispatcher or an SDK makes go to the SQLite
-// runtime directly, as they do in the object that claims the delivery.
+// These suites test the runtime that a delivery uses when it runs in its own
+// Durable Object. Each call that a delivery makes is encoded, sent to the
+// SQLite runtime, and decoded again. The calls that only a dispatcher or an
+// SDK makes go to the SQLite runtime directly. The object that claims the
+// delivery makes those calls in the same way.
 const name = "remote-durable-object";
 
 function create(options?: SqliteRuntimeOptions) {

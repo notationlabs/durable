@@ -31,7 +31,7 @@ import { createFakeObject } from "./durable-object-storage";
 
 const logger = pino({ level: "silent" });
 
-// The lease as a delivery sends it, with its protocol version.
+// Adds the protocol version to a lease, as a delivery does when it sends a lease.
 const sent = (lease: ExecutionLease) => ({ ...lease, protocol: DELIVERY_PROTOCOL });
 const stops: (() => void)[] = [];
 
@@ -41,9 +41,9 @@ afterEach(() => {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// The hand-over test lets two steps start before `HAND_OVER_AFTER` and not a
-// third. The margins are half a step on each side, so a slow machine does
-// not hand over one step early or late.
+// In the hand-over test, two steps start before `HAND_OVER_AFTER`, and the
+// third step does not. `HAND_OVER_AFTER` is half a step away from both step
+// boundaries, so a slow machine does not hand over one step early or late.
 const STEP_MS = 300;
 const HAND_OVER_AFTER = 450;
 
@@ -60,8 +60,9 @@ function closeGate() {
 }
 
 const router = {
-  // Each step returns a value drawn when the delivery replays the workflow,
-  // so the steps that ran in one delivery return the same value.
+  // Each delivery draws one random value when it replays the workflow, and
+  // each step returns that value. So the steps that ran in the same delivery
+  // return the same value.
   steps: createWorkflow(async function* (step) {
     const delivery = Math.random();
     const marks: number[] = [];
@@ -106,8 +107,9 @@ function inProcessService(
     renewEvery?: number;
     // Called before each renewal reaches the dispatcher. The renewal waits for it.
     beforeRenew?: () => Promise<void>;
-    // The protocol version that the delivery at `index` sends, as a delivery
-    // of another release would. @default DELIVERY_PROTOCOL
+    // Returns the protocol version that the delivery at `index` sends. A test
+    // uses it to simulate a delivery from another release.
+    // @default DELIVERY_PROTOCOL
     protocolOf?: (index: number) => number;
   } = {}
 ) {
@@ -320,11 +322,11 @@ test("the DeliveryLimitError of a service delivery names the 30 s limit", () => 
   expect(deliveryLimitHint).toMatch(/another destination/);
 });
 
-// A protocol version that is not this release's, as another release would send.
+// The protocol version of a delivery from another release.
 const OTHER_PROTOCOL = DELIVERY_PROTOCOL + 1;
 
-// Limits under which one expired lease fails the execution, so a test shows
-// that a refused call did not count as an expired delivery.
+// With these limits, one expired lease fails the execution. A test that uses
+// them shows that a refused call did not count as an expired delivery.
 const ONE_EXPIRY = { leaseDuration: 10_000, maxExpiredDeliveries: 1 };
 
 // A logger that keeps the records it writes at error level.
@@ -373,8 +375,8 @@ test("the dispatcher refuses a call with another protocol version, writes nothin
 
   // The report was not recorded, and the lease was released.
   expect(await deliveries.durableRenewDelivery(sent(first.lease))).toBe("lost");
-  // A lease left to expire would start the execution again only after 10 s,
-  // and would fail it with a `DeliveryLimitError`.
+  // If the lease were left to expire instead, the execution would start again
+  // only after 10 s, and the claim would fail it with a `DeliveryLimitError`.
   await expect.poll(() => started.length, { timeout: 3_000 }).toBe(2);
   expect(await runtime.executions.get(executionId)).toMatchObject({ expiredDeliveryCount: 0 });
 
@@ -395,7 +397,7 @@ test("a delivery whose calls the dispatcher refuses stops without a report, and 
 
   const execution = await sdk.trigger({ workflowId: "steps" });
 
-  // Every step that counts ran in the second delivery.
+  // Every recorded step ran in the second delivery.
   expect(await execution.waitForResult()).toBe(1);
   expect(service.started).toHaveLength(2);
   expect(service.stopped).toBe(1);
@@ -438,9 +440,10 @@ test("WorkflowService and WorkflowObject refuse a start with another protocol ve
   expect(lines.map((line) => line.level)).toEqual([50, 50]);
 });
 
-// A dispatcher with `toQueue`, the Queue's messages, and a consumer that
-// takes them. With `refuse`, the consumer reaches the dispatcher as if the
-// two used different protocol versions.
+// Creates a dispatcher with `toQueue`, a list of the Queue's messages, and a
+// consumer for those messages. While `refuse` is true, the consumer calls the
+// dispatcher with another protocol version, so the dispatcher refuses the
+// calls.
 function createQueued() {
   const messages: DeliveryMessage[] = [];
   const { object, sdk } = createDispatcher(

@@ -15,81 +15,83 @@ import {
 import type { SqliteRuntime } from "@durable/sqlite-runtime";
 import type { DurableObjectStateLike } from "./storage";
 
-/** One delivery of an execution, under a lease that the dispatcher holds. */
 export type Delivery = {
   event: WorkflowEvent;
   lease: ExecutionLease;
-  /** The cancellation request on the record when the dispatcher claimed the execution. */
+  /** Set when the execution already had a cancellation request at the time of the claim. */
   cancellation?: ExecutionCancellation;
-  /** The delivery's slot, for a destination with `usesSlots`. */
+  /** Set only for a destination with `usesSlots`. */
   slot?: number;
 };
 
 export type { DeliveryReport };
 
-/** What the dispatcher gives a destination when it connects it. */
+/** Passed to `WorkflowDestination.connect`. */
 export interface DispatcherContext {
   /** The dispatcher's Durable Object state: its ID, storage and `waitUntil`. */
   readonly ctx: DurableObjectStateLike;
   /** The `env` of the dispatcher's Durable Object, which holds the bindings. */
   readonly env: unknown;
-  /** The dispatcher's runtime. A delivery in another isolate reaches it through calls. */
+  /**
+   * The dispatcher's runtime. A delivery that runs in another isolate uses
+   * this runtime through RPC calls to the dispatcher.
+   */
   readonly runtime: SqliteRuntime;
   readonly logger: Logger;
   /** How long a lease of this destination lasts unless renewed, in milliseconds. */
   readonly leaseDuration: number;
   /**
-   * Extends a lease by `leaseDuration`. With `lost`, another claim holds the
-   * execution: the dispatcher has freed the delivery's slot, and the delivery
-   * must run no more workflow code.
+   * Extends the lease by `leaseDuration`. If the result is `lost`, another
+   * claim holds the execution. The dispatcher has then freed the delivery's
+   * slot, and the delivery must not run any more workflow code.
    */
   renew(lease: ExecutionLease): Promise<ExecutionRenewResult>;
   /**
-   * Reports how a delivery ended, under its lease, and frees its slot. Every
-   * destination reports here, from the dispatcher's isolate or through a call
-   * from the delivery.
+   * Reports how the delivery ended, and frees its slot. Every destination
+   * calls `settle`. A delivery in the dispatcher's isolate calls it directly.
+   * A delivery in another isolate calls it through RPC.
    */
   settle(lease: ExecutionLease, report: DeliveryReport): Promise<void>;
 }
 
-/** Starts the deliveries of the workflows that run in one place. */
+/** Starts deliveries. `WorkflowDestination.connect` returns it. */
 export interface Destination {
   /**
-   * Whether a delivery runs outside the dispatcher's isolate, as a delivery
-   * in another Worker does. Such a delivery keeps running after the instance
-   * of the dispatcher that started it has stopped, so a new instance counts
-   * its lease against `concurrency` until it settles or expires.
+   * Set to `true` if a delivery runs outside the dispatcher's isolate, for
+   * example in another Worker. Such a delivery keeps running after the
+   * dispatcher instance that started it stops. So a new dispatcher instance
+   * counts the delivery's lease against `concurrency` until the delivery
+   * settles or the lease expires.
    *
-   * Such a delivery also calls the dispatcher back. Cloudflare limits how
-   * deep a chain of calls between Workers can go, so the dispatcher starts
-   * these deliveries only from its alarm, never inside a call from another
-   * delivery.
+   * Such a delivery also makes calls back to the dispatcher. Cloudflare
+   * limits the depth of a chain of calls between Workers. So the dispatcher
+   * starts these deliveries only from its alarm, and never during a call
+   * from another delivery.
    * @default false
    */
   readonly outlivesDispatcher?: boolean;
   /**
-   * Whether each delivery gets a slot number. The dispatcher gives a
-   * delivery the lowest number that no other lease of a destination with
-   * `usesSlots` holds. The claim
-   * stores the number on the execution's row, so a new instance of the
-   * dispatcher knows the slot of every lease that has not expired.
+   * Set to `true` to give each delivery a slot number. The dispatcher picks
+   * the lowest number that no other lease with a slot holds. The claim stores
+   * the slot number on the execution's row. A new dispatcher instance can
+   * then find the slot of every lease that has not expired.
    * @default false
    */
   readonly usesSlots?: boolean;
   /**
-   * Starts one delivery. The delivery reports through `settle`, or its lease
-   * expires. The returned promise resolves when the dispatcher no longer has
-   * to stay in memory for the delivery: at once for a delivery that runs in
-   * another isolate, and when it settles for one that runs in the
-   * dispatcher's own isolate.
+   * Starts one delivery. The delivery must call `settle`, or else its lease
+   * expires. The dispatcher stays in memory until the returned promise
+   * resolves. For a delivery in another isolate, resolve the promise at
+   * once. For a delivery in the dispatcher's isolate, resolve it when the
+   * delivery settles.
    */
   start(delivery: Delivery): Promise<void>;
   /**
-   * Called when the dispatcher stops counting a lease, so that the
-   * destination can free what the delivery held. The lease may be one that
-   * `start` was not given, such as one held by a delivery that an earlier
-   * instance of the dispatcher started. It must not throw. The lease's slot
-   * can be given to another delivery as soon as it returns.
+   * Called when the dispatcher stops counting a lease. The destination can
+   * free the resources of the delivery here. The lease may belong to a
+   * delivery that an earlier dispatcher instance started, so `start` may not
+   * have seen this lease. `ended` must not throw. After `ended` returns, the
+   * dispatcher can give the lease's slot to another delivery.
    */
   ended?(lease: ExecutionLease, reason: LeaseEnd, slot?: number): void;
 }
@@ -104,12 +106,13 @@ export interface Destination {
 export type LeaseEnd = "settled" | "lost" | "expired";
 
 /**
- * The limits of the deliveries of one destination. Each destination takes
- * them as its last argument, such as `toQueue(binding, { concurrency: 50 })`.
+ * Each destination function takes these limits as its last argument, for
+ * example `toQueue(binding, { concurrency: 50 })`.
  */
 export type DestinationLimits = {
   /**
-   * The most deliveries of this destination that hold a lease at once.
+   * The maximum number of deliveries of this destination that hold a lease
+   * at the same time.
    * @default 10
    */
   concurrency?: number;
@@ -119,21 +122,22 @@ export type DestinationLimits = {
    */
   leaseDuration?: number;
   /**
-   * The number of consecutive deliveries of one execution that may end with
-   * an expired lease, such as after an eviction or a CPU limit reset. The
-   * claim that would reach it records the execution `failed` with a
-   * `DeliveryLimitError` instead of delivering it again.
+   * The maximum number of consecutive deliveries of one execution that can
+   * end with an expired lease, for example after an eviction or a CPU limit
+   * reset. If a claim would reach this number, the claim records the
+   * execution as `failed` with a `DeliveryLimitError`, and the execution is
+   * not delivered again.
    * @default no limit
    */
   maxExpiredDeliveries?: number;
 };
 
-/** Where the deliveries of some workflows run, and the limits of those deliveries. */
+/** Says where the deliveries of some workflows run, and with which limits. */
 export interface WorkflowDestination<Router extends WorkflowRouter = WorkflowRouter> {
   /**
-   * The workflows that run in the dispatcher's script, when they run there.
-   * The type checks of the `workflows` map read it: without it, a map entry
-   * could hold a router that does not have the entry's workflow.
+   * Set only when the workflows run in the dispatcher's script. The type of
+   * the `workflows` map uses this field. Without it, a map entry could hold a
+   * router that does not contain the entry's workflow.
    */
   readonly router?: Router;
   /**
@@ -142,12 +146,12 @@ export interface WorkflowDestination<Router extends WorkflowRouter = WorkflowRou
    */
   readonly limits?: DestinationLimits;
   /**
-   * Added to the message of the `DeliveryLimitError` of an execution that
-   * reaches `maxExpiredDeliveries`, such as why this destination's deliveries
-   * end and what to change.
+   * Text that is added to the message of a `DeliveryLimitError`. Use it to
+   * say why deliveries of this destination can end with an expired lease,
+   * and what the user can change.
    */
   readonly deliveryLimitHint?: string;
-  /** Called once for each instance of the dispatcher, before its first claim. */
+  /** Each dispatcher instance calls `connect` once, before its first claim. */
   connect(dispatcher: DispatcherContext): Destination;
 }
 
@@ -161,8 +165,8 @@ export type WorkflowDestinations<Router extends WorkflowRouter = WorkflowRouter>
   | { [K in keyof Router & string]: WorkflowDestination<Pick<Router, K>> };
 
 /**
- * Runs every delivery in the dispatcher's own isolate. One step that exceeds
- * the CPU limit resets the dispatcher and every delivery in it.
+ * Runs every delivery in the dispatcher's own isolate. If one step exceeds
+ * the CPU limit, Cloudflare resets the dispatcher and every delivery in it.
  *
  * The dispatcher stays in memory until each delivery settles, and renews
  * the delivery's lease every third of the lease duration. When a renewal
@@ -194,11 +198,12 @@ export function inDispatcher<Router extends WorkflowRouter>(
           });
           let report: DeliveryReport;
           try {
-            // A step that computes without awaiting can run until Cloudflare
-            // resets the object, and a reset discards the writes that are not
-            // yet flushed. The claim must not be one of them: without it the
-            // reset would not count as an expired delivery, and the execution
-            // would be delivered again whatever `maxExpiredDeliveries` is.
+            // Flush the claim before the workflow runs. A step that never
+            // awaits can run until Cloudflare resets the object, and the reset
+            // discards writes that are not flushed yet. If the claim were
+            // lost, the reset would not count as an expired delivery. The
+            // execution would then be delivered again without limit, whatever
+            // `maxExpiredDeliveries` is.
             await storage.sync?.();
             const outcome = await abandonAfterAbort(
               runner.run(event, {
@@ -215,7 +220,8 @@ export function inDispatcher<Router extends WorkflowRouter>(
           } catch (error) {
             report = { status: "error", error };
           }
-          // A lost lease has freed the slot already, and there is nothing to report.
+          // `stop` returns no lease if the lease was lost. The slot is then
+          // already free, and there is nothing to report.
           const current = await renewal.stop();
           if (current) await dispatcher.settle(current, report);
         },

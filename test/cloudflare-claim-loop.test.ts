@@ -29,7 +29,7 @@ import { createFakeObject, createFakeStorage, type FakeStorage } from "./durable
 
 const logger = pino({ level: "silent" });
 
-// The lease as a delivery sends it, with its protocol version.
+// Adds the protocol version to a lease, as a delivery does when it sends a lease.
 const sent = (lease: ExecutionLease) => ({ ...lease, protocol: DELIVERY_PROTOCOL });
 const stops: (() => void)[] = [];
 
@@ -42,17 +42,18 @@ const workflow = createWorkflow(async function* (step) {
 });
 type Router = { workflow: typeof workflow };
 
-// A destination that starts each delivery and does not wait for it, as a
-// destination outside the dispatcher does. The test settles the deliveries.
-// With `slots`, each delivery gets a slot, and `slots.ended` is called when a
-// lease ends.
+// A destination that starts each delivery and does not wait for it, like a
+// destination outside the dispatcher. The test settles the deliveries itself.
+// If `slots` is given, each delivery gets a slot, and `slots.ended` is called
+// when a lease ends.
 function createRemote<R extends WorkflowRouter = Router>(
   limits?: DestinationLimits,
   slots?: Pick<Destination, "ended">
 ) {
   const started: Delivery[] = [];
-  // For each start, whether it was made in the first turn of the alarm
-  // handler of the storage that `watch` was given.
+  // One entry for each start. An entry is true if the start was made in the
+  // first turn of an alarm handler. Only the storage passed to `watch` is
+  // checked.
   const inFirstTurn: boolean[] = [];
   let storage: FakeStorage | undefined;
   let dispatcher!: DispatcherContext;
@@ -140,9 +141,9 @@ test("a report only sets the alarm, and the alarm starts the next delivery in it
   await new Promise((resolve) => setTimeout(resolve, 20));
   expect(startedIds(remote)).toEqual(["first"]);
 
-  // On Cloudflare, a start made while the dispatcher handles the report
-  // would be part of the report's chain of calls, which Cloudflare limits
-  // to about 15 calls.
+  // The dispatcher must not start a delivery while it handles this report.
+  // On Cloudflare, such a start would be part of the report's chain of
+  // calls, and Cloudflare limits that chain to about 15 calls.
   await object.host.durable.deliveries.durableReportDelivery(sent(remote.started[0].lease), {
     status: "outcome",
     outcome: encodeWorkflowRunOutcome({ status: "completed", result: "done" }),
@@ -163,7 +164,8 @@ test("the claim in the alarm handler does not write the alarm, and the handler w
   await expect.poll(() => startedIds(remote)).toEqual(["a"]);
   await new Promise((resolve) => setTimeout(resolve, 20));
   expect(object.alarms).toHaveLength(1);
-  // The triggers share one write. The handler writes the end of the lease.
+  // The two triggers write the alarm once. Then the handler writes the alarm
+  // once, at the end of the lease.
   expect(alarmWrites).toEqual([expect.any(Number), remote.started[0].lease.expiresAt]);
 });
 
@@ -187,8 +189,8 @@ test("a dispatcher with routes in and outside it starts the remote deliveries wh
   await sdk.trigger({ workflowId: "workflow", executionId: "b" });
   await remote.settle(remote.started[0], "done");
 
-  // The alarm that started `a` waits for `slow`. It returns when `b` can be
-  // claimed, so that the next alarm claims it.
+  // The alarm handler that started `a` is still waiting for `slow`. The
+  // handler returns when `b` can be claimed, so that the next alarm claims `b`.
   await expect.poll(() => startedIds(remote)).toEqual(["a", "b"]);
   expect(remote.inFirstTurn).toEqual([true, true]);
   release();
@@ -212,9 +214,9 @@ test("an alarm handler that waits for a local delivery returns when a remote exe
   await sdk.trigger({ workflowId: "workflow", executionId: "lost" });
   await expect.poll(() => startedIds(remote)).toEqual(["lost"]);
 
-  // No write happens while the lease of `lost` expires. The pump that the
-  // alarm handler waits in must wake at the time the remote route can claim
-  // again, so that the handler returns and the next alarm claims.
+  // Nothing is written while the lease of `lost` expires. So the pump that the
+  // alarm handler waits in must wake by itself when the remote route can
+  // claim again. Then the handler returns, and the next alarm claims `lost`.
   await expect.poll(() => startedIds(remote), { timeout: 5_000 }).toEqual(["lost", "lost"]);
   release();
   expect(await sdk.wait("slow", { timeout: 1_000 })).toMatchObject({ result: "released" });
@@ -253,7 +255,8 @@ test("a slot whose lease expired is not given to a delivery that starts in the s
   await sdk.trigger({ workflowId: "workflow", executionId: "next" });
   await expect.poll(() => startedIds(remote), { timeout: 3_000 }).toEqual(["expires", "next"]);
   expect(ended).toEqual([["expires", "expired", 0]]);
-  // The stop for slot 0 may still be on its way, so "next" gets slot 1.
+  // The delivery in slot 0 may not have received its stop yet, so "next"
+  // gets slot 1.
   expect(remote.started.map((delivery) => delivery.slot)).toEqual([0, 1]);
 
   await remote.settle(remote.started[1], "done");
@@ -285,7 +288,8 @@ test("a slot whose delivery the dispatcher refuses is not given to the next clai
 
   await expect.poll(() => startedIds(remote)).toEqual(["refused", "next"]);
   expect(ended).toEqual([["refused", "lost", 0]]);
-  // The stop for slot 0 may still be on its way, so "next" gets slot 1.
+  // The delivery in slot 0 may not have received its stop yet, so "next"
+  // gets slot 1.
   expect(remote.started[1].slot).toBe(1);
 });
 
@@ -349,8 +353,9 @@ test("a delivery whose start rejects releases its lease, and the execution is st
 
   await sdk.trigger({ workflowId: "workflow", executionId: "retried" });
 
-  // A lease left to expire would start the execution again only after
-  // 10 s, and would fail it with a `DeliveryLimitError`.
+  // The rejected start must release the lease. If the lease were left to
+  // expire, the execution would start again only after 10 s, and the claim
+  // would fail it with a `DeliveryLimitError`.
   await expect.poll(() => started.length, { timeout: 3_000 }).toBe(2);
   expect(started[1].lease.token).toBeGreaterThan(started[0].lease.token);
   expect((await sdk.poll("retried"))?.status).toBe("running");
@@ -362,8 +367,8 @@ test("a lease that is renewed after it expired counts against concurrency again"
 
   await sdk.trigger({ workflowId: "workflow", executionId: "late" });
   await expect.poll(() => remote.started.length).toBe(1);
-  // The lease has expired. The execution can be claimed again only after the
-  // redelivery delay, so the renewal finds the lease still current.
+  // The lease has expired. But the execution can be claimed again only after
+  // the redelivery delay, so the renewal finds the lease still current.
   await new Promise((resolve) => setTimeout(resolve, 300));
   const { deliveries } = object.host.durable;
   expect(await deliveries.durableRenewDelivery(sent(remote.started[0].lease))).toBe("current");
@@ -431,7 +436,7 @@ test("each destination of a map claims only its own workflows, within its own co
   await sdk.trigger({ workflowId: "third", executionId: "f2" });
   await sdk.trigger({ workflowId: "second", executionId: "f3" });
   await expect.poll(() => startedIds(slow)).toEqual(["s1"]);
-  // The entries that hold the same destination share its two slots.
+  // `second` and `third` use the same destination, so they share its two slots.
   await expect.poll(() => startedIds(fast)).toEqual(["f1", "f2"]);
 
   await slow.settle(slow.started[0], "done");
@@ -443,8 +448,9 @@ test("each destination of a map claims only its own workflows, within its own co
   await expect.poll(() => startedIds(fast)).toEqual(["f1", "f2", "f3"]);
 });
 
-// A dispatcher whose class changes on `redeploy`, as a deploy that changes
-// the `workflows` option does. The new instance reads the same storage.
+// Creates a dispatcher whose class changes when `redeploy` is called, like a
+// deploy that changes the `workflows` option. The new instance reads the same
+// storage.
 function createRedeployed(before: WorkflowDestinations<Mapped>) {
   const classOf = (workflows: WorkflowDestinations<Mapped>) =>
     DispatcherObject<Mapped>({ workflows, logger, basePath: "/durable" });
@@ -480,7 +486,8 @@ test("after a workflow moves from toDurableObject to a destination without slots
   await sdk.trigger({ workflowId: "second", executionId: "stays" });
   await sdk.trigger({ workflowId: "first", executionId: "waits" });
   await expect.poll(() => startedIds(pool)).toEqual(["moved", "stays"]);
-  // A start in slot 0 would abort the delivery of "moved", whose lease is current.
+  // The lease of "moved" is still current. A start in slot 0 would abort
+  // that delivery, so "stays" gets slot 1.
   expect(pool.started[1].slot).toBe(1);
   await new Promise((resolve) => setTimeout(resolve, 50));
   // The lease of "moved" holds the only slot of the new destination.
@@ -515,9 +522,9 @@ test("after a workflow moves between two toDurableObject destinations, its live 
   await expect.poll(() => startedIds(after)).toEqual(["new"]);
   expect(after.started[0].slot).toBe(1);
 
-  // The lease of "moved" expires without a report. The new destination is
-  // told, with the slot, though the delivery runs in an instance of the
-  // earlier one.
+  // The lease of "moved" expires without a report. The delivery runs in an
+  // instance of the earlier destination, but the dispatcher calls `ended` on
+  // the new destination, with the slot.
   await expect.poll(() => ended, { timeout: 3_000 }).toContainEqual(["moved", "expired", 0]);
 }, 10_000);
 
@@ -541,7 +548,8 @@ test("after a workflow moves from toDurableObject into the dispatcher, the slot 
   redeploy({ first: local, second: pool.destination, third: pool.destination });
   await sdk.trigger({ workflowId: "second", executionId: "stays" });
   await expect.poll(() => startedIds(pool)).toEqual(["moved", "stays"]);
-  // A start in slot 0 would abort the delivery of "moved", whose lease is current.
+  // The lease of "moved" is still current. A start in slot 0 would abort
+  // that delivery, so "stays" gets slot 1.
   expect(pool.started[1].slot).toBe(1);
 
   // A renewal does not make the lease count against the dispatcher's route.
@@ -661,10 +669,10 @@ test("a destination outside the dispatcher with every slot held sets the alarm t
   await expect.poll(() => startedIds(busy)).toEqual(["held"]);
   await sdk.trigger({ workflowId: "first", executionId: "due" });
   await new Promise((resolve) => setTimeout(resolve, 50));
-  // The due execution cannot be claimed before the lease ends, so an alarm
-  // at the clock would fire again and again. The alarm handler that started
-  // the first delivery set the alarm to the end of its lease, and the second
-  // trigger leaves it there.
+  // "due" cannot be claimed before the lease of "held" ends, so an alarm at
+  // the current time would fire again and again. The alarm handler that
+  // started "held" set the alarm to the end of its lease. The trigger of
+  // "due" does not move the alarm.
   expect(object.fake.alarmAt).toBe(busy.started[0].lease.expiresAt);
   expect(object.alarms).toHaveLength(1);
   expect(startedIds(busy)).toEqual(["held"]);

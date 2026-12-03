@@ -16,9 +16,10 @@ export class StepResponsesDao {
     this.setupDb();
   }
 
-  // WITHOUT ROWID stores each record in the primary key's index, so a record
-  // is one row to write. A table that an earlier version created keeps its
-  // rowid and its second index, which repeats the primary key.
+  // WITHOUT ROWID stores each record in the primary key's index, so each
+  // record costs one row written. This does not change a table that an
+  // earlier version created. That table keeps its rowid, and a second index
+  // that repeats the primary key.
   setupDb() {
     this.db.run(`
       CREATE TABLE IF NOT EXISTS step_responses (

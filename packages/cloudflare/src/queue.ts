@@ -10,7 +10,7 @@ import {
 } from "./remote-delivery";
 import { requireBinding, type DurableObjectNamespaceLike } from "./storage";
 
-/** The body of a message that asks the queue's consumer to run one delivery. */
+/** The body of a Queue message. The consumer runs one delivery for each message. */
 export type DeliveryMessage = {
   /** The ID of the dispatcher that claimed the delivery. */
   dispatcherId: string;
@@ -29,10 +29,11 @@ export interface QueueLike {
 }
 
 /**
- * Sends each delivery to a Queue, and does not wait for it. A Worker that
- * consumes the Queue with `workflowQueueConsumer` runs the delivery, and
- * calls the dispatcher to begin it, to read and write, to renew the lease and
- * to report the outcome. No Durable Object is billed while a step waits.
+ * Sends each delivery to a Queue, and does not wait for the delivery. A
+ * Worker consumes the Queue with `workflowQueueConsumer` and runs the
+ * delivery. The delivery calls the dispatcher to begin, to read and write
+ * records, to renew the lease, and to report the outcome. While a step
+ * waits, no Durable Object is billed.
  *
  * ```ts
  * export class Dispatcher extends DispatcherObject<Router>({
@@ -40,8 +41,9 @@ export interface QueueLike {
  * }) {}
  * ```
  *
- * A delivery starts about 0.3 s after the claim, and several seconds late at
- * worst. Cloudflare stops a consumer's invocation after 15 minutes.
+ * A delivery usually starts about 0.3 s after the claim. In the worst case it
+ * starts several seconds later. Cloudflare stops a consumer's invocation
+ * after 15 minutes.
  */
 export function toQueue<Router extends WorkflowRouter = WorkflowRouter>(
   /** Returns the Queue's producer binding from the dispatcher's `env`. */
@@ -70,10 +72,10 @@ type QueueMessageLike = {
 };
 
 /**
- * Returns the `queue` handler of the Worker that consumes the Queue of
- * `toQueue`. The handler runs each message's delivery in the Worker's
- * invocation, and calls the dispatcher that claimed it for each read and
- * write.
+ * Returns the `queue` handler for a Worker that consumes the Queue of
+ * `toQueue`. The handler runs the delivery of each message in the Worker's
+ * invocation. For each read and write, the delivery calls the dispatcher
+ * that claimed it.
  *
  * ```ts
  * export default {
@@ -81,21 +83,22 @@ type QueueMessageLike = {
  * };
  * ```
  *
- * Set `max_batch_timeout` to 0 on the consumer, so a message does not wait
- * for a batch to fill, and leave `max_batch_size` above 1. Cloudflare adds
- * consumers only when a batch finishes, so with a batch size of 1 a step
- * that waits holds back every delivery that is sent after it. The messages
- * of a batch run in one invocation, which shares one CPU limit.
+ * Set `max_batch_timeout` to 0 on the consumer, so that a message does not
+ * wait for a batch to fill. Keep `max_batch_size` above 1. Cloudflare adds
+ * consumers only when a batch finishes. So with a batch size of 1, a step
+ * that waits holds back every delivery that is sent after it. All messages
+ * of a batch run in one invocation, and share one CPU limit.
  *
  * The handler acknowledges a message once its delivery has run, whatever the
  * outcome. A delivery that stops is delivered again when its lease expires,
  * not when the Queue retries the message.
  *
- * When the dispatcher has another `DELIVERY_PROTOCOL`, it refuses the call
+ * If the dispatcher has a different `DELIVERY_PROTOCOL`, it refuses the call
  * that begins the delivery, and nothing runs. The handler logs the
  * `DeliveryProtocolError` and acknowledges the message. The dispatcher
- * releases the lease, unless a delivery under the lease runs already from
- * another copy of the message, and delivers the execution again later.
+ * releases the lease and delivers the execution again later. But if another
+ * copy of the message has already begun a delivery under the lease, that
+ * delivery keeps the lease.
  */
 export function workflowQueueConsumer<Env = any>(options: {
   router: WorkflowRouter;
@@ -154,11 +157,12 @@ export function workflowQueueConsumer<Env = any>(options: {
             message.ack();
             return;
           }
-          // Only the call that begins the delivery rejects here. The
-          // dispatcher begins each lease once, so a retry runs nothing if the
-          // first call began the delivery and only its reply was lost. In that
-          // case the execution waits for its lease to expire, and the expired
-          // lease counts towards `maxExpiredDeliveries`.
+          // Only `durableBeginDelivery` can reject here, because
+          // `runRemoteDelivery` never rejects. The dispatcher begins each
+          // lease only once. If the first call began the delivery and only its
+          // reply was lost, the retry runs nothing. The execution then waits
+          // for its lease to expire, and the expired lease counts towards
+          // `maxExpiredDeliveries`.
           logger.error({ err }, "Failed to begin a queued delivery; the queue will retry it");
           message.retry();
         }

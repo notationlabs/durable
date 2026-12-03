@@ -9,7 +9,7 @@ const { createSqliteDb } = isBun
   ? await import("@durable/sqlite-runtime/bun")
   : await import("@durable/sqlite-runtime/node");
 
-/** The retries Cloudflare gives an alarm handler that throws. */
+/** The number of times Cloudflare retries an alarm handler that throws. */
 const ALARM_RETRIES = 6;
 
 /**
@@ -22,11 +22,11 @@ const ALARM_RETRIES = 6;
  * - `setAlarm` with a time behind the clock sets the alarm to the clock.
  * - During the alarm handler the alarm reads as not set, until the handler
  *   sets one.
- * - An alarm that the handler sets to the handler's own scheduled time is
- *   `slow`: it fired 3 to 60 seconds late, not at once. Any other time,
- *   one millisecond later included, fired on time.
- * - The clock in a Worker does not move until the handler waits for I/O, and
- *   in most runs the handler started with the clock at the scheduled time. So
+ * - If the handler sets the alarm to the handler's own scheduled time, the
+ *   alarm is `slow`. Such an alarm fired 3 to 60 seconds late, not at once.
+ *   An alarm at any other time fired on time, even one millisecond later.
+ * - The clock in a Worker does not move until the handler waits for I/O. In
+ *   most runs, the handler started with the clock at the scheduled time. So
  *   until the handler has waited for a timer, a time at or behind the clock
  *   sets the alarm to the scheduled time.
  */
@@ -84,8 +84,9 @@ export function createFakeStorage() {
     },
     async setAlarm(scheduledTime) {
       const at = Number(scheduledTime);
-      // The handler may have read the clock a millisecond before this call.
-      // A time after the scheduled time is on time, as on Cloudflare.
+      // The handler may have read the clock a millisecond before this call, so
+      // `at` can be behind `Date.now()`. On Cloudflare, an alarm at any time
+      // after the handler's scheduled time fires on time, so keep `at`.
       if (at > Date.now() || (handler && at > handler.scheduled)) alarmAt = at;
       else alarmAt = handler && !handler.clockMoved ? handler.scheduled : Date.now();
       slow = alarmAt === handler?.scheduled;
@@ -121,8 +122,9 @@ export function createFakeStorage() {
       return at;
     },
     /**
-     * Starts the handler's turn, for the alarm that is set or for a retry of
-     * the alarm scheduled at `retryOf`. `endAlarm` ends the turn.
+     * Starts a turn of the alarm handler. Without `retryOf`, the turn is for
+     * the alarm that is set. With `retryOf`, the turn is a retry of the alarm
+     * that was scheduled at `retryOf`. `endAlarm` ends the turn.
      */
     beginAlarm(retryOf?: number) {
       const scheduled = retryOf ?? this.takeAlarm()!;
@@ -136,7 +138,7 @@ export function createFakeStorage() {
     endAlarm() {
       handler = undefined;
     },
-    /** While set, every SQL statement and transaction throws it. */
+    /** While this error is set, every SQL statement and transaction throws it. */
     set fault(err: Error | undefined) {
       fault = err;
     },
@@ -152,14 +154,14 @@ export function createFakeStorage() {
 export type FakeStorage = ReturnType<typeof createFakeStorage>;
 
 /**
- * Stands in for the Cloudflare runtime around one object: it calls `alarm`
- * when the alarm time arrives, one call at a time. `restart` builds the
- * object again over the same storage, as after an eviction.
+ * Simulates the Cloudflare runtime around one object. It calls `alarm` when
+ * the alarm time arrives, one call at a time. `restart` builds the object
+ * again over the same storage, as after an eviction.
  *
- * When `alarm` rejects and has not set an alarm, it runs again after
- * `retryDelay`, and each later retry waits twice as long. After six retries
- * the alarm is dropped. When `alarm` rejects after setting an alarm, that
- * alarm fires as set, and the retries start from none.
+ * If `alarm` rejects without setting an alarm, `alarm` runs again after
+ * `retryDelay`. Each later retry waits twice as long. After six retries, the
+ * alarm is dropped. If `alarm` rejects after it set an alarm, that alarm
+ * fires at its time, and the retry count starts again from zero.
  */
 export function createFakeObject<Host extends { alarm(): Promise<void> }>(
   create: (ctx: DurableObjectStateLike) => Host,

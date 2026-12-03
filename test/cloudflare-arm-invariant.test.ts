@@ -19,8 +19,9 @@ const logger = process.env.ARM_LOG
   ? ({ info: print, warn: print, error: print, debug: print } as unknown as Logger)
   : pino({ level: "silent" });
 
-// ARM_SEED sets the first seed, and then one sequence runs unless ARM_RUNS
-// asks for more. ARM_STEPS sets the length of each sequence.
+// ARM_SEED sets the first seed. When ARM_SEED is set, one sequence runs,
+// unless ARM_RUNS sets a higher number. ARM_STEPS sets the length of each
+// sequence.
 const firstSeed = process.env.ARM_SEED
   ? Number(process.env.ARM_SEED)
   : (Math.random() * 2 ** 31) | 0;
@@ -65,8 +66,9 @@ function mulberry32(seed: number) {
   };
 }
 
-// setImmediate is not faked, so this ends the current macrotask and lets every
-// promise chain run as far as it can without the clock moving.
+// setImmediate is not faked. So waiting for setImmediate ends the current
+// macrotask, and every promise chain runs as far as it can without the clock
+// moving.
 const settle = async () => {
   for (let i = 0; i < 3; i++) await new Promise((resolve) => setImmediate(resolve));
 };
@@ -74,18 +76,20 @@ const settle = async () => {
 type Options = {
   concurrency: number;
   /**
-   * How late an alarm fires when the handler set it to the handler's own
-   * scheduled time (`slow` in the fake storage). Deployed objects took 3 to
-   * 60 seconds; local workerd fires such an alarm at once.
+   * How late a slow alarm fires. A slow alarm is an alarm that a handler set
+   * to the handler's own scheduled time (`slow` in the fake storage).
+   * Deployed objects fired such an alarm 3 to 60 seconds late. Local workerd
+   * fires it at once.
    */
   slowAlarmDelay: number;
   /** Fails a sequence that leaves an idle object with only a slow alarm set. */
   rejectSlowAlarm: boolean;
 };
 
-// Stands in for the Cloudflare runtime around one object. Unlike
-// `createFakeObject`, the test decides when a due alarm fires, an evicted
-// instance loses its storage, and the harness knows when the instance is idle.
+// Simulates the Cloudflare runtime around one object. This harness differs
+// from `createFakeObject`. The test decides when a due alarm fires. An evicted
+// instance can no longer use its storage. The harness knows when the instance
+// is idle.
 function createHarness(options: Options) {
   const fake = createFakeStorage();
   const errors: unknown[] = [];
@@ -144,9 +148,10 @@ function createHarness(options: Options) {
       return fake.alarmAt + (fake.slow ? options.slowAlarmDelay : 0);
     },
     /**
-     * Whether the alarm is slow and this instance could have set another. A
-     * handler cannot set a due alarm that is not slow until its clock moves,
-     * so an instance evicted before then leaves a slow alarm behind.
+     * Whether the alarm is slow and this instance could have replaced it.
+     * Until a handler's clock moves, every due alarm that the handler sets is
+     * slow. So an instance that is evicted before its clock moves leaves a
+     * slow alarm behind. This getter ignores that alarm while it stays slow.
      */
     get slowAlarm() {
       inheritedSlowAlarm &&= fake.slow;
@@ -163,7 +168,7 @@ function createHarness(options: Options) {
       handler = running;
       host.alarm().then(
         () => {
-          // An evicted instance's handler never returns to Cloudflare.
+          // The handler of an evicted instance never returns to Cloudflare.
           if (handler !== running) return;
           handler = undefined;
           fake.endAlarm();
@@ -179,9 +184,9 @@ function createHarness(options: Options) {
     },
     /**
      * Builds the object again over the same storage. The old instance can no
-     * longer read or write. Cloudflare runs an alarm again when its handler
-     * did not return, so an alarm taken by a running handler is put back
-     * unless the handler had set another.
+     * longer read or write. If a handler was running, it never returns, so
+     * Cloudflare runs its alarm again. So the harness puts that alarm back,
+     * unless the handler had already set a new alarm.
      */
     evict() {
       instance.revoked = true;
@@ -214,12 +219,12 @@ async function listExecutions(harness: Harness) {
 }
 
 async function runSequence(seed: number, options: Options, steps: number) {
-  // Starting the fake clock again drops the timers of the sequence before, so
-  // a seed gives the same sequence when it runs alone.
+  // Restart the fake clock to drop the timers of the previous sequence. Then a
+  // seed gives the same sequence when it runs alone.
   useFakeClock();
   const random = mulberry32(seed);
-  // The runtime orders executions that are due at the same time by ID, so the
-  // IDs it makes for child executions come from the seed too.
+  // The runtime orders executions that are due at the same time by ID. So the
+  // IDs of child executions must also come from the seed.
   const uuid = mulberry32(~seed);
   const hex = (length: number) =>
     Array.from({ length }, () => Math.floor(uuid() * 16).toString(16)).join("");
@@ -241,14 +246,15 @@ async function runSequence(seed: number, options: Options, steps: number) {
       throw new Error(`The alarm handler rejected ${when}: ${String(harness.errors[0])}`);
     }
     const at = harness.host.runtime.executions.nextClaimAt();
-    // A running handler has taken the alarm, and Cloudflare runs it again if
-    // it does not return.
+    // A running handler has taken the alarm. If the handler does not return,
+    // Cloudflare runs the alarm again. So there is nothing to check.
     if (at === null || harness.handlerRunning) return;
     const now = Date.now();
     const alarm = harness.fake.alarmAt;
     const slow = options.rejectSlowAlarm && !harness.busy && harness.slowAlarm;
-    // The host sets the alarm for a due execution one millisecond ahead of the
-    // clock, so that it is never at the time of the handler that sets it.
+    // For a due execution, the host sets the alarm one millisecond after the
+    // current time. So the alarm is never at the scheduled time of the
+    // handler that sets it.
     if (alarm === null || alarm > Math.max(at, now + 1) || slow) {
       throw new Error(
         `${when}: the earliest claim time is +${at - START}ms, the clock is +${now - START}ms, ` +
@@ -335,8 +341,9 @@ async function runSequence(seed: number, options: Options, steps: number) {
     [
       1,
       async () => {
-        // An instance claimed an execution and was evicted before it ran any
-        // of it. The alarm is where that instance would have left it.
+        // Simulate an instance that claimed an execution and was evicted
+        // before it ran any of the execution. Set the alarm where that
+        // instance would have set it.
         const executionId = `e${ids.length}`;
         ids.push(executionId);
         const lease = pick([int(20, 500), int(500, 3_000), LEASE_DURATION]);
@@ -450,10 +457,11 @@ test(`the alarm covers the earliest claim time, and every execution ends (seeds 
   await runSequences(false);
 }, 60_000);
 
-// No alarm fires in this test. It fails if `run` in workflow-object.ts leaves
-// its loop when the last delivery in flight settles without claiming again:
-// the earliest claim time has not changed, so an execution that was waiting
-// for a slot stays unclaimed until the alarm fires.
+// No alarm fires in this test. When the last delivery in flight settles, `run`
+// in workflow-object.ts must claim again before it leaves its loop. The
+// earliest claim time does not change when a delivery settles. So if `run`
+// leaves without claiming, an execution that was waiting for a slot stays
+// unclaimed until the alarm fires.
 test("a waiting execution is claimed when the only delivery in flight settles", async () => {
   useFakeClock();
   const harness = createHarness({ concurrency: 1, slowAlarmDelay: 0, rejectSlowAlarm: false });
@@ -478,9 +486,10 @@ test("a waiting execution is claimed when the only delivery in flight settles", 
   }
 });
 
-// The same failure leaves the waiting execution to the alarm that the handler
-// set before its clock moved, and that alarm is at the handler's own time. A
-// deployed object fired such an alarm 3 to 60 seconds late.
+// If `run` leaves its loop without claiming, only an alarm can claim the
+// waiting execution. The handler set that alarm before its clock moved, so
+// the alarm is at the handler's own scheduled time. A deployed object fired
+// such an alarm 3 to 60 seconds late.
 test(`the same, and an idle object is not left with an alarm that fires late (seeds from ${seeds[0]})`, async () => {
   await runSequences(true);
 }, 60_000);

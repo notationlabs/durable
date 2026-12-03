@@ -185,12 +185,14 @@ export class ExecutionsDao {
   }
 
   /**
-   * The leases that have not expired at `now`. An execution with a lease has
-   * a `next_claim_at` until it is terminal, so the read walks the
-   * `next_claim_at` index. No index covers `lease_expires_at`, so the read
-   * visits every execution that is not terminal. A dispatcher reads this
-   * once when it starts. An index would add a row written to every claim and
-   * renewal.
+   * Returns the leases that have not expired at `now`.
+   *
+   * An execution with a lease has a `next_claim_at` until it is terminal, so
+   * the query walks the `next_claim_at` index. No index covers
+   * `lease_expires_at`, so the query visits every execution that is not
+   * terminal. This cost is acceptable because a dispatcher runs the query
+   * only once, when it starts. An index on `lease_expires_at` would add a
+   * row written to every claim and every renewal.
    */
   getLiveLeases(now: number) {
     return this.db
@@ -218,8 +220,8 @@ export class ExecutionsDao {
   }
 
   /**
-   * The `lease_duration` of the execution's row when lease `token` is the
-   * row's lease, or else null.
+   * Returns the row's `lease_duration` if `token` is the row's current lease.
+   * Otherwise returns null.
    */
   getLeaseDuration(executionId: string, token: number): number | null {
     const row = this.db
@@ -233,8 +235,8 @@ export class ExecutionsDao {
 
   /**
    * Records that the delivery under lease `token` has begun. Returns false
-   * when `token` is not the current lease, or when a delivery under it or a
-   * later lease has begun already.
+   * if `token` is not the current lease. Also returns false if a delivery
+   * under this lease or a later lease has already begun.
    */
   markBegun(executionId: string, token: number): boolean {
     const { changes } = this.db
@@ -248,11 +250,14 @@ export class ExecutionsDao {
   }
 
   /**
-   * The earliest `next_claim_at` of any execution, or of the executions of
-   * `workflowIds`, or null when none is waiting to be claimed. With
-   * `workflowIds`, the read walks the `next_claim_at` index and skips the
-   * executions of other workflows. The `+` keeps SQLite from reading the
-   * `workflow_id` index instead, which holds finished executions too.
+   * Returns the earliest `next_claim_at` of all executions, or only of the
+   * executions of `workflowIds`. Returns null if no execution is waiting to
+   * be claimed.
+   *
+   * With `workflowIds`, the query walks the `next_claim_at` index and skips
+   * the executions of other workflows. The `+` before `workflow_id` stops
+   * SQLite from using the `workflow_id` index instead. That index also holds
+   * finished executions, so it would be slower.
    */
   getEarliestClaimAt(workflowIds?: readonly string[]): number | null {
     const row = workflowIds
@@ -353,16 +358,18 @@ export class ExecutionsDao {
   }
 
   /**
-   * Writes the columns that differ between `before`, the state the row was
-   * read as, and `after`. An UPDATE writes every index on a column it sets,
-   * whether or not the value changes, and Durable Object storage bills each
-   * index entry as a row written. So a column that keeps its value is left
-   * out, and a transition that changes no column runs no statement. The
-   * parent link is never written: it is immutable.
+   * Writes only the columns whose values differ between `before` and
+   * `after`. `before` is the state that was read from the row.
    *
-   * `claim` is written to `lease_slot` and `lease_duration` in the same
-   * statement, and a null slot clears `lease_slot`. The columns have no
-   * index, so they add no row written.
+   * An UPDATE writes every index on each column that it sets, even if the
+   * value does not change. Durable Object storage bills each index entry as
+   * a row written. So the update leaves out the columns that keep their
+   * value, and runs no statement if no column changes. The parent link is
+   * immutable, so it is never written.
+   *
+   * The same statement writes `claim` to `lease_slot` and `lease_duration`.
+   * A null slot clears `lease_slot`. These columns have no index, so writing
+   * them adds no row written.
    */
   updateState(
     before: ExecutionState,
@@ -459,7 +466,8 @@ function toBindings(state: ExecutionState) {
 
 type Bindings = ReturnType<typeof toBindings>;
 
-// Every column but the ID and the parent link, by the parameter that binds it.
+// The columns that `updateState` can write, each with the parameter that
+// binds it. The ID and the parent link never change, so they are not listed.
 const UPDATED_COLUMNS: readonly (readonly [keyof Bindings, string])[] = [
   ["$workflowId", "workflow_id"],
   ["$params", "params"],

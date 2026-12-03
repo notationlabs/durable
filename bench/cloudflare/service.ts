@@ -7,7 +7,6 @@ type Env = { LEDGER: Namespace<Ledger> };
 const Base = WorkflowService({ router, dispatcher: (env) => env.SERVICE });
 type Request = Parameters<InstanceType<typeof Base>["durableStartDelivery"]>[0];
 
-// The delivery Worker of `toService`, in its own script.
 export class Workflows extends Base {
   async durableStartDelivery(request: Request) {
     const ctx = this.ctx;

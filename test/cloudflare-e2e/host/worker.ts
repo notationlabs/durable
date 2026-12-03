@@ -13,7 +13,7 @@ import type { DeliveryMessage, QueueLike } from "../../../packages/cloudflare/sr
 import { createLocalSdk, createWorkflow } from "@durable/sdk";
 
 // The pool runs this module in the same isolate as the test files, so the
-// tests read these counters directly.
+// tests can read these counters directly.
 export const live = { running: 0, peak: 0 };
 export const attempts = new Map<string, number>();
 
@@ -53,8 +53,8 @@ const parent = createWorkflow(async function* (step) {
   return yield* step.join("join-child", executionId);
 });
 
-// The step never settles on its first attempt, so the delivery is still in
-// flight when the test evicts the object.
+// On its first attempt, the step never settles. So the delivery is still
+// running when the test evicts the object.
 const stuckOnce = createWorkflow(async function* (step, event: { params: { key: string } }) {
   return yield* step.run(async () => {
     const attempt = (attempts.get(event.params.key) ?? 0) + 1;
@@ -64,11 +64,12 @@ const stuckOnce = createWorkflow(async function* (step, event: { params: { key: 
   });
 });
 
-// The step records that it started, waits, and records that it finished.
+// The step of the `hold` workflow records here that it started. Then it
+// waits, and records that it finished.
 export const held = {
   started: new Set<string>(),
   finished: new Set<string>(),
-  // The number of times the step function started, by key.
+  // The number of times the step function started, keyed by `key`.
   starts: new Map<string, number>(),
 };
 export const HOLD = 1_200;
@@ -126,14 +127,15 @@ export class Workflows {
   }
 }
 
-// What Cloudflare bills as rows written: the rows and index entries that each
-// SQL statement writes, and one for each alarm write.
+// The writes that Cloudflare bills: the rows and index entries that each SQL
+// statement writes, and the alarm writes.
 export const written = { rows: 0, alarmWrites: 0 };
 
 type Cursor = { toArray(): unknown[]; rowsWritten: number };
 
-// Counts what the runtime writes. The driver reads every cursor to its end
-// with `toArray`, and the cursor's count is final after that.
+// Wrap `ctx` so that it counts what the runtime writes. The runtime's driver
+// always reads a cursor to the end with `toArray`. After `toArray`, the row
+// count of the cursor is final.
 function counted(ctx: DurableObjectStateLike): DurableObjectStateLike {
   const { storage } = ctx;
   return {
@@ -173,7 +175,7 @@ export class CountedWorkflows extends Workflows {
   }
 }
 
-// A lease short enough for a test to wait for it to expire.
+// The lease is short enough for a test to wait until it expires.
 export class ShortLeaseWorkflows extends Workflows {
   constructor(ctx: DurableObjectStateLike, env?: unknown) {
     super(ctx, env, SHORT_LEASE);
@@ -183,21 +185,21 @@ export class ShortLeaseWorkflows extends Workflows {
 export const isolated = { constructed: 0 };
 
 // Runs each delivery in an instance of `IsolatedDeliveries`. The lease is
-// short, so the dispatcher learns of a lost lease at a renewal that a test
-// can wait for.
+// short, so that the dispatcher learns of a lost lease at a renewal soon
+// enough for a test to wait for it.
 export class IsolatedWorkflows extends DispatcherObject({
   workflows: toDurableObject((env) => env.ISOLATED_DELIVERIES, { leaseDuration: SHORT_LEASE }),
   logger: silent,
   basePath: "/durable",
 }) {
-  // An RPC method of a subclass, which triggers through the local SDK.
+  // An RPC method that a subclass adds. It triggers through the local SDK.
   async double(n: number) {
     const sdk = createLocalSdk<Router>(this.durable.runtime, { invoker: this.durable.invoker });
     const { executionId } = await sdk.trigger({ workflowId: "double", params: { n } });
     return executionId;
   }
 
-  // Whether this instance has anything in its own storage.
+  // The tables in this instance's own storage, without Cloudflare's own tables.
   tables() {
     return this.ctx.storage.sql
       .exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '\\_cf%' ESCAPE '\\'")
@@ -213,7 +215,6 @@ const WorkflowObjectBase = WorkflowObject({
 });
 
 export class IsolatedDeliveries extends WorkflowObjectBase {
-  // The deliveries that this instance has started.
   started = 0;
 
   constructor(ctx: DurableObjectStateLike, env: unknown) {
@@ -230,7 +231,7 @@ export class IsolatedDeliveries extends WorkflowObjectBase {
     return this.started;
   }
 
-  // Whether this instance has anything in its own storage.
+  // The tables in this instance's own storage, without Cloudflare's own tables.
   tables() {
     return this.ctx.storage.sql
       .exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '\\_cf%' ESCAPE '\\'")
@@ -251,7 +252,7 @@ export class QueuedWorkflows extends DispatcherObject<Router>({
   workflows: toQueue((env: { DELIVERIES: QueueLike }) => env.DELIVERIES, queueLimits),
 }) {}
 
-// Keeps each message, for a test to hand to the consumer or to drop.
+// Keeps each message. A test then hands the message to the consumer or drops it.
 export const captured: DeliveryMessage[] = [];
 
 export class CapturedWorkflows extends DispatcherObject<Router>({

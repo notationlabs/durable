@@ -34,21 +34,23 @@ function* memorySteps(heap: MemoryHeap, executionId: string): Iterable<[string, 
 }
 
 /**
- * Stands in for `@durable/test-invoker` when `DURABLE_TEST_DELIVERIES` is
- * `isolated` (see vitest.config.ts). Each delivery then runs the way a
- * delivery outside the Cloudflare dispatcher runs: the request, each call
- * and the report are encoded and cloned, and the workflow reaches the
- * runner's runtime through the remote runtime. So every suite that uses the
- * test invoker also checks that path.
+ * Replaces `@durable/test-invoker` when `DURABLE_TEST_DELIVERIES` is
+ * `isolated` (see vitest.config.ts). In this mode, each delivery runs the
+ * way the Cloudflare dispatcher runs a delivery outside its isolate. The
+ * request, each call and the report are encoded and cloned. The workflow
+ * reaches the runner's runtime through the remote runtime. So every suite
+ * that uses the test invoker also tests this path.
  *
- * A delivery outside the dispatcher differs from one in the same process in
- * three ways, and the tests that depend on them are skipped in this mode:
+ * A delivery outside the dispatcher behaves differently from a delivery in
+ * the same process. The tests that depend on these differences are skipped
+ * in this mode:
  *
- * - Its signal aborts only at its next call to the dispatcher after the
- *   lease is lost, and `deliver` rejects at once.
- * - It checks a start or effect request before sending it, so an invalid
- *   request does not reach the runtime's client.
- * - It calls the store client's compare-and-swap methods, not `updateStore`.
+ * - The delivery's signal aborts only at its next call to the dispatcher
+ *   after the lease is lost. `deliver` rejects at once.
+ * - The delivery checks a start or effect request before it sends the
+ *   request. So an invalid request does not reach the runtime's client.
+ * - The delivery calls the store client's compare-and-swap methods, not
+ *   `updateStore`.
  */
 export const ISOLATED_DELIVERIES = process.env.DURABLE_TEST_DELIVERIES === "isolated";
 
@@ -62,8 +64,8 @@ export function createWorkflowInvoker(params: {
     runtime?: Runtime;
     router: WorkflowRouter;
   };
-  // A suite that passes its own object in place of a runner tests the
-  // dispatcher, not a delivery.
+  // Some suites pass their own object instead of a runner. Those suites test
+  // the dispatcher, not a delivery, so the delivery runs directly.
   if (!runtime) {
     return {
       workflowEndEmitter: new EventEmitter(),

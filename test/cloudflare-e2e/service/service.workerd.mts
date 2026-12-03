@@ -91,8 +91,9 @@ test("a delivery hands over after handOverAfter, and the next delivery carries o
 
   // handOverAfter is 1 s, so each delivery runs three steps of 400 ms.
   expect(await execution.waitForResult()).toBe(2);
-  // Each of the two deliveries starts from an alarm. The report of the
-  // hand-over only sets the alarm: on Cloudflare, a delivery started inside
-  // the report call would make the report's chain of calls deeper.
+  // Each of the two deliveries starts from an alarm. When a delivery reports
+  // a hand-over, the dispatcher only sets the alarm. On Cloudflare, a
+  // delivery started inside the report call would make the chain of calls
+  // deeper.
   expect(alarmRuns.get(String(id))).toBeGreaterThanOrEqual(2);
 });

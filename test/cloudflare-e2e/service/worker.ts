@@ -4,8 +4,8 @@ import type { Router } from "./workflows";
 
 const silent = { info() {}, warn() {}, error() {} } as unknown as Logger;
 
-// The script under test holds no workflow code. It imports only the router's
-// type, and sends each delivery to the Worker in deliveries.ts.
+// The script under test has no workflow code. It imports only the type of
+// the router, and sends each delivery to the Worker in deliveries.ts.
 export class Dispatcher extends DispatcherObject<Router>({
   workflows: toService((env) => env.WORKFLOW_SERVICE),
   logger: silent,
@@ -18,9 +18,9 @@ export class Dispatcher extends DispatcherObject<Router>({
   }
 }
 
-// The number of times each dispatcher's alarm handler ran, by the
-// dispatcher's ID. The pool runs this module in the same isolate as the test
-// file, so the test reads it directly.
+// The number of alarm handler runs, keyed by dispatcher ID. The pool runs
+// this module in the same isolate as the test file, so the test can read
+// this map directly.
 export const alarmRuns = new Map<string, number>();
 
 export default {

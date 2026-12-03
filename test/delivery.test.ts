@@ -193,8 +193,9 @@ test("delay and retry wake times read the runtime clock", async () => {
 
 // Outcomes
 
-// A delivery in another instance calls the store client's compare-and-swap
-// methods, so the `updateStore` this test makes fail is never called.
+// This test makes `updateStore` fail. In isolated mode, a delivery calls the
+// store client's compare-and-swap methods instead, so `updateStore` is never
+// called.
 test.skipIf(ISOLATED_DELIVERIES)("a runtime call failing inside try/catch does not run the catch and is not acknowledged", async () => {
   const Counter = defineStore("delivery-counter", testSchema<{ n: number }>(), {
     initial: () => ({ n: 0 }),

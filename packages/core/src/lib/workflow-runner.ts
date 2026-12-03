@@ -35,9 +35,9 @@ export class WorkflowRunner<
    * A workflow that throws `WorkflowCancelledError` ends `cancelled` only when
    * the delivery carried a cancellation request; otherwise it ends `failed`.
    *
-   * With `options.deadline`, a delivery that is still running at that time
-   * ends `suspended` until now at its next step boundary. See
-   * `DeliveryOptions.deadline`.
+   * If the delivery is still running at `options.deadline`, it stops at the
+   * next step boundary and ends `suspended`, with `wakeAt` set to the current
+   * time. See `DeliveryOptions.deadline`.
    */
   run = async (
     event: WorkflowEvent,

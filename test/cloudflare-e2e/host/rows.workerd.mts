@@ -6,8 +6,9 @@ import { written, type Router } from "./worker";
 type Stub = { fetch(request: Request): Promise<Response> };
 type Namespace = { newUniqueId(): unknown; get(id: unknown): Stub };
 
-// Runs one execution in a new object, and returns what Cloudflare bills as
-// rows written for it. The object's tables exist before the count starts.
+// Runs one execution in a new object, and returns the rows written and alarm
+// writes that Cloudflare bills for it. The first `poll` creates the tables
+// before the count starts.
 async function rowsWritten(event: Parameters<ReturnType<typeof createSdk>["trigger"]>[0]) {
   const sdk = createSdk();
   await sdk.poll("none");
@@ -15,7 +16,8 @@ async function rowsWritten(event: Parameters<ReturnType<typeof createSdk>["trigg
   written.alarmWrites = 0;
   const execution = await sdk.trigger(event);
   await execution.waitForResult();
-  // The acknowledgement of the last delivery follows the result.
+  // The last delivery is acknowledged after the result is available, so wait
+  // a little.
   await new Promise((resolve) => setTimeout(resolve, 100));
   return { ...written };
 }
@@ -29,8 +31,8 @@ function createSdk() {
   });
 }
 
-// These counts are what an execution costs on Cloudflare, at one millionth of
-// a dollar for each row. A change that raises one of them raises that cost.
+// Cloudflare bills one millionth of a dollar for each row written. A change
+// that raises one of these counts makes an execution cost more.
 
 test("an execution with one step writes 11 rows and the alarm once", async () => {
   // 5 for the execution and its four index entries, 2 for the claim, 1 for
@@ -51,11 +53,11 @@ test("each further step writes one row", async () => {
 test("each delay writes 7 rows and the alarm twice", async () => {
   const one = await rowsWritten({ workflowId: "delays", params: { delays: 1 } });
   const four = await rowsWritten({ workflowId: "delays", params: { delays: 4 } });
-  // A further delay writes 2 rows when the delivery suspends, 2 for the claim
-  // when the alarm fires, 2 for the delay's two records and 1 for the step.
-  // It sets the alarm to the end of the delay, and to the end of the lease
-  // once the alarm has fired. The first delay writes one row more, for the
-  // status index.
+  // Each delay after the first writes 7 rows: 2 when the delivery suspends,
+  // 2 for the claim when the alarm fires, 2 for the two records of the delay,
+  // and 1 for the step. It writes the alarm twice: once for the end of the
+  // delay, and once for the end of the lease after the alarm has fired. The
+  // first delay writes one more row, for the status index.
   expect((four.rows - one.rows) / 3).toBe(7);
   expect((four.alarmWrites - one.alarmWrites) / 3).toBe(2);
   expect(one).toEqual({ rows: 18, alarmWrites: 3 });

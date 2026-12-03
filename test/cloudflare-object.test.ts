@@ -54,14 +54,15 @@ test("a trigger over the object's routes runs the workflow without an alarm firi
 
   const execution = await sdk.trigger({ workflowId: "workflow", params: { n: 20 } });
   expect(await execution.waitForResult()).toBe(41);
-  // Nothing is left to claim. The alarm that covered the lease is left to
-  // fire, and no alarm follows it.
+  // Nothing is left to claim. The alarm that was set for the end of the lease
+  // still fires once. After that alarm, the object sets no new alarm.
   expect(object.alarms).toHaveLength(0);
   await expect.poll(() => object.alarms.length, { timeout: 3_000 }).toBe(1);
   await expect.poll(() => object.fake.alarmAt).toBeNull();
 });
 
-// Counts the calls that Cloudflare bills as a row written each.
+// Counts the calls to `setAlarm` and `deleteAlarm`. Cloudflare bills each of
+// these calls as one row written.
 function countAlarmWrites(fake: ReturnType<typeof createFakeStorage>) {
   const writes = { set: 0, deleted: 0 };
   const { setAlarm, deleteAlarm } = fake.storage;
@@ -80,8 +81,9 @@ test("executions that finish within a lease of the first write the alarm once", 
 
   const first = await sdk.trigger({ workflowId: "workflow", params: { n: 1 } });
   expect(await first.waitForResult()).toBe(2);
-  // One write covers the admission and the lease that follows it, and it is
-  // not deleted. The alarm is one lease ahead of the admission.
+  // The admission writes the alarm once, one lease duration after the
+  // admission. That alarm also covers the lease that follows, and it is not
+  // deleted.
   expect(writes).toEqual({ set: 1, deleted: 0 });
   expect(fake.alarmAt).toBeGreaterThan(Date.now() + 55_000);
   expect(fake.alarmAt).toBeLessThanOrEqual(Date.now() + 60_000);
@@ -122,7 +124,8 @@ test("an execution that is due with every slot busy sets the alarm to the clock"
     });
   });
   const fake = createFakeStorage();
-  // No alarm fires here, so the alarm time is whatever the object last wrote.
+  // This host never fires the alarm, so `fake.alarmAt` is the last alarm
+  // time that the object wrote.
   const host = createDispatcherObject(
     { id: { toString: () => "dispatcher" }, storage: fake.storage, waitUntil() {} },
     { router: { workflow }, logger, concurrency: 1 }
@@ -134,7 +137,8 @@ test("an execution that is due with every slot busy sets the alarm to the clock"
   expect(fake.alarmAt).toBeGreaterThan(Date.now() + 25_000);
 
   // Nothing in this instance can claim the second execution until the first
-  // settles, so its alarm is not left a lease away.
+  // execution settles. So the object sets the alarm to the current time, not
+  // one lease ahead.
   const second = await local.trigger({ workflowId: "workflow", params: { hold: false } });
   await expect.poll(() => fake.alarmAt).toBeLessThanOrEqual(Date.now() + 1);
 
@@ -163,7 +167,8 @@ test("the alarm is set to the end of a delay that follows the first delivery", a
     yield* step.delay(5_000);
   });
   const fake = createFakeStorage();
-  // No alarm fires here, so the alarm time is whatever the object last wrote.
+  // This host never fires the alarm, so `fake.alarmAt` is the last alarm
+  // time that the object wrote.
   const host = createDispatcherObject(
     { id: { toString: () => "dispatcher" }, storage: fake.storage, waitUntil() {} },
     { router: { workflow }, logger }
@@ -190,8 +195,9 @@ test("an alarm with more due than it can claim does not leave the next alarm lat
   const fake = createFakeStorage();
 
   // Two executions are due when the alarm fires, and the handler can claim
-  // one. The alarm it sets for the other is at the clock, which in the handler
-  // is the handler's own scheduled time.
+  // only one. The handler sets an alarm for the other execution at the
+  // current time. In the handler, the current time is the handler's own
+  // scheduled time.
   const admitting = new SqliteRuntime(createSqliteDb(fake.storage));
   for (const executionId of ["first", "second"]) {
     await admitting.executions.admit({
@@ -216,7 +222,8 @@ test("after the alarm fails, the object sets it to run again", async () => {
     yield* step.delay(400);
     return yield* step.run(() => "done");
   });
-  // Cloudflare's six retries take 1.26 s here, and the storage fails for longer.
+  // With a retry delay of 20 ms, Cloudflare's six retries take 1.26 s. The
+  // storage fails for longer than that.
   const { object, sdk } = createObject({ workflow }, undefined, undefined, { retryDelay: 20 });
 
   const { executionId } = await sdk.trigger({ workflowId: "workflow" });
@@ -294,8 +301,9 @@ test("after an eviction during a delivery, the alarm delivers the execution agai
   });
   const fake = createFakeStorage();
 
-  // An object that claimed the execution and was then evicted: the lease is
-  // held, and the alarm is set to when the execution can be claimed again.
+  // Simulate an object that claimed the execution and was then evicted. The
+  // lease is still held, and the alarm is set to the time when the execution
+  // can be claimed again.
   const evicted = new SqliteRuntime(createSqliteDb(fake.storage));
   await evicted.executions.admit({
     executionId: "held",
@@ -350,8 +358,8 @@ test("a new instance sets the alarm when an execution is due and no alarm is set
   });
   const fake = createFakeStorage();
 
-  // An object whose alarm write failed and which was then evicted: the
-  // execution is due and no alarm is set.
+  // Simulate an object whose alarm write failed, and which was then evicted.
+  // The execution is due, and no alarm is set.
   const evicted = new SqliteRuntime(createSqliteDb(fake.storage));
   await evicted.executions.admit({
     executionId: "due",
@@ -424,8 +432,8 @@ test("a delivery in the object starts after the claim is flushed", async () => {
 });
 
 // The pump ends a few microtasks after its last claim. A write in that gap
-// must start a new pump. The test makes the write at each depth of microtasks
-// after the last claim resolves, so that one of them falls in the gap.
+// must start a new pump. The test repeats the write at each microtask depth
+// after the last claim resolves, so that one of the writes falls in the gap.
 test("a write just as the pump ends starts the pump again", async () => {
   const workflow = createWorkflow(async function* (step) {
     return yield* step.run(() => "done");

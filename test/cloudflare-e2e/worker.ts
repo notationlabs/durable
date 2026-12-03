@@ -37,11 +37,12 @@ type Namespace = {
 };
 type Env = Record<Binding | "PROBE", Namespace> & { E2E_SECRET?: string };
 
-// The `WorkflowObject` class that runs the deliveries of each isolated mode.
+// For each isolated mode, the binding of the `WorkflowObject` class that runs
+// its deliveries.
 const DELIVERIES = { WORKFLOWS: "WORKFLOW_DELIVERIES", LIMITED: "LIMITED_DELIVERIES" } as const;
 
-// `?mode=` picks the class. Each mode has its own namespace, so an object
-// name can be used in every mode.
+// `?mode=` selects the dispatcher class. Each mode has its own namespace, so
+// the same object name can be used in every mode.
 const MODES = {
   isolated: "WORKFLOWS",
   inline: "INLINE",
@@ -80,10 +81,10 @@ function describe(value: unknown): unknown {
   return value;
 }
 
-// Warnings and errors from the host also go to the debug log of the object
-// that logged them, so a run can count them afterwards without a tail session.
-// A delivery that runs in a `WorkflowObject` instance logs to the console only:
-// its scope has no recorder, and its storage has no log table.
+// Also write warnings and errors to the debug log of the object that logged
+// them. Then a run can count them afterwards without a tail session. A
+// delivery in a `WorkflowObject` instance logs only to the console, because
+// its scope has no recorder and its storage has no log table.
 const record = (level: string, method: "log" | "warn" | "error") => (...args: unknown[]) => {
   console[method](...args);
   const object = scope.getStore();
@@ -91,8 +92,8 @@ const record = (level: string, method: "log" | "warn" | "error") => (...args: un
 };
 const logger = { info: record("info", "log"), warn: record("warn", "warn"), error: record("error", "error") };
 
-// Records which object admitted the execution, so that a step can send its
-// evidence there from whichever instance runs it.
+// Record in the context which object admitted the execution. A step can
+// then send its evidence to that object, from any instance.
 const tagObject = (binding: Binding): MiddlewareFunction => async (req, event, next) => {
   event.context.set("binding", binding);
   const { searchParams } = new URL(req.url);
@@ -148,8 +149,8 @@ function createClass(binding: Binding, limits: { maxExpiredDeliveries?: number }
       return this.enter(() => this.handle(request));
     }
 
-    // Called by step functions, from this instance or from the one that runs
-    // the delivery.
+    // Step functions call this method. The caller can be this instance or
+    // the `WorkflowObject` instance that runs the delivery.
     e2eBump(name: string) {
       return this.enter(() => {
         const [row] = this.state.storage.sql
@@ -238,13 +239,14 @@ function createClass(binding: Binding, limits: { maxExpiredDeliveries?: number }
 
 export class Workflows extends createClass("WORKFLOWS") {}
 export class InlineWorkflows extends createClass("INLINE") {}
-// The limit a CPU-bound step reaches in the `spin-neighbours` scenario.
+// The `spin-neighbours` scenario uses this class: a CPU-bound step fails at
+// its third expired delivery.
 export class LimitedWorkflows extends createClass("LIMITED", { maxExpiredDeliveries: 3 }) {}
 export class InlineLimitedWorkflows extends createClass("INLINE_LIMITED", { maxExpiredDeliveries: 3 }) {}
 
-// Runs the deliveries of the dispatcher class bound as `binding`. Its steps
-// read which instance runs them from the async context, and nothing here
-// touches its storage.
+// Runs the deliveries of the dispatcher class that is bound as `binding`.
+// The steps read their instance from the async context. This class does not
+// use its own storage.
 function createDeliveryClass(binding: Binding) {
   const Base = WorkflowObject({
     router,
@@ -421,7 +423,7 @@ export class Probe {
         return json({ alarm: await storage.getAlarm() });
       }
       case "/probe/alarm-overlap": {
-        // The alarm handler holds for `hold` ms and re-arms itself at once.
+        // The alarm handler waits for `hold` ms and sets the alarm again at once.
         sql.exec("CREATE TABLE IF NOT EXISTS cfg (k TEXT PRIMARY KEY, v TEXT)");
         sql.exec(
           "INSERT INTO cfg (k, v) VALUES ('overlap', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v",
@@ -431,8 +433,8 @@ export class Probe {
         return json({ ok: true });
       }
       case "/probe/alarm-case": {
-        // Sets the alarm `delay` ms ahead. The alarm handler then does what
-        // `case` names on its first run, and nothing on later runs.
+        // Set the alarm `delay` ms ahead. On its first run, the alarm handler
+        // does what `case` says. On later runs, it does nothing.
         sql.exec("CREATE TABLE IF NOT EXISTS cfg (k TEXT PRIMARY KEY, v TEXT)");
         const probe: AlarmProbe = {
           case: url.searchParams.get("case") ?? "untouched",
@@ -518,7 +520,8 @@ export class Probe {
           await set(t);
           break;
         case "same-unawaited":
-          // As the workflow object does it: not awaited, with writes after it.
+          // Do what the workflow object does: do not await `setAlarm`, and
+          // write after it.
           detail.setTo = t;
           void storage.setAlarm(t);
           storage.transactionSync(() => log(storage, this.instance, "probe-write"));
@@ -588,7 +591,7 @@ export class Probe {
 
 export default {
   async fetch(request: Request, env: Env) {
-    // Fails closed: without the secret configured, every request is refused.
+    // If no secret is configured, refuse every request.
     if (!env.E2E_SECRET || request.headers.get("x-e2e-secret") !== env.E2E_SECRET) {
       return new Response("Forbidden", { status: 403 });
     }
@@ -604,7 +607,7 @@ export default {
     try {
       return await namespace.get(namespace.idFromName(name)).fetch(request);
     } catch (err) {
-      // What Cloudflare reports when it resets the object or refuses the request.
+      // Cloudflare sets these flags when it resets the object or refuses the request.
       const { retryable, overloaded, durableObjectReset } = err as Record<string, unknown>;
       return json({ objectError: String(err), retryable, overloaded, durableObjectReset }, 503);
     }

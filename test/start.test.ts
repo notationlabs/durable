@@ -239,8 +239,9 @@ test("INVALID_START_PARAMETERS is recorded and thrown after one client call", as
     type: "step-error",
     err: { code: "INVALID_START_PARAMETERS" },
   });
-  // A delivery in another instance checks the request before sending it,
-  // and records the same rejection without calling the client.
+  // In isolated mode, the delivery checks the request before it sends the
+  // request. The delivery records the same rejection without calling the
+  // client.
   expect(start).toHaveBeenCalledTimes(ISOLATED_DELIVERIES ? 0 : 1);
 });
 

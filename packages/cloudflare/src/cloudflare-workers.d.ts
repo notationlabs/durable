@@ -1,6 +1,7 @@
 declare module "cloudflare:workers" {
-  // The part of the class that this package uses. A Worker's own types
-  // declare the whole module, and the published types import from it.
+  // Declare only the parts of these classes that this package uses. A
+  // Worker's own types declare the whole module, and the published types of
+  // this package import from that declaration.
   export abstract class DurableObject<Env = unknown> {
     protected ctx: import("./storage").DurableObjectStateLike;
     protected env: Env;

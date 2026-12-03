@@ -23,8 +23,8 @@ export type NativeParams =
   | (Run & { scenario: "wait"; steps: number; ms: number })
   | { scenario: "child"; parent: string; index: number };
 
-// The same workflows as `durable.ts`, written for Cloudflare Workflows. One
-// class holds them all, so the Worker binds one workflow.
+// The workflows of `durable.ts`, written for Cloudflare Workflows. All of
+// them are in one class, so the Worker needs only one workflow binding.
 export class NativeWorkflow extends WorkflowEntrypoint<Env, NativeParams> {
   async run(event: WorkflowEvent<NativeParams>, step: WorkflowStep) {
     const params = event.payload;
@@ -76,9 +76,9 @@ export class NativeWorkflow extends WorkflowEntrypoint<Env, NativeParams> {
         await step.do("woke", () => mark("woke"));
         return;
 
-      // Cloudflare Workflows has no step that waits for another instance. The
-      // parent creates each child in a step and waits for an event, and the
-      // child's last step sends that event to the parent.
+      // Cloudflare Workflows has no step that waits for a child instance. So
+      // the parent creates each child in a step, then waits for an event. The
+      // last step of the child sends the event to the parent.
       case "children":
         await step.do("a", () => mark("a"));
         await Promise.all(
@@ -90,7 +90,7 @@ export class NativeWorkflow extends WorkflowEntrypoint<Env, NativeParams> {
                   params: { scenario: "child", parent: event.instanceId, index },
                 });
               } catch (err) {
-                // A second attempt of this step finds the child it created.
+                // On a retry of this step, the child already exists.
                 if (!String(err).includes("already_exists")) throw err;
               }
             });

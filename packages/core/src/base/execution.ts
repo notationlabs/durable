@@ -469,8 +469,8 @@ export class DeliveryLimitError extends Error {
 
   constructor(
     deliveries: number,
-    // Added to the message, such as why the destination's deliveries end and
-    // what to change.
+    // Text appended to the message. For example, why the destination's
+    // deliveries end, and what the user should change.
     hint?: string
   ) {
     super(

@@ -28,10 +28,10 @@ export interface SqliteDriver {
   query<Row>(sql: string): SqliteStatement<Row>;
   /**
    * Runs `fn` in one write transaction: it commits when `fn` returns and
-   * rolls back when `fn` throws. Implement it when the database does not
-   * accept `BEGIN` and `COMMIT` as statements, as Durable Object storage does
-   * not. When absent, the runtime runs `BEGIN IMMEDIATE`, `COMMIT` and
-   * `ROLLBACK` through `run`.
+   * rolls back when `fn` throws. Implement this method if the database does
+   * not accept `BEGIN` and `COMMIT` as statements. Durable Object storage is
+   * such a database. If this method is absent, the runtime runs
+   * `BEGIN IMMEDIATE`, `COMMIT` and `ROLLBACK` through `run`.
    */
   transaction?<R>(fn: () => R): R;
   close(): void;

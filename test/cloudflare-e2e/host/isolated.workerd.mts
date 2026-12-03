@@ -19,8 +19,8 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // The dispatcher starts each delivery in an instance of `IsolatedDeliveries`
 // over workerd's RPC, and the delivery calls the dispatcher back. Local
-// workerd puts every instance in one isolate, so these tests cover the calls
-// and not the CPU limit.
+// workerd runs every instance in one isolate. So these tests cover the calls,
+// but not the CPU limit.
 const { ISOLATED: namespace, ISOLATED_DELIVERIES: deliveries } = env as unknown as {
   ISOLATED: Namespace;
   ISOLATED_DELIVERIES: Namespace;

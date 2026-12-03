@@ -6,10 +6,10 @@ import { SqliteRuntime } from "@durable/sqlite-runtime";
 
 type Namespace = { newUniqueId(): unknown; get(id: unknown): any };
 
-// The store suite's CAS race case, run wholly inside the object's I/O context.
-// suites.workerd.mts skips it: there the test's promise is awaited from inside
-// the object, and with only that promise moved to the test's context this
-// case ends with ["b", "a"].
+// The CAS race case of the store suite, run entirely inside the I/O context
+// of the object. suites.workerd.mts skips this case. In that file, the object
+// awaits a promise that the test created. workerd then resumes the awaits in
+// a different order, and the case ends with ["b", "a"].
 test("retries an updater after an interleaved CAS conflict, inside the object", async () => {
   const namespace = (env as unknown as { CONFORMANCE: Namespace }).CONFORMANCE;
   const stub = namespace.get(namespace.newUniqueId());

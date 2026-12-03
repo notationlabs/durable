@@ -14,10 +14,11 @@ import {
 const base = process.env.BENCH_URL ?? "http://localhost:8798";
 const secret = process.env.BENCH_SECRET ?? "local";
 const repeat = Number(process.env.BENCH_REPEAT ?? 1);
-// A `Bench` object drives the measurements, and each Durable class holds the
-// executions in one object of the same name. Cloudflare decides where each
-// object runs, and the time of a call between two objects depends on it, so
-// the measurements are spread over `BENCH_OBJECTS` sets of objects.
+// A `Bench` object drives the measurements. Each Durable class keeps the
+// executions in one object with the same name as the `Bench` object.
+// Cloudflare decides where each object runs, and the time of a call between
+// two objects depends on their locations. So the measurements are spread
+// over `BENCH_OBJECTS` sets of objects.
 const id = `bench-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 const benches = Array.from({ length: Number(process.env.BENCH_OBJECTS ?? 3) }, (_, i) => `${id}-${i}`);
 
@@ -69,17 +70,17 @@ const rows: { scenario: Scenario; metric: string; workflow: string; measured: st
 
 type Samples = Record<string, number[]>;
 const samples = new Map<string, Samples>();
-// The same measurements for each set of objects, to show how far the sets differ.
+// The measurements grouped by set of objects, to show how much the sets differ.
 const samplesByBench = new Map<string, Samples>();
 // The round trips of the calls from step functions to the clock, by system.
 const roundTrips: Record<string, number[]> = {};
 const failures: string[] = [];
 const cell = (scenario: Scenario, system: SystemName) => `${scenario}/${system}`;
 
-// The start calls of the `toDurableObject` dispatchers, by instance of the
-// dispatcher, to a pool object that had run a delivery before. Cloudflare evicts an idle dispatcher, which loses its counts, so
-// they are read after each measurement, and the last read of each instance
-// holds all of that instance's start calls.
+// The start calls of the `toDurableObject` dispatchers, keyed by dispatcher
+// instance. When Cloudflare evicts an idle dispatcher, the dispatcher loses
+// its counts. So the script reads the counts after each measurement. The last
+// read of each instance holds all the start calls of that instance.
 const startsByInstance = new Map<string, { fresh: number[]; reused: number[] }>();
 
 async function readStarts(bench: string) {
@@ -167,14 +168,15 @@ const chosen = requested.length ? requested : [...SCENARIOS];
 for (const scenario of chosen) {
   const n = Math.ceil(iterations[scenario] * repeat);
   console.error(`${scenario}: ${n} measured on each system`);
-  // The first execution of a workflow in a new isolate also loads its code.
+  // Run each system once and discard the result. The first execution of a
+  // workflow in a new isolate also loads the workflow's code.
   for (const bench of benches) {
     for (const system of SYSTEMS) await measure(scenario, system, bench, false);
   }
   for (let i = 0; i < n; i++) {
     const bench = benches[i % benches.length];
-    // The systems take turns, and the order rotates, so that a slow minute
-    // on Cloudflare's side does not fall on one system.
+    // The systems take turns, and the order rotates on each round. This way
+    // a slow minute on Cloudflare's side is shared between the systems.
     const first = Math.floor(i / benches.length);
     for (let j = 0; j < SYSTEMS.length; j++) {
       await measure(scenario, SYSTEMS[(first + j) % SYSTEMS.length], bench, true);
@@ -182,7 +184,8 @@ for (const scenario of chosen) {
   }
 }
 
-// Times calls to Durable Objects that did not exist, against calls to ones that do.
+// Compare the time of a call to a new Durable Object with the time of a call
+// to an existing one.
 const objectsUrl = new URL(`${base}/objects`);
 objectsUrl.searchParams.set("n", "30");
 objectsUrl.searchParams.set("bench", benches[0]);

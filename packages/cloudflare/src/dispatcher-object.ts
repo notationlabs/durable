@@ -31,10 +31,10 @@ import type { DurableObjectStateLike } from "./storage";
 
 export type DispatcherObjectOptions<Router extends WorkflowRouter> = {
   /**
-   * Where the deliveries of the workflows run: one destination, such as
-   * `inDispatcher(router)`, or a map with one destination for each workflow
-   * of `Router`. With a map, a trigger of a workflow that has no entry is
-   * rejected. The limits of the deliveries are options of each destination.
+   * Where the workflows run. Pass one destination for every workflow, such
+   * as `inDispatcher(router)`, or a map from workflow ID to destination. With
+   * a map, a trigger for a workflow that is not in the map is rejected. Each
+   * destination takes its own limits, such as `concurrency`.
    */
   workflows: WorkflowDestinations<Router>;
   /** @default a logger that writes to `console` */
@@ -50,8 +50,8 @@ export type DispatcherObjectOptions<Router extends WorkflowRouter> = {
 };
 
 /**
- * `createDispatcherObject` runs every delivery of `router` in the object's
- * own isolate, with the limits of `inDispatcher`.
+ * `createDispatcherObject` runs every delivery in the object's own isolate.
+ * So it takes the limits of `inDispatcher` directly, instead of `workflows`.
  */
 export type DispatcherHostOptions<Router extends WorkflowRouter> = Omit<
   DispatcherObjectOptions<Router>,
@@ -59,18 +59,20 @@ export type DispatcherHostOptions<Router extends WorkflowRouter> = Omit<
 > &
   DestinationLimits & { router: Router };
 
-/** The shortest wait before claiming again while deliveries are in flight. */
+/** The shortest wait, in milliseconds, before the pump claims again while deliveries run. */
 const MIN_CLAIM_DELAY = 10;
 
 /**
- * The longest `alarm` waits for deliveries. Cloudflare stops an alarm handler
- * after 15 minutes. Deliveries still in flight carry on after it returns.
+ * The longest time, in milliseconds, that `alarm` waits for deliveries.
+ * Cloudflare stops an alarm handler after 15 minutes. Deliveries that are
+ * still running continue after `alarm` returns.
  */
 const MAX_ALARM_WAIT = 5 * 60_000;
 
 /**
- * An alarm this close to the clock is written again when the claim time
- * moves later, instead of being left to fire early.
+ * When the claim time moves later, an alarm less than this many milliseconds
+ * ahead of the clock is set again. An alarm further ahead is kept, and fires
+ * early.
  */
 const ALARM_MARGIN = 1_000;
 
@@ -91,30 +93,34 @@ const MAX_ALARM_RETRY_DELAY = 60_000;
  * the same turn as the write. If the object is evicted during a delivery, the
  * delivery's lease expires and the alarm delivers the execution again.
  *
- * Deliveries outside the dispatcher's isolate start only from the alarm
- * handler. Such a delivery calls the dispatcher back, and Cloudflare fails a
- * call when its chain of calls is about 15 calls deep. A delivery that the
- * dispatcher starts while it handles a call from another delivery is part
- * of that call's chain, so each delivery started that way makes the chain
- * two calls deeper. Cloudflare also counts a call as part of the newest
- * request that is still open in the object, whatever code made the call. So
- * the alarm handler claims and calls `start` in its first turn, before it
- * waits for any I/O, and does not claim for these routes again. Every other
- * path only sets the alarm, one millisecond ahead when an execution is due
- * and its route has a free slot.
+ * Deliveries that run outside the dispatcher's isolate start only from the
+ * alarm handler, because of a Cloudflare limit. Such a delivery calls the
+ * dispatcher back, and Cloudflare fails a call when its chain of calls is
+ * about 15 calls deep. If the dispatcher started a delivery while it handled
+ * a call from another delivery, the new delivery would join that call's
+ * chain. Each delivery started this way would make the chain two calls
+ * deeper. Cloudflare also adds every call that the object makes to the
+ * newest request that is still open in the object, whichever code makes the
+ * call. So the alarm handler claims and calls `start` in its first turn,
+ * before it waits for any I/O, and it does not claim for these routes again.
+ * Every other code path only sets the alarm. When an execution is due and
+ * its route has a free slot, the alarm is set one millisecond ahead.
  *
- * Deliveries in the dispatcher's isolate make no calls back, so a pump
- * claims them in the same turn as the write. While they are in flight the
- * pump claims again when one settles, when a write changes the claim time,
- * and when that time arrives. When none is in flight it stops, and the
- * alarm starts it again.
+ * Deliveries in the dispatcher's isolate make no calls back. For these
+ * deliveries, a loop called the pump claims in the same turn as the write.
+ * While deliveries are running, the pump claims again when a delivery
+ * settles, when a write changes the claim time, and when the claim time
+ * arrives. When no delivery is running, the pump stops, and the next alarm
+ * starts it again.
  *
- * With nothing left to claim, an alarm that is at most a lease ahead is left
- * to fire once. `alarm` then finds nothing to claim and sets no other alarm.
+ * When nothing is left to claim, an alarm that is about one lease ahead is
+ * not deleted. The alarm fires once, finds nothing to claim, and sets no new
+ * alarm.
  *
- * `DispatcherObject` builds a class on it, with a choice of where deliveries
- * run. Call `createDispatcherObject` directly only to write the class
- * yourself and run every delivery in the object's own isolate:
+ * `DispatcherObject` builds a Durable Object class on this function, and
+ * lets you choose where deliveries run. Call `createDispatcherObject`
+ * directly only if you write the class yourself. Every delivery then runs in
+ * the object's own isolate:
  *
  * ```ts
  * export class Dispatcher extends DurableObject {
@@ -141,11 +147,11 @@ function createHost(
 ) {
   const logger = options.logger ?? consoleLogger;
   const leaseDurations = routes.map((route) => route.limits.leaseDuration);
-  // An alarm this far ahead is at or before the end of the lease of a
-  // delivery that any route is about to start.
+  // An alarm at most this far ahead fires before the lease of any new
+  // delivery expires.
   const shortestLease = Math.min(...leaseDurations);
-  // The alarm that covers a lease is set at most this far ahead: when the
-  // longest lease expires, plus the redelivery delay.
+  // When nothing is left to claim, an alarm further ahead than this is
+  // deleted. The value is the longest lease plus the redelivery delay.
   const linger = Math.max(...leaseDurations) + REDELIVERY_DELAY_BASE;
   const { storage } = ctx;
 
@@ -162,8 +168,8 @@ function createHost(
     logger,
     emitter: invoker.workflowEndEmitter,
     routes,
-    // A delivery that settles frees a slot, which no write to the runtime
-    // reports when the settle fails.
+    // A delivery that settles frees its slot. If the settle fails, nothing is
+    // written to the runtime, so no commit wakes the object. Wake it here.
     onSlotFreed: () => {
       try {
         wake(true);
@@ -182,8 +188,9 @@ function createHost(
     maxWait: options.maxWait,
   });
 
-  // The time the alarm is set to, null when none is set, and undefined when
-  // unknown: after a restart or a failed write.
+  // The time the alarm is set to. It is null when no alarm is set. It is
+  // undefined when the time is unknown, such as after a restart or a failed
+  // write.
   let armedAt: number | null | undefined;
   // After `alarm` fails, the alarm is not set earlier than this.
   let retryAt = 0;
@@ -193,49 +200,51 @@ function createHost(
   let requested = false;
   let nudge: (() => void) | undefined;
   let pumping: Promise<void> | undefined;
-  // True while the alarm handler claims. The handler sets the alarm once
-  // after the claim, so the claim's commit does not.
+  // True while the alarm handler claims. The commit of that claim does not
+  // set the alarm, because the handler sets the alarm itself after the claim.
   let alarmClaiming = false;
-  // Ends the alarm handler's wait for the deliveries in this isolate. A
-  // second alarm runs only after the handler returns, so the handler stops
-  // waiting when a route outside the dispatcher can claim.
+  // Ends the alarm handler's wait for the deliveries in this isolate.
+  // Cloudflare runs the next alarm only after the handler returns, and only
+  // an alarm claims for a route outside the dispatcher. So the handler stops
+  // waiting when such a route can claim.
   let endAlarmWait: (() => void) | undefined;
 
   // Makes the alarm cover the earliest claim time, and returns whether that
-  // time has changed since the last call. Each alarm write is billed as a row
-  // written, so the alarm is written only when the one that is set does not
-  // cover that time:
+  // time has changed since the last call. Cloudflare bills each alarm write
+  // as a written row. So `arm` writes the alarm only when the current alarm
+  // does not cover the claim time. The cases are:
   //
-  // - An execution due later needs the alarm at its claim time. While a
-  //   delivery is in flight, an earlier alarm is left alone if it is more
-  //   than `ALARM_MARGIN` ahead of the clock: each lease renewal moves the
-  //   claim time later, and the alarm sets itself again when it fires.
-  // - An execution due now, which the pump of this instance is about to
-  //   claim, needs the alarm only in case the instance stops first. Any alarm
-  //   within a lease of the clock covers it. A claim then moves the claim
-  //   time to about the same time, the end of the lease, so the admission and
-  //   the claim share one write. With `strict`, or when the execution's
-  //   route has no free slot, nothing here is about to claim and the alarm
-  //   is set to the clock. The alarm handler then waits in the pump for the
-  //   deliveries in this isolate.
-  // - An execution due now on a route whose deliveries run outside the
-  //   dispatcher, with a free slot, is claimed only by the alarm handler, so
-  //   the alarm is set to the clock. An alarm already at or behind the clock
-  //   covers it, so many writes in a row share one alarm. A handler that
-  //   waits for the deliveries in this isolate stops waiting, so that the
-  //   next alarm can run.
-  // - A route whose deliveries run outside the dispatcher and that holds
-  //   every slot cannot claim before one of its leases ends, so its claim
-  //   time is the end of its earliest lease. A delivery that settles before
-  //   then sets the alarm through `onSlotFreed`.
-  // - With nothing to claim, an alarm that fires within `linger` is left to
-  //   fire and find nothing: that costs a request, which is less than the
-  //   write that deletes it, and it covers the next execution to arrive.
+  // - An execution that is due later needs the alarm at its claim time.
+  //   While a delivery is running, an earlier alarm is kept if it is more
+  //   than `ALARM_MARGIN` ahead of the clock. Each lease renewal moves the
+  //   claim time later, and the early alarm sets the alarm again when it
+  //   fires.
+  // - An execution that is due now, and that the pump of this instance is
+  //   about to claim, needs the alarm only in case the instance stops before
+  //   the claim. Any alarm within one lease of the clock covers it. The claim
+  //   moves the claim time to the end of the new lease, which is about the
+  //   same time. So the admission and the claim need only one alarm write.
+  //   With `strict`, or when the execution's route has no free slot, the pump
+  //   is not about to claim, and the alarm is set to the clock. The alarm
+  //   handler then waits in the pump for the deliveries in this isolate.
+  // - An execution that is due now on a route outside the dispatcher, where
+  //   the route has a free slot, can be claimed only by the alarm handler. So
+  //   the alarm is set to the clock. An alarm that is already at or before
+  //   the clock is kept, so many writes in a row need only one alarm write.
+  //   If the alarm handler is waiting for the deliveries in this isolate, it
+  //   stops waiting, so that the next alarm can run.
+  // - A route outside the dispatcher that has no free slot cannot claim until
+  //   one of its leases ends. So its claim time is the end of its earliest
+  //   lease. If a delivery settles before then, `onSlotFreed` sets the alarm.
+  // - When nothing is due, an alarm within `linger` of the clock is kept. The
+  //   alarm fires and finds nothing. That costs one request, which is cheaper
+  //   than the write that deletes the alarm. The kept alarm also covers the
+  //   next execution that arrives.
   //
-  // The alarm is never set to the clock itself: on Cloudflare an alarm set
-  // inside the alarm handler to the handler's own scheduled time fires up to
-  // a minute late, and the clock in the handler often reads that time. One
-  // millisecond later fires on time.
+  // "Set to the clock" means one millisecond after the clock. Inside the
+  // alarm handler, the clock often reads the handler's own scheduled time. On
+  // Cloudflare, an alarm that the handler sets to its own scheduled time
+  // fires up to a minute late. An alarm one millisecond later fires on time.
   const arm = (strict = false) => {
     const { next: at, free, remote } = loop.claimTimes();
     const changed = at !== claimAt;
@@ -287,25 +296,28 @@ function createHost(
   };
 
   const run = async () => {
-    // Other writes may be mid-turn when a commit starts the pump. This await
-    // also makes `pump` assign `pumping` before the `finally` below clears it.
+    // A commit can start the pump while other writes in the same turn are
+    // not finished, so wait for them. The wait also makes `pump` assign
+    // `pumping` before the `finally` below clears it.
     await Promise.resolve();
     try {
       while (requested || loop.waiting > 0) {
         requested = false;
         await loop.tick();
-        // The tick has claimed what it could, so nothing is about to claim an
-        // execution that is still due, unless a write has asked for another.
+        // The tick has claimed all that it could. An execution that is still
+        // due will not be claimed soon, unless a write has requested another
+        // tick. So `arm` is strict unless a write has requested a tick.
         arm(!requested);
         if (requested || loop.waiting === 0) continue;
         let timer: ReturnType<typeof setTimeout> | undefined;
         await new Promise<void>((resolve) => {
           nudge = resolve;
           void loop.returned().then(resolve);
-          // A route with every slot busy claims when a delivery returns or settles.
-          // While the alarm handler waits here, no alarm can fire, so the
-          // wait also ends when a route outside the dispatcher can claim.
-          // The `arm` that follows then ends the handler's wait.
+          // The wait ends when a delivery returns or settles, because that
+          // frees a slot. While the alarm handler waits here, no other alarm
+          // can fire. So during the alarm handler, the wait also ends when a
+          // route outside the dispatcher can claim. The `arm` call after the
+          // wait then ends the alarm handler's wait.
           const { free, remote } = loop.claimTimes();
           const at =
             endAlarmWait && remote !== null && (free === null || remote < free) ? remote : free;
@@ -334,7 +346,8 @@ function createHost(
     ctx.waitUntil(
       pumped.catch((err) => {
         logger.error({ err }, "Failed to claim due executions");
-        // The alarm may be a lease away, and it is what runs the pump again.
+        // Only the alarm runs the pump again, and the alarm may be a whole
+        // lease away.
         try {
           arm(true);
         } catch (err) {
@@ -391,12 +404,12 @@ function createHost(
     },
 
     /**
-     * Claims what is due and starts the deliveries, without waiting for the
-     * deliveries outside the dispatcher's isolate. With routes in the
-     * dispatcher's isolate, it then runs the pump, so that the object stays
-     * in memory while their deliveries run. It resolves when none is in
-     * flight, when a route outside the dispatcher can claim, or after
-     * `MAX_ALARM_WAIT`.
+     * Claims the executions that are due and starts their deliveries. It
+     * does not wait for deliveries outside the dispatcher's isolate. If some
+     * routes run in the dispatcher's isolate, it then runs the pump, so that
+     * the object stays in memory while those deliveries run. It resolves
+     * when no such delivery is running, when a route outside the dispatcher
+     * can claim, or after `MAX_ALARM_WAIT`.
      *
      * Cloudflare runs a rejected alarm handler again six times and then drops
      * the alarm. So a failure here is logged and the alarm is set to a later
@@ -434,7 +447,8 @@ function createHost(
         );
         logger.error({ err, delay }, "The alarm failed, and is set to run again");
         retryAt = Date.now() + delay;
-        // Unknown, so that the next write sets the alarm from the claim time.
+        // Mark the alarm time as unknown, so that the next `arm` writes the
+        // alarm from the claim time.
         armedAt = undefined;
         await storage.setAlarm(retryAt);
       } finally {
@@ -473,8 +487,8 @@ function rejectWorkflowsWithoutDestination(runtime: SqliteRuntime, routes: Route
 
 export interface DispatcherObjectInstance<Router extends WorkflowRouter> {
   /**
-   * The host: `durable.runtime` for the local SDK, stores and effects, and
-   * `durable.invoker`. The first read creates the runtime's tables.
+   * The host. Use `durable.runtime` for the local SDK, stores and effects.
+   * The first read of `durable` creates the runtime's tables.
    */
   readonly durable: ReturnType<typeof createDispatcherObject<Router>>;
   /** Serves the trigger, poll, wait, list, events and cancel routes. */
@@ -489,9 +503,9 @@ export type DispatcherObjectClass<Router extends WorkflowRouter> = new (
 ) => DurableObject & DispatcherObjectInstance<Router>;
 
 /**
- * Returns the class of the dispatcher, the Durable Object that holds the
- * execution records and the alarm, claims the executions that are due and
- * starts their deliveries. Export it under the `class_name` that
+ * Returns the class of the dispatcher. The dispatcher is the Durable Object
+ * that holds the execution records and the alarm. It claims the executions
+ * that are due and starts their deliveries. Export the class under the `class_name` that
  * `wrangler.jsonc` binds:
  *
  * ```ts

@@ -64,9 +64,10 @@ export class SqliteHeapClient implements HeapClient {
   }
 
   /**
-   * The record `readStep` returns for every step of an execution that has
-   * one, by step key. A host that runs a delivery away from the database
-   * sends these with the delivery, so the delivery reads them without a call.
+   * Returns the latest record of each step of an execution, by step key.
+   * These are the records that `readStep` returns. A host that runs a
+   * delivery away from the database sends these records with the delivery.
+   * The delivery can then read its steps without a call to the host.
    */
   readSteps(executionId: string): Map<string, HeapRecord> {
     return new Map(

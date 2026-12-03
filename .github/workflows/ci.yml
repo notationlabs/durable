@@ -22,11 +22,12 @@ jobs:
       - run: pnpm exec pok build
       - run: pnpm exec pok typecheck
       - run: pnpm exec pok test bun
-      # The same suites, with every delivery sent through the remote runtime
-      # that a Cloudflare object uses to run it in another instance.
+      # Run the same suites again. Each delivery runs as it does in a separate
+      # Cloudflare Worker: it reaches the runtime only through encoded calls.
       - run: pnpm exec pok test isolated
-      # Node cannot resolve the extensionless imports in the private packages'
-      # source. tsx loads it, in the suite and in the processes the suite starts.
+      # The private packages' source has imports without file extensions, which
+      # Node cannot resolve. tsx can. NODE_OPTIONS also loads tsx in the child
+      # processes that the suite starts.
       - run: node ./node_modules/vitest/vitest.mjs run
         env:
           NODE_OPTIONS: --import tsx

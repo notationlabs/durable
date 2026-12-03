@@ -5,22 +5,23 @@ import { defineConfig } from "vitest/config";
 
 const file = (path: string) => fileURLToPath(new URL(path, import.meta.url));
 
-// The plugin names the script under test after the project, and a binding in
-// another script reaches it by that name.
+// The plugin names the script under test after the project. A binding in
+// the second script uses this name to reach the script under test.
 const NAME = "service";
 const SCRIPT_UNDER_TEST = `vitest-plugin-runner-${NAME}`;
 
 export default defineConfig({
   plugins: [
     cloudflareTest(async () => {
-      // The plugin runs an auxiliary Worker as it is, so it is bundled first.
+      // The plugin does not bundle an auxiliary Worker, so bundle it here.
       const deliveries = file("./dist/deliveries.mjs");
       await build({
         entryPoints: [file("./deliveries.ts")],
         outfile: deliveries,
         bundle: true,
         format: "esm",
-        // Leaves the Node built-ins, such as `crypto`, to workerd's nodejs_compat.
+        // Do not bundle Node built-ins such as `crypto`. workerd provides them
+        // with nodejs_compat.
         platform: "node",
         external: ["cloudflare:*"],
         logLevel: "warning",
@@ -46,7 +47,8 @@ export default defineConfig({
   ],
   test: {
     name: NAME,
-    // Not *.test.ts, and .mts so that neither the root vitest run nor `tsc -p test` picks it up.
+    // These files do not end in .test.ts and are .mts files, so that the root
+    // vitest run and `tsc -p test` do not pick them up.
     include: ["*.workerd.mts"],
   },
 });

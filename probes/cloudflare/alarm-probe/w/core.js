@@ -225,7 +225,7 @@ export class Marks extends DurableObject {
   }
 }
 
-// One more hop between the caller and the dispatcher, as the bench's Bench object adds.
+// Adds one hop between the caller and the dispatcher, like the `Bench` object in the bench.
 export class Relay extends DurableObject {
   async go(u) {
     const res = await handler.fetch(new Request(u), this.env);

@@ -27,7 +27,8 @@ function createDispatcher(binding: "QUEUED" | "CAPTURED") {
     url: "http://object/durable",
     fetch: (input, init) => namespace.get(id).fetch(new Request(input, init)),
   });
-  // The messages this dispatcher has sent and no test has taken.
+  // Remove and return the messages that this dispatcher has sent and that no
+  // test has taken yet.
   const take = () => {
     const mine = captured.filter((message) => message.dispatcherId === id.toString());
     for (const message of mine) captured.splice(captured.indexOf(message), 1);
@@ -40,7 +41,8 @@ function createDispatcher(binding: "QUEUED" | "CAPTURED") {
     runInDurableObject(namespace.get(id) as never, (instance: CapturedWorkflows) =>
       instance.durable.runtime.executions.get(executionId)
     );
-  // Begins the delivery under `lease` as a consumer of another protocol version would.
+  // Begin the delivery under `lease` with a different protocol version, like
+  // a consumer from another release.
   const beginAsOtherVersion = (lease: ExecutionLease) =>
     runInDurableObject(namespace.get(id) as never, (instance: CapturedWorkflows) =>
       instance.durable.deliveries.durableBeginDelivery({ ...lease, protocol: DELIVERY_PROTOCOL + 1 })
@@ -48,7 +50,8 @@ function createDispatcher(binding: "QUEUED" | "CAPTURED") {
   return { sdk, take, alarms, evict, record, beginAsOtherVersion };
 }
 
-// Hands messages to the consumer as a queue would, and reports what it did with each.
+// Hand messages to the consumer as a queue does. Return what the consumer did
+// with each message: "ack", "retry" or "pending".
 async function deliver(messages: DeliveryMessage[]) {
   const results = messages.map(() => "pending");
   await consume("CAPTURED")(
@@ -132,7 +135,8 @@ test("a begin with another protocol version is refused, and the execution is sen
   await expect.poll(() => captured.length, { timeout: 5_000 }).toBeGreaterThan(0);
   const messages = take();
   expect(messages.map((next) => next.lease.token)).toEqual([message.lease.token + 1]);
-  // The refusal released the lease. A lease left to expire would count.
+  // The refusal released the lease, so the count of expired deliveries is
+  // still 0.
   expect(await record(execution.executionId)).toMatchObject({ expiredDeliveryCount: 0 });
 
   expect(await deliver(messages)).toEqual(["ack"]);
@@ -187,7 +191,7 @@ test("the leases that deliveries hold stay within the concurrency", async () => 
   let rounds = 0;
   for (let done = 0; done < executions.length; rounds++) {
     await expect.poll(() => captured.length, { timeout: 5_000 }).toBeGreaterThan(0);
-    // Wait for any further message of the same claim.
+    // Wait for the other messages of the same claim.
     await sleep(50);
     const messages = take();
     expect(messages.length).toBeLessThanOrEqual(CONCURRENCY);

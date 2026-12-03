@@ -71,9 +71,10 @@ type State = {
   exports?: object;
 };
 
-// A `ctx` that counts the rows and the alarm writes of the runtime, and the
-// time a `waitUntil` promise is in progress. The driver reads every cursor to
-// its end with `toArray`, and the cursor's counts are final after that.
+// Wrap `ctx` so that it counts the rows that the runtime reads and writes,
+// the alarm writes, and the time during which a `waitUntil` promise is in
+// progress. The runtime's driver always reads a cursor to the end with
+// `toArray`. After `toArray`, the row counts of the cursor are final.
 function counted(ctx: State, usage: Usage, begin: () => () => void) {
   const { storage } = ctx;
   return {
@@ -115,8 +116,8 @@ function counted(ctx: State, usage: Usage, begin: () => () => void) {
 
 type DispatcherClass = ReturnType<typeof DispatcherObject<Router>>;
 
-// The dispatcher class under test, with counters for what Cloudflare bills.
-// The counters add no call and no write of their own.
+// Add counters for what Cloudflare bills to a dispatcher class. The counters
+// do not make any calls or writes themselves.
 function counting(Base: DispatcherClass) {
   return class extends (Base as any) {
     private storage: Storage;
@@ -143,14 +144,14 @@ function counting(Base: DispatcherClass) {
       super(ctx, env);
       this.storage = ctx.storage;
       const state = counted(ctx, this.counts, () => this.begin());
-      // The destinations read it to count the deliveries they start.
+      // `countStarts` reads `usage` to count the deliveries that a destination starts.
       (state as { usage?: Usage }).usage = this.counts;
       this.ctx = state;
     }
 
-    // Counts a request, an alarm, a call or a promise as in progress until
-    // the returned function is called. Cloudflare bills an object's duration
-    // once for any number of them at the same time.
+    // Mark a request, an alarm, a call or a promise as in progress. Call the
+    // returned function when it ends. Cloudflare bills the duration of an
+    // object only once when several of these are in progress at the same time.
     begin() {
       if (this.inProgress++ === 0) this.activeSince = Date.now();
       return () => {
@@ -216,13 +217,12 @@ function counting(Base: DispatcherClass) {
   } as unknown as DispatcherClass;
 }
 
-// The most start times that a dispatcher keeps.
 const MAX_START_TIMES = 2_000;
 
-// Counts each delivery that a destination starts on the dispatcher's usage,
-// and times each start call. A start in a slot that this instance of the
-// dispatcher has not used before reaches a new `WorkflowObject` instance,
-// because each bench names a new dispatcher.
+// Wrap a destination so that it counts each delivery in the dispatcher's
+// usage and times each start call. Each bench creates a new dispatcher. So
+// when this dispatcher instance starts a delivery in a slot for the first
+// time, the start call goes to a new `WorkflowObject` instance.
 function countStarts<D extends { connect(dispatcher: any): any }>(destination: D): D {
   return {
     ...destination,
@@ -280,8 +280,7 @@ export class QueueDispatcher extends counting(
   })
 ) {}
 
-// Runs the deliveries of `ObjectDispatcher` in a pool of reused instances, and
-// reports each delivery's wall time to the dispatcher's `Ledger`.
+// Report the wall time of each delivery to the dispatcher's `Ledger`.
 export class Workflows extends WorkflowObject({ router, dispatcher: (env) => env.OBJECT }) {
   async durableStartDelivery(request: Parameters<InstanceType<ReturnType<typeof WorkflowObject>>["durableStartDelivery"]>[0]) {
     const ctx = this.ctx;
@@ -294,10 +293,10 @@ export class Workflows extends WorkflowObject({ router, dispatcher: (env) => env
   }
 }
 
-// What one dispatcher's deliveries outside it have reported. One instance
-// for each dispatcher, named after the dispatcher's ID.
+// Holds the counts that the remote deliveries of one dispatcher report. Each
+// dispatcher has its own `Ledger`, named after the dispatcher's ID.
 export class Ledger extends DurableObject {
-  // The Cloudflare package's declaration of `ctx.storage` leaves out the key-value API.
+  // The Cloudflare package's type of `ctx.storage` does not include the key-value API.
   private get kv() {
     return this.ctx.storage as unknown as {
       put(key: string, value: unknown): Promise<void>;
@@ -327,21 +326,21 @@ export class Ledger extends DurableObject {
   ping() {}
 }
 
-// What the driver does to one system. `Execution` is whatever the system
-// returns for a started execution.
+// The operations that the driver runs on one system. `Execution` is the
+// value that the system returns when it starts an execution.
 type System<Execution = any> = {
   start(scenario: Scenario, run: Run): Promise<Execution>;
   startBurst(run: Run, count: number): Promise<Execution[]>;
   // Starts `count` executions of the workflow whose steps wait.
   startWaits(run: Run, wait: { steps: number; ms: number }, count: number): Promise<Execution[]>;
-  // Resolves when the execution has completed, in the way a caller in a
-  // Worker waits for a result. `pollMs` is the interval between two reads of
-  // the status, where the system has no call that waits.
+  // Resolves when the execution has completed. It waits in the same way as a
+  // caller in a Worker. If the system has no call that waits for the result,
+  // it reads the status every `pollMs` milliseconds.
   completed(execution: Execution, pollMs?: number): Promise<void>;
   signal(execution: Execution, run: Run): Promise<void>;
-  // The cost pass reads what a Durable object has been billed for from the
-  // object, and what Cloudflare Workflows has, later, from Cloudflare's
-  // analytics by instance ID.
+  // The cost pass reads the usage of a Durable system from the dispatcher
+  // with `usage`. For Cloudflare Workflows, it reads the usage later from
+  // Cloudflare's analytics, with the IDs from `instanceIds`.
   usage?(): Promise<Usage & { remote: Remote }>;
   instanceIds?(execution: Execution, scenario: CostScenario): string[];
 };
@@ -384,7 +383,6 @@ function durable(
   };
 }
 
-// The interval between two reads of an instance's status.
 const NATIVE_POLL_MS = 10;
 
 function native(binding: NativeBinding): System<NativeInstance> {
@@ -423,8 +421,8 @@ function native(binding: NativeBinding): System<NativeInstance> {
   };
 }
 
-// The arrival times of the two timed calls that `mark` in `shared.ts` makes,
-// and how long its warm-up call took.
+// For each label: the arrival times of the two `mark` calls that `mark` in
+// `shared.ts` makes, and the time of its warm-up call.
 type Marks = Map<string, [number?, number?, number?]>;
 type Metrics = Record<string, number | number[]>;
 type Context = {
@@ -434,7 +432,7 @@ type Context = {
   marked(...labels: string[]): Promise<Record<string, Marked>>;
 };
 type Marked = {
-  // When the step function started, and when it carried on after reporting.
+  // When the step function started, and when it continued after it called the clock.
   started: number;
   reported: number;
   roundTrip: number;
@@ -447,8 +445,8 @@ function read(marks: Marks, label: string): Marked {
 }
 
 // Each function runs one execution, or one burst, and returns its
-// measurements in milliseconds. A time read with `Date.now()` here follows an
-// awaited call, so this object's clock is current when it is read.
+// measurements in milliseconds. Every `Date.now()` here comes after an
+// awaited call, so the clock of this object is current.
 const measures: Record<Scenario, (context: Context) => Promise<Metrics>> = {
   async start({ system, run, marked }) {
     const t0 = Date.now();
@@ -460,7 +458,7 @@ const measures: Record<Scenario, (context: Context) => Promise<Metrics>> = {
     return {
       accepted: accepted - t0,
       firstStep: start.started - t0,
-      // Without the time the step function spent reporting to the clock.
+      // Subtract the time that the step function spent calling the clock.
       result: result - t0 - (start.reported - start.started),
     };
   },
@@ -500,9 +498,10 @@ const measures: Record<Scenario, (context: Context) => Promise<Metrics>> = {
 
   async signal({ system, run, marked }) {
     const execution = await system.start("signal", run);
-    // The wait is the workflow's first step, so it has begun by now. A signal
-    // usually arrives long after that, with no call to the execution in
-    // between, so the driver sends none either.
+    // The wait is the first step of the workflow, so it has begun after this
+    // sleep. In real use, a signal usually arrives long after the wait
+    // begins, with no other call to the execution in between. So the driver
+    // makes no other call either.
     await sleep(SIGNAL_AFTER_MS);
     const sent = Date.now();
     await system.signal(execution, run);
@@ -536,14 +535,14 @@ const measures: Record<Scenario, (context: Context) => Promise<Metrics>> = {
 
 const MARK_TIMEOUT_MS = 120_000;
 const SIGNAL_AFTER_MS = 3_000;
-// A Durable object's last delivery settles just after the caller sees the
-// result, and a delivery outside it reports to the ledger after that.
+// A Durable dispatcher settles its last delivery just after the caller sees
+// the result. A remote delivery reports to the `Ledger` after that.
 const COST_SETTLE_MS = 3_000;
 const COST_POLL_MS = 250;
 
-// Runs a scenario with step functions that make no call to the clock, and
-// returns what it was billed for: the counts of the Durable object, or the
-// IDs of the Cloudflare Workflows instances.
+// Runs a scenario with step functions that do not call the clock. Returns
+// the billed usage of a Durable system, or the IDs of the Cloudflare
+// Workflows instances.
 async function cost(system: System, scenario: CostScenario, bench: string, repeats: number) {
   const before = await system.usage?.();
   const instances: string[] = [];
@@ -585,9 +584,10 @@ async function cost(system: System, scenario: CostScenario, bench: string, repea
 const json = (value: unknown, status = 200) =>
   new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
 
-// Drives one measurement per request, and is the clock of every measurement:
-// step functions of all three systems call `mark`, and the driver reads its
-// own times in this object too. So no figure compares two machines' clocks.
+// Drives one measurement per request. It is also the clock of every
+// measurement: the step functions of every system call `mark` on it, and the
+// driver reads its own times here too. So no figure compares the clocks of
+// two machines.
 export class Bench extends DurableObject<Env> {
   private runs = new Map<string, Marks>();
   private pending: { run: string; labels: string[]; resolve(): void }[] = [];
@@ -599,7 +599,7 @@ export class Bench extends DurableObject<Env> {
     const marks = this.marksOf(run);
     let times = marks.get(label);
     if (!times) marks.set(label, (times = []));
-    // A step function that runs twice keeps its first times.
+    // If a step function runs twice, keep the times of the first run.
     if (times[call] === undefined) {
       times[call] = now;
       if (call === 0) times[2] = warmMs;
@@ -640,9 +640,9 @@ export class Bench extends DurableObject<Env> {
     return Object.fromEntries(labels.map((label) => [label, read(marks, label)]));
   }
 
-  // Times a call to a Durable Object that did not exist before the call, as
-  // each `toDurableObject` delivery makes, against a call on a new stub to an
-  // object that exists and has just been called.
+  // Compare two times. The first time is a call to a new Durable Object,
+  // like the call that starts a `toDurableObject` delivery. The second time
+  // is a call on a new stub to the same object, which now exists.
   private async objects(n: number) {
     const fresh: number[] = [];
     const existing: number[] = [];
@@ -659,9 +659,9 @@ export class Bench extends DurableObject<Env> {
     return { fresh, existing };
   }
 
-  // The bursts of the load test, by run. A burst's trigger calls go from this
-  // object to the dispatcher, so this object is one more hop in front of the
-  // dispatcher, as a caller in another Durable Object is.
+  // The bursts of the load test, keyed by run. This object sends the trigger
+  // calls of a burst to the dispatcher. So the calls take one extra hop, like
+  // calls from a caller in another Durable Object.
   private bursts = new Map<string, { t0: number; count: number; accepted?: number; error?: string }>();
 
   private startLoad(name: SystemName, bench: string, count: number) {
@@ -765,7 +765,7 @@ const DISPATCHERS = {
 
 export default {
   async fetch(request: Request, env: Env) {
-    // Fails closed: without the secret configured, every request is refused.
+    // If no secret is configured, refuse every request.
     if (!env.BENCH_SECRET || request.headers.get("x-bench-secret") !== env.BENCH_SECRET) {
       return new Response("Forbidden", { status: 403 });
     }

@@ -4,13 +4,17 @@ import { createHttpSdkFactory } from "../../packages/durable/dist/client.js";
 import type { Router } from "./workflows";
 
 // Usage: E2E_URL=http://localhost:8799 [E2E_SECRET=...] tsx run.ts [scenario ...]
-// With no scenario names, runs the quick set. `E2E_OBJECT` picks the Durable
-// Object name, so runs against a deployed Worker can start from a clean object.
-// `E2E_MODE` picks the class: `isolated` runs each delivery in another
-// instance, `inline` runs it in the object, and `isolated-limit` and
-// `inline-limit` also fail an execution at its third expired delivery.
+// With no scenario names, the script runs the quick set.
+// - `E2E_OBJECT` sets the name of the Durable Object. Use a new name to start
+//   from an empty object on a deployed Worker.
+// - `E2E_MODE` selects the dispatcher class:
+//   - `isolated` runs each delivery in a separate Durable Object instance.
+//   - `inline` runs each delivery in the dispatcher.
+//   - `isolated-limit` and `inline-limit` work like `isolated` and `inline`,
+//     but an execution fails when its third delivery in a row expires.
 const base = process.env.E2E_URL ?? "http://localhost:8799";
-// The suffix keeps apart two runs that start in the same millisecond.
+// The random suffix gives different names to two runs that start in the
+// same millisecond.
 const object =
   process.env.E2E_OBJECT ?? `run-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 const mode = process.env.E2E_MODE ?? "isolated";
@@ -24,8 +28,9 @@ const sdk = createHttpSdkFactory<Router>()({
   fetchOptions: { headers },
 });
 
-// The SDK appends route names to `url`, so the object name travels as a header
-// would not reach the routing Worker; it goes in the query string instead.
+// The SDK appends a route name to `url` for each request. Add the object
+// name, the mode and the jurisdiction to the query string of each request,
+// so that the routing Worker can find the Durable Object.
 const originalFetch = globalThis.fetch;
 globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
   if (typeof input === "string" && input.startsWith(base)) {
@@ -249,8 +254,8 @@ const scenarios: Record<string, () => Promise<unknown>> = {
     };
   },
 
-  // Like `inflight`, but sends no request while the delivery runs, so only the
-  // pending timer can keep the object in memory.
+  // Like `inflight`, but sends no request while the delivery runs. So only
+  // the pending timer can keep the object in memory.
   async inflightQuiet() {
     const tag = `quiet-${Date.now()}`;
     const ms = Number(process.env.E2E_HOLD_MS ?? 120_000);
@@ -297,9 +302,10 @@ const scenarios: Record<string, () => Promise<unknown>> = {
     };
   },
 
-  // A delivery started by the alarm that runs longer than the alarm handler
-  // waits. With `E2E_SAMPLE_MS` it reads the alarm time at that interval;
-  // without it, it sends no request until the hold should have ended.
+  // The alarm starts a delivery, and the delivery runs for longer than the
+  // alarm handler waits. With `E2E_SAMPLE_MS`, the driver reads the alarm
+  // time every `E2E_SAMPLE_MS` milliseconds. Without it, the driver sends no
+  // request until the delivery should have ended.
   async alarmHold() {
     const tag = `alarmhold-${Date.now()}`;
     const ms = Number(process.env.E2E_HOLD_MS ?? 17 * 60_000);
@@ -396,8 +402,8 @@ async function probe(name: string, path: string): Promise<any> {
   }
 }
 
-// A new Worker version takes time to reach every location, and until it does
-// some requests fail, so arming is retried until the object confirms it.
+// A new Worker version takes time to reach every location. Until then, some
+// requests fail. So retry until the object confirms that the probe is armed.
 async function armProbe(name: string, query: string) {
   for (let attempt = 0; attempt < 10; attempt++) {
     const armed = await probe(name, `/probe/alarm-case?${query}`);
@@ -407,7 +413,8 @@ async function armProbe(name: string, query: string) {
   throw new Error(`could not arm ${name}`);
 }
 
-// The alarm handler runs of one probe object. `ms` counts from the first run.
+// Read the runs of the alarm handler of one probe object. `ms` counts from
+// the first run.
 async function probeRuns(name: string) {
   const state = await probe(name, "/probe/state");
   const runs = (state.log ?? [])
@@ -434,8 +441,8 @@ async function probeRuns(name: string) {
 }
 
 Object.assign(scenarios, {
-  // What an alarm does after its handler sets it, or leaves it, on the first
-  // run. Each case runs on fresh objects.
+  // On the first run, the alarm handler sets the alarm again or leaves it.
+  // Record what Cloudflare does next. Each case runs on new objects.
   async "alarm-set"() {
     const cases = [
       "untouched",
@@ -472,8 +479,8 @@ Object.assign(scenarios, {
     return { early, late };
   },
 
-  // How Cloudflare runs an alarm handler again after it throws. `fail-0` is
-  // read only at the end, in case reading an object changes what happens.
+  // Record how Cloudflare retries an alarm handler that throws. The driver
+  // reads `fail-0` only at the end, in case a read changes the behaviour.
   async "alarm-fail"() {
     const waitMs = Number(process.env.E2E_FAIL_WAIT_MS ?? 10 * 60_000);
     const untouched = [`${object}-fail-0`];
@@ -493,7 +500,7 @@ Object.assign(scenarios, {
       samples.push(await Promise.all(sampled.map(probeRuns)));
     }
     const final = await Promise.all([...untouched, ...sampled].map(probeRuns));
-    // An alarm set after the retries have stopped.
+    // Set a new alarm after the retries have stopped.
     await armProbe(`${object}-fail-1`, "case=untouched&peek&delay=1000");
     await sleep(8_000);
     const afterNewAlarm = await probeRuns(`${object}-fail-1`);
@@ -665,9 +672,9 @@ Object.assign(scenarios, {
     };
   },
 
-  // The time from the end of one step function to the start of the next, on
-  // the clock of the instance that runs them. Recording the first step's
-  // result is the only work in between.
+  // Measure the time from the end of one step function to the start of the
+  // next one, on the clock of the instance that runs them. The only work in
+  // between is to record the result of the first step.
   async "step-cost"() {
     const n = Number(process.env.E2E_REPEATS ?? 30);
     const gaps: number[] = [];
@@ -826,10 +833,11 @@ Object.assign(scenarios, {
     };
   },
 
-  // A step that spins without I/O for `E2E_SPIN_ROUNDS` rounds. The driver's
-  // clock times it, because the Worker's clock stands still during the loop.
-  // With `E2E_SPIN_QUIET_MS` the driver sends nothing for that long after the
-  // trigger, so no request arrives during the spin.
+  // A step that spins without I/O for `E2E_SPIN_ROUNDS` rounds. The driver
+  // measures the spin with its own clock, because the clock of the Worker
+  // does not move during the loop. With `E2E_SPIN_QUIET_MS`, the driver sends
+  // no request for `E2E_SPIN_QUIET_MS` after the trigger, so that no request
+  // arrives during the spin.
   async spin() {
     const tag = `spin-${Date.now()}`;
     const rounds = Number(process.env.E2E_SPIN_ROUNDS ?? 10);
@@ -855,7 +863,7 @@ Object.assign(scenarios, {
     const doneAfterMs = Date.now() - t0;
     let forced: unknown;
     if (view?.status !== "completed") {
-      // Stops an execution that would otherwise be delivered and spin again.
+      // Without the cancellation, the execution is delivered again and spins again.
       forced = await sdk.cancel(ack.executionId, { force: true }).catch((err) => String(err));
     }
     const found = await evidence(ack.executionId, tag, t0);
@@ -949,7 +957,7 @@ Object.assign(scenarios, {
         nextReport += 60_000;
         console.log(JSON.stringify({ soak: run, t: Date.now() - t0, triggered: n, errors: errors.length, lost: lost.length }));
       }
-      // Uneven gaps with the mean of the rate.
+      // Exponential gaps between triggers, with a mean of 1 / `rate` seconds.
       await sleep((-Math.log(1 - Math.random()) * 1000) / rate);
     }
     await Promise.all(pending);
@@ -1026,7 +1034,7 @@ Object.assign(scenarios, {
       };
     };
 
-    // The longest delay is 30 s.
+    // The longest delay in the mix is 30 s, so wait longer than that.
     await sleep(Number(process.env.E2E_SETTLE_MS ?? 45_000));
     const atEnd = await inspect();
     console.log(JSON.stringify({ soak: run, atEnd }));

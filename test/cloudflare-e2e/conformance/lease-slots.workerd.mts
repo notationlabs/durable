@@ -5,10 +5,11 @@ import { SqliteRuntime } from "@durable/sqlite-runtime";
 
 type Namespace = { newUniqueId(): unknown; get(id: unknown): any };
 
-// `toDurableObject` stores the slot of each lease on the execution's row, so
-// that a new instance of the dispatcher knows which slots are busy. Each claim
-// also stores its duration, which renewals extend the lease by. This runs the
-// statements on Durable Object storage, which binds by position.
+// `toDurableObject` stores the slot of each lease on the execution's row. A
+// new instance of the dispatcher reads the rows to find the busy slots. Each
+// claim also stores the lease duration, and a renewal extends the lease by
+// that duration. This test runs the statements on Durable Object storage,
+// which binds parameters by position.
 test("a claim stores the slot and the duration of each lease on its row, and liveLeases reads them", async () => {
   const namespace = (env as unknown as { CONFORMANCE: Namespace }).CONFORMANCE;
   const stub = namespace.get(namespace.newUniqueId());

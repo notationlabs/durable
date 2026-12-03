@@ -25,8 +25,8 @@ const logger = {
   },
 };
 
-// A namespace whose names map to the slots of a pool. A new lease name takes
-// a free slot; `release` gives it back when the lease ends.
+// A namespace that maps names to the slots of a pool. A new lease name takes
+// a free slot. `release` frees the slot when the lease ends.
 function pooled(namespace, size) {
   const free = Array.from({ length: size }, (_, i) => i);
   const bySlot = new Map();
@@ -126,7 +126,7 @@ export class Marks extends DurableObject {
   }
 }
 
-// One more hop between the caller and the dispatcher, as the bench's Bench object adds.
+// Adds one hop between the caller and the dispatcher, like the `Bench` object in the bench.
 export class Relay extends DurableObject {
   async go(u) {
     const res = await handler.fetch(new Request(u), this.env);

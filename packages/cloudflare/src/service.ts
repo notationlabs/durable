@@ -13,16 +13,17 @@ import {
 import { requireBinding, type DurableObjectNamespaceLike } from "./storage";
 
 /**
- * The lease of a service delivery. Cloudflare stops a Worker 30 s after the
- * call that started it has returned, so the lease is not renewed: it ends a
- * little after the delivery can still be running.
+ * The lease duration of a service delivery, in milliseconds. The lease is
+ * not renewed. Cloudflare stops a Worker 30 s after the call that started
+ * the Worker has returned. So the lease ends a little after the delivery
+ * must have stopped.
  */
 export const SERVICE_LEASE_DURATION = 35_000;
 
 /**
  * The default `maxExpiredDeliveries` of a service delivery. A step that runs
- * past 30 s is stopped on every delivery, so the execution fails instead of
- * being delivered again forever.
+ * longer than 30 s is stopped on every delivery. This limit makes the
+ * execution fail, instead of being delivered again forever.
  */
 export const SERVICE_MAX_EXPIRED_DELIVERIES = 3;
 
@@ -33,7 +34,6 @@ export const SERVICE_MAX_EXPIRED_DELIVERIES = 3;
  */
 export const SERVICE_HAND_OVER_AFTER = 15_000;
 
-/** Why the execution of a service delivery reaches `maxExpiredDeliveries`. */
 const SERVICE_DELIVERY_LIMIT_HINT =
   "Cloudflare stops a service delivery after 30 s, so a step that runs for longer never " +
   "finishes. Give the workflow another destination, such as toQueue or toDurableObject";
@@ -42,9 +42,9 @@ const SERVICE_DELIVERY_LIMIT_HINT =
  * Runs each delivery in a stateless Worker, through a service binding to a
  * `WorkflowService` entrypoint. The dispatcher calls the entrypoint once to
  * start the delivery and does not wait for it. A delivery runs for at most
- * 30 s, and its lease lasts 35 s and is not renewed. `maxExpiredDeliveries`
- * is 3 by default, and the `DeliveryLimitError` of an execution that
- * reaches it names the 30 s limit.
+ * 30 s. Its lease lasts 35 s and is not renewed. `maxExpiredDeliveries` is 3
+ * by default. When an execution reaches that limit, the message of its
+ * `DeliveryLimitError` mentions the 30 s limit.
  *
  * ```ts
  * export class Dispatcher extends DispatcherObject<Router>({
@@ -84,7 +84,6 @@ export function toService<Router extends WorkflowRouter = WorkflowRouter>(
 }
 
 export type WorkflowServiceOptions<Router extends WorkflowRouter> = {
-  /** The workflows that this Worker runs. */
   router: Router;
   /**
    * Returns the namespace of the dispatcher's Durable Object class from this
@@ -119,13 +118,15 @@ export type WorkflowServiceClass = new (ctx: any, env: any) => WorkerEntrypoint 
  * }) {}
  * ```
  *
- * Each delivery runs after the call that started it has returned, so
- * Cloudflare stops it after 30 s. A delivery that is stopped reports
- * nothing, and the dispatcher starts the execution again when its lease
- * expires. To run past 30 s, a delivery hands over after `handOverAfter`.
+ * Each delivery keeps running after the call that started it has returned.
+ * Cloudflare stops the delivery 30 s after that. A stopped delivery reports
+ * nothing, and the dispatcher starts the execution again when the lease
+ * expires. So that a workflow can run for longer than 30 s, a delivery
+ * hands over after `handOverAfter`.
  *
- * A start from a dispatcher with another `DELIVERY_PROTOCOL` rejects with a
- * `DeliveryProtocolError` and runs nothing. The dispatcher then releases the
+ * If the start request has a different `DELIVERY_PROTOCOL`,
+ * `durableStartDelivery` rejects with a `DeliveryProtocolError` and runs
+ * nothing. The dispatcher then releases the
  * lease, and delivers the execution again later.
  */
 export function WorkflowService<Router extends WorkflowRouter>(

@@ -25,8 +25,10 @@ import {
   type StoreWaiter,
 } from "@durable/core";
 
-// The methods a delivery calls. The store client's are the compare-and-swap
-// methods of `CasStoreClient`, which the SQLite store client declares protected.
+// The runtime methods that a delivery may call. The `stores` methods are the
+// compare-and-swap methods of `CasStoreClient`. The SQLite store client
+// declares them protected, but `protected` exists only in TypeScript, so
+// `serveRuntime` can still call them.
 const METHODS = {
   executions: ["start"],
   effects: ["begin", "settle", "watch", "getEffect"],
@@ -49,9 +51,9 @@ type ClientName = keyof typeof METHODS;
 export type RuntimeReply = { ok: true; value: string } | ({ ok: false } & EncodedError);
 
 /**
- * An `encodeThrownValue` encoding. For an `InfrastructureError`, which the
- * codec would decode as a plain `Error`, `error` encodes its cause and
- * `infrastructure` is true.
+ * `error` is an `encodeThrownValue` encoding. The codec would decode an
+ * `InfrastructureError` as a plain `Error`. So for an `InfrastructureError`,
+ * `error` encodes the cause, and `infrastructure` is true.
  */
 export type EncodedError = { error: string; infrastructure: boolean };
 
@@ -93,7 +95,10 @@ function decode(canonical: string, what: string): unknown {
   return decoding.value;
 }
 
-/** Returns the function that a remote runtime calls to reach `runtime`. */
+/**
+ * Returns a `RuntimeCall` that runs each call on `runtime`. A `RemoteRuntime`
+ * in another isolate sends its calls to this function.
+ */
 export function serveRuntime(runtime: Runtime): RuntimeCall {
   return async (client, method, args) => {
     try {
@@ -123,7 +128,9 @@ async function invoke(call: RuntimeCall, client: ClientName, method: string, arg
   throw decodeError(reply);
 }
 
-// A method that no delivery calls rejects, so a new use fails where it is made.
+// Methods that are not in `METHODS` reject with a clear error. So if code
+// starts to call such a method in a delivery, the error shows the place of
+// the call.
 function remoteClient<Client extends object>(
   call: RuntimeCall,
   client: ClientName,
@@ -135,7 +142,8 @@ function remoteClient<Client extends object>(
       if (typeof method !== "string" || Reflect.has(target, method)) {
         return Reflect.get(target, method, receiver);
       }
-      // A promise resolved with the client must not treat it as a thenable.
+      // Without this, `await` and `Promise.resolve` would treat the client
+      // as a promise and call `then`.
       if (method === "then") return undefined;
       if (allowed.includes(method)) {
         return (...args: unknown[]) => invoke(call, client, method, args);
@@ -148,17 +156,19 @@ function remoteClient<Client extends object>(
 }
 
 /**
- * The latest record of each step of one execution when its delivery started,
- * by step key. `null` stands for a record that was too large to send, which
- * the delivery reads from the runtime. A step without an entry has no record.
+ * The latest record of each step of one execution at the start of the
+ * delivery, keyed by step key. `null` means that the record was too large to
+ * send, and the delivery must read it from the runtime. A missing key means
+ * that the step has no record.
  */
 export type StepRecords = Record<string, HeapRecord | null>;
 
 /**
- * Reads the steps of one execution from `records` and from what the delivery
- * has written since, without a call. This is correct only for the delivery
- * that holds the execution's lease: every write to the execution's records
- * carries that lease, so no other writer changes them during the delivery.
+ * Returns a heap client that reads the steps of one execution from `records`
+ * and from the delivery's own writes, without a call to the runtime. This
+ * cache is correct only for the delivery that holds the execution's lease.
+ * Every write to the execution's records must carry that lease, so no other
+ * writer can change the records during the delivery.
  */
 function cachedHeap(remote: HeapClient, executionId: string, records: StepRecords): HeapClient {
   const known = new Map<string, HeapRecord | null>(Object.entries(records));
@@ -177,8 +187,9 @@ function cachedHeap(remote: HeapClient, executionId: string, records: StepRecord
       const written = await remote.writeStep(params);
       if (params.lease.executionId === executionId && !isLeaseLost(written)) {
         const latest = known.get(params.stepKey);
-        // `readStep` returns the latest attempt. Without the record that was
-        // too large to send, the latest attempt is not known here.
+        // `readStep` must return the latest attempt. If the cached record is
+        // `null` because it was too large to send, the latest attempt is not
+        // known here, so the entry stays `null`.
         if (latest === undefined || (latest && latest.meta.attempt <= written.meta.attempt)) {
           known.set(params.stepKey, written);
         }
@@ -187,8 +198,8 @@ function cachedHeap(remote: HeapClient, executionId: string, records: StepRecord
     },
     async recordCancellation(params) {
       const result = await remote.recordCancellation(params);
-      // The call wrote the records or found conflicting ones. Either way the
-      // next read of these steps comes from the runtime.
+      // The call either wrote the records or found conflicting records. In
+      // both cases, the next read of these steps must go to the runtime.
       if (params.lease.executionId === executionId) {
         for (const { stepKey } of params.steps) known.set(stepKey, null);
       }
@@ -197,13 +208,14 @@ function cachedHeap(remote: HeapClient, executionId: string, records: StepRecord
   } as HeapClient;
 }
 
-// A definition holds a schema and an `initial` function. The runtime's store
-// client reads only its name.
+// Send only the name of a store definition. The definition also holds a
+// schema and an `initial` function, which cannot be sent. The runtime's
+// store client reads only the name.
 const named = (definition: StoreDefinition) => ({ name: definition.name });
 
 /**
- * Runs updaters, selectors, claims and `initial` in this isolate, and sends
- * each read and compare-and-swap to the runtime that `call` reaches.
+ * Runs updaters, selectors, claims and `initial` in this isolate. Sends each
+ * read and each compare-and-swap to the runtime through `call`.
  */
 class RemoteStoreClient extends CasStoreClient {
   constructor(private call: RuntimeCall) {
@@ -274,10 +286,10 @@ class RemoteStoreClient extends CasStoreClient {
 }
 
 /**
- * A runtime whose clients forward each call through `call`, for a delivery
- * that runs in a different isolate from the runtime's database. It has the
- * methods a delivery calls: claiming, acknowledging and the other methods of
- * a dispatcher or an SDK reject.
+ * A runtime for a delivery that runs in a different isolate from the
+ * runtime's database. Its clients send each call through `call`. It supports
+ * only the methods that a delivery calls. Claiming, acknowledging and the
+ * other methods of a dispatcher or an SDK reject.
  */
 export class RemoteRuntime extends Runtime {
   readonly clock: () => number;
@@ -290,7 +302,10 @@ export class RemoteRuntime extends Runtime {
   constructor(
     call: RuntimeCall,
     options: RuntimeOptions & {
-      /** The records of the execution that the delivery runs. */
+      /**
+       * The step records of the delivery's execution. When set, the heap
+       * client reads these steps without a call to the runtime.
+       */
       steps?: { executionId: string; records: StepRecords };
     } = {}
   ) {
@@ -298,9 +313,9 @@ export class RemoteRuntime extends Runtime {
     this.clock = options.clock ?? (() => Date.now());
     const send = <Result>(client: ClientName, method: string, request: unknown) =>
       invoke(call, client, method, [request]) as Promise<Result>;
-    // The runtime's clients reject an invalid request before they read the
-    // database. A request that is invalid may not survive encoding, so the
-    // same checks run here first, and give the same result.
+    // Run the runtime's request checks here, before encoding. An invalid
+    // request may fail to encode, and would then give a different error
+    // from the one that a local runtime gives.
     this.executions = remoteClient<ExecutionClient>(call, "executions", {
       async start(request) {
         const prepared = prepareExecutionStart(request);

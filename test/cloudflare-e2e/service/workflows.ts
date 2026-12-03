@@ -44,8 +44,9 @@ const hold = createWorkflow(async function* (step, event: { params: { ms: number
   });
 });
 
-// Each step returns a value drawn when the delivery replays the workflow, so
-// the steps that ran in one delivery return the same value.
+// Each delivery replays the workflow and draws a new random number. Every
+// step returns the number of the delivery that ran it. So the result is the
+// number of deliveries that ran steps.
 const steps = createWorkflow(async function* (step) {
   const delivery = Math.random();
   const marks: number[] = [];

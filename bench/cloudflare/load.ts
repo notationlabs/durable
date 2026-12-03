@@ -1,11 +1,13 @@
 import { SYSTEMS, type SystemName } from "./shared";
 
 // Usage: BENCH_URL=... BENCH_SECRET=... tsx load.ts <system> <executions> [timeout seconds]
-// Triggers a burst of `burst` executions through the `Bench` object, which is
-// one hop in front of the dispatcher, and waits until every execution has
-// run its last step. Prints one JSON line with the times in milliseconds, the
-// dispatcher's leases that ended without a report, and the dispatcher's
-// instance, which changes if Cloudflare restarted it during the burst.
+// Start a burst of executions through the `Bench` object, which calls the
+// dispatcher. Wait until every execution has run its last step. Then print
+// one JSON line with:
+// - the times, in milliseconds;
+// - the dispatcher's leases that ended without a report;
+// - the dispatcher's instance ID. The ID changes if Cloudflare restarted the
+//   dispatcher during the burst.
 const base = process.env.BENCH_URL ?? "http://localhost:8798";
 const secret = process.env.BENCH_SECRET ?? "local";
 const [system, n = "300", timeout = "300"] = process.argv.slice(2) as [SystemName, string?, string?];

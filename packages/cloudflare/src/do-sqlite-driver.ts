@@ -58,8 +58,8 @@ export class DurableObjectSqliteDriver implements SqliteDriver {
   query<Row>(sql: string): SqliteStatement<Row> {
     const { sql: positional, names } = toPositionalSql(sql);
     const { storage } = this;
-    // A cursor reads rows as it is iterated, so each call reads it to the end
-    // before returning.
+    // A cursor reads rows only as it is iterated. Read every row before
+    // returning, so that the statement has run completely.
     const all = (parameters?: SqliteParameters) =>
       storage.sql.exec(positional, ...bind(names, parameters)).toArray() as Row[];
     return {
@@ -67,8 +67,8 @@ export class DurableObjectSqliteDriver implements SqliteDriver {
       all,
       run: (parameters) => {
         all(parameters);
-        // The cursor's `rowsWritten` also counts index rows, so the number of
-        // changed rows comes from SQLite.
+        // Use SQLite's `changes()`, because the cursor's `rowsWritten` also
+        // counts index rows.
         const [row] = storage.sql.exec("SELECT changes() AS changes").toArray();
         this.committed();
         return { changes: Number(row.changes) };
@@ -76,7 +76,8 @@ export class DurableObjectSqliteDriver implements SqliteDriver {
     };
   }
 
-  // Durable Object SQL rejects BEGIN and COMMIT as statements.
+  // Durable Object SQL rejects BEGIN and COMMIT as statements, so use
+  // `transactionSync`.
   transaction<R>(fn: () => R): R {
     this.depth++;
     let result: R;

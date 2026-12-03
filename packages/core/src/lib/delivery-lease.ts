@@ -14,9 +14,10 @@ import { LeaseLostError, WorkflowCancelledError } from "../base/execution";
 export const ABANDONED = Symbol("abandoned");
 
 /**
- * How a delivery ended. `outcome` is acknowledged. `error` is not an outcome:
- * with a `WorkerExitedError` the lease is left to expire, and with any other
- * error the lease is released. Either way the execution is delivered again
+ * How a delivery ended. `settleDelivery` acknowledges an `outcome`. An
+ * `error` means that the delivery produced no outcome. After a
+ * `WorkerExitedError`, the lease is left to expire. After any other error,
+ * the lease is released. In both cases, the execution is delivered again
  * after the redelivery delay.
  */
 export type DeliveryReport =
@@ -113,8 +114,8 @@ export function renewWhileRunning(
           }
         },
         (err) => {
-          // Keep trying: the lease stays current until another claim issues
-          // a higher token, even after it expires.
+          // Keep renewing after an error. An expired lease stays current
+          // until another claim issues a higher token.
           options.logger.error({ executionId: lease.executionId, err }, "Failed to renew lease");
         }
       )
@@ -172,8 +173,10 @@ export async function settleDelivery(
   const { executionId } = lease;
   if (report.status === "error") {
     if (WorkerExitedError.is(report.error)) {
-      // The delivery may have stopped mid-write. Its lease expires rather
-      // than inviting a new holder while its last writes may still land.
+      // Do not release the lease. The worker may have exited in the middle
+      // of a write, and that write may still land. If the lease expires
+      // instead, the write has more time to land before a new delivery
+      // claims the execution.
       logger.error(
         { executionId, err: report.error },
         "Worker exited without replying; the lease will expire and the execution will be redelivered"

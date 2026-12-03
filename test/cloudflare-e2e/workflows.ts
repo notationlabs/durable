@@ -15,17 +15,18 @@ export type Scope = {
   isolate: string;
   instance: string;
   id: { toString(): string; name?: string; jurisdiction?: string };
-  /** Set in the object that holds the runtime, and not in an instance that runs a delivery. */
+  /** Set in the dispatcher object. Not set in a `WorkflowObject` instance that runs a delivery. */
   recorder?: Recorder;
 };
 
-// One isolate can hold several objects of the class, so a module variable
-// would point every log line at the storage of the object constructed last.
-// The object's storage travels with the async context of its requests and
-// alarms instead.
+// Keep the current object's storage in the async context, not in a module
+// variable. One isolate can hold several objects of the class. A module
+// variable would send every log line to the storage of the object that was
+// constructed last.
 export const scope = new AsyncLocalStorage<Scope>();
 
-// Random values are not allowed in global scope, so the ID is made on first use.
+// Workers do not allow random values in global scope, so create the ID on
+// first use.
 let isolate: string | undefined;
 export const isolateId = () => (isolate ??= crypto.randomUUID().slice(0, 8));
 
@@ -45,12 +46,13 @@ export type Recorder = {
 };
 type Recorded = { context: ReadonlyMap<string, unknown> };
 
-// A step function may run in another instance than the object that admitted
-// its execution. The trigger middleware recorded that object in the context,
-// and the step sends its evidence there, where the debug routes read it. A
-// step that runs in the object itself records directly: a call from the
-// object to its own stub counts towards Cloudflare's subrequest depth limit,
-// and a delivery started during one such call inherits its depth.
+// Return the recorder of the object that admitted the execution. The debug
+// routes read the evidence from that object.
+// - A step that runs in that object records directly. A call from the object
+//   to its own stub would count towards Cloudflare's subrequest depth limit,
+//   and a delivery started during that call would inherit the depth.
+// - A step that runs in another instance calls the object's stub. The trigger
+//   middleware stored the object's name in the context.
 function recorder(event: Recorded): Recorder {
   const local = scope.getStore()?.recorder;
   if (local) return local;
@@ -60,14 +62,15 @@ function recorder(event: Recorded): Recorder {
   return namespace.get(namespace.idFromName(event.context.get("object")));
 }
 
-// Counts how many times a step function body ran, durably, so reruns after
-// a restart or redeploy are visible. `instance` is the object that counted.
+// Count in storage how many times a step function ran, so that reruns after
+// a restart or redeploy are visible. The result's `instance` is the object
+// that counted.
 const count = (event: Recorded, name: string) => recorder(event).e2eBump(name);
 
 export const bump = async (event: Recorded, name: string) => (await count(event, name)).count;
 
-// Writes a row to the object's debug log from inside a step, with the isolate
-// the step ran in.
+// Write a row to the debug log of the object. The row includes the isolate
+// that the step ran in.
 const mark = (event: Recorded, name: string, detail: Record<string, unknown>) =>
   recorder(event).e2eMark(name, { ...detail, ranIn: isolateId() });
 
@@ -188,8 +191,9 @@ const inflight = workflow<Tagged & { ms: number }>(async function* (step, event)
   return r;
 });
 
-// Like `inflight`, but the hold starts after a delay, so the alarm handler
-// starts the delivery and is still waiting on it when the hold is long.
+// Like `inflight`, but the hold starts after a delay. So the alarm handler
+// starts the delivery, and the handler is still waiting for the delivery
+// when the hold is long.
 const alarmHold = workflow<Tagged & { ms: number }>(async function* (step, event) {
   yield* step.delay("before-hold", 3_000);
   return yield* step.run("hold", async () => {
@@ -199,11 +203,12 @@ const alarmHold = workflow<Tagged & { ms: number }>(async function* (step, event
   });
 });
 
-// A long delay between two steps that record the object instance they ran in.
+// A long delay between two steps. Each step records the object instance that
+// it ran in.
 const evict = workflow<Tagged & { delayMs: number }>(async function* (step, event) {
   const { tag, delayMs } = event.params;
-  // `instance` is the object that claimed the delivery, which is the one an
-  // eviction replaces.
+  // `instance` is the object that claimed the delivery. An eviction replaces
+  // this object.
   const stamp = async (name: string) => {
     const { count: n, instance } = await count(event, `${tag}:${name}`);
     await mark(event, `evict-${name}`, { tag, n });
@@ -217,16 +222,17 @@ const evict = workflow<Tagged & { delayMs: number }>(async function* (step, even
 
 const SPIN_ROUND = 100_000_000;
 
-// Spins in a synchronous loop with no I/O. The clock does not advance during
-// the loop on Cloudflare, so the end time is read after awaited I/O. The
-// delay makes the alarm or the pump's timer start the delivery, not the
-// trigger request, which would otherwise not return until the spin ends.
+// Spins in a synchronous loop with no I/O. On Cloudflare the clock does not
+// move during the loop, so the step reads the end time after awaited I/O.
+// The delay makes the alarm or the pump's timer start the delivery. Without
+// the delay, the trigger request would start the delivery and would not
+// return until the spin ends.
 const spin = workflow<Tagged & { rounds: number; maxAttempts?: number }>(async function* (step, event) {
   const { tag, rounds, maxAttempts = 3 } = event.params;
   yield* step.delay("before-spin", 1_000);
   return yield* step.run("spin", async () => {
-    // Each of these writes is confirmed before the loop starts, so a reset
-    // during the loop does not lose the attempt count.
+    // These writes are confirmed before the loop starts. So a reset during
+    // the loop does not lose the attempt count.
     const attempt = await bump(event, `${tag}:spin`);
     const startedAt = Date.now();
     await mark(event, "spin-start", { tag, attempt });

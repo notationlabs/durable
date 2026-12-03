@@ -3,6 +3,5 @@
   "compilerOptions": {
     "types": ["node"]
   },
-  // The declaration of `cloudflare:workers` that the Cloudflare package compiles against.
   "include": ["**/*.ts", "../../packages/cloudflare/src/cloudflare-workers.d.ts"]
 }

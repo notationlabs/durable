@@ -33,10 +33,11 @@ export interface DurableObjectNamespaceLike {
 }
 
 /**
- * Returns `binding`, or throws a `TypeError` when it is missing or has no
- * method `method`, such as when the function that reads it from `env` names
- * a binding that the Worker does not have. Without this check, every
- * delivery would fail and be retried, and only the logs would show why.
+ * Returns `binding`. Throws a `TypeError` if `binding` is missing or has no
+ * method called `method`. This happens, for example, when the function that
+ * reads the binding from `env` uses a name that the Worker does not have.
+ * Without this check, every delivery would fail and be retried, and only the
+ * logs would show the reason.
  */
 export function requireBinding<T>(binding: T, method: string, description: string): T {
   if (typeof (binding as Record<string, unknown> | undefined)?.[method] !== "function") {

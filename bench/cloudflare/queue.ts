@@ -8,9 +8,9 @@ type Batch = Parameters<ReturnType<typeof workflowQueueConsumer>>[0];
 
 const consume = workflowQueueConsumer({ router, dispatcher: (env: any) => env.QUEUE });
 
-// The consumer of `toQueue`, in its own script. After a batch has run, it
-// reports to each dispatcher's `Ledger` how many messages it received. The
-// invocation is counted on the dispatcher of the first message.
+// After a batch has run, report to each dispatcher's `Ledger` how many
+// messages the batch held for that dispatcher. Count the invocation only on
+// the dispatcher of the first message.
 export default {
   async queue(batch: Batch, env: Env) {
     await consume(batch, env);

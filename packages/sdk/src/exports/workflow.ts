@@ -122,7 +122,8 @@ export function workflow<
     // Shared by every branch, so a key repeated across branches is rejected.
     const stepKeys = new Set<string>();
     // Whether this delivery has started a step that had no finished record.
-    // Until it has, it does not hand over, so that every delivery makes progress.
+    // The delivery does not hand over before then, so that every delivery
+    // makes progress.
     let startedLiveStep = false;
     const handsOver = () =>
       deadline !== undefined && startedLiveStep && clock() >= deadline;
@@ -375,8 +376,8 @@ export function workflow<
             branch.releaseSlot();
             return { status: "stopped" };
           }
-          // Hand-over: the step has not started, so the next delivery runs it
-          // from the start. The delay is not recorded.
+          // Hand over to a new delivery. This step has not started, so the new
+          // delivery runs it from the start. The delay is not recorded.
           if (handsOver()) {
             branch.releaseSlot();
             return { status: "suspended", response: new StepDelay(clock()) };

@@ -32,17 +32,17 @@ import {
 /**
  * The version of the calls between the dispatcher and a delivery that runs
  * outside it: the start request, the Queue message and the calls in
- * `DispatcherDeliveryMethods`. Change it by hand when the shape or the
- * meaning of these calls changes, and not for other releases, as a change
- * stops the deliveries in flight during a deploy.
+ * `DispatcherDeliveryMethods`. Change it by hand only when the shape or the
+ * meaning of these calls changes. Do not change it for other releases: a
+ * change stops the deliveries that are in flight during a deploy.
  *
  * A dispatcher and a delivery work together only when their versions are
- * equal. When they differ, the side that receives the call throws a
- * `DeliveryProtocolError`, runs nothing, and makes sure that the lease is
- * released, so the execution is delivered again later.
+ * equal. When the versions differ, the side that receives the call throws a
+ * `DeliveryProtocolError` and runs nothing. It also makes sure that the
+ * lease is released, so that the execution is delivered again later.
  *
- * So that two versions can still release a lease, every version keeps these
- * shapes and rules:
+ * Every version must keep the following shapes and rules. They let a
+ * dispatcher and a delivery with different versions still release a lease:
  *
  * - The first argument of each call from a delivery is the lease with
  *   `protocol` on it.
@@ -75,18 +75,19 @@ export class DeliveryProtocolError extends Error {
     this.name = "DeliveryProtocolError";
   }
 
-  // An error that crosses a call between Workers keeps only its message.
+  // An error that crosses a call between Workers keeps only its message, so
+  // match the message and not the class.
   static is(error: unknown): boolean {
     return error instanceof Error && error.message.startsWith("Delivery protocol mismatch:");
   }
 }
 
-/** A lease that a delivery sends to the dispatcher, with its protocol version. */
+/** `protocol` is the delivery's `DELIVERY_PROTOCOL`. */
 export type DeliveryLease = ExecutionLease & { protocol: number };
 
 /**
- * Throws a `DeliveryProtocolError` and logs it when the start request
- * `request` comes from a dispatcher with another protocol version.
+ * Logs and throws a `DeliveryProtocolError` if `request` comes from a
+ * dispatcher with a different protocol version.
  */
 export function checkStartProtocol(
   request: { protocol?: unknown; lease?: Partial<ExecutionLease> },
@@ -102,8 +103,8 @@ export function checkStartProtocol(
 }
 
 /**
- * What the dispatcher sends to start a delivery that it does not wait for.
- * The delivery calls the dispatcher back through `DispatcherDeliveryMethods`.
+ * The dispatcher sends this request to start a delivery outside its isolate.
+ * The delivery then calls the dispatcher through `DispatcherDeliveryMethods`.
  */
 export type StartDeliveryRequest = {
   /** The dispatcher's `DELIVERY_PROTOCOL`. */
@@ -115,7 +116,7 @@ export type StartDeliveryRequest = {
   };
   lease: ExecutionLease;
   cancellation?: ExecutionCancellation;
-  /** The execution's step records, when the dispatcher sends them. */
+  /** Optional. Without it, the delivery reads every step record from the dispatcher. */
   steps?: StepRecords;
   /**
    * How often the delivery renews its lease with `durableRenewDelivery`, in
@@ -124,8 +125,8 @@ export type StartDeliveryRequest = {
    */
   renewEvery?: number;
   /**
-   * The ID of the dispatcher's Durable Object. The delivery calls back the
-   * object with this ID, so one delivery Worker serves any number of
+   * The ID of the dispatcher's Durable Object. The delivery calls the
+   * dispatcher with this ID, so one delivery Worker can serve many
    * dispatchers.
    */
   dispatcherId: string;
@@ -139,7 +140,7 @@ export type DeliveryReply =
   | { status: "outcome"; outcome: EncodedWorkflowRunOutcome }
   | ({ status: "error" } & EncodedError);
 
-/** The method that a destination outside the dispatcher serves to start a delivery. */
+/** A destination outside the dispatcher implements this method to start deliveries. */
 export interface DeliveryStarter {
   /**
    * Starts the delivery and returns without waiting for it. The delivery
@@ -149,45 +150,48 @@ export interface DeliveryStarter {
 }
 
 /**
- * The dispatcher's reply to one call of a delivery. `lease` says whether the
- * delivery's lease is still current. When it is not, the dispatcher has not
- * run the call, and the delivery must run no more workflow code.
+ * `lease` says whether the delivery's lease is still current. If the lease
+ * is not current, the dispatcher did not run the call, and the delivery must
+ * not run any more workflow code.
  */
 export type DeliveryCallReply = RuntimeReply & { lease: LeaseStatus };
 
 /**
- * The methods that the dispatcher serves to a delivery that runs elsewhere.
- * The replies to the calls that a delivery makes while it runs say whether
- * its lease is still current, so that a delivery that the dispatcher cannot
- * stop, such as one in a stateless Worker, stops itself.
+ * The dispatcher serves these methods to deliveries that run outside its
+ * isolate. The dispatcher cannot stop such a delivery, for example a
+ * delivery in a stateless Worker. So each reply says whether the lease is
+ * still current, and the delivery stops itself when the lease is not
+ * current.
  *
- * Each `lease` carries the delivery's `DELIVERY_PROTOCOL`. When it is not the
- * dispatcher's, the call rejects with a `DeliveryProtocolError`, runs
- * nothing, and releases the lease.
+ * Each `lease` carries the delivery's `DELIVERY_PROTOCOL`. If this version
+ * differs from the dispatcher's version, the call runs nothing, releases the
+ * lease, and rejects with a `DeliveryProtocolError`.
  */
 export interface DispatcherDeliveryMethods {
   /**
-   * Begins the delivery under `lease`, for a destination that sends only the
-   * lease, such as a Queue. Resolves with the delivery to run, which renews
-   * its lease. Resolves with null when a delivery under this lease has begun
-   * already, when the lease is lost, or when the execution has finished.
+   * Begins the delivery under `lease`. A destination that sends only the
+   * lease, such as a Queue, uses this method. Resolves with the start request
+   * of the delivery, with `renewEvery` set. Resolves with null if a delivery
+   * under this lease has already begun, if the lease is lost, or if the
+   * execution has finished.
    *
-   * When the protocol versions differ, the call rejects and releases the
-   * lease only if no delivery under it has begun. A delivery that began from
-   * another copy of the Queue message keeps its lease.
+   * If the protocol versions differ, the call rejects. It releases the lease
+   * only if no delivery under the lease has begun. So a delivery that began
+   * from another copy of the Queue message keeps its lease.
    */
   durableBeginDelivery(lease: DeliveryLease): Promise<StartDeliveryRequest | null>;
   /**
-   * Runs one call of the delivery under `lease` on the dispatcher's runtime,
-   * such as a step write, if the lease is current.
+   * Runs one runtime call of the delivery, such as a step write, on the
+   * dispatcher's runtime. The call runs only if `lease` is current.
    */
   durableDeliveryCall(
     lease: DeliveryLease,
     ...args: Parameters<RuntimeCall>
   ): Promise<DeliveryCallReply>;
   /**
-   * Extends `lease` by the duration that its claim stored. Resolves with
-   * `current` when it did, and otherwise with why the lease is not current.
+   * Extends `lease` by the lease duration that the claim stored. Resolves
+   * with `current` on success. Otherwise resolves with the reason why the
+   * lease is not current.
    */
   durableRenewDelivery(lease: DeliveryLease): Promise<LeaseStatus>;
   /** Reports how the delivery under `lease` ended. */
@@ -195,8 +199,9 @@ export interface DispatcherDeliveryMethods {
 }
 
 /**
- * The most step record text sent with a delivery. A delivery reads the
- * records beyond it from the runtime, one call each.
+ * The maximum total length, in characters, of the step records in a start
+ * request. The delivery reads each record beyond this limit with a separate
+ * call to the runtime.
  */
 const MAX_STEP_RECORD_CHARACTERS = 1_000_000;
 
@@ -211,10 +216,10 @@ export function collectSteps(records: Iterable<[string, HeapRecord]>): StepRecor
 }
 
 /**
- * Builds the request that starts `delivery` elsewhere, with the execution's
- * step records. Call it while the delivery's lease is held, with no wait
- * between the call and the start, so that the records are those of the
- * lease holder.
+ * Builds the request that starts `delivery` outside the dispatcher, with the
+ * execution's step records. Call it while the delivery's lease is held, and
+ * start the delivery without awaiting anything in between. Otherwise the
+ * records may not be those of the lease holder.
  */
 export function createStartRequest(
   runtime: SqliteRuntime,
@@ -231,16 +236,16 @@ export function createStartRequest(
   };
 }
 
-/** Returns the dispatcher's side of the methods in `DispatcherDeliveryMethods`. */
+/** Implements `DispatcherDeliveryMethods` for the dispatcher. */
 export function serveDeliveries(
   runtime: SqliteRuntime,
   dispatcherId: string,
   loop: Pick<ClaimLoop, "begin" | "renew" | "settle" | "leaseStatus" | "refuse">
 ): DispatcherDeliveryMethods {
   const call = serveRuntime(runtime);
-  // Returns the lease without the protocol version, or refuses the lease and
-  // throws when the version is not this dispatcher's. `begin` says that the
-  // call is the one that begins the delivery.
+  // Returns the lease without the protocol version. If the version is not
+  // this dispatcher's version, refuses the lease and throws. Set `begin` for
+  // the call that begins the delivery.
   const accept = async (sent: DeliveryLease, begin = false): Promise<ExecutionLease> => {
     const { protocol, ...lease } = sent;
     if (protocol === DELIVERY_PROTOCOL) return lease;
@@ -291,28 +296,29 @@ export function serveDeliveries(
  * dispatcher. Every read and write of the execution's records is a call to
  * the dispatcher.
  *
- * The delivery stops itself, as the dispatcher cannot stop it:
+ * The dispatcher cannot stop this delivery, so the delivery stops itself:
  *
- * - With `handOverAfter`, a delivery that has run that long ends at its next
- *   step boundary as suspended until now. The dispatcher then claims the
- *   execution again at once, and starts a new delivery that replays the
- *   recorded steps and carries on.
- * - When the reply to a call or a renewal says that the lease is lost, or
- *   that the execution was cancelled, the delivery's signal aborts, so the
- *   workflow code stops at its next step, and the delivery reports nothing.
+ * - If `handOverAfter` is set, the delivery ends at the first step boundary
+ *   after that time, as suspended until now. The dispatcher then claims the
+ *   execution again at once. The new delivery replays the recorded steps
+ *   and continues.
+ * - If the reply to a call or a renewal says that the lease is lost or that
+ *   the execution was cancelled, the delivery's signal aborts. The workflow
+ *   code stops at its next step, and the delivery reports nothing.
+ * - If a call rejects with a `DeliveryProtocolError`, the dispatcher uses a
+ *   different protocol version and has released the lease. The delivery
+ *   stops in the same way as for a lost lease.
  *
- * With `request.renewEvery`, the delivery renews its lease on that interval.
+ * If `request.renewEvery` is set, the delivery renews its lease at that
+ * interval.
  *
  * `namespace` is the namespace of the dispatcher's class. The delivery gets
  * a new stub of the dispatcher for each call, because a stub stays broken
  * after its object is reset.
  *
- * When a call rejects with a `DeliveryProtocolError`, the dispatcher uses
- * another protocol version and has released the lease. The delivery stops as
- * it does for a lost lease.
- *
- * Resolves after the report, and never rejects. When the report fails, the
- * delivery's lease expires and the dispatcher starts the execution again.
+ * The returned promise resolves after the report and never rejects. If the
+ * report fails, the lease expires, and the dispatcher delivers the execution
+ * again.
  */
 export async function runRemoteDelivery(
   request: StartDeliveryRequest,
@@ -325,19 +331,19 @@ export async function runRemoteDelivery(
      * @default the delivery does not hand over
      */
     handOverAfter?: number;
-    /** The clock the delivery reads, such as for the end of a delay. @default Date.now */
+    /** Used, for example, to find the end of a delay. @default Date.now */
     clock?: () => number;
     /**
-     * Called once when a reply says that the lease is lost or that the
-     * execution was cancelled, after the delivery's signal has aborted.
-     * Workflow code that does not watch the signal runs on until its next
-     * step, so a destination that can stop it at once, such as by aborting
-     * its Durable Object, does that here.
+     * Called once, after the delivery's signal aborts because a reply said
+     * that the lease is lost or that the execution was cancelled. Workflow
+     * code that does not watch the signal keeps running until its next step.
+     * A destination that can stop the code at once, for example by aborting
+     * its Durable Object, does so in this callback.
      */
     onStopped?: () => void;
     /**
-     * Stops the delivery when it aborts, as a reply that says that the lease
-     * is lost does, but without calling `onStopped`.
+     * When this signal aborts, the delivery stops in the same way as for a
+     * lost lease, but `onStopped` is not called.
      */
     signal?: AbortSignal;
   }
@@ -393,8 +399,8 @@ export async function runRemoteDelivery(
       stopUnlessCurrent(await dispatcher().durableRenewDelivery(sent));
     } catch (err) {
       if (stopOnProtocolError(err)) return;
-      // The lease stays current until another claim takes the execution, so
-      // the next renewal tries again.
+      // An expired lease stays current until another claim takes the
+      // execution, so let the next renewal try again.
       logger.error({ executionId: lease.executionId, err }, "Failed to renew lease");
     }
   };
@@ -423,11 +429,12 @@ export async function runRemoteDelivery(
   } finally {
     clearInterval(timer);
   }
-  // A renewal that replied after the report would find the lease ended by
-  // the report, and would stop the delivery as if its lease were lost.
+  // Wait for a pending renewal before the report. If the renewal replied
+  // after the report, the reply would say that the lease has ended. The
+  // delivery would then stop as if its lease were lost.
   await renewing;
-  // The dispatcher has freed the slot of a lease that is not current, and
-  // would refuse the report.
+  // If the lease is not current, the dispatcher has already freed its slot
+  // and would refuse the report.
   if (controller.signal.aborted) return;
   try {
     await dispatcher().durableReportDelivery(sent, reply);

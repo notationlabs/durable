@@ -7,11 +7,12 @@ import { alarmRuns } from "./worker";
 type Stub = { fetch(request: Request): Promise<Response> };
 type Namespace = { newUniqueId(): unknown; get(id: unknown): Stub };
 
-// The same tests run against a dispatcher of each destination. Together they
-// make every call that workflow code makes to the runtime: steps, retries,
-// delays, children and joins, stores, effects, branches and cancellation.
-// For the three destinations outside the dispatcher, each of those calls
-// crosses workerd's RPC, and the step records arrive with the delivery.
+// Run the same tests against a dispatcher of each destination. Together, the
+// tests make every kind of call that workflow code makes to the runtime:
+// steps, retries, delays, children and joins, stores, effects, branches and
+// cancellation. For the three destinations that run deliveries outside the
+// dispatcher, each call goes over workerd's RPC, and the delivery receives
+// the step records when it starts.
 const destinations = [
   ["inDispatcher", "IN_DISPATCHER"],
   ["toDurableObject", "TO_DURABLE_OBJECT"],
@@ -143,9 +144,10 @@ describe.each(destinations)("%s", (name, binding) => {
   });
 
   // A delivery outside the dispatcher calls the dispatcher back. On
-  // Cloudflare, a delivery started inside one of those calls would make the
-  // chain of calls deeper, so these deliveries start only from the alarm. An
-  // inDispatcher delivery makes no calls back, and a write starts it.
+  // Cloudflare, a delivery started inside such a call would make the chain of
+  // calls deeper. So the dispatcher starts these deliveries only from the
+  // alarm. An `inDispatcher` delivery does not call back, so a write can
+  // start it directly.
   test.skipIf(name === "inDispatcher")("a delivery starts from the alarm, also after a report frees a slot", async () => {
     const sdk = createDispatcher();
 

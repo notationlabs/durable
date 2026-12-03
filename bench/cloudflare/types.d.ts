@@ -1,5 +1,5 @@
-// The parts of `cloudflare:workers` that the bench Worker uses and the
-// Cloudflare package's own declaration leaves out.
+// The Cloudflare package declares only part of `cloudflare:workers`. These are
+// the extra parts that the bench Worker uses.
 declare module "cloudflare:workers" {
   export const env: any;
 

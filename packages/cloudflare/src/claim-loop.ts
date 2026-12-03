@@ -22,10 +22,9 @@ import type {
 } from "./destination";
 import type { DurableObjectStateLike } from "./storage";
 
-/** The lease of a destination that does not set its own. */
+/** The lease duration, in milliseconds, for a destination that does not set `leaseDuration`. */
 export const DEFAULT_DESTINATION_LEASE_DURATION = 60_000;
 
-/** One destination, and the limits of its deliveries. */
 export type Route = {
   destination: WorkflowDestination<any>;
   /** The destination's limits, with the defaults applied. */
@@ -41,8 +40,8 @@ export type Route = {
 
 /**
  * Turns the `workflows` option into routes, with the defaults applied to
- * each destination's limits. A map has one route for each destination
- * object, so entries that hold the same object share one `concurrency`.
+ * each destination's limits. In a map, the workflows that share one
+ * destination object get one route, so they share one `concurrency`.
  * Throws a `RangeError` for a limit that is out of range.
  */
 export function toRoutes(workflows: WorkflowDestinations<any>): Route[] {
@@ -59,8 +58,8 @@ export function toRoutes(workflows: WorkflowDestinations<any>): Route[] {
   return [...workflowIds].map(([destination, ids]) => toRoute(destination, ids));
 }
 
-// A map is told apart from a destination by `connect`: a map's values are
-// destinations, never functions.
+// A destination has a `connect` method. A map of destinations can have a
+// `connect` key, but its value is a destination, not a function.
 function isDestination(value: unknown): value is WorkflowDestination<any> {
   return typeof (value as WorkflowDestination | undefined)?.connect === "function";
 }
@@ -104,15 +103,15 @@ type Held = {
   token: number;
   expiresAt: number;
   /**
-   * The route that counts the lease against its `concurrency`. Undefined for
-   * a lease that does not count against any route: a lease that only keeps
-   * its slot busy, or a lease without a slot whose delivery runs outside the
-   * dispatcher after a deploy moved its workflow into the dispatcher, such as
-   * to `inDispatcher`.
+   * The route that counts this lease against its `concurrency`. It is
+   * undefined when no route counts the lease. This is the case for a lease
+   * that only keeps its slot busy. It is also the case for a lease without a
+   * slot whose delivery runs outside the dispatcher, when a deploy has since
+   * moved the workflow into the dispatcher, such as to `inDispatcher`.
    */
   route?: ConnectedRoute;
   slot?: number;
-  /** The duration that the claim stored on the row, which each renewal extends the lease by. */
+  /** The lease duration that the claim stored on the row. Each renewal extends the lease by this duration. */
   duration?: number;
 };
 
@@ -128,18 +127,19 @@ export type ClaimLoop = ReturnType<typeof createClaimLoop>;
  * the dispatcher claims again.
  *
  * A delivery in another isolate can outlive the instance of the dispatcher
- * that started it. So the loop starts by counting every lease on the records
- * that has not expired, with its slot, for the destinations whose deliveries
- * outlive it. It also keeps busy the slot of every other lease that has not
- * expired, such as the lease of a workflow that a deploy moved from
- * `toDurableObject` into the dispatcher.
+ * that started it. So at start-up, the loop reads every lease on the records
+ * that has not expired. If the lease's destination runs deliveries outside
+ * the dispatcher, the loop counts the lease and its slot. For any other
+ * lease with a slot, the loop only keeps the slot busy. An example is the
+ * lease of a workflow that a deploy moved from `toDurableObject` into the
+ * dispatcher.
  *
  * A renewal extends a lease by the duration that its claim stored on the
- * row, so a lease that a deploy moved to another destination keeps the
- * duration that its delivery renews for.
+ * row. So when a deploy moves a workflow to another destination, a running
+ * delivery keeps the lease duration that it renews for.
  *
- * `tick` claims for the destinations whose deliveries run outside the
- * dispatcher only when asked to. The dispatcher asks only from its alarm.
+ * `tick` claims for destinations outside the dispatcher only when it is
+ * called with `remote: true`. The dispatcher does this only from its alarm.
  */
 export function createClaimLoop(params: {
   ctx: DurableObjectStateLike;
@@ -153,15 +153,15 @@ export function createClaimLoop(params: {
   const { runtime, logger, emitter, onSlotFreed } = params;
   const { executions } = runtime;
   const held = new Map<string, Held>();
-  // The promises of `start` of the deliveries in the dispatcher's isolate
-  // that have not resolved: the deliveries that the dispatcher stays in
-  // memory for.
+  // The pending `start` promises of the deliveries in the dispatcher's
+  // isolate. The dispatcher stays in memory until these promises resolve.
   const local = new Set<Promise<void>>();
   // The slots of the leases that ended without a report since the last tick.
-  // `ended` sends a stop to such a slot and does not wait for it, so the stop
-  // and a start in the same slot can reach the instance in either order. A
-  // stop that arrives first aborts the instance, and the start can then fail.
-  // So the next tick does not give these slots to its claims.
+  // For each such slot, `ended` sends a stop to the instance in the slot and
+  // does not wait for the stop to arrive. So the stop and a later start in
+  // the same slot can reach the instance in either order. If the stop
+  // arrives first, it aborts the instance, and the start can then fail. So
+  // the next tick does not give these slots to its claims.
   const stopping = new Set<number>();
 
   // Drops the lease of an execution if it is the one held, tells its
@@ -251,19 +251,20 @@ export function createClaimLoop(params: {
   };
 
   // Extends `lease` by the duration that its claim stored, and returns the
-  // result with that duration. A held lease keeps its route. A lease that is
-  // not held counts against `route`, even if it had expired, unless `route`
-  // runs its deliveries in the dispatcher's isolate. A delivery that calls
-  // the dispatcher reaches such a route only after a deploy moved its
-  // workflow there. See the reason at start-up below.
+  // result with that duration. If `held` has the lease, the lease keeps its
+  // route. Otherwise the lease now counts against `route`, even if the lease
+  // had expired. The exception is a `route` that runs its deliveries in the
+  // dispatcher's isolate. A delivery that calls the dispatcher reaches such a
+  // route only after a deploy moved its workflow there. The start-up code
+  // below explains why such a route does not count the lease.
   //
   // This can put more than `concurrency` leases on `route` for a while. If
   // `sweep` drops an expired lease and a claim takes its slot, a renewal of
   // the old lease that succeeds late puts the old lease back in `held`. The
   // route then holds `concurrency + 1` leases until one of them ends.
   //
-  // A lease that `sweep` dropped comes back without a slot, as its slot may
-  // hold another delivery already.
+  // A lease that `sweep` dropped comes back without a slot, because another
+  // delivery may already hold its slot.
   const renewOn = async (route: ConnectedRoute, lease: ExecutionLease) => {
     const duration = durationOf(route, lease);
     const result = await executions.renew({ lease, duration });
@@ -306,27 +307,28 @@ export function createClaimLoop(params: {
   for (const { workflowId, slot, duration, ...lease } of executions.liveLeases()) {
     const route = routeFor(workflowId);
     const counts = route !== undefined && outlives(route);
-    // A delivery in the dispatcher's isolate stopped with the earlier instance.
-    // A lease with a slot comes from `toDurableObject`, whose instance in
-    // that slot may still run the delivery, wherever the workflow's route is
-    // now. A start in that slot would abort the delivery.
+    // A delivery in the dispatcher's isolate stopped when the earlier
+    // instance stopped, so its lease is skipped. A lease with a slot comes
+    // from `toDurableObject`. The instance in that slot may still run the
+    // delivery, even if the workflow now has another route. A new start in
+    // that slot would abort the delivery, so the slot stays busy.
     if (!counts && slot === null) continue;
     held.set(lease.executionId, {
       token: lease.token,
       expiresAt: lease.expiresAt,
-      // A route in the dispatcher's isolate does not count the lease. Its
-      // pump waits only for the deliveries in this isolate, so a route that
-      // all such leases fill, with an execution due, would set the alarm
-      // 1 ms ahead again and again until the leases end.
+      // A route in the dispatcher's isolate does not count this lease. The
+      // pump waits only for the deliveries in this isolate. If such leases
+      // filled the route while an execution was due, the dispatcher would set
+      // the alarm 1 ms ahead again and again until the leases ended.
       ...(counts ? { route } : {}),
       slot: slot ?? undefined,
       duration: duration ?? route?.limits.leaseDuration,
     });
   }
 
-  // The earliest time that `route` can claim. A route whose deliveries
-  // outlive the dispatcher and that holds every slot can claim only when one
-  // of its leases ends, and no write reports a lease that expires.
+  // The earliest time that `route` can claim. A route outside the dispatcher
+  // that has no free slot can claim only when one of its leases ends. Nothing
+  // is written when a lease expires, so this time comes from `held`.
   const nextClaimFor = (route: ConnectedRoute) => {
     const now = runtime.clock();
     if (route.started.outlivesDispatcher && leasedBy(route, now) >= route.limits.concurrency) {
@@ -454,17 +456,18 @@ export function createClaimLoop(params: {
     settle,
 
     /**
-     * Refuses a call from the delivery under `lease`, such as one with
-     * another protocol version: logs `error`, stops counting the lease, and
-     * releases it without running anything for the call. A released lease
+     * Refuses a call from the delivery under `lease`, such as a call with
+     * another protocol version. It logs `error`, stops counting the lease,
+     * and releases the lease. It runs nothing for the call. A released lease
      * does not count towards `maxExpiredDeliveries`, and the execution is
      * delivered again after the redelivery delay.
      *
-     * With `begin`, the refused call is the one that begins the delivery.
-     * Then the lease is released only if no delivery under it has begun, and
-     * no delivery under it can begin afterwards. A Queue delivers a message
-     * at least once, so a delivery under the lease may already run from
-     * another copy of the message, and keeps its lease.
+     * Pass `begin` when the refused call is the call that begins the
+     * delivery. Then the lease is released only if no delivery under the
+     * lease has begun. After that, no delivery under the lease can begin. A
+     * Queue delivers a message at least once. So another copy of the message
+     * may already run a delivery under the lease, and that delivery keeps
+     * its lease.
      */
     async refuse(lease: ExecutionLease, error: Error, { begin = false } = {}) {
       logger.error({ executionId: lease.executionId, err: error }, error.message);
@@ -543,17 +546,15 @@ export function createClaimLoop(params: {
      * The claim times that the dispatcher's alarm and pump wait for. Each may
      * be in the past, and is null when nothing waits.
      *
-     * - `next` is the earliest claim time of every route. A route whose
-     *   deliveries run in the dispatcher's isolate adds the claim times of
-     *   its executions even when its slots are all held, as the pump waits
-     *   for those deliveries anyway.
-     * - `free` is the earliest claim time of the routes with a free slot
-     *   whose deliveries run in the dispatcher's isolate: when the pump can
-     *   claim next.
-     * - `remote` is the earliest claim time of the routes whose deliveries
-     *   run outside the dispatcher: when the alarm must fire to claim them.
-     *   For a route that holds every slot, it is the end of its earliest
-     *   lease.
+     * - `next` is the earliest claim time of every route. For a route in
+     *   the dispatcher's isolate, `next` includes the claim times of its
+     *   executions even when the route has no free slot. The pump waits for
+     *   those deliveries anyway.
+     * - `free` is the earliest claim time of the routes in the dispatcher's
+     *   isolate that have a free slot. The pump can claim next at this time.
+     * - `remote` is the earliest claim time of the routes outside the
+     *   dispatcher. The alarm must fire at this time to claim for them. For
+     *   a route with no free slot, it is the end of its earliest lease.
      */
     claimTimes(): { next: number | null; free: number | null; remote: number | null } {
       const earlier = (a: number | null, b: number | null) =>
@@ -578,12 +579,12 @@ export function createClaimLoop(params: {
     /** Whether a route runs its deliveries in the dispatcher's isolate. */
     hasLocalRoutes: routes.some((route) => !route.started.outlivesDispatcher),
 
-    /** The deliveries that the dispatcher stays in memory for. */
+    /** The number of deliveries that keep the dispatcher in memory. */
     get waiting() {
       return local.size;
     },
 
-    /** Resolves when one of the deliveries that the dispatcher stays in memory for returns. */
+    /** Resolves when any delivery that keeps the dispatcher in memory returns. */
     async returned() {
       if (local.size > 0) await Promise.race([...local]);
     },

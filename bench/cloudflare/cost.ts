@@ -50,7 +50,8 @@ const SCRIPTS: Partial<Record<SystemName, string>> = {
   service: "durable-bench-service",
   queue: "durable-bench-queue",
 };
-// Cloudflare bills an object's duration for 128 MB, whatever it uses.
+// Cloudflare bills the duration of an object as 128 MB, whatever memory the
+// object uses.
 const OBJECT_GB = 0.128;
 
 const repeats: Record<Scenario, number> = {
@@ -75,13 +76,13 @@ type ObjectUsage = {
   rowsRead: number;
   seconds: number;
   storedBytes: number;
-  /** Calls from deliveries outside the dispatcher, which are in `requests`. */
+  /** Calls from deliveries outside the dispatcher. `requests` includes these calls. */
   deliveryCalls: number;
   /** Leases that ended without a report, lost or expired. */
   unsettled: number;
-  /** `toDurableObject`: requests to the `WorkflowObject` instances, which are in `requests`. */
+  /** `toDurableObject`: requests to the `WorkflowObject` instances. `requests` includes these requests. */
   objectRequests: number;
-  /** `toDurableObject`: the wall time of those instances, which is in `seconds`. */
+  /** `toDurableObject`: the wall time of the `WorkflowObject` instances. `seconds` includes this time. */
   objectSeconds: number;
   /** Invocations of a stateless Worker that Cloudflare bills as a request. */
   workerRequests: number;
@@ -91,8 +92,8 @@ type ObjectUsage = {
 
 const failures: string[] = [];
 
-// A failed run is run again from the start, with new executions, so nothing
-// of the failed one is in the counts.
+// If a run fails, start it again with new executions. The counts then hold
+// nothing from the failed run.
 async function run(scenario: Scenario, system: SystemName, n: number) {
   for (let attempt = 1; ; attempt++) {
     try {
@@ -272,7 +273,8 @@ function scriptCpu(system: SystemName, from: number, to: number) {
   return Number(row?.cpuUs ?? 0) / 1000;
 }
 
-// The first request to a Durable object creates the runtime's tables.
+// Run one execution on each system first. The first request to a Durable
+// Object creates the runtime's tables, and this cost must not be measured.
 for (const system of systems) await run("start", system, 1);
 
 type Pass = { executions: number; usage: Usage & { remote: Remote }; from: number; to: number };
@@ -309,7 +311,9 @@ for (let attempt = 0; needsAnalytics; attempt++) {
     if (SCRIPTS[system]) cpuMs[key] = scriptCpu(system, pass.from, pass.to + 10_000);
   }
   const read = JSON.stringify(cpuMs);
-  // The analytics of a Worker can lag by many minutes, and a script that ran is never at 0.
+  // The analytics of a Worker can lag by many minutes. A script that ran
+  // always has some CPU time, so a value of 0 means that the events have not
+  // arrived yet.
   const arrived = Object.entries(cpuMs).every(([key, ms]) => !key.includes("/") || ms > 0);
   if ((read === previous && arrived) || attempt === 60) break;
   previous = read;
@@ -399,8 +403,8 @@ const objectUnits = (system: SystemName) =>
   );
 const secondCost = dollars(OBJECT_GB * price.objectGbSecond * million);
 
-// The range, over the workflows whose steps wait or over the others, of the
-// share that one unit has in a Durable figure.
+// The smallest and largest percentage of a Durable cost that `part` makes
+// up. `waiting` selects the workflows whose steps wait, or the other workflows.
 const share = (waiting: boolean, part: (usage: ObjectUsage) => number) => {
   const shares = chosen
     .filter((scenario) => scenario in WAITS === waiting)

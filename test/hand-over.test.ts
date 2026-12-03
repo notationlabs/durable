@@ -153,9 +153,9 @@ test("a race won while another branch has handed over replays to the same winner
   const { deliver, admit } = setup();
   const id = await admit("race");
 
-  // "fast" moves the clock past the deadline, so the other branch hands over
-  // before slow1, the branch that returned wins, and the delivery hands over
-  // before "after".
+  // "fast" moves the clock past the deadline. So the other branch hands over
+  // before "slow1", and "fast" wins the race because it returned. Then the
+  // delivery hands over before "after".
   expect(await deliver(id, 10 * SECOND)).toMatchObject({ status: "suspended" });
   expect(ran).toEqual(["fast"]);
 

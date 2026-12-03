@@ -75,11 +75,12 @@ test("an update of an execution sets only the columns whose value changes", asyn
   const db = createSqliteDb({ path: ":memory:", wal: false });
   try {
     new SqliteRuntime(db);
-    // SQLite writes every index on a column that an UPDATE sets, and a
-    // trigger `OF` a column fires for the same updates. Each trigger records
-    // an update that set its column to the value the column had.
+    // SQLite writes every index on each column that an UPDATE sets. A trigger
+    // `OF` a column fires for the same updates. So each trigger below records
+    // an update that set its column to the value that the column already had.
     db.run(`CREATE TEMP TABLE repeated (column_name TEXT NOT NULL)`);
-    // A claim always sets `lease_slot` and `lease_duration`, which have no index.
+    // A claim always sets `lease_slot` and `lease_duration`. These columns have
+    // no index, so the test skips them.
     const columns = db
       .query<{ name: string }>(`PRAGMA table_info(executions)`)
       .all()

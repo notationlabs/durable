@@ -9,20 +9,21 @@ type Stub = { fetch(request: Request): Promise<Response> };
 type Namespace = { newUniqueId(): unknown; get(id: unknown): Stub };
 type State = { storage: DurableObjectStorageLike & { getAlarm(): Promise<number | null> } };
 
-// No test calls `runDurableObjectAlarm`: every alarm here is one workerd fired
-// at the time the object set.
+// No test calls `runDurableObjectAlarm`. Every alarm in these tests is fired
+// by workerd at the time that the object set.
 function createObject(binding: "WORKFLOWS" | "SHORT_LEASE" = "WORKFLOWS") {
   const namespace = (env as unknown as Record<string, Namespace>)[binding];
   const id = namespace.newUniqueId();
-  // A stub stays broken after its object is aborted, so each call gets its own.
+  // A stub stays broken after its object is aborted, so create a new stub for
+  // each call.
   const stub = () => namespace.get(id);
   const sdk = createHttpSdkFactory<Router>()({
     url: "http://object/durable",
     fetch: (input, init) => stub().fetch(new Request(input, init)),
   });
-  // Each call runs wholly inside the object. A promise made in the test and
-  // awaited inside the object resumes in a different order (see
-  // ../conformance/cas-race.workerd.mts), so nothing made here is passed in.
+  // `fn` runs entirely inside the object. Do not pass in a promise created in
+  // the test: when the object awaits such a promise, the awaits resume in a
+  // different order (see ../conformance/cas-race.workerd.mts).
   const inObject = <R,>(fn: (instance: Workflows, state: State) => R | Promise<R>) =>
     runInDurableObject(stub() as never, fn as never) as Promise<R>;
   const inspect = () =>
@@ -31,10 +32,11 @@ function createObject(binding: "WORKFLOWS" | "SHORT_LEASE" = "WORKFLOWS") {
       claimAt: instance.durable.runtime.executions.nextClaimAt(),
       alarms: instance.alarms,
     }));
-  // The alarm that covers a lease is this far ahead of the claim.
+  // How far ahead of the claim the dispatcher sets the alarm that covers a lease.
   const lease = (binding === "WORKFLOWS" ? 60_000 : SHORT_LEASE) + 1_000;
-  // Whether nothing is left to claim and no alarm is set further ahead than a
-  // lease. The object leaves a nearer alarm to fire, and deletes any other.
+  // True when nothing is left to claim, and no alarm is set further ahead
+  // than one lease. The object lets a nearer alarm fire, and deletes an alarm
+  // that is further ahead.
   const settled = async () => {
     const { alarm, claimAt } = await inspect();
     return claimAt === null && (alarm === null || alarm <= Date.now() + lease);
@@ -139,9 +141,9 @@ test("a parent joins a child started in the same object", async () => {
 test("after an eviction with a lease held, the alarm delivers the execution again", async () => {
   const { stub, sdk, inObject, inspect, settled } = createObject();
 
-  // A second runtime over the same storage claims the execution, so the
-  // object's own host sees no commit and starts no delivery. The storage is
-  // left as an object leaves it when it is evicted during a delivery.
+  // A second runtime on the same storage claims the execution. The object's
+  // own host sees no commit, so it starts no delivery. The storage is then in
+  // the same state as after an eviction during a delivery.
   await inObject(async (_instance, state) => {
     const holder = new SqliteRuntime(createSqliteDb(state.storage));
     await holder.executions.admit({
@@ -171,13 +173,14 @@ test("after an eviction during a delivery, the alarm delivers the execution agai
 
   const { executionId } = await sdk.trigger({ workflowId: "stuckOnce", params: { key } });
   await expect.poll(() => attempts.get(key)).toBe(1);
-  // Outlive one renewal, so the alarm has been moved with the lease.
+  // Wait past one renewal, so that the renewal has moved the alarm with the lease.
   await new Promise((resolve) => setTimeout(resolve, SHORT_LEASE / 2));
   const before = await inspect();
   expect(before.alarm).not.toBeNull();
   expect(before.alarm).toBeLessThanOrEqual(before.claimAt!);
-  // `evictDurableObject` waits for the delivery, which never settles. Aborting
-  // drops the instance at once and keeps its storage and alarm.
+  // `evictDurableObject` would wait for the delivery, which never settles.
+  // `abortAllDurableObjects` drops the instance at once, and keeps its storage
+  // and alarm.
   await abortAllDurableObjects();
   expect(await sdk.poll(executionId)).toMatchObject({ status: "running" });
 

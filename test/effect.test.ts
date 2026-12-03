@@ -316,8 +316,9 @@ describe("workflow driver", () => {
     expect(provider.perform).toHaveBeenCalledTimes(1);
   });
 
-  // The signal of a delivery in another instance never aborts: the object
-  // aborts the instance, which this test cannot do to a step in its own process.
+  // In isolated mode, the delivery's signal never aborts. On Cloudflare, the
+  // object aborts the whole instance instead. This test cannot abort an
+  // instance, because the step runs in the test's own process.
   test.skipIf(ISOLATED_DELIVERIES)("an interruption after lookup returns not-found looks up again before performing", async () => {
     const { deliver, log, provider, beginElsewhere } = setup();
     await beginElsewhere();
