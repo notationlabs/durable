@@ -53,7 +53,7 @@ Each client has its own interface or abstract base class exported from `@notatio
 
 A runtime that reaches its store over the network can set two optional members. Both help when each call takes tens of milliseconds.
 
-- `wakes`: a `RuntimeWakes` whose `subscribe(listener)` calls the listener each time an execution may have become due, with the execution's ID when it is known. The dispatcher then claims on each wake and at the wake time of each suspended delivery, and polls only every 5 seconds as a fallback. After a reconnect in which wakes may have been lost, call each listener once without an ID.
+- `wakes`: a `RuntimeWakes` whose `subscribe(listener)` calls the listener each time an execution may have become due, with the execution's ID when it is known. The dispatcher then claims on each wake, at the wake time of each suspended delivery, and at the end of the redelivery delay of each lease it releases. It polls only every 5 seconds as a fallback. After a reconnect in which wakes may have been lost, call each listener once without an ID.
 - `readStepRecords(executionId)`: returns the latest record of each step of the execution, by step key. `WorkflowRunner` calls it once at the start of each delivery, and answers the delivery's later step reads from that copy and from the delivery's own writes. Return `null` for a record that you leave out, for example because it is too large; a read of that step then goes to `heap.readStep`. If the call rejects, the delivery rejects with an `InfrastructureError`.
 
 The copy is correct because the delivery holds the execution's lease, and every write to the execution's step records carries that lease.

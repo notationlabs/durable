@@ -162,13 +162,14 @@ export function emitExecutionEnd(
 /**
  * Ends the delivery under `lease` as `report` says: acknowledges an outcome
  * and emits it, releases the lease after an error, or leaves the lease to
- * expire after a `WorkerExitedError`. Rejects when the write fails.
+ * expire after a `WorkerExitedError`. Resolves with true when it released
+ * the lease. Rejects when the write fails.
  */
 export async function settleDelivery(
   lease: ExecutionLease,
   report: DeliveryReport,
   options: { executions: ExecutionClient; logger: Logger; emitter: EventEmitter }
-): Promise<void> {
+): Promise<boolean> {
   const { executions, logger } = options;
   const { executionId } = lease;
   if (report.status === "error") {
@@ -181,20 +182,24 @@ export async function settleDelivery(
         { executionId, err: report.error },
         "Worker exited without replying; the lease will expire and the execution will be redelivered"
       );
-      return;
+      return false;
     }
     logger.error(
       { executionId, err: report.error },
       "Delivery failed without an outcome; releasing its lease for redelivery"
     );
     const released = await executions.release({ lease });
-    if (released.status === "lost") warnLeaseLost(logger, lease);
-    return;
+    if (released.status === "lost") {
+      warnLeaseLost(logger, lease);
+      return false;
+    }
+    return true;
   }
   const result = await executions.acknowledge({ lease, outcome: report.outcome });
   if (result.status === "lost") {
     warnLeaseLost(logger, lease);
-    return;
+    return false;
   }
   emitExecutionEnd(options.emitter, executionId, result);
+  return false;
 }

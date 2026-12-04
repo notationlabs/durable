@@ -360,7 +360,9 @@ export type RuntimeFetchOptions = {
 /**
  * Returns the `fetch` handler of a Worker that routes each process to its
  * runtime object. The path of the URL is the deployment ID, and each
- * deployment ID has its own object. The handler answers 401 to a request
+ * deployment ID has its own object. A `/` in the deployment ID must be
+ * encoded as `%2F`: the handler answers 400 to a path with a `/` after the
+ * leading one. The handler answers 401 to a request
  * without `Authorization: Bearer <token>`, before the request reaches an
  * object. The same token protects every object of the Worker.
  *
@@ -385,9 +387,16 @@ export function runtimeFetch(options: RuntimeFetchOptions) {
     if (!isUpgrade(request)) {
       return new Response("Expected a WebSocket upgrade", { status: 426 });
     }
+    const path = new URL(request.url).pathname.slice(1);
+    // Without this check, `/app/` and `/app` would open different objects.
+    if (path.includes("/")) {
+      return new Response("The path must hold only the deployment ID, without another /", {
+        status: 400,
+      });
+    }
     let deploymentId: string;
     try {
-      deploymentId = decodeURIComponent(new URL(request.url).pathname.slice(1));
+      deploymentId = decodeURIComponent(path);
     } catch {
       return new Response("The path is not a valid deployment ID", { status: 400 });
     }

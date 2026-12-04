@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import { createSqliteDb } from "@durable/cloudflare";
-import { cachedHeap } from "@durable/core";
+import { cachedHeap } from "../packages/core/src/lib/cached-heap";
 import { SqliteRuntime } from "@durable/sqlite-runtime";
 import {
   RemoteRuntime,

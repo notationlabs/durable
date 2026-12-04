@@ -48,9 +48,11 @@ export type ConnectRemoteRuntimeOptions = {
    * How often the client checks that the connection is alive, in
    * milliseconds. The client sends a ping at each interval, and closes and
    * opens the connection again when the ping has no answer by the next
-   * interval. So it finds a dead connection within two intervals. A new
+   * interval. So it finds a dead connection within two intervals. Keep two
+   * intervals well under the dispatcher's `leaseDuration`, so that the
+   * client finds a dead connection before the leases it holds expire. A new
    * connection that does not send its first message within one interval is
-   * also closed and opened again. @default 30000
+   * also closed and opened again. @default 10000
    */
   heartbeat?: number;
   /**
@@ -60,6 +62,8 @@ export type ConnectRemoteRuntimeOptions = {
    */
   clock?: () => number;
 };
+
+const DEFAULT_HEARTBEAT = 10_000;
 
 /** The first wait before the client connects again, in milliseconds. Each failure doubles it. */
 const RECONNECT_DELAY = 100;
@@ -329,7 +333,7 @@ class Connection {
   }
 
   get #heartbeatInterval() {
-    return this.options.heartbeat ?? 30_000;
+    return this.options.heartbeat ?? DEFAULT_HEARTBEAT;
   }
 
   #dropped(socket: RemoteSocket | undefined, reason: unknown) {

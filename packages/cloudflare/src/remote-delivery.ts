@@ -376,7 +376,16 @@ export async function runRemoteDelivery(
   const runtime = new RemoteRuntime(call, { clock });
   const steps = request.steps;
   // `WorkflowRunner` answers the delivery's step reads from this copy.
-  if (steps) runtime.readStepRecords = async () => new Map(Object.entries(steps));
+  if (steps) {
+    runtime.readStepRecords = async (executionId) => {
+      if (executionId !== lease.executionId) {
+        throw new Error(
+          `The step records of this delivery belong to ${lease.executionId}, not to ${executionId}`
+        );
+      }
+      return new Map(Object.entries(steps));
+    };
+  }
   const runner = new WorkflowRunner(runtime, { router: options.router, logger });
   let renewing: Promise<void> | undefined;
   const renew = async () => {

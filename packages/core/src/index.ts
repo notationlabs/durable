@@ -175,7 +175,6 @@ export {
   DEFAULT_WAKE_POLL_INTERVAL,
   ExecutionDispatcher,
 } from "./lib/execution-dispatcher";
-export { cachedHeap } from "./lib/cached-heap";
 export {
   ExecutionCancelRequestError,
   createExecutionControl,

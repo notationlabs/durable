@@ -5,7 +5,6 @@ import {
   DEFAULT_WAKE_POLL_INTERVAL,
   ExecutionDispatcher,
   InfrastructureError,
-  cachedHeap,
   WorkflowRunner,
   type DispatcherOptions,
   type ExecutionWakeListener,
@@ -16,6 +15,7 @@ import {
   type WorkflowInvoker,
   type WorkflowRunOutcome,
 } from "@durable/core";
+import { cachedHeap } from "../packages/core/src/lib/cached-heap";
 import { createWorkflowInvoker } from "@durable/test-invoker";
 import { MemoryRuntime } from "@durable/test-runtime";
 import { createLocalSdk, workflow } from "@durable/sdk";
@@ -271,6 +271,45 @@ test("the dispatcher claims at the wake time of a suspended delivery", async () 
   await until(() => delivered.length === 2);
   expect(Date.now() - suspendedAt).toBeGreaterThanOrEqual(90);
   expect(await runtime.executions.get("delayed")).toMatchObject({ status: "completed" });
+});
+
+test("a new wake time of an execution replaces the timer of its earlier wake time", async () => {
+  const runtime = new WakingRuntime();
+  let deliveries = 0;
+  const { invoker, delivered } = stubInvoker(async () => ({
+    status: "suspended",
+    wakeAt: runtime.clock() + (++deliveries === 1 ? 200 : 60_000),
+  }));
+  await admit(runtime, "early");
+  startDispatcher(runtime, invoker, { pollInterval: 60_000 });
+  // The end of the first delivery frees a slot, which makes the second claim.
+  await until(() => runtime.claims === 2);
+
+  await runtime.executions.requestWake({ executionId: "early", wakeAt: runtime.clock() });
+  runtime.wake("early");
+  await until(() => delivered.length === 2);
+  await sleep(50);
+  const claims = runtime.claims;
+  await sleep(250);
+  expect(runtime.claims).toBe(claims);
+});
+
+test("the dispatcher claims at the end of the redelivery delay of a lease it releases", async () => {
+  const runtime = new WakingRuntime();
+  let deliveries = 0;
+  const { invoker, delivered } = stubInvoker(async () => {
+    if (++deliveries === 1) throw new Error("retry");
+    return { status: "completed", result: 1 };
+  });
+  await admit(runtime, "retried");
+  startDispatcher(runtime, invoker, { pollInterval: 60_000 });
+
+  await until(() => delivered.length === 1);
+  const releasedAt = Date.now();
+  await until(() => delivered.length === 2, 3_000);
+  expect(Date.now() - releasedAt).toBeGreaterThanOrEqual(900);
+  await until(() => runtime.claims >= 3);
+  expect(await runtime.executions.get("retried")).toMatchObject({ status: "completed" });
 });
 
 test("a step.delay ends with a claim at its wake time", async () => {

@@ -22,6 +22,14 @@ test("the Worker refuses a request without the token before it reaches an object
   ).toBe(404);
 });
 
+test("the Worker refuses a path with a slash after the leading one", async () => {
+  const headers = { ...upgrade, Authorization: `Bearer ${TOKEN}` };
+  for (const path of ["app:production/", "app/production", "/app"]) {
+    const response = await fetchWorker(`https://runtime.test/${path}`, { headers });
+    expect(response.status).toBe(400);
+  }
+});
+
 test("the object refuses a process with another protocol version, and closes the socket", async () => {
   const response = await fetchWorker(`${urlOf("app")}?protocol=0`, {
     headers: { ...upgrade, Authorization: `Bearer ${TOKEN}` },

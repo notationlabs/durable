@@ -12,7 +12,7 @@ import {
   warnLeaseLost,
   type DeliveryReport,
 } from "./delivery-lease";
-import { DEFAULT_LEASE_DURATION } from "./execution-state";
+import { DEFAULT_LEASE_DURATION, redeliveryDelay } from "./execution-state";
 
 export const DEFAULT_DISPATCHER_CONCURRENCY = 10;
 
@@ -94,11 +94,14 @@ export interface DispatcherOptions {
  *   execution is delivered again after the redelivery delay.
  * - If reading the record, acknowledging or releasing throws, the lease is
  *   left to expire rather than released.
- * - When the runtime has `wakes`, the dispatcher claims on each wake, and at
- *   the `wakeAt` of each delivery that ends `suspended`. A wake during a claim
- *   makes it claim again when that claim ends, and so does a claim that
- *   ends an execution at the delivery limit. After a claim that leaves
- *   slots free, it waits for a wake, a wake time or the poll. Wakes for
+ * - When the runtime has `wakes`, the dispatcher claims on each wake, at the
+ *   `wakeAt` of each delivery that ends `suspended`, and at the end of the
+ *   redelivery delay of each lease it releases. Each execution has at most
+ *   one timer for these times. A new wake time replaces the timer, and a new
+ *   delivery of the execution removes it. A wake during a claim makes it
+ *   claim again when that claim ends, and so does a claim that ends an
+ *   execution at the delivery limit. After a claim that leaves slots free,
+ *   it waits for a wake, a wake time or the poll. Wakes for
  *   executions outside `filter.executionIds` are ignored.
  */
 export class ExecutionDispatcher {
@@ -123,7 +126,7 @@ export class ExecutionDispatcher {
   private unsubscribe: (() => void) | undefined;
   /** Set by a wake that arrives while a claim is in flight. */
   private wokenDuringClaim = false;
-  private wakeTimers = new Set<ReturnType<typeof setTimeout>>();
+  private wakeTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   constructor(runtime: Runtime, options: DispatcherOptions) {
     this.runtime = runtime;
@@ -176,7 +179,7 @@ export class ExecutionDispatcher {
     this.unsubscribe = undefined;
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
-    for (const timer of this.wakeTimers) clearTimeout(timer);
+    for (const timer of this.wakeTimers.values()) clearTimeout(timer);
     this.wakeTimers.clear();
     await this.drain();
   }
@@ -270,8 +273,12 @@ export class ExecutionDispatcher {
     else this.schedule(0);
   }
 
-  /** Claims at `time`, a time on the runtime's clock. */
-  private wakeAt(time: number) {
+  /**
+   * Claims at `time`, a time on the runtime's clock, for `executionId`. It
+   * replaces the execution's earlier timer, whose wake time is out of date.
+   */
+  private wakeAt(executionId: string, time: number) {
+    this.clearWakeTimer(executionId);
     if (!this.running) return;
     const delay = time - this.runtime.clock();
     if (delay <= 0) return this.wake();
@@ -279,11 +286,38 @@ export class ExecutionDispatcher {
     // example after a delay longer than `MAX_TIMER_DELAY`. It then sets a
     // new timer for the rest of the delay.
     const timer = setTimeout(() => {
-      this.wakeTimers.delete(timer);
-      this.wakeAt(time);
+      this.wakeTimers.delete(executionId);
+      this.wakeAt(executionId, time);
     }, Math.min(delay, MAX_TIMER_DELAY));
     if (!this.keepAlive) timer.unref?.();
-    this.wakeTimers.add(timer);
+    this.wakeTimers.set(executionId, timer);
+  }
+
+  private clearWakeTimer(executionId: string) {
+    clearTimeout(this.wakeTimers.get(executionId));
+    this.wakeTimers.delete(executionId);
+  }
+
+  /**
+   * Claims when the execution's redelivery delay after a released lease
+   * ends. The release sets that delay from the execution's count of
+   * unacknowledged deliveries. A done step record during the delivery may
+   * have reset the count, so the count is read again after the release.
+   */
+  private async wakeAfterRelease(executionId: string) {
+    // The release read the clock before this, so the timer does not fire
+    // before the execution is due.
+    const releasedAt = this.runtime.clock();
+    try {
+      const record = await this.runtime.executions.get(executionId);
+      if (!record || isTerminalExecutionStatus(record.status)) return;
+      this.wakeAt(executionId, releasedAt + redeliveryDelay(record.unacknowledgedDeliveryCount));
+    } catch (err) {
+      this.logger.warn(
+        { executionId, err },
+        "Failed to read the execution after its release; the poll will claim it"
+      );
+    }
   }
 
   private async loop() {
@@ -310,6 +344,8 @@ export class ExecutionDispatcher {
 
   private async dispatch(lease: ExecutionLease) {
     const { executionId } = lease;
+    // This delivery covers the wake that the timer was for.
+    this.clearWakeTimer(executionId);
     const { executions } = this.runtime;
     const { logger, keepAlive } = this;
     const renewal = renewWhileRunning(lease, {
@@ -366,18 +402,20 @@ export class ExecutionDispatcher {
       }
       const current = await renewal.stop();
       if (!current) return;
-      await settleDelivery(current, report, {
+      const released = await settleDelivery(current, report, {
         executions,
         logger,
         emitter: this.invoker.workflowEndEmitter,
       });
-      if (
-        this.wakes &&
+      if (!this.wakes) return;
+      if (released) {
+        await this.wakeAfterRelease(executionId);
+      } else if (
         report.status === "outcome" &&
         report.outcome.status === "suspended" &&
         report.outcome.wakeAt !== undefined
       ) {
-        this.wakeAt(report.outcome.wakeAt);
+        this.wakeAt(executionId, report.outcome.wakeAt);
       }
     } catch (err) {
       // Reading the record, acknowledging or releasing threw. Leave the lease

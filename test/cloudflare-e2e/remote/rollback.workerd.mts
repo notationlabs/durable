@@ -3,10 +3,11 @@ import { defineStore, type ExecutionLease, type StandardSchemaV1, type StoreSnap
 import {
   RUNTIME_METHODS,
   RemoteRuntime,
+  SERVED_METHODS,
   type RuntimeCall,
 } from "../../../packages/cloudflare/src/remote-runtime";
 import type { RuntimeHostHooks } from "../../../packages/cloudflare/src/runtime-object";
-import type { CallMessage } from "../../../packages/cloudflare/src/runtime-protocol";
+import { isRead, type CallMessage } from "../../../packages/cloudflare/src/runtime-protocol";
 import { inObject } from "./helpers.mts";
 
 // For each runtime method that writes, these tests make the call fail after
@@ -18,8 +19,9 @@ import { inObject } from "./helpers.mts";
 // - The commit fails, because the transaction leaves a row that breaks a
 //   deferred foreign key. workerd then resets the object.
 //
-// A method that starts to wait for I/O between its writes and the reply
-// fails these tests.
+// `storage.transaction` around the call rolls the writes back even if the
+// method waits for I/O. So these tests check the rollback. They do not check
+// that a method does no I/O.
 
 type State = { count: number };
 const schema: StandardSchemaV1<unknown, State> = {
@@ -279,6 +281,13 @@ const faults: Record<string, { hook: keyof RuntimeHostHooks; fail(storage: any, 
     },
   },
 };
+
+test("the cases cover every served method that writes", () => {
+  const writes = Object.entries(SERVED_METHODS).flatMap(([client, methods]) =>
+    methods.filter((method) => !isRead(client, method)).map((method) => `${client}.${method}`)
+  );
+  expect(cases.map((c) => c.method).sort()).toEqual(writes.sort());
+});
 
 describe.each(Object.keys(faults))("when %s", (fault) => {
   test.each(cases)("$method leaves none of its writes", async ({ method, setup, act }) => {

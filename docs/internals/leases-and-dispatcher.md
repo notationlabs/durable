@@ -15,6 +15,8 @@ When the runtime has `wakes`, the dispatcher claims when the runtime tells it th
 - After a claim that left slots free, the dispatcher does not claim again at once. Nothing else was due when the claim ran, and a later change brings a wake.
 - A claim that ends an execution at the delivery limit makes the dispatcher claim again at once. That execution used a slot of the claim without a lease, so other executions may still be due.
 - When a delivery ends `suspended` with a `wakeAt`, such as at a `step.delay`, the dispatcher sets a timer and claims at that time. It computes the delay with the runtime's `clock`.
+- When the dispatcher releases a delivery's lease, after a retry reply or an `InfrastructureError`, it reads the execution again and sets a timer for the end of the redelivery delay. It reads the execution again because a done step record during the delivery resets the count of unacknowledged deliveries, and the delay depends on that count.
+- Each execution has at most one of these timers. A new wake time replaces the timer, and a new delivery of the execution removes it.
 - The poll remains as a fallback, for a wake that was lost and for an expired lease. `pollInterval` then defaults to `5_000` ms.
 
 | Execution state | Claim eligibility |
