@@ -60,6 +60,7 @@ export default {
             { label: "Running a Server", slug: "core/running-a-server" },
             { label: "Bun & Node", slug: "core/runtimes" },
             { label: "Cloudflare Workers", slug: "core/cloudflare" },
+            { label: "Remote Store", slug: "core/remote-store" },
           ],
         },
       ],
@@ -116,6 +117,7 @@ export default {
             { label: "@notation/durable/worker", slug: "reference/worker" },
             { label: "@notation/durable/sqlite", slug: "reference/sqlite" },
             { label: "@notation/durable/cloudflare", slug: "reference/cloudflare" },
+            { label: "@notation/durable/remote", slug: "reference/remote" },
             { label: "@notation/durable/runtime", slug: "reference/runtime" },
             { label: "@notation/durable-conformance", slug: "reference/conformance" },
           ],
@@ -157,6 +159,15 @@ export default {
           links: [
             { label: "Worker IPC", slug: "internals/worker-ipc" },
             { label: "HTTP Wire Protocol", slug: "internals/http-wire" },
+            { label: "Remote Runtime", slug: "internals/remote-runtime" },
+          ],
+        },
+        {
+          heading: "Repository",
+          icon: "terminal",
+          links: [
+            { label: "Test Suites", slug: "internals/testing" },
+            { label: "Benchmarks & Load", slug: "internals/benchmarks" },
           ],
         },
       ],

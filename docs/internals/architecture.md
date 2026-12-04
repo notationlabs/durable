@@ -38,7 +38,7 @@ flowchart TD
 | `@durable/http-server` | Framework-agnostic trigger, poll, wait, list, and cancel HTTP handlers |
 | `@durable/worker-invoker` | Child-process worker launcher, IPC protocol, and orphan exit handling |
 | `@durable/sqlite-runtime` | SQLite schema, runtime clients, and `bun:sqlite` or `node:sqlite` drivers |
-| `@durable/cloudflare` | Durable Object SQLite driver, the alarm-driven dispatcher, the four destinations and the classes that run deliveries outside the dispatcher |
+| `@durable/cloudflare` | Durable Object SQLite driver, the alarm-driven dispatcher, the four destinations and the classes that run deliveries outside the dispatcher, and the runtime object of a remote store with its client |
 | `@durable/test-runtime` | In-memory `Runtime` implementation with a controllable clock |
 | `@durable/test-invoker` | In-process `WorkflowInvoker` driving `WorkflowRunner` without spawning workers |
 | `@durable/test-utils` | Test harness combining `MemoryRuntime`, in-process invoker, and `createTestSdk` |
@@ -46,7 +46,7 @@ flowchart TD
 
 ## Published entrypoints
 
-The `@notation/durable` package compiles ten ESM entrypoints with code splitting enabled so internal workspace packages share common chunks inside one distribution. External dependencies such as Standard Schema, Pino, Vitest, and host SQLite bindings remain external imports.
+The `@notation/durable` package compiles eleven ESM entrypoints with code splitting enabled so internal workspace packages share common chunks inside one distribution. External dependencies such as Standard Schema, Pino, Vitest, and host SQLite bindings remain external imports.
 
 | Entrypoint | Responsibility |
 | :--- | :--- |
@@ -58,7 +58,8 @@ The `@notation/durable` package compiles ten ESM entrypoints with code splitting
 | `@notation/durable/sqlite` | `SqliteRuntime` and SQLite client implementations for custom drivers |
 | `@notation/durable/sqlite/bun` | SQLite runtime and `createSqliteDb` backed by `bun:sqlite` |
 | `@notation/durable/sqlite/node` | SQLite runtime and `createSqliteDb` backed by `node:sqlite` |
-| `@notation/durable/cloudflare` | `DispatcherObject`, `createDispatcherObject`, the destinations `inDispatcher`, `toDurableObject`, `toService` and `toQueue`, the delivery classes `WorkflowObject`, `WorkflowService` and `workflowQueueConsumer`, and the SQLite driver for Durable Object storage |
+| `@notation/durable/cloudflare` | `DispatcherObject`, `createDispatcherObject`, the destinations `inDispatcher`, `toDurableObject`, `toService` and `toQueue`, the delivery classes `WorkflowObject`, `WorkflowService` and `workflowQueueConsumer`, the SQLite driver for Durable Object storage, and `RuntimeObject` and `runtimeFetch` for a remote store |
+| `@notation/durable/remote` | `connectRemoteRuntime`, the client of a remote store |
 | `@notation/durable/testing` | `MemoryRuntime`, in-process invoker, and `createTestSdk` |
 | `@notation/durable-conformance` | Published Vitest runtime conformance suites |
 

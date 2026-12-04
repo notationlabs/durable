@@ -2,6 +2,8 @@
 
 On Cloudflare, Notation Durable keeps every execution record in one Durable Object, the **dispatcher**. The workflow code can run in four places, called **destinations**: in the dispatcher itself, in a pool of Durable Objects with one delivery in each, in a stateless Worker that the dispatcher calls through a service binding, or in a stateless Worker that consumes a Queue. Workflow and router files are the same as on Bun and Node, and they are the same for every destination.
 
+To run the workflow code in a Node or Bun process instead, and keep only the records on Cloudflare, see [Remote Store](./remote-store.md).
+
 ## Terms
 
 The rest of this page uses these words:

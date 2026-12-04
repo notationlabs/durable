@@ -1,6 +1,6 @@
 # @notation/durable/cloudflare
 
-`@notation/durable/cloudflare` runs the SQLite runtime on a Durable Object's SQLite storage and claims executions on the object's alarm. This object is the dispatcher. The `workflows` option chooses where each delivery runs: in the dispatcher (`inDispatcher`), in a pool of Durable Objects (`toDurableObject` and `WorkflowObject`), in a Worker called through a service binding (`toService` and `WorkflowService`), or in a Worker that consumes a Queue (`toQueue` and `workflowQueueConsumer`). See [Cloudflare Workers](../core/cloudflare.md) for setup.
+`@notation/durable/cloudflare` runs the SQLite runtime on a Durable Object's SQLite storage and claims executions on the object's alarm. This object is the dispatcher. The `workflows` option chooses where each delivery runs: in the dispatcher (`inDispatcher`), in a pool of Durable Objects (`toDurableObject` and `WorkflowObject`), in a Worker called through a service binding (`toService` and `WorkflowService`), or in a Worker that consumes a Queue (`toQueue` and `workflowQueueConsumer`). See [Cloudflare Workers](../core/cloudflare.md) for setup. It also exports `RuntimeObject` and `runtimeFetch`, the Worker side of a [remote store](../core/remote-store.md).
 
 ```ts [src/worker.ts]
 import { DispatcherObject, inDispatcher } from "@notation/durable/cloudflare";
@@ -275,6 +275,76 @@ export function createDispatcherObject<Router extends WorkflowRouter>(
 `concurrency`, `leaseDuration` and `maxExpiredDeliveries` are the [limits](#destination-limits) of `inDispatcher`.
 
 `createDispatcherObject` creates the runtime's tables when it is called, so call it in the Durable Object's constructor or a field initializer.
+
+## RuntimeObject
+
+```ts [@notation/durable/cloudflare]
+export function RuntimeObject(): RuntimeObjectClass;
+
+export type RuntimeObjectClass = new (ctx: any, env: any) => DurableObject & {
+  fetch(request: Request): Promise<Response>;
+  webSocketMessage(socket: unknown, message: string | ArrayBuffer): Promise<void>;
+  webSocketClose(socket: unknown, code: number, reason: string): Promise<void>;
+  webSocketError(socket: unknown, error: unknown): Promise<void>;
+};
+```
+
+Returns the Durable Object class of a runtime object, the store of a [remote store](../core/remote-store.md). The object keeps the records of a `SqliteRuntime` in its own SQLite storage, and answers the runtime calls of the processes that [`connectRemoteRuntime`](./remote.md) connects. It does not run workflow code, set an alarm or claim executions. Export the class, or a class that extends it, under the `class_name` in `wrangler.jsonc`, in a `new_sqlite_classes` migration:
+
+```ts [src/state-worker.ts]
+export class State extends RuntimeObject() {}
+```
+
+`RuntimeObject` takes no options. It is a function, as `DispatcherObject` is, so that options can be added later.
+
+| Member | Behavior |
+| :--- | :--- |
+| `fetch` | Accepts a WebSocket upgrade with the Hibernation API. Answers `426` to a request that is not an upgrade. Refuses a socket whose `protocol` query parameter is not `RUNTIME_PROTOCOL`: it sends one `refused` message and closes the socket with code `4000` |
+| `webSocketMessage` | Runs one runtime call at a time, and sends its reply |
+| `webSocketClose`, `webSocketError` | Close the socket. A closed socket does not release the leases of its process |
+
+The object answers each `ping` with `pong` through `setWebSocketAutoResponse`, so the heartbeat does not wake it from hibernation. Leases and due times use the object's clock.
+
+The object stores the reply of each call that writes until the process confirms it, or for one hour. A call that is sent again gets the stored reply and does not run again. When the stored reply would be over 2 MB, the object undoes the call, and the call rejects with an ordinary `Error`. [Size limit of replies](../core/remote-store.md#size-limit-of-replies) lists the calls that this can affect.
+
+## runtimeFetch
+
+```ts [@notation/durable/cloudflare]
+export function runtimeFetch(
+  options: RuntimeFetchOptions
+): (request: Request, env: any) => Promise<Response>;
+
+export type RuntimeFetchOptions = {
+  namespace: (env: any) => DurableObjectNamespaceLike;
+  token: (env: any) => string | undefined;
+};
+```
+
+Returns the `fetch` handler of a Worker that routes each process to its runtime object. The path of the URL is the deployment ID, and the handler opens the object with `idFromName(deploymentId)`, so each deployment ID has its own object.
+
+| Option | Purpose |
+| :--- | :--- |
+| `namespace` | Returns the namespace of the `RuntimeObject` class from the Worker's `env` |
+| `token` | Returns the token that every process must send, from the Worker's `env`. The same token protects every object of the Worker |
+
+The handler checks the request in this order, and answers without reaching an object when a check fails:
+
+| Check | Status |
+| :--- | :--- |
+| `token(env)` returns a token | `500` |
+| `Authorization: Bearer <token>` matches, compared in constant time | `401` |
+| The request is a WebSocket upgrade | `426` |
+| The path has no `/` after the leading one. Encode a `/` in the deployment ID as `%2F` | `400` |
+| The path is valid URI encoding | `400` |
+| The path is not empty | `404` |
+
+## RUNTIME_PROTOCOL
+
+```ts [@notation/durable/cloudflare]
+export const RUNTIME_PROTOCOL: number;
+```
+
+The version of the messages between a process and a runtime object. `connectRemoteRuntime` sends it when it connects, and the object refuses a process with a different version. A release changes it only when it changes these messages, and the changelog says so. See [The protocol version](../core/remote-store.md#the-protocol-version).
 
 ## DurableObjectSqliteDriver
 
