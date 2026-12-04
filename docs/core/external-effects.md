@@ -74,7 +74,7 @@ export const chargeOrder = workflow<{ orderId: string; amount: number }>(
 | `failsOn` | Predicate identifying definite failure errors thrown by `perform` |
 | `maxAttempts` | Positive integer limit on uncertain attempts before throwing `EFFECT_OUTCOME_UNKNOWN` |
 
-`failsOn` and `maxAttempts` are optional. When `maxAttempts` is omitted, `step.effect` keeps polling every `retryIn` milliseconds until `lookup` or `perform` produces a settled result or definite failure.
+`failsOn` and `maxAttempts` are optional. When `maxAttempts` is omitted, the step keeps polling at the configured retry interval until lookup or perform settles or definitely fails.
 
 Input objects and the results returned by `perform` and `lookup` must be [durable values](./step-values.md). A `perform` callback that returns nothing settles the effect with `undefined`.
 

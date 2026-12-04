@@ -668,6 +668,8 @@ Defaults and validation rules for `ExecutionDispatcher` options:
 
 ### WorkflowInvoker and DeliveryOptions
 
+Delivery options and the invoker interface used by `ExecutionDispatcher`:
+
 ```ts [@notation/durable/runtime]
 export type DeliveryOptions = {
   lease: ExecutionLease;
@@ -690,12 +692,14 @@ When `invoker.deliver` rejects, `ExecutionDispatcher` handles the failure based 
 
 | Rejection | Dispatcher action |
 | :--- | :--- |
-| Worker exited with `WorkerExitedError` | Leaves the lease to expire so in-flight writes finish before redelivery |
+| Worker exited before reply | Leaves the lease to expire so in-flight writes finish before redelivery |
 | Any other error | Releases the lease immediately and schedules redelivery after backoff |
 
 `workflowEndEmitter` is deprecated; outcomes are persisted on execution records and only emitted locally as a fast path.
 
 ### Workflow generator and step responses
+
+Generator and response types exchanged between workflow code and `WorkflowRunner`:
 
 ```ts [@notation/durable/runtime]
 export type WorkflowGenerator<
@@ -853,6 +857,8 @@ export interface ExecutionObserver {
 Observer polling defaults to 25 ms and throws `RangeError` if non-positive or non-finite; `wait` throws `RangeError` if timeout is negative or `NaN`.
 
 ## Events and middleware
+
+Event payloads, admission acknowledgements, and middleware contracts:
 
 ```ts [@notation/durable/runtime]
 export type EventParams = Record<string, any> | void;
@@ -1030,6 +1036,8 @@ export type SequencedExecutionState = {
 
 ### Effect state helpers
 
+State shapes and pure helpers for validating and settling external effects:
+
 ```ts [@notation/durable/runtime]
 export type EffectOutcomeStatus = EffectOutcome["status"];
 
@@ -1099,6 +1107,8 @@ export type PreparedEffectSettle = {
 `CasStoreClient` already calls the store tracking and validation helpers internally; custom adapters extending `CasStoreClient` do not need to call them directly.
 
 ## Durable value codec
+
+Types and codec functions for canonical value encoding and thrown error revival:
 
 ```ts [@notation/durable/runtime]
 export type DurableValue =

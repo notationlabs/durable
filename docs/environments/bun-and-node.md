@@ -210,7 +210,7 @@ Configure `tsconfig.json` so `tsc` enforces these rules during type-checking (wi
 
 | Option | Behavior |
 | :--- | :--- |
-| `allowImportingTsExtensions` | Allows `.ts` extensions on relative imports when `noEmit` is enabled |
+| `allowImportingTsExtensions` | Allows `.ts` extensions on relative imports when `noEmit` is set |
 | `verbatimModuleSyntax` | Flags type imports written without `import type` |
 | `erasableSyntaxOnly` | Rejects enums, namespaces, and parameter properties that Node cannot strip |
 

@@ -93,7 +93,7 @@ npx vitest run test/conformance.test.ts
 
 ## Harness options
 
-`create` returns a harness object whose only required property is `runtime`. Optional properties enable multi-connection race tests, crash-recovery checks, and resource cleanup:
+`create` returns a harness object whose only required property is `runtime`. Optional properties add multi-connection race tests, crash-recovery checks, and resource cleanup:
 
 | Option | Purpose |
 | :--- | :--- |

@@ -20,6 +20,8 @@ Workflow errors are thrown inside workflow code during step execution, store ope
 
 ### `RetryableError`
 
+Signals `step.run` to retry a failed attempt after a fixed backoff:
+
 ```ts [@notation/durable]
 export class RetryableError extends Error {
   maxAttempts: number;
@@ -37,6 +39,8 @@ When thrown from `step.run`, the step retries up to the configured attempt limit
 Constructing `RetryableError` throws `RangeError` if the attempt limit is not a positive integer or the interval is negative or non-finite. `step.poll` emits the same error internally whenever its predicate returns false.
 
 ### `WorkflowValueError` and `WORKFLOW_RESULT_STEP_KEY`
+
+Raised when a step value, store state, or workflow return value fails durable encoding or schema validation:
 
 ```ts [@notation/durable]
 export type WorkflowValueErrorCode =
@@ -62,6 +66,8 @@ export class WorkflowValueError extends Error {
 
 ### `WorkflowStartError`
 
+Raised by `step.start` or `step.call` when child workflow admission fails validation or mismatches an existing request:
+
 ```ts [@notation/durable]
 export type WorkflowStartErrorCode =
   | "INVALID_START_PARAMETERS"
@@ -82,6 +88,8 @@ export class WorkflowStartError extends Error {
 `step.start` and `step.call` record `WorkflowStartError` as the step error so replay throws the same class and code without starting a child execution.
 
 ### `WorkflowJoinError`
+
+Raised by `step.join` or `step.call` when the joined execution fails, cancels, is missing, or targets itself:
 
 ```ts [@notation/durable]
 export type WorkflowJoinErrorCode =
@@ -117,6 +125,8 @@ export class WorkflowJoinError extends Error {
 
 ### `WorkflowRaceError`
 
+Raised by `step.race` when every branch throws or the branch list is empty:
+
 ```ts [@notation/durable]
 export class WorkflowRaceError extends Error {
   readonly code: "ALL_BRANCHES_FAILED";
@@ -129,6 +139,8 @@ export class WorkflowRaceError extends Error {
 `step.race` throws `WorkflowRaceError` when every branch throws or when given an empty branch array. `errors` holds each branch's error in branch order as a non-enumerable array property preserved by the durable value codec.
 
 ### `WorkflowEffectError`
+
+Raised by `step.effect` on invalid descriptors, request mismatches, or exhausted uncertain attempts:
 
 ```ts [@notation/durable]
 export type WorkflowEffectErrorCode =
@@ -153,6 +165,8 @@ export class WorkflowEffectError extends Error {
 
 ### `WorkflowCancelledError`
 
+Thrown inside workflow code on cancellation delivery and by wait helpers on cancelled executions:
+
 ```ts [@notation/durable]
 export class WorkflowCancelledError extends Error {
   readonly reason?: string;
@@ -168,6 +182,8 @@ If workflow code catches the error and returns normally, the execution completes
 
 ### `DeliveryLimitError`
 
+Recorded when an execution reaches `maxExpiredDeliveries` consecutive expired leases:
+
 ```ts [@notation/durable]
 export class DeliveryLimitError extends Error {
   readonly code: "DELIVERY_LIMIT_REACHED";
@@ -177,9 +193,11 @@ export class DeliveryLimitError extends Error {
 }
 ```
 
-The runtime records `DeliveryLimitError` as the outcome of an execution that `ExecutionDispatcher` would otherwise deliver again after `maxExpiredDeliveries` consecutive deliveries ended with an expired lease. `deliveries` is that number. No workflow code runs when it is recorded, so workflow code never catches it. `triggerAndWait` and `waitForResult` throw it, and `step.join` and `step.call` throw a `WorkflowJoinError` with it as the `cause`. `@notation/durable`, `@notation/durable/client`, and `@notation/durable/runtime` all export it.
+The runtime records `DeliveryLimitError` at claim time instead of leasing the execution again, setting `deliveries` to the expired-delivery count. No workflow code runs, so workflows cannot catch it; SDK wait helpers throw it directly, and child-workflow joins wrap it as the `cause` of `WorkflowJoinError`. It exports from the main, client, and runtime entry points.
 
 ### `StoreValidationError`
+
+Raised when initial or mutated store state fails Standard Schema validation:
 
 ```ts [@notation/durable]
 export class StoreValidationError extends Error {
@@ -201,6 +219,8 @@ SDK errors are thrown by local and HTTP SDK methods and exported from both `@not
 | `HttpRouteError` | Thrown by the HTTP SDK for unhandled HTTP error responses |
 
 ### `ExecutionAdmissionError`
+
+Thrown when an execution trigger fails validation, conflicts with an existing ID, or mismatches an idempotent trigger:
 
 ```ts [@notation/durable]
 export type ExecutionAdmissionErrorCode =
@@ -227,6 +247,8 @@ The HTTP SDK also throws `ExecutionAdmissionError` locally before sending if par
 
 ### `ExecutionListRequestError`
 
+Thrown when `list` receives an invalid filter, limit, or cursor:
+
 ```ts [@notation/durable]
 export class ExecutionListRequestError extends Error {
   readonly code = "INVALID_LIST_REQUEST";
@@ -239,6 +261,8 @@ Thrown when `list` receives an invalid filter object, workflow ID, status, limit
 
 ### `ExecutionCancelRequestError`
 
+Thrown locally by `cancel` when execution ID, reason, or force flag has an invalid type:
+
 ```ts [@notation/durable]
 export class ExecutionCancelRequestError extends TypeError {
   constructor(message: string);
@@ -248,6 +272,8 @@ export class ExecutionCancelRequestError extends TypeError {
 Extends `TypeError`. Thrown locally by `cancel` before sending when execution ID, reason, or force flag has an invalid type.
 
 ### `HttpRouteError`
+
+Thrown by the HTTP SDK for server error responses without a dedicated error class:
 
 ```ts [@notation/durable/client]
 export class HttpRouteError extends Error {
@@ -311,9 +337,11 @@ Delivery and runtime invariant errors indicate failures in runtime adapters, wor
 | `StepConflictError` | Signals that a fenced write encountered a conflicting existing step record |
 | `WorkerExitedError` | Rejects `WorkflowInvoker.deliver` when a worker exits before replying |
 
-Effect errors export from both `@notation/durable` and `@notation/durable/runtime`, whereas `InfrastructureError`, `LeaseLostError`, `StepConflictError`, and `WorkerExitedError` export only from `@notation/durable/runtime`.
+Effect errors export from both `@notation/durable` and `@notation/durable/runtime`, whereas the remaining four delivery invariant errors export only from `@notation/durable/runtime`.
 
 ### `EffectDeliveryError`
+
+Attached as the cause of `InfrastructureError` when `step.effect` fails outside workflow code:
 
 ```ts [@notation/durable]
 export type EffectDeliveryErrorCode =
@@ -344,6 +372,8 @@ export class EffectDeliveryError extends Error {
 
 ### `EffectClientInvariantError`
 
+Thrown by `EffectClient` implementations when a request or stored record violates invariants:
+
 ```ts [@notation/durable]
 export class EffectClientInvariantError extends Error {
   readonly code = "EFFECT_RUNTIME_INVARIANT" as const;
@@ -355,6 +385,8 @@ export class EffectClientInvariantError extends Error {
 Thrown by `EffectClient` implementations when a request or stored record breaks client invariants, such as settling an unknown `effectId` or reading corrupt stored data.
 
 ### `InfrastructureError`
+
+Wraps runtime, lease, or effect delivery failures to abort a delivery without recording workflow failure:
 
 ```ts [@notation/durable/runtime]
 export class InfrastructureError extends Error {
@@ -369,6 +401,8 @@ export class InfrastructureError extends Error {
 
 ### `LeaseLostError`
 
+Signals that another claim superseded the delivery's lease token:
+
 ```ts [@notation/durable/runtime]
 export class LeaseLostError extends Error {
   readonly executionId: string;
@@ -380,6 +414,8 @@ export class LeaseLostError extends Error {
 `ExecutionDispatcher` aborts the delivery signal with `LeaseLostError` when lease renewal reports a loss, and the workflow driver wraps `LeaseLostError` inside `InfrastructureError` on a lost fenced step write.
 
 ### `StepConflictError`
+
+Signals that a fenced step write encountered a conflicting existing record:
 
 ```ts [@notation/durable/runtime]
 export class StepConflictError extends Error {
@@ -394,6 +430,8 @@ Raised inside `InfrastructureError` when a fenced step write finds an existing r
 
 ### `WorkerExitedError`
 
+Rejects `WorkflowInvoker.deliver` when a forked worker exits before replying:
+
 ```ts [@notation/durable/runtime]
 export class WorkerExitedError extends Error {
   constructor(message: string);
@@ -404,6 +442,8 @@ export class WorkerExitedError extends Error {
 Rejects `WorkflowInvoker.deliver` when a forked worker exits or is killed before replying. When `WorkerExitedError.is(err)` is true, `ExecutionDispatcher` leaves the lease to expire naturally rather than releasing it immediately, preventing another worker from starting while final writes from the exited worker could still land. See [Leases & Delivery](../authoring/delivery-guarantees.md) for redelivery backoff details.
 
 ## Error serialization and registration
+
+Registers custom `Error` subclasses for prototype revival across process boundaries:
 
 ```ts [@notation/durable]
 export type ErrorClass = abstract new (...args: any[]) => Error;

@@ -24,7 +24,7 @@ Values without a native JSON representation encode as sorted `$type` tag objects
 | Map | `{"$type":"map","entries":[["a",1]]}` |
 | Set | `{"$type":"set","values":[3,1,"x"]}` |
 | Error | `{"$type":"error","message":"boom","name":"Error"}` |
-| Object with `$type` | `{"$type":"object","value":{"$type":"custom"}}` |
+| Plain object with $type | `{"$type":"object","value":{"$type":"custom"}}` |
 
 `durableValueCodec.decode` and `decodeParsedValue` enforce strict tag schemas. They reject missing or extra tag keys, malformed dates, invalid bigint strings, and duplicate map keys or set elements with `DurableValueError`. Decoded objects assign keys through `Object.defineProperty`, preserving any own `"__proto__"` key as regular data.
 

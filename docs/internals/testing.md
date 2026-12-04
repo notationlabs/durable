@@ -39,7 +39,7 @@ A test that depends on a delivery running in the dispatcher's process is skipped
 
 These suites run with `@cloudflare/vitest-plugin`, on real Durable Object storage and alarms. They need no Cloudflare account and no build. CI runs them in the `workerd` job.
 
-```sh
+```sh [Terminal]
 node ./node_modules/vitest/vitest.mjs run --root test/cloudflare-e2e/conformance
 node ./node_modules/vitest/vitest.mjs run --root test/cloudflare-e2e/host
 node ./node_modules/vitest/vitest.mjs run --root test/cloudflare-e2e/service
@@ -59,15 +59,15 @@ Local workerd puts every instance of a class in one isolate and has no CPU limit
 
 The plugin runs a second script only as JavaScript. So `service/vitest.config.mts` bundles `deliveries.ts` with esbuild before the suite starts.
 
-The `destinations` suite runs against `inDispatcher`, `toDurableObject`, `toService` and `toQueue`. Its tests make every kind of call that workflow code makes to the runtime: steps, retries, delays, children and joins, stores, effects, `step.all` and cancellation. For the three destinations outside the dispatcher, each call crosses workerd's RPC. The suite is set up as the `service` suite is, with a second script for `WorkflowService`, and with the Queue consumer in the script under test. **A change to the delivery protocol or to a destination should pass this suite for all four destinations.**
+The `destinations` suite exercises all four Cloudflare destinations across steps, retries, delays, child workflows, joins, stores, effects, concurrent steps, and cancellation. For external destinations, every call crosses workerd's RPC boundary, with a second script for `WorkflowService` and an in-script Queue consumer. **Any change to the delivery protocol or a destination must pass this suite for all four destinations.**
 
-The `remote` suite runs the runtime conformance suites through a runtime object. `rollback.workerd.mts` makes each runtime method that writes fail after its writes, once by making the write of its reply row throw and once by making the commit fail. Each time, it checks that the method's writes are gone. [Remote Runtime](./remote-runtime.md#a-call-and-its-reply-commit-together) says why this matters.
+The `remote` suite runs the runtime conformance suites through a runtime object. `rollback.workerd.mts` makes each runtime method that writes fail after its writes, once by making the write of its reply row throw and once by making the commit fail. Each time, it checks that the method's writes are gone. [Remote Runtime](./remote-runtime.md#stored-replies-a-call-and-its-reply-commit-together) says why this matters.
 
 ## Scenarios on a Worker
 
 The scenarios in `test/cloudflare-e2e/run.ts` run a test Worker against the built package. They are not part of `pok test` or CI. On local workerd:
 
-```sh
+```sh [Terminal]
 pok build
 cd test/cloudflare-e2e
 pnpm exec wrangler dev --port 8799 --var E2E_SECRET:local
@@ -76,10 +76,12 @@ E2E_URL=http://localhost:8799 E2E_SECRET=local node --import tsx run.ts
 
 The same scenarios run against a deployed Worker. Deploy the test Worker with a secret, pass its URL and the secret to `run.ts`, and delete the Worker afterwards. Every route refuses a request without the secret:
 
-```sh
-export CLOUDFLARE_ACCOUNT_ID=... CLOUDFLARE_API_TOKEN=... E2E_SECRET=$(openssl rand -hex 16)
+```sh [Terminal]
+export CLOUDFLARE_ACCOUNT_ID="your-account-id"
+export CLOUDFLARE_API_TOKEN="your-api-token"
+export E2E_SECRET="your-e2e-secret"
 pnpm exec wrangler deploy --var E2E_SECRET:$E2E_SECRET
-export E2E_URL=https://durable-e2e-test.<subdomain>.workers.dev
+export E2E_URL="https://durable-e2e-test.<subdomain>.workers.dev"
 
 node --import tsx run.ts                      # the quick set, about 1 minute
 node --import tsx run.ts evict-many           # ten idle evictions in parallel, about 62 minutes
@@ -94,24 +96,26 @@ node --import tsx run.ts alarm-set alarm-fail # how Cloudflare fires and retries
 pnpm exec wrangler delete
 ```
 
-`E2E_MODE` picks the class that a run uses, so one deployment can compare the classes:
+`E2E_MODE` picks the dispatcher class that a run uses, so one deployment can compare execution modes:
 
-| `E2E_MODE` | Deliveries run | `maxExpiredDeliveries` |
-| :--- | :--- | :--- |
-| `isolated` (default) | In instances of a `WorkflowObject` class (`workflows: toDurableObject(binding)`) | none |
-| `inline` | In the object that claims them (`workflows: inDispatcher(router)`) | none |
-| `isolated-limit` | In instances of a `WorkflowObject` class | 3 |
-| `inline-limit` | In the object that claims them | 3 |
+| Mode | Configuration |
+| :--- | :--- |
+| `isolated` | Runs deliveries in `WorkflowObject` instances with no delivery limit |
+| `inline` | Runs deliveries in the claiming dispatcher with no delivery limit |
+| `isolated-limit` | Runs deliveries in `WorkflowObject` instances with a delivery limit of 3 |
+| `inline-limit` | Runs deliveries in the claiming dispatcher with a delivery limit of 3 |
+
+`isolated` is the default (`toDurableObject`), while `inline` uses `inDispatcher`. The `-limit` modes configure `maxExpiredDeliveries: 3`.
 
 A step function may run in another instance than the object that admitted its execution. So the test workflows send their counters and log rows to the object that admitted the execution. The trigger middleware records that object in the execution's context, and the debug routes read the counters there.
 
 Notes on single scenarios:
 
-- **`spin-neighbours`** compares the two ways to run deliveries. Run it with `E2E_MODE=isolated-limit` and with `E2E_MODE=inline-limit`.
+- **`spin-neighbours`** – Compares the two ways to run deliveries. Run it with `E2E_MODE=isolated-limit` and with `E2E_MODE=inline-limit`.
 - **`spin`** – `wrangler.jsonc` sets no CPU limit, so Cloudflare resets a delivery after the default 30 seconds. To let a longer `spin` finish, add `"limits": { "cpu_ms": 300000 }` before you deploy.
 - **`where`** – `E2E_JURISDICTION=eu` creates the object in that jurisdiction, and `where` then checks that its step ran in the same jurisdiction.
-- **`evict-many`** runs `evict` on ten objects with delays from 5 to 60 minutes (`E2E_EVICT_DELAYS_MS`). A run fails unless a different instance ran the step after the delay. So it does not pass on local workerd, which keeps the object in memory.
-- **`deploy`** needs a `wrangler deploy` with a changed `padding.ts` about 20 seconds after the scenario starts.
+- **`evict-many`** – Runs `evict` on ten objects with delays from 5 to 60 minutes (`E2E_EVICT_DELAYS_MS`). A run fails unless a different instance ran the step after the delay, so it does not pass on local workerd.
+- **`deploy`** – Needs a `wrangler deploy` with a changed `padding.ts` about 20 seconds after the scenario starts.
 
 Each `run.ts` process uses a new object unless `E2E_OBJECT` names one. So scenarios can run at the same time in separate processes.
 

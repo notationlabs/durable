@@ -57,6 +57,8 @@ The returned client satisfies `ExecutionObserver & ExecutionControl` and encodes
 
 ### `trigger`
 
+Admits a new execution through `POST /trigger` and returns an acknowledgement handle:
+
 ```ts [@notation/durable/client]
 trigger<K extends string & keyof W>(
   event: TriggerEvent<K, EventParamsOf<W[K]>>
@@ -74,6 +76,8 @@ Setting `idempotent` to true requires `executionId`; repeating the same workflow
 
 ### `poll`
 
+Reads the latest execution view through `POST /poll`:
+
 ```ts [@notation/durable/client]
 poll(executionId: string): Promise<ExecutionView | undefined>;
 ```
@@ -81,6 +85,8 @@ poll(executionId: string): Promise<ExecutionView | undefined>;
 `poll` queries `/poll` for the execution ID and returns `undefined` only when the server reports missing execution 404 (`EXECUTION_NOT_FOUND`); any other HTTP error throws `HttpRouteError`.
 
 ### `wait`
+
+Long-polls `POST /wait` until the execution terminates, the timeout elapses, or the signal aborts:
 
 ```ts [@notation/durable/client]
 export type ExecutionWaitOptions = {
@@ -105,6 +111,8 @@ Because the HTTP server caps each `/wait` request, the client keeps re-polling w
 
 ### `list`
 
+Queries a cursor-paginated page of execution views through `POST /list`:
+
 ```ts [@notation/durable/client]
 export type ExecutionListRequest = {
   workflowId?: string;
@@ -127,6 +135,8 @@ Omitted requests default to an empty filter, with server page limits defaulting 
 
 ### `cancel`
 
+Requests graceful or forced cancellation through `POST /cancel`:
+
 ```ts [@notation/durable/client]
 export type CancelOptions = {
   reason?: string;
@@ -148,6 +158,8 @@ cancel(
 
 ### `waitForResult`
 
+Waits without a timeout for a triggered execution to finish and returns its result:
+
 ```ts [@notation/durable/client]
 waitForResult<K extends string & keyof W>(
   ack: Pick<TriggerAck, "executionId">
@@ -157,6 +169,8 @@ waitForResult<K extends string & keyof W>(
 `waitForResult` calls `wait` without a timeout: returning the completed result, throwing `WorkflowCancelledError` on cancellation, rethrowing revived failures, or throwing `HttpRouteError` (`EXECUTION_NOT_FOUND`) when missing.
 
 ## Execution views and types
+
+Status, acknowledgement, cancellation, and view types returned by the HTTP SDK:
 
 ```ts [@notation/durable/client]
 export type ExecutionStatus =
@@ -268,6 +282,8 @@ export interface ExecutionControl {
 `ExecutionView` excludes parameters, request context, lease fields, and delivery counters. On `ExecutionCancellation`, `source` appears only on propagated child cancellations, and `deliveredAt` records when workflow code received the error.
 
 ## Errors and error revival
+
+SDK error classes and registration helpers exported by `@notation/durable/client`:
 
 ```ts [@notation/durable/client]
 export type ExecutionAdmissionErrorCode =

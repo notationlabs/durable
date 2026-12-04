@@ -45,7 +45,7 @@ export async function cancelExport(executionId: string) {
 | `params` | Input payload read in the workflow as `event.params` |
 | `context` | Per-request metadata read in the workflow as `event.context` |
 | `executionId` | Caller-chosen unique identifier for the execution |
-| `idempotent` | Enables safe retries when paired with `executionId` |
+| `idempotent` | Deduplicates repeated triggers when paired with `executionId` |
 
 `params` is required unless the workflow accepts void parameters, `context` defaults to an empty map, and omitting `executionId` lets the runtime generate a random UUID. Both parameters and context entries must contain only [durable values](./step-values.md) with string context keys, or `trigger` throws `ExecutionAdmissionError`.
 

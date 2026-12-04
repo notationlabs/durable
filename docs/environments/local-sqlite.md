@@ -32,7 +32,7 @@ export const runtime = new SqliteRuntime(db);
 
 ::
 
-`createSqliteDb` creates missing parent directories automatically, opens the database file (`./.db/durable.sqlite` by default), enables WAL mode (`wal: true`), and sets a 5-second busy timeout.
+`createSqliteDb` creates missing parent directories automatically, opens the database file (`./.db/durable.sqlite` by default), sets WAL mode (`wal: true`), and sets a 5-second busy timeout.
 
 ## WAL mode and backups
 
@@ -45,7 +45,7 @@ In WAL mode, SQLite maintains two companion files alongside the main database fi
 
 Multiple server processes on the same machine can share a single SQLite file. Each process runs its own `ExecutionDispatcher` (claiming up to 10 concurrent deliveries by default), and any process sharing the file can claim and deliver any due execution – including executions admitted by another process.
 
-Concurrent writes across processes wait up to 5 seconds for the SQLite write lock before failing with `database is locked`, including when multiple processes open a new database simultaneously and enable WAL mode.
+Concurrent writes across processes wait up to 5 seconds for the SQLite write lock before failing with `database is locked`, including when multiple processes open a new database simultaneously and activate WAL mode.
 
 ### Scoping work with `filter`
 

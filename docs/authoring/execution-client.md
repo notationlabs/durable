@@ -190,7 +190,7 @@ export async function claimDueExecutions(
 }
 ```
 
-When `claimExecution` returns `lease: null`, the claim reached `maxExpiredDeliveries` and the state is `failed` with a `DeliveryLimitError`. Delete the waiters the execution holds and wake its join waiters in the same transaction, as for a forced cancellation. After the transaction commits, call `onDeliveryLimit` once for each execution the claim failed. `expiredDeliveryCountAt(state, now)` on the state before the claim gives `deliveries`.
+When `claimExecution` returns a null lease, the claim reached `maxExpiredDeliveries` and transitioned the execution to failed with `DeliveryLimitError`. Delete any waiters the execution holds and wake its join waiters in the same transaction, just like forced cancellation. After the transaction commits, call `onDeliveryLimit` once per failed execution using `expiredDeliveryCountAt(state, now)` from the pre-claim state.
 
 A heap step write that inserts a new done record must apply `recordExecutionProgress` to the execution's state in the same transaction, and write the state back when the helper returns a different object. A write that inserts a record that is not done, or finds the record already stored, must not.
 

@@ -296,7 +296,7 @@ export default {
 Configure the Queue consumer carefully:
 
 - **`max_batch_timeout: 0`** – Starts deliveries immediately instead of waiting for a batch to fill.
-- **`max_batch_size` above `1`** – Prevents a single waiting step from blocking subsequent deliveries, because Cloudflare scales consumers only when batches complete.
+- **`max_batch_size` above 1** – Prevents a single waiting step from blocking subsequent deliveries, because Cloudflare scales consumers only when batches complete.
 - **Shared batch CPU** – All messages in one batch execute in the same invocation and share one CPU limit.
 - **Duplicate messages** – Queues deliver at least once, and the dispatcher starts each lease at most once so duplicate messages become no-ops.
 
@@ -350,7 +350,7 @@ Each delivery Worker bundles only the workflows it runs. Triggering a workflow o
 
 ## Triggering executions
 
-The dispatcher serves the same routes as [`createRoutes`](../core/http-server.md) under `basePath`: `/trigger`, `/poll`, `/wait`, `/list`, `/events`, and `/cancel`. Protect public Worker endpoints with `middleware` and `observationMiddleware` as described in [HTTP Server](../core/http-server.md#auth-and-execution-privacy):
+The dispatcher serves the standard HTTP routes from [`createRoutes`](../core/http-server.md) under `basePath`. Protect public Worker endpoints with `middleware` and `observationMiddleware` as described in [HTTP Server](../core/http-server.md#auth-and-execution-privacy):
 
 ```ts [src/worker.ts]
 export class Dispatcher extends DispatcherObject<Router>({
@@ -409,7 +409,7 @@ Pass destination limits as the final argument to any destination helper, such as
 | `leaseDuration` | Lease lifetime in milliseconds unless renewed |
 | `maxExpiredDeliveries` | Consecutive expired deliveries allowed before failing the execution with `DeliveryLimitError` |
 
-`concurrency` defaults to `10`. `leaseDuration` defaults to `60_000` (renewed every third of the lease) and is fixed at `35_000` without renewal on `toService`. `maxExpiredDeliveries` defaults to `3` on `toService` and unlimited on the other destinations.
+`concurrency` defaults to 10. `leaseDuration` defaults to 60 seconds (renewed every third of the lease) and is fixed at 35 seconds without renewal on `toService`. `maxExpiredDeliveries` defaults to 3 on `toService` and unlimited on the other destinations.
 
 ### Step retries and idempotency
 
@@ -485,7 +485,7 @@ One dispatcher stores all of its executions in a single SQLite Durable Object:
 
 | Dimension | Limit |
 | :--- | :--- |
-| Concurrent deliveries | Configured `concurrency` per destination, defaulting to `10` |
+| Concurrent deliveries | Configured `concurrency` per destination, defaulting to 10 |
 | Durable Object storage | 10 GB per SQLite-backed Durable Object |
 
 To scale throughput or storage beyond one dispatcher, shard across multiple named dispatchers, such as one per tenant, using `env.DISPATCHER_DO.getByName(tenantId)`. Every remote delivery carries its dispatcher's ID, so a single `WorkflowService` Worker or Queue consumer serves any number of dispatchers. Child workflows, joins, stores, and `/list` operate within a single dispatcher and do not cross dispatcher boundaries.

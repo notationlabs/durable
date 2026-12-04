@@ -4,7 +4,7 @@
 
 ## Connection & WAL setup
 
-`@notation/durable/sqlite/bun` and `@notation/durable/sqlite/node` both open SQLite through `createSqliteDriver`. By default it creates missing parent directories for `./.db/durable.sqlite`, sets a 5,000 ms busy timeout, and enables WAL journal mode without overriding synchronous flags.
+`@notation/durable/sqlite/bun` and `@notation/durable/sqlite/node` both open SQLite through `createSqliteDriver`. By default it creates missing parent directories for `./.db/durable.sqlite`, sets a 5,000 ms busy timeout, and activates WAL journal mode without overriding synchronous flags.
 
 When two processes open a new database simultaneously, SQLite can return a busy error on WAL activation before the busy handler attaches. Driver startup retries WAL activation every 10 ms until it succeeds or the 5,000 ms timeout expires.
 

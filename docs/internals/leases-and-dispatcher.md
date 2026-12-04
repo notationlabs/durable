@@ -94,7 +94,7 @@ A restart or deploy of the dispatcher's process also ends each delivery in fligh
 
 `ExecutionState.expiredDeliveryCount` holds the count. The runtime changes it in these writes:
 
-| Write | Effect on `expiredDeliveryCount` |
+| Write | Effect on expired delivery count |
 | :--- | :--- |
 | Claim over an expired lease | Adds 1 |
 | Release | No change |
@@ -112,7 +112,7 @@ A release does not count, because the dispatcher released the lease after a runt
 
 `claimExecution` checks the limit in the same atomic write as the claim. When the claim over an expired lease would take the count to the limit, it records the execution `failed` with a `DeliveryLimitError` and takes no lease. The error has `code: "DELIVERY_LIMIT_REACHED"` and `deliveries`, the number of deliveries that ended with an expired lease. The adapter then treats the execution like a force-cancelled one: it deletes the store, effect and join waiters the execution holds, and wakes its join waiters, in the same write. `claimDue` returns no lease for the execution.
 
-After the write commits, `claimDue` calls the request's `onDeliveryLimit` once for each execution it failed, with `executionId` and `deliveries`. The dispatcher's callback logs the failure at error level and emits the `DeliveryLimitError` on `workflowEndEmitter`, so a `wait` in the same process returns without waiting for its next poll. An adapter that does not call the callback still records the failure correctly.
+After the write commits, `claimDue` invokes `onDeliveryLimit` once per failed execution with its execution ID and expired delivery count. The dispatcher logs the failure at error level and emits `DeliveryLimitError` on `workflowEndEmitter`, waking in-process waiters immediately. Adapters that omit the callback still record the failure durably.
 
 A claim that fails an execution still counts against the claim's `limit`, so the dispatcher starts fewer deliveries than it has free slots until its next claim.
 

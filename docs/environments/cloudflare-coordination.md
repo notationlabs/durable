@@ -150,7 +150,7 @@ One bearer token protects every deployment on the Worker, checked in constant ti
 | Worker token is unset | `500` |
 | Missing or invalid bearer token | `401` |
 | Not a WebSocket upgrade | `426` |
-| Path contains an extra `/` or invalid URI encoding | `400` |
+| Path contains an extra slash or invalid URI encoding | `400` |
 | Empty path | `404` |
 
 If the initial connection fails for any of these reasons, `connectRemoteRuntime` rejects with an `Error` containing the underlying socket failure in `cause`.
@@ -173,8 +173,8 @@ If no connection succeeds within `reconnectTimeout` (90 seconds by default), the
 
 | Stop reason | Resolution value |
 | :--- | :--- |
-| `runtime.close()` was called | `undefined` |
-| Disconnected longer than `reconnectTimeout` | `InfrastructureError` |
+| Manual close | `undefined` |
+| Reconnect timeout exceeded | `InfrastructureError` |
 | Protocol version refused on reconnect | `InfrastructureError` |
 
 A CLI or background process can watch `runtime.closed` to shut down cleanly if connectivity is lost:
@@ -196,7 +196,7 @@ The client sends a heartbeat ping every `heartbeat` interval (10 seconds by defa
 
 Set a slow `pollInterval` such as `5_000` ms on `createLocalSdk` or `createExecutionObserver`. The default 25 ms interval is tuned for local SQLite and sends continuous WebSocket reads against a remote store.
 
-Passing `invoker` to `createLocalSdk` (or `invoker.workflowEndEmitter` as `notifier` to `createExecutionObserver`) resolves `wait` and `triggerAndWait` immediately for executions running in the same process; `pollInterval` only affects waiting on executions run by another process.
+Passing `invoker` to `createLocalSdk` resolves wait calls immediately for in-process executions without polling; `createExecutionObserver` accepts the same emitter through its `notifier` option. `pollInterval` only affects waiting on executions running in another process.
 
 ## Claiming and latency
 
@@ -212,13 +212,13 @@ If a connection drops after `RuntimeObject` commits a write but before the reply
 
 Durable Object storage limits each row to 2 MB. Most write replies are small, and `RuntimeObject` avoids storing large values when they can be reconstructed from the call arguments:
 
-| Write call | Reply storage behavior |
+| Write operation | Reply storage behavior |
 | :--- | :--- |
-| `heap.writeStep` writing a new step record | Stores reply without the step result and rebuilds it on retry |
-| `stores.insertStore` creating a new store | Stores reply without the store state and rebuilds it on retry |
-| `heap.writeStep` returning an existing differing record | Stores full reply |
-| `stores.insertStore` returning an existing store | Stores full reply |
-| `stores.commitStoreMutation` on conflict or duplicate | Stores full reply |
+| New step record | Omits the step result and rebuilds it on retry |
+| New store creation | Omits the store state and rebuilds it on retry |
+| Existing differing step record | Stores the full reply |
+| Existing store lookup on insert | Stores the full reply |
+| Store mutation conflict or duplicate | Stores the full reply |
 
 Step results and newly created store states therefore carry no extra size limit beyond Durable Object SQLite itself. When a stored full reply would exceed 2 MB, `RuntimeObject` rolls back the write and rejects with a standard `Error` (not `InfrastructureError`) so the dispatcher does not retry a call that cannot succeed. Read-only calls such as `stores.readStore` do not store replies and are unaffected.
 

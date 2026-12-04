@@ -1,6 +1,6 @@
 # @notation/durable/remote
 
-`@notation/durable/remote` exports `connectRemoteRuntime`, the client for a Notation Durable remote store backed by a Cloudflare `RuntimeObject` behind [`runtimeFetch`](./cloudflare.md#runtimefetch). See [Cloudflare Coordination](../environments/cloudflare-coordination.md) for setup.
+`@notation/durable/remote` exports `connectRemoteRuntime`, the client for a Notation Durable remote store backed by a Cloudflare `RuntimeObject` behind [`runtimeFetch`](./cloudflare.md#runtimefetch). For Worker deployment and process setup, read [Cloudflare Coordination](../environments/cloudflare-coordination.md).
 
 ```ts [src/runtime.ts]
 import { connectRemoteRuntime } from "@notation/durable/remote";
@@ -39,13 +39,17 @@ export type ConnectRemoteRuntimeOptions = {
 | `reconnectTimeout` | Maximum milliseconds without a connection before stopping |
 | `clock` | Clock function used for delay wake times and dispatcher timers |
 
-`url` and `token` are required; `https://` and `http://` are converted to `wss://` and `ws://`. `connect` defaults to the global `WebSocket` in Node 22+ and Bun. `heartbeat` defaults to `10_000` (keep two intervals well below `leaseDuration`), `reconnectTimeout` defaults to `90_000` (keep below one hour), and `clock` defaults to an estimate of the runtime object's clock taken on connect. Leases always use the runtime object's clock.
+`url` and `token` are required; HTTP URLs convert to WebSocket schemes automatically. `connect` defaults to the global `WebSocket` in Node 22+ and Bun.
+
+Default timers are 10,000 ms for `heartbeat` (keep two intervals well below `leaseDuration`) and 90,000 ms for `reconnectTimeout` (keep below one hour). The clock defaults to an estimate of the runtime object's clock taken on connect, while leases always use the runtime object's clock.
 
 Resolves once the first connection is accepted. Rejects with an `Error` (with the underlying failure in `cause`) if the initial connection fails or if the runtime object refuses the protocol version.
 
 After the initial connection, dropped sockets reconnect automatically with randomized exponential backoff from 100 ms up to 10 seconds, holding pending calls open and resending unacknowledged calls once reconnected.
 
 ## RemoteStoreRuntime
+
+Implements all five `Runtime` clients over WebSocket and adds connection lifecycle and wake members:
 
 ```ts [@notation/durable/remote]
 export type RemoteStoreRuntime = Runtime & {
@@ -55,8 +59,6 @@ export type RemoteStoreRuntime = Runtime & {
   readonly closed: Promise<Error | undefined>;
 };
 ```
-
-Implements the five `Runtime` clients (`executions`, `heap`, `stores`, `effects`, `joins`) over the WebSocket, plus these members:
 
 | Member | Behavior |
 | :--- | :--- |

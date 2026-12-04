@@ -133,7 +133,7 @@ export function createInProcessInvoker(params: {
 | `logger` | Pino logger passed into `runner.run` and used to log delivery starts |
 | `runner` | `WorkflowRunner` instance executing workflow generators |
 
-`@notation/durable` exports the same function, for code that is not a test. See [`createInProcessInvoker`](./durable.md#createinprocessinvoker).
+`@notation/durable` exports the same function for production use; see [`createInProcessInvoker`](./durable.md#runner-and-dispatcher-createinprocessinvoker).
 
 `createInProcessInvoker` wires `workflowEndEmitter` for fast-path wake notifications and executes deliveries directly through `runner.run`.
 

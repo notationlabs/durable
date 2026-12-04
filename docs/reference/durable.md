@@ -1,6 +1,6 @@
 # @notation/durable
 
-`@notation/durable` is the primary package entry point for defining workflows, driving steps and stores, creating local or HTTP SDK clients, and running executions with `WorkflowRunner`, `ExecutionDispatcher` and `createInProcessInvoker`.
+`@notation/durable` is Notation Durable's primary package entry point for defining workflows, driving steps and stores, creating local or HTTP SDK clients, and running executions with `WorkflowRunner`, `ExecutionDispatcher` and `createInProcessInvoker`.
 
 ## Workflows and routing
 
@@ -60,7 +60,7 @@ export function createWorkflowRouter<W extends WorkflowRouter>(workflows: W): W;
 | `createWorkflow` | Alias for `workflow` |
 | `createWorkflowRouter` | Returns a typed workflow router map for runners and SDKs |
 
-`WorkflowFn` receives `step`, `event`, and a Pino `logger`. `DurableWorkflowFn` enforces at compile time that both `Params` and `Result` satisfy `Durable<T>`.
+`WorkflowFn` receives a step runner, the admitted event, and a Pino `logger`, while `DurableWorkflowFn` enforces durable parameter and return types at compile time.
 
 `WorkflowEvent` provides the admitted event data on every delivery:
 
@@ -189,6 +189,8 @@ Every `StepRunner` method except `store` returns a generator that must be yielde
 
 ### `step.run`, `step.delay`, and `step.poll`
 
+Options and durability constraints for core step execution:
+
 ```ts [@notation/durable]
 export type StepRunOptions<S extends StandardSchemaV1> = {
   schema: S;
@@ -213,6 +215,8 @@ When a Standard Schema validates `step.run`, the step callback returns a durable
 
 ### `step.start`, `step.join`, and `step.call`
 
+Child-workflow launch options and timed join results:
+
 ```ts [@notation/durable]
 export type StartOptions = {
   detached?: boolean;
@@ -235,6 +239,8 @@ In `step.call`, parameters are required unless undefined is valid for the child'
 When a join carries a deadline, the first waiting attempt persists it and subsequent replays ignore new arguments. The target execution is read before checking the deadline, so already-terminal targets resolve or fail normally even past the timestamp.
 
 ### `step.effect`
+
+Descriptor, lookup outcome, and stored record types for external effects:
 
 ```ts [@notation/durable]
 export type EffectLookup<T> =
@@ -288,6 +294,8 @@ export type EffectRecord = {
 When `perform` throws an error matched by `failsOn`, the effect settles permanently failed with that error; any other failure suspends the step as uncertain until `maxAttempts` is reached, throwing `WorkflowEffectError` (`EFFECT_OUTCOME_UNKNOWN`) (see [External Effects](../core/external-effects.md)).
 
 ### `step.all` and `step.race`
+
+Branch, concurrency, and settled-result types for concurrent step combinators:
 
 ```ts [@notation/durable]
 export type Branch<T> = AsyncGenerator<StepResponse, T, any>;
@@ -558,6 +566,8 @@ Pass your router type such as `typeof router` as the generic parameter to either
 
 ### Execution types
 
+Shared execution status, acknowledgement, and parent-link shapes:
+
 ```ts [@notation/durable]
 export type ExecutionStatus =
   | "admitted"
@@ -822,6 +832,8 @@ The invoker cannot stop a synchronous or hung step function when `options.signal
 `@notation/durable/testing` exports the same function, for tests.
 
 ## Durable values and errors
+
+Value durability constraints, error class registration, and the workflow result step key:
 
 ```ts [@notation/durable]
 export type DurableValue =

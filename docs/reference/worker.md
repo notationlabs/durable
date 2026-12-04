@@ -103,8 +103,10 @@ When the IPC channel to the parent process closes on `disconnect`, `listen()` lo
 
 ## getContext
 
+Reads the active delivery's `EventContext` map inside a worker process:
+
 ```ts [@notation/durable/worker]
 export const getContext: () => EventContext;
 ```
 
-`getContext()` returns the `EventContext` map for the active delivery inside the worker process, or `undefined` before the first delivery arrives, letting helpers read context without threading `event.context` everywhere.
+Returns `undefined` before the first delivery arrives, letting helpers read context without threading `event.context` everywhere.

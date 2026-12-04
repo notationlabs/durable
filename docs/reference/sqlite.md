@@ -18,7 +18,7 @@ export const runtime = new SqliteRuntime(
 
 ## createSqliteDb
 
-`createSqliteDb` is exported by `@notation/durable/sqlite/bun` and `@notation/durable/sqlite/node`. It creates any missing parent directories, opens the SQLite file, sets `PRAGMA busy_timeout = 5000`, and enables WAL mode when configured:
+`createSqliteDb` is exported by `@notation/durable/sqlite/bun` and `@notation/durable/sqlite/node`. It creates any missing parent directories, opens the SQLite file, sets `PRAGMA busy_timeout = 5000`, and activates WAL mode when configured:
 
 ```ts [@notation/durable/sqlite/bun]
 export type SqliteDbOpts = {
@@ -36,9 +36,9 @@ export function createSqliteDb(opts?: SqliteDbOpts): NodeSqliteDriver;
 | Option | Description |
 | :--- | :--- |
 | `path` | Path to the SQLite database file |
-| `wal` | Enables Write-Ahead Logging mode when true |
+| `wal` | Activates Write-Ahead Logging mode when true |
 
-`path` defaults to `./.db/durable.sqlite` and `wal` defaults to true. When concurrent processes enable WAL mode on a new database simultaneously, `createSqliteDb` retries busy errors for up to 5 seconds.
+`path` defaults to `./.db/durable.sqlite` and `wal` defaults to true. When concurrent processes activate WAL mode on a new database simultaneously, `createSqliteDb` retries busy errors for up to 5 seconds.
 
 Keep WAL databases on a local filesystem rather than network-attached storage, and include `-wal` and `-shm` companion files in consistent backups as described in [Local SQLite](../environments/local-sqlite.md). For table schemas and index layouts, see [SQLite Storage](../internals/sqlite-storage.md).
 
@@ -152,7 +152,7 @@ export interface SqliteDriver {
 }
 ```
 
-`transaction` is optional. A driver without it gets `BEGIN IMMEDIATE`, `COMMIT` and `ROLLBACK` through `run`. Some databases reject these statements, so their drivers must implement `transaction`. It commits when `fn` returns and rolls back when `fn` throws. The [Durable Object driver](./cloudflare.md) is one such driver.
+`transaction` is optional; drivers without it wrap writes in SQL immediate transactions through `run`. Databases that reject explicit transaction statements – such as the [Durable Object driver](./cloudflare.md) – implement `transaction` instead, committing when `fn` returns and rolling back when it throws.
 
 `@notation/durable/sqlite/bun` and `@notation/durable/sqlite/node` also export their concrete driver classes:
 

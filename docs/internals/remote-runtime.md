@@ -18,7 +18,7 @@ Two optional members on `Runtime` adapt the dispatcher and runner for network la
 - **`wakes`** – Pushes notifications when executions become due so the dispatcher does not poll every 10 ms.
 - **`readStepRecords`** – Loads all step records for an execution in one round trip at delivery start.
 
-See [Custom Runtimes](../authoring/runtimes.md#runtimes-with-slow-calls) for both contracts and [Leases & Dispatcher](./leases-and-dispatcher.md) for how the dispatcher consumes `wakes`.
+Both contracts are defined in [Custom Runtimes](../authoring/runtimes.md#extending-runtime-runtimes-with-slow-calls); [Leases & Dispatcher](./leases-and-dispatcher.md) describes how the dispatcher consumes `wakes`.
 
 The dispatcher schedules local timers from the `wakeAt` returned by a delivery outcome (for `step.delay` and retries), receives pushed wakes for external state changes such as store commits, and falls back to a 5-second poll for expired leases.
 
