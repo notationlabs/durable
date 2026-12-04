@@ -109,3 +109,36 @@ test("the clock of the process follows the object's clock", async () => {
   expect(runtime.clock() - Date.now()).toBeGreaterThan(3_500_000);
   await runtime.close();
 });
+
+test("the reply of a step result of about 1 MB is stored with its quotes escaped once", async () => {
+  const deploymentId = crypto.randomUUID();
+  const runtime = await connect(deploymentId);
+  await runtime.executions.admit({
+    executionId: "order",
+    workflowId: "workflow",
+    params: {},
+    context: new Map(),
+  });
+  const [lease] = await runtime.executions.claimDue({ limit: 1, duration: 30_000 });
+  // Two in five characters are quotes. A reply that escaped them twice would
+  // be over the 2 MB that a row can hold on Cloudflare. Local workerd does
+  // not enforce that limit, so the test reads the length of the row.
+  const stepResponseJson = JSON.stringify(Array.from({ length: 199_000 }, () => "ab"));
+
+  const written = await runtime.heap.writeStep({
+    lease,
+    stepKey: "large",
+    stepAttempt: 0,
+    done: true,
+    stepResponseJson,
+  });
+
+  expect(written).toEqual({ stepResponseJson, meta: { attempt: 0, done: true } });
+  const length = await inObject(deploymentId, (_host, storage) =>
+    Number(storage.sql.exec("SELECT max(length(value)) AS length FROM runtime_replies").one().length)
+  );
+  expect(length).toBeLessThan(1_500_000);
+  const read = await runtime.heap.readStep({ executionId: "order", stepKey: "large" });
+  expect(read?.stepResponseJson).toBe(stepResponseJson);
+  await runtime.close();
+});

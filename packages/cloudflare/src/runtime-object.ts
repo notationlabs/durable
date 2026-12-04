@@ -86,9 +86,14 @@ export class RuntimeHost {
   ) {
     this.runtime = new SqliteRuntime(createSqliteDb(storage), { clock: () => this.clock() });
     this.#serve = serveRuntime(this.runtime, SERVED_METHODS);
+    // `value` is the reply's `value`, or its `error` when `ok` is 0. It is
+    // stored as it is, not inside a JSON text of the reply, which would
+    // escape every quote in it a second time.
     storage.sql.exec(`CREATE TABLE IF NOT EXISTS runtime_replies (
       call_id TEXT PRIMARY KEY,
-      reply TEXT NOT NULL,
+      ok INTEGER NOT NULL,
+      value TEXT NOT NULL,
+      infrastructure INTEGER NOT NULL,
       stored_at INTEGER NOT NULL
     )`);
     storage.sql.exec(
@@ -153,9 +158,9 @@ export class RuntimeHost {
       return this.#serve(call.client, call.method, call.args);
     }
     const [stored] = this.storage.sql
-      .exec("SELECT reply FROM runtime_replies WHERE call_id = ?", call.id)
+      .exec("SELECT ok, value, infrastructure FROM runtime_replies WHERE call_id = ?", call.id)
       .toArray();
-    if (stored) return JSON.parse(stored.reply as string);
+    if (stored) return storedReply(stored);
     let reply: RuntimeReply;
     try {
       // `transaction` rolls back the call's writes if the reply row cannot be
@@ -167,9 +172,11 @@ export class RuntimeHost {
         const reply = await this.#serve(call.client, call.method, call.args);
         this.hooks.beforeReplyWrite?.(call);
         this.storage.sql.exec(
-          "INSERT INTO runtime_replies (call_id, reply, stored_at) VALUES (?, ?, ?)",
+          "INSERT INTO runtime_replies (call_id, ok, value, infrastructure, stored_at) VALUES (?, ?, ?, ?, ?)",
           call.id,
-          JSON.stringify(reply),
+          reply.ok ? 1 : 0,
+          reply.ok ? reply.value : reply.error,
+          !reply.ok && reply.infrastructure ? 1 : 0,
           Date.now()
         );
         this.hooks.afterReplyWrite?.(call);
@@ -190,6 +197,13 @@ export class RuntimeHost {
     this.#announced = new Set(ids);
     if (woken.length > 0) this.broadcast(send({ type: "wake", executionIds: woken }));
   }
+}
+
+function storedReply(row: Record<string, unknown>): RuntimeReply {
+  const value = row.value as string;
+  return row.ok
+    ? { ok: true, value }
+    : { ok: false, error: value, infrastructure: Boolean(row.infrastructure) };
 }
 
 function send(message: ObjectMessage) {
@@ -239,6 +253,17 @@ export type RuntimeObjectClass = new (ctx: any, env: any) => DurableObject & {
  * does not bill the object while its sockets are idle. Leases are timed
  * with the object's clock. A closed socket does not release the leases of
  * its process: a lease ends when it expires, as it does with any runtime.
+ *
+ * The object stores the reply of each call that writes in a row, and a row
+ * on Cloudflare holds at most 2 MB. The reply of `heap.writeStep` holds the
+ * step's result. The replies of `stores.insertStore` and of a
+ * `commitStoreMutation` that conflicts hold the store's state. The reply is
+ * the durable value encoding of the result, in which each quote and
+ * backslash of the result's JSON takes 2 characters. A call whose reply is
+ * over 2 MB is undone, and rejects with an `InfrastructureError`.
+ *
+ * It is a function without options, as `DispatcherObject(options)` is a
+ * function, so that options can be added later.
  */
 export function RuntimeObject(): RuntimeObjectClass {
   class RuntimeObject extends DurableObject {

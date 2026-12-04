@@ -5,7 +5,6 @@ import {
   decodeThrownValue,
   durableValueCodec,
   encodeThrownValue,
-  isLeaseLost,
   prepareEffectBegin,
   prepareEffectSettle,
   prepareEffectWatch,
@@ -135,12 +134,6 @@ function decode(canonical: string, what: string): unknown {
   return decoding.value;
 }
 
-function refusal(methods: RuntimeMethods, name: string) {
-  return methods === DELIVERY_METHODS
-    ? `A delivery cannot call "${name}" on the runtime`
-    : `The remote runtime cannot call "${name}"`;
-}
-
 /**
  * Returns a `RuntimeCall` that runs each call on `runtime`. A `RemoteRuntime`
  * in another isolate sends its calls to this function. `methods` lists the
@@ -156,7 +149,9 @@ export function serveRuntime(
       const allowed: readonly string[] | undefined = Object.hasOwn(methods, client)
         ? methods[client]
         : undefined;
-      if (!allowed?.includes(method)) throw new Error(refusal(methods, name));
+      if (!allowed?.includes(method)) {
+        throw new Error(`The runtime does not serve "${name}" to this caller`);
+      }
       if (name === "heap.readSteps") {
         const [executionId] = decode(args, `The call to ${name}`) as [string];
         const records = (runtime.heap as unknown as StepReader).readSteps(executionId);
@@ -178,7 +173,7 @@ export function serveRuntime(
       }
       let value = await target[method](...decoded);
       if (name === "executions.claimDue") value = { leases: value, limited };
-      return { ok: true, value: encode(toWire(value), `The result of ${name}`) };
+      return { ok: true, value: encode(toWire(name, value), `The result of ${name}`) };
     } catch (err) {
       return { ok: false, ...encodeError(err) };
     }
@@ -197,24 +192,38 @@ type StepReader = { readSteps(executionId: string): Iterable<[string, HeapRecord
 const MAX_STEP_RECORD_CHARACTERS = 1_000_000;
 
 export function collectSteps(records: Iterable<[string, HeapRecord]>): StepRecords {
+  // A plain object, because Cloudflare's RPC cannot send an object without a
+  // prototype. Each key is defined rather than assigned, so a step key
+  // `__proto__` stays an own key and does not set the prototype.
   const steps: StepRecords = {};
   let characters = 0;
   for (const [stepKey, record] of records) {
     characters += record.stepResponseJson.length;
-    steps[stepKey] = characters <= MAX_STEP_RECORD_CHARACTERS ? record : null;
+    Object.defineProperty(steps, stepKey, {
+      value: characters <= MAX_STEP_RECORD_CHARACTERS ? record : null,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
   return steps;
 }
 
 // An execution record holds its context as a `ReadOnlyMap`, which the codec
-// does not encode. It is sent as a `Map`, and `withContext` wraps it again.
-function toWire(value: unknown): unknown {
-  if (value instanceof ReadOnlyMap) return new Map(value.entries());
-  if (Array.isArray(value)) return value.map(toWire);
-  if (value && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype) {
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, toWire(item)]));
+// does not encode. Only `executions.get` and `executions.list` return
+// execution records. The context is sent as a `Map`, and `withContext` wraps
+// it again.
+function toWire(name: string, value: unknown): unknown {
+  if (name === "executions.get") return recordToWire(value as ExecutionRecord | undefined);
+  if (name === "executions.list") {
+    const page = value as ExecutionListPage;
+    return { ...page, executions: page.executions.map(recordToWire) };
   }
   return value;
+}
+
+function recordToWire(record: ExecutionRecord | undefined) {
+  return record && { ...record, context: new Map(record.context.entries()) };
 }
 
 function withContext<Record extends { context: unknown } | undefined>(record: Record): Record {
@@ -230,9 +239,10 @@ export async function invoke(call: RuntimeCall, client: ClientName, method: stri
   throw decodeError(reply);
 }
 
-// Methods that are not in `METHODS` reject with a clear error. So if code
-// starts to call such a method in a delivery, the error shows the place of
-// the call.
+// A method that is not in `allowedMethods` is undefined, as on a client that
+// does not have it. So code that checks whether a client has a method, such
+// as `heap.readSteps`, sees none, and `await` does not treat the client as a
+// promise.
 function remoteClient<Client extends object>(
   call: RuntimeCall,
   allowedMethods: RuntimeMethods,
@@ -241,23 +251,10 @@ function remoteClient<Client extends object>(
 ): Client {
   const allowed: readonly string[] = allowedMethods[client];
   return new Proxy(methods, {
-    get: (target, method, receiver) => {
-      if (typeof method !== "string" || Reflect.has(target, method)) {
-        return Reflect.get(target, method, receiver);
-      }
-      // Without this, `await` and `Promise.resolve` would treat the client
-      // as a promise and call `then`.
-      if (method === "then") return undefined;
-      if (allowed.includes(method)) {
-        return (...args: unknown[]) => invoke(call, client, method, args);
-      }
-      // A full runtime has no other methods. Code that checks whether a
-      // client has a method, such as `heap.readSteps`, must see none.
-      if (allowedMethods !== DELIVERY_METHODS) return undefined;
-      return async () => {
-        throw new Error(refusal(allowedMethods, `${client}.${method}`));
-      };
-    },
+    get: (target, method, receiver) =>
+      typeof method === "string" && !Reflect.has(target, method) && allowed.includes(method)
+        ? (...args: unknown[]) => invoke(call, client, method, args)
+        : Reflect.get(target, method, receiver),
   }) as Client;
 }
 
@@ -268,51 +265,6 @@ function remoteClient<Client extends object>(
  * that the step has no record.
  */
 export type StepRecords = Record<string, HeapRecord | null>;
-
-/**
- * Returns a heap client that reads the steps of one execution from `records`
- * and from the delivery's own writes, without a call to the runtime. This
- * cache is correct only for the delivery that holds the execution's lease.
- * Every write to the execution's records must carry that lease, so no other
- * writer can change the records during the delivery.
- */
-function cachedHeap(remote: HeapClient, executionId: string, records: StepRecords): HeapClient {
-  const known = new Map<string, HeapRecord | null>(Object.entries(records));
-  return {
-    async readStep(params) {
-      if (params.executionId !== executionId) return remote.readStep(params);
-      const record = known.get(params.stepKey);
-      if (record === undefined) return null;
-      if (record !== null) return record;
-      const read = await remote.readStep(params);
-      if (read) known.set(params.stepKey, read);
-      else known.delete(params.stepKey);
-      return read;
-    },
-    async writeStep(params) {
-      const written = await remote.writeStep(params);
-      if (params.lease.executionId === executionId && !isLeaseLost(written)) {
-        const latest = known.get(params.stepKey);
-        // `readStep` must return the latest attempt. If the cached record is
-        // `null` because it was too large to send, the latest attempt is not
-        // known here, so the entry stays `null`.
-        if (latest === undefined || (latest && latest.meta.attempt <= written.meta.attempt)) {
-          known.set(params.stepKey, written);
-        }
-      }
-      return written;
-    },
-    async recordCancellation(params) {
-      const result = await remote.recordCancellation(params);
-      // The call either wrote the records or found conflicting records. In
-      // both cases, the next read of these steps must go to the runtime.
-      if (params.lease.executionId === executionId) {
-        for (const { stepKey } of params.steps) known.set(stepKey, null);
-      }
-      return result;
-    },
-  } as HeapClient;
-}
 
 // Send only the name of a store definition. The definition also holds a
 // schema and an `initial` function, which cannot be sent. The runtime's
@@ -395,8 +347,9 @@ class RemoteStoreClient extends CasStoreClient {
  * A runtime whose clients send each call through `call`. By default it is
  * the runtime of a delivery that runs in a different isolate from the
  * runtime's database. It then supports only the methods that a delivery
- * calls. Claiming, acknowledging and the other methods of a dispatcher or an
- * SDK reject. With `methods: RUNTIME_METHODS`, it supports every method.
+ * calls. The other methods, such as those of a dispatcher or an SDK, are
+ * undefined or reject. With `methods: RUNTIME_METHODS`, it supports every
+ * method.
  */
 export class RemoteRuntime extends Runtime {
   readonly clock: () => number;
@@ -409,11 +362,6 @@ export class RemoteRuntime extends Runtime {
   constructor(
     call: RuntimeCall,
     options: RuntimeOptions & {
-      /**
-       * The step records of the delivery's execution. When set, the heap
-       * client reads these steps without a call to the runtime.
-       */
-      steps?: { executionId: string; records: StepRecords };
       /** The methods that the runtime sends. @default DELIVERY_METHODS */
       methods?: RuntimeMethods;
     } = {}
@@ -483,9 +431,7 @@ export class RemoteRuntime extends Runtime {
         return send("effects", "watch", request);
       },
     });
-    const heap = remoteClient<HeapClient>(call, methods, "heap");
-    const { steps } = options;
-    this.heap = steps ? cachedHeap(heap, steps.executionId, steps.records) : heap;
+    this.heap = remoteClient<HeapClient>(call, methods, "heap");
     this.joins = remoteClient<JoinClient>(call, methods, "joins");
     this.stores = new RemoteStoreClient(call);
   }

@@ -267,7 +267,7 @@ const faults: Record<string, { hook: keyof RuntimeHostHooks; fail(storage: any, 
     hook: "beforeReplyWrite",
     fail(storage, call) {
       storage.sql.exec(
-        "INSERT INTO runtime_replies (call_id, reply, stored_at) VALUES (?, '', 0)",
+        "INSERT INTO runtime_replies (call_id, ok, value, infrastructure, stored_at) VALUES (?, 1, '', 0, 0)",
         call.id
       );
     },

@@ -29,8 +29,6 @@ import {
   type StepRecords,
 } from "./remote-runtime";
 
-export { collectSteps };
-
 /**
  * The version of the calls between the dispatcher and a delivery that runs
  * outside it: the start request, the Queue message and the calls in
@@ -375,8 +373,10 @@ export async function runRemoteDelivery(
     stopUnlessCurrent(reply.lease);
     return reply;
   };
-  const steps = request.steps && { executionId: event.executionId, records: request.steps };
-  const runtime = new RemoteRuntime(call, { steps, clock });
+  const runtime = new RemoteRuntime(call, { clock });
+  const steps = request.steps;
+  // `WorkflowRunner` answers the delivery's step reads from this copy.
+  if (steps) runtime.readStepRecords = async () => new Map(Object.entries(steps));
   const runner = new WorkflowRunner(runtime, { router: options.router, logger });
   let renewing: Promise<void> | undefined;
   const renew = async () => {

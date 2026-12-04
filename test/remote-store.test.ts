@@ -154,12 +154,63 @@ test("connecting rejects when the first connection fails", async () => {
   await expect(remote.connect()).rejects.toThrow(/Could not connect to the runtime object/);
 });
 
+test("a refusal on a reconnect rejects the calls without a reply with an InfrastructureError", async () => {
+  const remote = store();
+  const runtime = await remote.connect();
+  remote.protocol = "0";
+  remote.drop();
+
+  const error = await admit(runtime, "order").catch((err) => err);
+
+  expect(InfrastructureError.is(error)).toBe(true);
+  expect(error.cause.message).toMatch(/the process uses protocol 0/);
+});
+
+test("after 10 failed reconnects in a row, the calls without a reply reject with an InfrastructureError", async () => {
+  const remote = store();
+  const runtime = await remote.connect();
+  vi.useFakeTimers();
+  try {
+    remote.refuseConnections = true;
+    remote.drop();
+    let settled = false;
+    const admitting = admit(runtime, "order")
+      .catch((err) => err)
+      .finally(() => {
+        settled = true;
+      });
+
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(30_000);
+    const error = await admitting;
+    expect(InfrastructureError.is(error)).toBe(true);
+    expect(error.cause.message).toMatch(/10 attempts to connect again failed/);
+
+    const later = await admit(runtime, "other").catch((err) => err);
+    expect(InfrastructureError.is(later)).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a repeated call that writes gets the stored error reply", async () => {
+  const remote = store();
+  const call = JSON.stringify({ type: "call", id: "call", client: "heap", method: "missing", args: "[]" });
+
+  const first = JSON.parse((await remote.host.receive(call))!);
+
+  expect(first.reply).toEqual({ ok: false, error: expect.any(String), infrastructure: false });
+  expect(remote.replyCount()).toBe(1);
+  expect(JSON.parse((await remote.host.receive(call))!)).toEqual(first);
+});
+
 test("a call whose reply cannot be stored rejects, and its writes are undone", async () => {
   const remote = store();
   const runtime = await remote.connect();
   remote.host.hooks.beforeReplyWrite = (call) => {
     remote.fake.storage.sql.exec(
-      "INSERT INTO runtime_replies (call_id, reply, stored_at) VALUES (?, '', 0)",
+      "INSERT INTO runtime_replies (call_id, ok, value, infrastructure, stored_at) VALUES (?, 1, '', 0, 0)",
       call.id
     );
   };
