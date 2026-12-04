@@ -96,4 +96,4 @@ The reply of stores.commitStoreMutation is too large to store in the runtime obj
    wrangler delete --name durable-rollback-probe-<suffix>
    ```
 
-The raw output of the run was not kept.
+The run was repeated on 2026-12-04 at commit 378d49e, and its raw output is in `output-2026-12-04.txt`: 321 tests passed and 6 were skipped. The rollback tests passed 39 of 39, the remote tests 10 of 10, and the conformance suites 272, with the same 6 tests skipped.
