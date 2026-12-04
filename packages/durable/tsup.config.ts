@@ -16,6 +16,7 @@ export default defineConfig({
     "sqlite-bun": source("sqlite-runtime/src/bun.ts"),
     "sqlite-node": source("sqlite-runtime/src/node.ts"),
     cloudflare: source("cloudflare/src/index.ts"),
+    remote: source("cloudflare/src/remote.ts"),
     testing: source("test-utils/src/testing.ts"),
   },
   format: "esm",

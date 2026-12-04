@@ -133,6 +133,8 @@ export function createInProcessInvoker(params: {
 | `logger` | Pino logger passed into `runner.run` and used to log delivery starts |
 | `runner` | `WorkflowRunner` instance executing workflow generators |
 
+`@notation/durable` exports the same function, for code that is not a test. See [`createInProcessInvoker`](./durable.md#createinprocessinvoker).
+
 `createInProcessInvoker` wires `workflowEndEmitter` for fast-path wake notifications and executes deliveries directly through `runner.run`.
 
 Because step functions run in the dispatcher's own JavaScript runtime without child process isolation, `createInProcessInvoker` cannot interrupt a synchronous or hung step function when `options.signal` aborts. Instead, `ExecutionDispatcher` abandons the delivery after `abortGracePeriod` elapses; see [Leases & Delivery](../authoring/delivery-guarantees.md) for lease abandonment behavior.

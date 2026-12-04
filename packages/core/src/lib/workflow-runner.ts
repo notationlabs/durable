@@ -11,6 +11,8 @@ import {
   WorkflowResult,
 } from "../base/step";
 import type { Runtime } from "../base/runtime";
+import type { HeapClient } from "../base/heap";
+import { cachedHeap } from "./cached-heap";
 import type { DeliveryOptions } from "../base/invoker";
 import { EventContext } from "../base/event";
 
@@ -38,6 +40,9 @@ export class WorkflowRunner<
    * If the delivery is still running at `options.deadline`, it stops at the
    * next step boundary and ends `suspended`, with `wakeAt` set to the current
    * time. See `DeliveryOptions.deadline`.
+   *
+   * When the runtime has `readStepRecords`, the delivery reads its step
+   * records once at the start and answers later step reads from that copy.
    */
   run = async (
     event: WorkflowEvent,
@@ -53,6 +58,16 @@ export class WorkflowRunner<
       };
     }
 
+    let heap = this.runtime.heap;
+    if (this.runtime.readStepRecords) {
+      try {
+        const records = await this.runtime.readStepRecords(event.executionId);
+        heap = cachedHeap(heap, event.executionId, records);
+      } catch (err) {
+        throw InfrastructureError.is(err) ? err : new InfrastructureError(err);
+      }
+    }
+
     let response:
       | WorkflowResult<unknown>
       | StepDelay
@@ -64,6 +79,7 @@ export class WorkflowRunner<
         workflow,
         logger,
         event,
+        heap,
         lease,
         signal,
         cancellation,
@@ -95,6 +111,7 @@ export class WorkflowRunner<
   >(params: {
     workflow: WorkflowGenerator<Params, Result, Context>;
     event: WorkflowEvent<Params, Context>;
+    heap: HeapClient;
     lease: ExecutionLease;
     signal: AbortSignal;
     cancellation: DeliveryOptions["cancellation"];
@@ -103,7 +120,7 @@ export class WorkflowRunner<
   }): Promise<
     WorkflowResult<Result> | StepDelay | StepEffectWait | StepStoreWait | StepJoinWait
   > {
-    const { workflow, event, lease, signal, cancellation, deadline, logger } = params;
+    const { workflow, event, heap, lease, signal, cancellation, deadline, logger } = params;
 
     const workflowIterator = workflow({
       event,
@@ -111,7 +128,7 @@ export class WorkflowRunner<
       signal,
       ...(cancellation ? { cancellation } : {}),
       ...(deadline !== undefined ? { deadline } : {}),
-      heapClient: this.runtime.heap,
+      heapClient: heap,
       storeClient: this.runtime.stores,
       executionClient: this.runtime.executions,
       effectClient: this.runtime.effects,

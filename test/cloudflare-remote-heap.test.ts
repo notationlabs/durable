@@ -1,12 +1,19 @@
 import { expect, test } from "vitest";
 import { createSqliteDb } from "@durable/cloudflare";
+import { cachedHeap } from "../packages/core/src/lib/cached-heap";
 import { SqliteRuntime } from "@durable/sqlite-runtime";
-import { RemoteRuntime, serveRuntime, type RuntimeCall } from "../packages/cloudflare/src/remote-runtime";
+import {
+  RemoteRuntime,
+  collectSteps,
+  serveRuntime,
+  type RuntimeCall,
+} from "../packages/cloudflare/src/remote-runtime";
 import { createFakeStorage } from "./durable-object-storage";
 
 // Creates a runtime with one leased execution that has two recorded steps,
-// and a remote runtime for the delivery of that execution. `send` takes the
-// recorded steps and returns the records that the remote runtime starts with.
+// and the heap of a delivery of that execution, as `WorkflowRunner` builds
+// it over a remote runtime. `send` takes the recorded steps and returns the
+// records that the heap starts with.
 async function setup(send: (records: Record<string, unknown>) => Record<string, unknown>) {
   const fake = createFakeStorage();
   const runtime = new SqliteRuntime(createSqliteDb(fake.storage));
@@ -33,10 +40,8 @@ async function setup(send: (records: Record<string, unknown>) => Record<string, 
     return serve(client, method, args);
   };
   const records = send(Object.fromEntries(runtime.heap.readSteps("order")));
-  const remote = new RemoteRuntime(call, {
-    steps: { executionId: "order", records: records as never },
-  });
-  return { runtime, remote, lease, calls, close: () => fake.close() };
+  const heap = cachedHeap(new RemoteRuntime(call).heap, "order", new Map(Object.entries(records)) as never);
+  return { runtime, remote: { heap }, lease, calls, close: () => fake.close() };
 }
 
 test("a delivery reads the records it started with, and the steps without one, without a call", async () => {
@@ -113,4 +118,12 @@ test("the steps of another execution are read from the runtime", async () => {
 
   expect(calls).toEqual(["heap.readStep"]);
   close();
+});
+
+test("collectSteps keeps a step whose key is __proto__", () => {
+  const record = { stepResponseJson: "1", meta: { attempt: 0, done: true } };
+
+  const steps = collectSteps([["__proto__", record]]);
+
+  expect(Object.entries(steps)).toEqual([["__proto__", record]]);
 });

@@ -349,6 +349,17 @@ export class SqliteExecutionClient implements ExecutionClient {
   }
 
   /**
+   * Returns up to `limit` IDs of executions that `claimDue` could claim now,
+   * latest due first. A host that tells other processes when an execution
+   * becomes due reads these IDs after each write. Executions that nobody
+   * claims stay due at the end with the earliest times, so they do not hide
+   * the executions that became due last.
+   */
+  claimableIds(limit: number): string[] {
+    return this.executionsDao.getClaimableIds(this.clock(), limit, {}, "latest");
+  }
+
+  /**
    * Returns the leases that have not expired. Each lease has the workflow
    * of its execution, and the slot and duration that the claim stored.
    *

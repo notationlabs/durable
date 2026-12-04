@@ -18,6 +18,24 @@ The probes are not part of `pok test` or CI. To run a probe, you need a Cloudfla
 - That deliveries started in the first turn of the dispatcher's alarm handler do not hit the depth limit.
 - How late Cloudflare fires an alarm, and what happens to an alarm that is set while the alarm handler runs.
 
+`ws-probe` ran on 2026-12-03. It observes:
+
+- The latency of a message with a SQL write on a hibernating WebSocket, against an HTTP POST, and the time to open the socket.
+- That a Worker sees the `Authorization` header of a WebSocket upgrade from Node 22 and Bun.
+- Which of a data row and a reply row are committed when the object is reset or a statement fails.
+- That a message reaches a hibernated object, and that the object can send to its other sockets.
+- That an object with idle sockets records no active time.
+
+`rollback-probe` ran on 2026-12-04. Unlike the other probes, it tests Notation Durable: it runs the tests of `test/cloudflare-e2e/remote` against a runtime object deployed on Cloudflare. It observes:
+
+- That `storage.transaction` undoes the writes of each runtime method that writes, when the reply row write throws and when the commit fails.
+- That wakes, stored replies, large replies and the size limit of replies behave on Cloudflare as in local workerd.
+- That the runtime conformance suites pass over WebSockets to the deployed Worker.
+
+`rollback-probe/RESULTS.md` says how to deploy and run it.
+
+The raw output of `ws-probe` was not kept either, but `ws-probe/RESULTS.md` holds its numbers. Deploy it with `wrangler deploy --var KEY:<key>`, and put `<account-id>` in `gql.sh`.
+
 ## Before you deploy
 
 The scripts and the Wrangler configs hold two placeholders:

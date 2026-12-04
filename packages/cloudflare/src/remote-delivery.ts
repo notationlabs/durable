@@ -10,7 +10,6 @@ import {
   type EncodedWorkflowRunOutcome,
   type ExecutionCancellation,
   type ExecutionLease,
-  type HeapRecord,
   type WorkflowEvent,
   type WorkflowRouter,
 } from "@durable/core";
@@ -20,6 +19,7 @@ import type { Delivery, DeliveryReport } from "./destination";
 import type { DurableObjectNamespaceLike } from "./storage";
 import {
   RemoteRuntime,
+  collectSteps,
   decodeError,
   encodeError,
   serveRuntime,
@@ -116,7 +116,7 @@ export type StartDeliveryRequest = {
   };
   lease: ExecutionLease;
   cancellation?: ExecutionCancellation;
-  /** Optional. Without it, the delivery reads every step record from the dispatcher. */
+  /** Without it, the delivery reads every step record from the dispatcher. */
   steps?: StepRecords;
   /**
    * How often the delivery renews its lease with `durableRenewDelivery`, in
@@ -199,23 +199,6 @@ export interface DispatcherDeliveryMethods {
 }
 
 /**
- * The maximum total length, in characters, of the step records in a start
- * request. The delivery reads each record beyond this limit with a separate
- * call to the runtime.
- */
-const MAX_STEP_RECORD_CHARACTERS = 1_000_000;
-
-export function collectSteps(records: Iterable<[string, HeapRecord]>): StepRecords {
-  const steps: StepRecords = {};
-  let characters = 0;
-  for (const [stepKey, record] of records) {
-    characters += record.stepResponseJson.length;
-    steps[stepKey] = characters <= MAX_STEP_RECORD_CHARACTERS ? record : null;
-  }
-  return steps;
-}
-
-/**
  * Builds the request that starts `delivery` outside the dispatcher, with the
  * execution's step records. Call it while the delivery's lease is held, and
  * start the delivery without awaiting anything in between. Otherwise the
@@ -257,7 +240,7 @@ export function serveDeliveries(
   };
   return {
     async durableBeginDelivery(sent) {
-      const lease = await accept(sent, true);
+      const lease = await accept(sent, /* begin= */ true);
       const begun = await loop.begin(lease);
       if (!begun) return null;
       return {
@@ -331,7 +314,10 @@ export async function runRemoteDelivery(
      * @default the delivery does not hand over
      */
     handOverAfter?: number;
-    /** Used, for example, to find the end of a delay. @default Date.now */
+    /**
+     * Used, for example, to find the end of a delay.
+     * @default Date.now
+     */
     clock?: () => number;
     /**
      * Called once, after the delivery's signal aborts because a reply said
@@ -390,8 +376,19 @@ export async function runRemoteDelivery(
     stopUnlessCurrent(reply.lease);
     return reply;
   };
-  const steps = request.steps && { executionId: event.executionId, records: request.steps };
-  const runtime = new RemoteRuntime(call, { steps, clock });
+  const runtime = new RemoteRuntime(call, { clock });
+  const steps = request.steps;
+  // `WorkflowRunner` answers the delivery's step reads from this copy.
+  if (steps) {
+    runtime.readStepRecords = async (executionId) => {
+      if (executionId !== lease.executionId) {
+        throw new Error(
+          `The step records of this delivery belong to ${lease.executionId}, not to ${executionId}`
+        );
+      }
+      return new Map(Object.entries(steps));
+    };
+  }
   const runner = new WorkflowRunner(runtime, { router: options.router, logger });
   let renewing: Promise<void> | undefined;
   const renew = async () => {

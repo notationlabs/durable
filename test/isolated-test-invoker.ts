@@ -13,12 +13,16 @@ import {
 } from "@durable/core";
 import {
   DELIVERY_PROTOCOL,
-  collectSteps,
   runRemoteDelivery,
   type DeliveryReply,
   type DispatcherDeliveryMethods,
 } from "../packages/cloudflare/src/remote-delivery";
-import { decodeError, encodeError, serveRuntime } from "../packages/cloudflare/src/remote-runtime";
+import {
+  collectSteps,
+  decodeError,
+  encodeError,
+  serveRuntime,
+} from "../packages/cloudflare/src/remote-runtime";
 
 type MemoryHeap = {
   cache: Record<string, HeapRecord[]>;
@@ -73,9 +77,10 @@ export function createWorkflowInvoker(params: {
     };
   }
   const heap = runtime.heap as unknown as Partial<MemoryHeap & SqliteHeap>;
-  const readSteps = heap.readSteps
+  // `in`, because a remote runtime's heap returns a function for every name.
+  const readSteps = "readSteps" in heap
     ? (executionId: string) => heap.readSteps!(executionId)
-    : heap.cache
+    : "cache" in heap
       ? (executionId: string) => memorySteps(heap as MemoryHeap, executionId)
       : undefined;
   const call = serveRuntime(runtime);

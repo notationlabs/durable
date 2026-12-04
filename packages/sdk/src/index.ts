@@ -1,6 +1,7 @@
 export { createLocalSdk } from "./exports/sdk-local";
 export { createHttpSdkFactory } from "./exports/sdk-http";
 export { createWorkflowRouter } from "./exports/router";
+export { createWorkflowInvoker as createInProcessInvoker } from "@durable/test-invoker";
 export { HttpRouteError, RetryableError } from "./exports/errors";
 export {
   DeliveryLimitError,

@@ -1,7 +1,12 @@
 export type { HeapClient, HeapRecord } from "./base/heap";
 export type { DeliveryOptions, WorkflowInvoker } from "./base/invoker";
 export { WorkerExitedError } from "./base/invoker";
-export type { RuntimeOptions } from "./base/runtime";
+export type {
+  ExecutionWakeListener,
+  RuntimeOptions,
+  RuntimeWakes,
+  StepRecordCopy,
+} from "./base/runtime";
 export { Runtime } from "./base/runtime";
 export type {
   JoinClient,
@@ -167,6 +172,7 @@ export type { DispatcherOptions } from "./lib/execution-dispatcher";
 export {
   DEFAULT_ABORT_GRACE_PERIOD,
   DEFAULT_DISPATCHER_CONCURRENCY,
+  DEFAULT_WAKE_POLL_INTERVAL,
   ExecutionDispatcher,
 } from "./lib/execution-dispatcher";
 export {
