@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { InfrastructureError } from "@durable/core";
+import { InfrastructureError, durableValueCodec } from "@durable/core";
 import { SqliteRuntime } from "@durable/sqlite-runtime";
 import { createSqliteDb } from "./do-sqlite-driver";
 import {
@@ -41,12 +41,36 @@ export type RuntimeObjectStorage = DurableObjectStorageLike & {
  * milliseconds. A process that sends the call again after this time runs the
  * call again.
  *
- * A process sends a call again only after it reconnects, and it stops
- * reconnecting after about 40 seconds. A process that ends never confirms its
- * last replies, so a long retention only keeps rows that nobody reads. One
- * hour is far longer than any resend.
+ * A process sends a call again only after it reconnects, and by default it
+ * stops reconnecting after 90 seconds (`reconnectTimeout`). A process that
+ * ends never confirms its last replies, so a long retention only keeps rows
+ * that nobody reads. One hour is far longer than any resend.
  */
 const REPLY_RETENTION = 60 * 60_000;
+
+/**
+ * The most bytes that the object writes in one reply row. A row on
+ * Cloudflare holds at most 2 MB. Local workerd does not enforce that limit,
+ * so the object checks the size itself, with some room for the other
+ * columns.
+ */
+const MAX_REPLY_ROW_BYTES = 2_000_000;
+
+/**
+ * For each method whose reply can hold a large value, returns the reply that
+ * the call's own arguments describe. When the reply equals it, the object
+ * stores the reply without its value, and builds the value again from the
+ * arguments of a repeated call. A reply that differs is stored in full: a
+ * `writeStep` that finds a different record, or an `insertStore` that finds
+ * a store that another process created.
+ */
+const REBUILT_REPLIES: Record<string, (args: any[]) => unknown> = {
+  "heap.writeStep": ([params]) => ({
+    stepResponseJson: params.stepResponseJson,
+    meta: { attempt: params.stepAttempt, done: params.done },
+  }),
+  "stores.insertStore": ([params]) => params.snapshot,
+};
 
 /** The most execution IDs that the object reads for one wake. */
 const WAKE_LIMIT = 100;
@@ -93,12 +117,15 @@ export class RuntimeHost {
     this.#serve = serveRuntime(this.runtime, SERVED_METHODS);
     // `value` is the reply's `value`, or its `error` when `ok` is 0. It is
     // stored as it is, not inside a JSON text of the reply, which would
-    // escape every quote in it a second time.
+    // escape every quote in it a second time. When `rebuilt` is 1, `value`
+    // is empty, and the reply is built from the call's arguments (see
+    // `REBUILT_REPLIES`).
     storage.sql.exec(`CREATE TABLE IF NOT EXISTS runtime_replies (
       call_id TEXT PRIMARY KEY,
       ok INTEGER NOT NULL,
       value TEXT NOT NULL,
       infrastructure INTEGER NOT NULL,
+      rebuilt INTEGER NOT NULL DEFAULT 0,
       stored_at INTEGER NOT NULL
     )`);
     storage.sql.exec(
@@ -177,9 +204,9 @@ export class RuntimeHost {
       return this.#serve(call.client, call.method, call.args);
     }
     const [stored] = this.storage.sql
-      .exec("SELECT ok, value, infrastructure FROM runtime_replies WHERE call_id = ?", call.id)
+      .exec("SELECT ok, value, infrastructure, rebuilt FROM runtime_replies WHERE call_id = ?", call.id)
       .toArray();
-    if (stored) return storedReply(stored);
+    if (stored) return storedReply(stored, call);
     let reply: RuntimeReply;
     try {
       // `transaction` rolls back the call's writes if the reply row cannot be
@@ -190,12 +217,17 @@ export class RuntimeHost {
       reply = await this.storage.transaction(async () => {
         const reply = await this.#serve(call.client, call.method, call.args);
         this.hooks.beforeReplyWrite?.(call);
+        const rebuilt = reply.ok && reply.value === rebuiltValue(call);
+        const value = rebuilt ? "" : reply.ok ? reply.value : reply.error;
+        const bytes = oversizedRow(call.id, value);
+        if (bytes !== undefined) throw new ReplyTooLarge(call, bytes);
         this.storage.sql.exec(
-          "INSERT INTO runtime_replies (call_id, ok, value, infrastructure, stored_at) VALUES (?, ?, ?, ?, ?)",
+          "INSERT INTO runtime_replies (call_id, ok, value, infrastructure, rebuilt, stored_at) VALUES (?, ?, ?, ?, ?, ?)",
           call.id,
           reply.ok ? 1 : 0,
-          reply.ok ? reply.value : reply.error,
+          value,
           !reply.ok && reply.infrastructure ? 1 : 0,
+          rebuilt ? 1 : 0,
           Date.now()
         );
         this.hooks.afterReplyWrite?.(call);
@@ -203,7 +235,10 @@ export class RuntimeHost {
       });
     } catch (err) {
       // Nothing of the call was committed, so this reply is not stored. A
-      // repeated call runs again.
+      // repeated call runs again. A reply that is too large would be too
+      // large again, so it is an ordinary error, which the dispatcher does
+      // not retry.
+      if (err instanceof ReplyTooLarge) return { ok: false, ...encodeError(new Error(err.message)) };
       return { ok: false, ...encodeError(new InfrastructureError(err)) };
     }
     // The call has committed, so a failed wake must not change its reply. A
@@ -224,7 +259,51 @@ export class RuntimeHost {
   }
 }
 
-function storedReply(row: Record<string, unknown>): RuntimeReply {
+class ReplyTooLarge extends Error {
+  constructor(call: CallMessage, bytes: number) {
+    super(
+      `The reply of ${call.client}.${call.method} is too large to store in the runtime ` +
+        `object: it needs ${bytes} bytes, and a reply can have at most ${MAX_REPLY_ROW_BYTES} ` +
+        "bytes. The call was undone."
+    );
+  }
+}
+
+// Returns the bytes of a reply row that is over the limit, or `undefined`
+// when the row fits. A UTF-16 code unit takes at most 3 bytes in UTF-8, so
+// the texts are encoded only when they might not fit.
+function oversizedRow(...texts: string[]): number | undefined {
+  if (texts.reduce((sum, text) => sum + text.length * 3, 0) <= MAX_REPLY_ROW_BYTES) {
+    return undefined;
+  }
+  const encoder = new TextEncoder();
+  const bytes = texts.reduce((sum, text) => sum + encoder.encode(text).length, 0);
+  return bytes > MAX_REPLY_ROW_BYTES ? bytes : undefined;
+}
+
+// The encoded reply that the call's arguments describe, or `undefined` when
+// the method has none or the arguments cannot be read.
+function rebuiltValue(call: CallMessage): string | undefined {
+  const build = REBUILT_REPLIES[`${call.client}.${call.method}`];
+  if (!build) return undefined;
+  try {
+    const args = durableValueCodec.decode(call.args);
+    if (args.status !== "decoded" || !Array.isArray(args.value)) return undefined;
+    const encoding = durableValueCodec.encode(build(args.value));
+    return encoding.status === "encoded" ? encoding.canonical : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function storedReply(row: Record<string, unknown>, call: CallMessage): RuntimeReply {
+  if (row.rebuilt) {
+    const value = rebuiltValue(call);
+    if (value === undefined) {
+      throw new Error(`The stored reply of ${call.id} cannot be built from the call's arguments`);
+    }
+    return { ok: true, value };
+  }
   const value = row.value as string;
   return row.ok
     ? { ok: true, value }
@@ -279,13 +358,25 @@ export type RuntimeObjectClass = new (ctx: any, env: any) => DurableObject & {
  * with the object's clock. A closed socket does not release the leases of
  * its process: a lease ends when it expires, as it does with any runtime.
  *
- * The object stores the reply of each call that writes in a row, and a row
- * on Cloudflare holds at most 2 MB. The reply of `heap.writeStep` holds the
- * step's result. The replies of `stores.insertStore` and of a
- * `commitStoreMutation` that conflicts hold the store's state. The reply is
- * the durable value encoding of the result, in which each quote and
- * backslash of the result's JSON takes 2 characters. A call whose reply is
- * over 2 MB is undone, and rejects with an `InfrastructureError`.
+ * The object stores the reply of each call that writes in a row, until the
+ * process confirms it. A row on Cloudflare holds at most 2 MB. Some replies
+ * can hold a large value:
+ *
+ * - The reply of `heap.writeStep` holds the step's result. When the reply is
+ *   the record that the call wrote, the object does not store the result,
+ *   and takes it from the arguments of a repeated call.
+ * - The reply of `stores.insertStore` holds the store's state. When the
+ *   reply is the snapshot that the call inserted, the object does not store
+ *   the state, and takes it from the arguments of a repeated call.
+ * - Other replies are stored in full, as the durable value encoding of the
+ *   result. Examples are a `commitStoreMutation` that conflicts or was
+ *   already applied, an `insertStore` that finds a store that another
+ *   process created, and a `writeStep` that finds a different record.
+ *
+ * When the row of a reply would be over 2 MB, the object undoes the call,
+ * and the call rejects with an ordinary error, which says that the reply is
+ * too large to store. It is not an `InfrastructureError`, because the same
+ * call would fail again.
  *
  * It is a function without options, as `DispatcherObject(options)` is a
  * function, so that options can be added later.

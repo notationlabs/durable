@@ -1,8 +1,20 @@
 import { expect, test, vi } from "vitest";
+import { InfrastructureError, defineStore, type StandardSchemaV1 } from "@durable/core";
 import { RUNTIME_PROTOCOL } from "@durable/cloudflare";
+import {
+  RUNTIME_METHODS,
+  RemoteRuntime,
+  type RuntimeCall,
+} from "../../../packages/cloudflare/src/remote-runtime";
+import type { CallMessage } from "../../../packages/cloudflare/src/runtime-protocol";
 import { TOKEN, connect, fetchWorker, inObject, urlOf } from "./helpers.mts";
 
 const upgrade = { Upgrade: "websocket" };
+
+const schema: StandardSchemaV1<unknown, { text: string }> = {
+  "~standard": { version: 1, vendor: "test", validate: (value) => ({ value: value as { text: string } }) },
+};
+const Text = defineStore("text", schema, { initial: () => ({ text: "" }) });
 
 test("the Worker refuses a request without the token before it reaches an object", async () => {
   const url = `${urlOf("app")}?protocol=${RUNTIME_PROTOCOL}`;
@@ -118,9 +130,32 @@ test("the clock of the process follows the object's clock", async () => {
   await runtime.close();
 });
 
-test("the reply of a step result of about 1 MB is stored with its quotes escaped once", async () => {
+// 300,000 strings of 2 characters: 1.5 MB of JSON, in which 2 of every 5
+// characters are quotes. Its value encoding escapes each quote, so a reply
+// that held it would need about 2.1 MB, over the 2 MB that a row can hold on
+// Cloudflare. Local workerd does not enforce that limit, so the object
+// checks the size itself.
+const largeJson = JSON.stringify(Array.from({ length: 300_000 }, () => "ab"));
+
+// A runtime that sends each call to the object's host twice with the same
+// ID, as a process does after it lost the reply, and returns the second
+// reply.
+function resending(deploymentId: string) {
+  let sequence = 0;
+  const call: RuntimeCall = async (client, method, args) => {
+    const message: CallMessage = { type: "call", id: `call-${++sequence}`, client, method, args };
+    const send = () => inObject(deploymentId, (host) => host.receive(JSON.stringify(message)));
+    const first = JSON.parse((await send())!).reply;
+    const second = JSON.parse((await send())!).reply;
+    expect(second).toEqual(first);
+    return second;
+  };
+  return new RemoteRuntime(call, { methods: RUNTIME_METHODS });
+}
+
+test("a writeStep with a large result, sent again after a lost reply, gets the full record", async () => {
   const deploymentId = crypto.randomUUID();
-  const runtime = await connect(deploymentId);
+  const runtime = resending(deploymentId);
   await runtime.executions.admit({
     executionId: "order",
     workflowId: "workflow",
@@ -128,25 +163,54 @@ test("the reply of a step result of about 1 MB is stored with its quotes escaped
     context: new Map(),
   });
   const [lease] = await runtime.executions.claimDue({ limit: 1, duration: 30_000 });
-  // Two in five characters are quotes. A reply that escaped them twice would
-  // be over the 2 MB that a row can hold on Cloudflare. Local workerd does
-  // not enforce that limit, so the test reads the length of the row.
-  const stepResponseJson = JSON.stringify(Array.from({ length: 199_000 }, () => "ab"));
 
   const written = await runtime.heap.writeStep({
     lease,
     stepKey: "large",
     stepAttempt: 0,
     done: true,
-    stepResponseJson,
+    stepResponseJson: largeJson,
   });
 
-  expect(written).toEqual({ stepResponseJson, meta: { attempt: 0, done: true } });
+  expect(written).toEqual({ stepResponseJson: largeJson, meta: { attempt: 0, done: true } });
   const length = await inObject(deploymentId, (_host, storage) =>
     Number(storage.sql.exec("SELECT max(length(value)) AS length FROM runtime_replies").one().length)
   );
-  expect(length).toBeLessThan(1_500_000);
-  const read = await runtime.heap.readStep({ executionId: "order", stepKey: "large" });
-  expect(read?.stepResponseJson).toBe(stepResponseJson);
-  await runtime.close();
+  expect(length).toBeLessThan(1_000);
+});
+
+test("a store conflict whose reply is too large to store fails with an ordinary error, and its writes are undone", async () => {
+  const deploymentId = crypto.randomUUID();
+  const runtime = resending(deploymentId);
+  const stale = await runtime.stores.getStore({ definition: Text, id: "a" });
+  await runtime.stores.updateStore({ definition: Text, id: "a", updater: () => ({ text: largeJson }) });
+  await inObject(deploymentId, (host, storage) => {
+    storage.sql.exec("CREATE TABLE marker (id TEXT)");
+    host.hooks = {
+      beforeReplyWrite: () => storage.sql.exec("INSERT INTO marker (id) VALUES ('written')"),
+    };
+  });
+
+  const error = await (runtime.stores as any)
+    .commitStoreMutation({
+      definition: Text,
+      id: "a",
+      expected: { ...stale, created: false },
+      nextState: { text: "next" },
+      changedPaths: [["text"]],
+      result: undefined,
+    })
+    .catch((err: unknown) => err);
+
+  expect(error).toBeInstanceOf(Error);
+  expect(InfrastructureError.is(error)).toBe(false);
+  expect(error.message).toMatch(/The reply of stores.commitStoreMutation is too large to store/);
+  const rows = await inObject(deploymentId, (host, storage) => {
+    host.hooks = {};
+    return {
+      markers: storage.sql.exec("SELECT * FROM marker").toArray().length,
+      replies: storage.sql.exec("SELECT * FROM runtime_replies WHERE length(value) > 1000").toArray().length,
+    };
+  });
+  expect(rows).toEqual({ markers: 0, replies: 0 });
 });

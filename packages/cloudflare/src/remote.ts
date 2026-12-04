@@ -56,6 +56,18 @@ export type ConnectRemoteRuntimeOptions = {
    */
   heartbeat?: number;
   /**
+   * How long the client tries to connect again after the connection drops,
+   * in milliseconds. It waits 100 ms before the first attempt, and doubles
+   * the wait after each failed attempt, up to 10 seconds, with a random part
+   * so that many processes do not connect at the same moment. When it has
+   * no connection after this time, it stops: every call without a reply
+   * rejects with an `InfrastructureError`, and `closed` resolves with that
+   * error. Keep it under one hour: the object keeps the reply of a call that
+   * writes for one hour, and a call sent again after that runs again.
+   * @default 90000
+   */
+  reconnectTimeout?: number;
+  /**
    * The clock of the runtime. Leases are always timed with the object's
    * clock. This clock gives the wake times of delays, and the dispatcher's
    * timers. @default the object's clock, estimated when the socket opens
@@ -65,15 +77,11 @@ export type ConnectRemoteRuntimeOptions = {
 
 const DEFAULT_HEARTBEAT = 10_000;
 
+const DEFAULT_RECONNECT_TIMEOUT = 90_000;
+
 /** The first wait before the client connects again, in milliseconds. Each failure doubles it. */
 const RECONNECT_DELAY = 100;
 const MAX_RECONNECT_DELAY = 10_000;
-
-/**
- * After this many failed connections in a row, the client stops and rejects
- * every call. With the delays above, this takes about 40 seconds.
- */
-const MAX_RECONNECT_FAILURES = 10;
 
 /** How long the client collects confirmations before it sends them alone, in milliseconds. */
 const CONFIRM_DELAY = 1_000;
@@ -112,13 +120,17 @@ type PendingCall = {
 class Connection {
   #socket: RemoteSocket | undefined;
   #ready = false;
-  #closed = false;
+  #stopped = false;
   #failures = 0;
   #connections = 0;
   #pending = new Map<string, PendingCall>();
   #confirm: string[] = [];
   #confirmTimer: ReturnType<typeof setTimeout> | undefined;
   #reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  // Runs out `reconnectTimeout` after the connection drops. Set only while
+  // the client has no connection.
+  #giveUpTimer: ReturnType<typeof setTimeout> | undefined;
+  #lastFailure: unknown;
   // The heartbeat's interval, or before `hello` the timer that waits for it.
   #heartbeatTimer: ReturnType<typeof setInterval> | undefined;
   #heard = true;
@@ -126,8 +138,13 @@ class Connection {
   #sequence = 0;
   #listeners = new Set<ExecutionWakeListener>();
   #first: { resolve: () => void; reject: (error: Error) => void } | undefined;
+  #resolveClosed!: (error: Error | undefined) => void;
   /** The object's clock minus this process's clock, in milliseconds. */
   offset = 0;
+  /** Resolves when the client stops. See `RemoteStoreRuntime.closed`. */
+  readonly closed = new Promise<Error | undefined>((resolve) => {
+    this.#resolveClosed = resolve;
+  });
 
   constructor(private readonly options: ConnectRemoteRuntimeOptions) {}
 
@@ -140,7 +157,7 @@ class Connection {
   }
 
   call: RuntimeCall = (client, method, args) => {
-    if (this.#closed) {
+    if (this.#stopped) {
       return Promise.reject(new InfrastructureError(new Error("The remote runtime is closed")));
     }
     return new Promise<RuntimeReply>((resolve, reject) => {
@@ -165,14 +182,17 @@ class Connection {
 
   close() {
     if (this.#socket && this.#confirm.length > 0) this.#sendConfirm();
-    this.#stop(new InfrastructureError(new Error("The remote runtime was closed")));
+    this.#stop(new InfrastructureError(new Error("The remote runtime was closed")), undefined);
   }
 
-  // Closes the socket, stops reconnecting and rejects every pending call.
-  #stop(error: Error) {
-    this.#closed = true;
+  // Closes the socket, stops reconnecting and rejects every pending call
+  // with `error`. `closed` resolves with `reason`.
+  #stop(error: Error, reason: Error | undefined) {
+    this.#stopped = true;
     this.#ready = false;
+    this.#resolveClosed(reason);
     clearTimeout(this.#reconnectTimer);
+    clearTimeout(this.#giveUpTimer);
     clearTimeout(this.#confirmTimer);
     clearInterval(this.#heartbeatTimer);
     const socket = this.#socket;
@@ -222,7 +242,7 @@ class Connection {
       this.#dropped(undefined, err);
       return;
     }
-    if (this.#closed) {
+    if (this.#stopped) {
       socket.close(1000, "Closed by the process");
       return;
     }
@@ -267,6 +287,8 @@ class Connection {
         this.offset = message.now - Date.now();
         this.#ready = true;
         this.#failures = 0;
+        clearTimeout(this.#giveUpTimer);
+        this.#giveUpTimer = undefined;
         this.#connections++;
         this.#startHeartbeat();
         for (const { message } of this.#pending.values()) this.#send(message);
@@ -282,7 +304,8 @@ class Connection {
         // a plain error. After it, a pending call may belong to a delivery,
         // which must not record the refusal as a failure of the workflow.
         const error = new Error(message.message);
-        this.#stop(this.#first ? error : new InfrastructureError(error));
+        const stopped = this.#first ? error : new InfrastructureError(error);
+        this.#stop(stopped, stopped);
         return;
       }
       case "reply": {
@@ -347,32 +370,38 @@ class Connection {
     this.#socket = undefined;
     this.#ready = false;
     clearInterval(this.#heartbeatTimer);
-    if (this.#closed) return;
+    if (this.#stopped) return;
     if (this.#first) {
-      this.#stop(
-        new Error(
-          `Could not connect to the runtime object at ${this.options.url}. ` +
-            "Check the URL and the token.",
-          { cause: reason }
-        )
+      const error = new Error(
+        `Could not connect to the runtime object at ${this.options.url}. ` +
+          "Check the URL and the token.",
+        { cause: reason }
       );
+      this.#stop(error, error);
       return;
     }
-    if (this.#failures >= MAX_RECONNECT_FAILURES) {
-      this.#stop(
-        new InfrastructureError(
+    this.#lastFailure = reason;
+    if (this.#giveUpTimer === undefined) {
+      const timeout = this.options.reconnectTimeout ?? DEFAULT_RECONNECT_TIMEOUT;
+      this.#giveUpTimer = setTimeout(() => {
+        const error = new InfrastructureError(
           new Error(
             `Lost the connection to the runtime object at ${this.options.url}, ` +
-              `and ${MAX_RECONNECT_FAILURES} attempts to connect again failed`,
-            { cause: reason }
+              `and could not connect again within ${timeout / 1000} seconds`,
+            { cause: this.#lastFailure }
           )
-        )
-      );
-      return;
+        );
+        this.#stop(error, error);
+      }, timeout);
+      unref(this.#giveUpTimer);
     }
+    // The wait is between half and all of the doubled delay.
     const delay = Math.min(RECONNECT_DELAY * 2 ** this.#failures, MAX_RECONNECT_DELAY);
     this.#failures++;
-    this.#reconnectTimer = setTimeout(() => void this.#connect(), delay);
+    this.#reconnectTimer = setTimeout(
+      () => void this.#connect(),
+      delay * (0.5 + Math.random() / 2)
+    );
   }
 
   #rejectAll(error: Error) {
@@ -402,13 +431,34 @@ export type RemoteStoreRuntime = Runtime & {
   /**
    * Closes the socket and stops reconnecting. Calls without a reply reject
    * with an `InfrastructureError`. Leases that this process holds are not
-   * released: they end when they expire.
+   * released: they end when they expire. `closed` then resolves with
+   * `undefined`.
    */
   close(): void;
+  /**
+   * Resolves when the client stops. It resolves with `undefined` after
+   * `close()`. It resolves with an `InfrastructureError` when the client
+   * stops by itself: when it could not connect again within
+   * `reconnectTimeout`, or when the object refused it on a reconnect. Every
+   * later call rejects with the same error. It never rejects.
+   *
+   * A CLI can wait on it, stop the dispatcher and exit with the error:
+   *
+   * ```ts
+   * const error = await runtime.closed;
+   * if (error) {
+   *   await dispatcher.stop();
+   *   console.error(error.message);
+   *   process.exit(1);
+   * }
+   * ```
+   */
+  readonly closed: Promise<Error | undefined>;
 };
 
 class ConnectedRuntime extends RemoteRuntime implements RemoteStoreRuntime {
   readonly wakes: RuntimeWakes;
+  readonly closed: Promise<Error | undefined>;
   readonly #connection: Connection;
 
   constructor(connection: Connection, clock: (() => number) | undefined) {
@@ -417,6 +467,7 @@ class ConnectedRuntime extends RemoteRuntime implements RemoteStoreRuntime {
       clock: clock ?? (() => Date.now() + connection.offset),
     });
     this.#connection = connection;
+    this.closed = connection.closed;
     this.wakes = { subscribe: (listener) => connection.subscribe(listener) };
   }
 
@@ -435,9 +486,10 @@ class ConnectedRuntime extends RemoteRuntime implements RemoteStoreRuntime {
  * Connects to a runtime object and returns a runtime that keeps its records
  * there. It resolves when the object accepts the connection, and rejects if
  * the first connection fails or the object refuses the protocol version.
- * After that, the client opens the socket again each time it drops. After
- * 10 failed attempts in a row, about 40 seconds, it stops, and every call
- * rejects with an `InfrastructureError`.
+ * After that, the client opens the socket again each time it drops. When it
+ * has no connection for `reconnectTimeout` (90 seconds by default), it
+ * stops: every call rejects with an `InfrastructureError`, and `closed`
+ * resolves with that error.
  *
  * ```ts
  * const runtime = await connectRemoteRuntime({

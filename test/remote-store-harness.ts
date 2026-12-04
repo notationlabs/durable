@@ -27,6 +27,7 @@ export function createRemoteStore(options: { clock?: () => number } = {}) {
   /** When set, the network drops every reply on its way to the client. */
   let dropReplies = false;
   let connections = 0;
+  const attempts: number[] = [];
   let refuseConnections = false;
   let disposed = false;
 
@@ -72,6 +73,7 @@ export function createRemoteStore(options: { clock?: () => number } = {}) {
   }
 
   const connect: ConnectRemoteRuntimeOptions["connect"] = (url) => {
+    attempts.push(Date.now());
     if (refuseConnections) throw new Error("The network is down");
     connections++;
     const socket = new FakeSocket();
@@ -90,6 +92,8 @@ export function createRemoteStore(options: { clock?: () => number } = {}) {
     get connections() {
       return connections;
     },
+    /** The time of each attempt to connect, refused or not. */
+    attempts,
     connect: (extra: Partial<ConnectRemoteRuntimeOptions> = {}): Promise<RemoteStoreRuntime> =>
       connectRemoteRuntime({
         url: "wss://state.example.com/app:production",
