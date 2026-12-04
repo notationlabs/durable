@@ -52,7 +52,8 @@ export type ConnectRemoteRuntimeOptions = {
    * intervals well under the dispatcher's `leaseDuration`, so that the
    * client finds a dead connection before the leases it holds expire. A new
    * connection that does not send its first message within one interval is
-   * also closed and opened again. @default 10000
+   * also closed and opened again.
+   * @default 10000
    */
   heartbeat?: number;
   /**
@@ -70,7 +71,8 @@ export type ConnectRemoteRuntimeOptions = {
   /**
    * The clock of the runtime. Leases are always timed with the object's
    * clock. This clock gives the wake times of delays, and the dispatcher's
-   * timers. @default the object's clock, estimated when the socket opens
+   * timers.
+   * @default the object's clock, estimated when the socket opens
    */
   clock?: () => number;
 };
@@ -79,11 +81,11 @@ const DEFAULT_HEARTBEAT = 10_000;
 
 const DEFAULT_RECONNECT_TIMEOUT = 90_000;
 
-/** The first wait before the client connects again, in milliseconds. Each failure doubles it. */
+// The first wait before the client connects again, in milliseconds. Each failure doubles it.
 const RECONNECT_DELAY = 100;
 const MAX_RECONNECT_DELAY = 10_000;
 
-/** How long the client collects confirmations before it sends them alone, in milliseconds. */
+// How long the client collects confirmations before it sends them alone, in milliseconds.
 const CONFIRM_DELAY = 1_000;
 
 function defaultConnect(url: string, headers: Record<string, string>): RemoteSocket {

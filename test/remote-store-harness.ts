@@ -11,7 +11,7 @@ import { createFakeStorage } from "./durable-object-storage";
 type Listener = (event: any) => void;
 
 /**
- * A runtime object in this process, over the fake storage, and a fake
+ * Creates a runtime object in this process, over the fake storage, and a fake
  * network between it and the clients. Each message crosses the network in a
  * later task, as on a real socket.
  */
@@ -24,7 +24,6 @@ export function createRemoteStore(options: { clock?: () => number } = {}) {
   };
   let host = createHost();
   let protocol: string | undefined;
-  /** When set, the network drops every reply on its way to the client. */
   let dropReplies = false;
   let connections = 0;
   const attempts: number[] = [];
@@ -111,6 +110,7 @@ export function createRemoteStore(options: { clock?: () => number } = {}) {
       this.drop();
       host = createHost();
     },
+    /** When set, the network drops every reply on its way to the client. */
     set dropReplies(value: boolean) {
       dropReplies = value;
     },

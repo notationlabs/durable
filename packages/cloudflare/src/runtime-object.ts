@@ -36,34 +36,28 @@ export type RuntimeObjectStorage = DurableObjectStorageLike & {
   transaction<R>(closure: () => Promise<R>): Promise<R>;
 };
 
-/**
- * How long the object keeps a reply that the process has not confirmed, in
- * milliseconds. A process that sends the call again after this time runs the
- * call again.
- *
- * A process sends a call again only after it reconnects, and by default it
- * stops reconnecting after 90 seconds (`reconnectTimeout`). A process that
- * ends never confirms its last replies, so a long retention only keeps rows
- * that nobody reads. One hour is far longer than any resend.
- */
+// How long the object keeps a reply that the process has not confirmed, in
+// milliseconds. A process that sends the call again after this time runs the
+// call again.
+//
+// A process sends a call again only after it reconnects, and by default it
+// stops reconnecting after 90 seconds (`reconnectTimeout`). A process that
+// ends never confirms its last replies, so a long retention only keeps rows
+// that nobody reads. One hour is far longer than any resend.
 const REPLY_RETENTION = 60 * 60_000;
 
-/**
- * The most bytes that the object writes in one reply row. A row on
- * Cloudflare holds at most 2 MB. Local workerd does not enforce that limit,
- * so the object checks the size itself, with some room for the other
- * columns.
- */
+// The most bytes that the object writes in one reply row. A row on
+// Cloudflare holds at most 2 MB. Local workerd does not enforce that limit,
+// so the object checks the size itself, with some room for the other
+// columns.
 const MAX_REPLY_ROW_BYTES = 2_000_000;
 
-/**
- * For each method whose reply can hold a large value, returns the reply that
- * the call's own arguments describe. When the reply equals it, the object
- * stores the reply without its value, and builds the value again from the
- * arguments of a repeated call. A reply that differs is stored in full: a
- * `writeStep` that finds a different record, or an `insertStore` that finds
- * a store that another process created.
- */
+// For each method whose reply can hold a large value, returns the reply that
+// the call's own arguments describe. When the reply equals it, the object
+// stores the reply without its value, and builds the value again from the
+// arguments of a repeated call. A reply that differs is stored in full: a
+// `writeStep` that finds a different record, or an `insertStore` that finds
+// a store that another process created.
 const REBUILT_REPLIES: Record<string, (args: any[]) => unknown> = {
   "heap.writeStep": ([params]) => ({
     stepResponseJson: params.stepResponseJson,
@@ -72,7 +66,7 @@ const REBUILT_REPLIES: Record<string, (args: any[]) => unknown> = {
   "stores.insertStore": ([params]) => params.snapshot,
 };
 
-/** The most execution IDs that the object reads for one wake. */
+// The most execution IDs that the object reads for one wake.
 const WAKE_LIMIT = 100;
 
 /** Hooks for tests. Each hook runs inside the transaction of a call that writes. */

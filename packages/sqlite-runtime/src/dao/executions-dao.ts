@@ -154,10 +154,10 @@ export class ExecutionsDao {
   }
 
   /**
-   * Up to `limit` claimable execution IDs, earliest due first, or latest due
-   * first when `order` is `"latest"`. `now` is a millisecond Unix timestamp
-   * from the runtime clock. When `executionIds` or `workflowIds` is given,
-   * only the executions that match are considered.
+   * Returns up to `limit` claimable execution IDs, earliest due first, or
+   * latest due first when `order` is `"latest"`. `now` is a millisecond Unix
+   * timestamp from the runtime clock. When `executionIds` or `workflowIds` is
+   * given, only the executions that match are considered.
    */
   getClaimableIds(
     now: number,

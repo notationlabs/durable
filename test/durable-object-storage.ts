@@ -90,10 +90,10 @@ export function createFakeStorage() {
       const end = begin();
       try {
         const result = closure();
-        end(true);
+        end(/* commit= */ true);
         return result;
       } catch (err) {
-        end(false);
+        end(/* commit= */ false);
         throw err;
       }
     },
@@ -104,10 +104,10 @@ export function createFakeStorage() {
       const end = begin();
       try {
         const result = await closure();
-        end(true);
+        end(/* commit= */ true);
         return result;
       } catch (err) {
-        end(false);
+        end(/* commit= */ false);
         throw err;
       }
     },

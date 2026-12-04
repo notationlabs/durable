@@ -32,15 +32,15 @@ import {
   type StoreWaiter,
 } from "@durable/core";
 
-// The runtime methods that a delivery may call. The `stores` methods are the
-// compare-and-swap methods of `CasStoreClient`. The SQLite store client
-// declares them protected, but `protected` exists only in TypeScript, so
-// `serveRuntime` can still call them.
+/** The runtime methods that a delivery may call. */
 export const DELIVERY_METHODS = {
   executions: ["start"],
   effects: ["begin", "settle", "watch", "getEffect"],
   heap: ["readStep", "writeStep", "recordCancellation"],
   joins: ["join"],
+  // These are the compare-and-swap methods of `CasStoreClient`. The SQLite
+  // store client declares them protected, but `protected` exists only in
+  // TypeScript, so `serveRuntime` can still call them.
   stores: [
     "readStore",
     "insertStore",
@@ -184,11 +184,9 @@ type ClaimRequest = { onDeliveryLimit?: unknown } | undefined;
 
 type StepReader = { readSteps(executionId: string): Iterable<[string, HeapRecord]> };
 
-/**
- * The maximum total length, in characters, of the step records that
- * `collectSteps` returns. Each record beyond this limit is `null`, and the
- * reader reads it with a separate call.
- */
+// The maximum total length, in characters, of the step records that
+// `collectSteps` returns. Each record beyond this limit is `null`, and the
+// reader reads it with a separate call.
 const MAX_STEP_RECORD_CHARACTERS = 1_000_000;
 
 export function collectSteps(records: Iterable<[string, HeapRecord]>): StepRecords {
@@ -375,7 +373,10 @@ export class RemoteRuntime extends Runtime {
   constructor(
     call: RuntimeCall,
     options: RuntimeOptions & {
-      /** The methods that the runtime sends. @default DELIVERY_METHODS */
+      /**
+       * The methods that the runtime sends.
+       * @default DELIVERY_METHODS
+       */
       methods?: RuntimeMethods;
     } = {}
   ) {

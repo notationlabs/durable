@@ -47,10 +47,8 @@ export type ObjectMessage =
   /** These executions became due. */
   | { type: "wake"; executionIds: string[] };
 
-/**
- * The calls that only read. Their replies are not stored, and a repeated
- * call runs again. Every other call writes.
- */
+// The calls that only read. Their replies are not stored, and a repeated
+// call runs again. Every other call writes.
 const READS: ReadonlySet<string> = new Set([
   "executions.get",
   "executions.list",

@@ -116,7 +116,7 @@ export type StartDeliveryRequest = {
   };
   lease: ExecutionLease;
   cancellation?: ExecutionCancellation;
-  /** Optional. Without it, the delivery reads every step record from the dispatcher. */
+  /** Without it, the delivery reads every step record from the dispatcher. */
   steps?: StepRecords;
   /**
    * How often the delivery renews its lease with `durableRenewDelivery`, in
@@ -240,7 +240,7 @@ export function serveDeliveries(
   };
   return {
     async durableBeginDelivery(sent) {
-      const lease = await accept(sent, true);
+      const lease = await accept(sent, /* begin= */ true);
       const begun = await loop.begin(lease);
       if (!begun) return null;
       return {
@@ -314,7 +314,10 @@ export async function runRemoteDelivery(
      * @default the delivery does not hand over
      */
     handOverAfter?: number;
-    /** Used, for example, to find the end of a delay. @default Date.now */
+    /**
+     * Used, for example, to find the end of a delay.
+     * @default Date.now
+     */
     clock?: () => number;
     /**
      * Called once, after the delivery's signal aborts because a reply said

@@ -33,10 +33,9 @@ export async function control(deploymentId: string, body: Record<string, unknown
   return result;
 }
 
-/**
- * Opens a socket with the global WebSocket of Node. With `clock`, each call
- * message and the URL carry `probeNow`, and the object uses it as its clock.
- */
+// Returns a socket opener using the global WebSocket of Node. With `clock`,
+// each call message and the URL carry `probeNow`, and the object uses it as
+// its clock.
 function opener(clock?: () => number) {
   return (url: string, headers: Record<string, string>): RemoteSocket => {
     const target = clock ? `${url}&probeNow=${clock()}` : url;
@@ -70,10 +69,10 @@ export function connect(
 }
 
 /**
- * A runtime that sends each call to the object's host through the control
- * endpoint. With `times: 2` it sends each call twice with the same ID, as a
- * process does after it lost the reply, and checks that both replies are
- * equal.
+ * Returns a runtime that sends each call to the object's host through the
+ * control endpoint. With `times: 2` it sends each call twice with the same
+ * ID, as a process does after it lost the reply, and checks that both
+ * replies are equal.
  */
 export function direct(
   deploymentId: string,

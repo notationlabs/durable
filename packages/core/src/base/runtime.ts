@@ -54,19 +54,18 @@ export abstract class Runtime {
   abstract readonly stores: StoreClient;
 
   /**
-   * Optional. Set by a runtime that can tell when an execution becomes due,
-   * such as a runtime whose store pushes wakes. The dispatcher then claims on
-   * each wake and polls only as a fallback. After a reconnect in which wakes
-   * may have been lost, the runtime should call each listener once without
-   * an ID.
+   * Set by a runtime that can tell when an execution becomes due, such as a
+   * runtime whose store pushes wakes. The dispatcher then claims on each wake
+   * and polls only as a fallback. After a reconnect in which wakes may have
+   * been lost, the runtime should call each listener once without an ID.
    */
   declare readonly wakes?: RuntimeWakes;
 
   /**
-   * Optional. Reads the step records of an execution in one call. When it is
-   * set, each delivery reads its records once at the start, and answers later
-   * step reads from that copy and its own writes. Set it on a runtime whose
-   * calls are slow. The copy is correct only while the delivery holds the
+   * Reads the step records of an execution in one call. When set, each
+   * delivery reads its records once at the start, and answers later step
+   * reads from that copy and its own writes. Set it on a runtime whose calls
+   * are slow. The copy is correct only while the delivery holds the
    * execution's lease.
    */
   readStepRecords?(executionId: string): Promise<StepRecordCopy>;
