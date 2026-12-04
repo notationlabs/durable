@@ -1,8 +1,8 @@
 # Remote Store
 
-A remote store keeps the execution records, step records and stores in a Durable Object on Cloudflare, while a Node or Bun process runs the dispatcher and the workflow code. So several machines, such as the laptops of a team and a CI job, share the same executions and the same stores.
+A remote store keeps Notation Durable's execution records, step records, and stores in a Durable Object on Cloudflare while a Node or Bun process runs the dispatcher and workflow code. Multiple machines, such as developer laptops and CI runners, share the same executions and stores by connecting to the same deployment URL.
 
-The process works as it does with a SQLite file. Only the line that builds the runtime changes:
+The process code works the same way as with a local SQLite file. Only the line that creates the runtime changes:
 
 ::code-group
 
@@ -23,42 +23,38 @@ const runtime = await connectRemoteRuntime({
 
 ::
 
-`ExecutionDispatcher`, `WorkflowRunner`, `createLocalSdk` and `runtime.stores` take this runtime as they take a `SqliteRuntime`.
+`ExecutionDispatcher`, `WorkflowRunner`, `createLocalSdk`, and `runtime.stores` accept this runtime identically to `SqliteRuntime`.
 
-## Terms
+## How it works
 
-The rest of this page uses these words:
+A remote store splits storage from execution across a WebSocket:
 
-- **Runtime object** – The Durable Object that keeps the records. It holds a `SqliteRuntime` on its own SQLite storage and answers runtime calls. It does not run workflow code, set an alarm or claim executions. `RuntimeObject` from `@notation/durable/cloudflare` returns its class.
-- **Deployment ID** – The name of one runtime object. It is the path of the URL that the process connects to. Each deployment ID has its own object, with its own records.
-- **Process** – A Node or Bun process that calls `connectRemoteRuntime`. It runs `ExecutionDispatcher` and the workflow code.
-
-## How the pieces map
-
-```text
-┌──────────────────────────┐   WebSocket    ┌──────────────────┐        ┌────────────────────┐
-│ Process (Node or Bun)    │ ─────────────▶ │ Worker           │ ─────▶ │ Runtime object     │
-│                          │                │ runtimeFetch     │        │ "my-app:production"│
-│ connectRemoteRuntime     │ ◀───────────── │ checks the token │        │ SqliteRuntime on   │
-│ ExecutionDispatcher      │  replies and   │ picks the object │        │ Durable Object     │
-│ workflow code            │  wakes         │ by the path      │        │ storage            │
-└──────────────────────────┘                └──────────────────┘        └────────────────────┘
+```mermaid [Remote store architecture]
+sequenceDiagram
+  participant P as Process (Node or Bun)
+  participant W as Worker (runtimeFetch)
+  participant R as RuntimeObject (DO)
+  P->>W: WebSocket upgrade with Bearer token & deployment ID
+  W->>R: Route to idFromName(deploymentId)
+  P->>R: Runtime calls over WebSocket
+  R->>P: Replies and pushed execution wakes
 ```
 
-Compared with the other ways to run Notation Durable:
+Compared with Durable's other hosting modes:
 
-| | SQLite file | Remote store | Cloudflare Workers |
-| :--- | :--- | :--- | :--- |
-| Where the records are | A file on one machine | A runtime object on Cloudflare | A dispatcher object on Cloudflare |
-| Where the workflow code runs | The server's worker processes | The process that connects | A [destination](./cloudflare.md) on Cloudflare |
-| Who claims executions | `ExecutionDispatcher` in the server | `ExecutionDispatcher` in each process | The dispatcher object, on its alarm |
-| A runtime call | A local SQLite write | A WebSocket message, about 60 ms | A SQLite write in the object |
+| Hosting mode | Where records and workflow code run |
+| :--- | :--- |
+| SQLite file | Records live in a local file; the local server runs the dispatcher and workflows |
+| Remote store | Records live in a Cloudflare `RuntimeObject`; each connected process runs its own dispatcher and workflows |
+| Cloudflare Workers | Records live in a Cloudflare `DispatcherObject`; workflows run in a [Cloudflare destination](./cloudflare.md) |
 
-Use a remote store when the workflow code must run on the machine of the person or the job that starts it, such as a deploy tool that runs in a terminal or a CI job, and when several such machines must see the same records.
+Use a remote store when workflow code must execute on the caller's machine, such as a CLI deploy tool or CI job, while sharing durable state across machines.
 
 ## Set up the Worker
 
-The Worker has one Durable Object class, the runtime object, and a `fetch` handler that routes each process to its object:
+The Cloudflare Worker exports a `RuntimeObject` subclass and uses `runtimeFetch` to authenticate and route each deployment ID to its Durable Object. It requires the `nodejs_compat` compatibility flag and a `new_sqlite_classes` migration:
+
+::code-group
 
 ```ts [src/state-worker.ts]
 import { RuntimeObject, runtimeFetch } from "@notation/durable/cloudflare";
@@ -75,8 +71,6 @@ export default {
 };
 ```
 
-The class must be SQLite-backed, so it goes in a `new_sqlite_classes` migration. The package imports `node:events` and `node:crypto`, so the Worker needs `nodejs_compat`:
-
 ```jsonc [wrangler.jsonc]
 {
   "name": "durable-state",
@@ -90,20 +84,20 @@ The class must be SQLite-backed, so it goes in a `new_sqlite_classes` migration.
 }
 ```
 
-Set the token as a secret, and deploy:
+::
+
+Configure the shared bearer token as a Worker secret and deploy:
 
 ```sh [Terminal]
 openssl rand -hex 32 | pnpm exec wrangler secret put STATE_TOKEN
 pnpm exec wrangler deploy
 ```
 
-To try it on local workerd, pass the token as a variable instead: `wrangler dev --var STATE_TOKEN:local`. The process then connects to `http://localhost:8787/<deployment ID>`.
-
-`examples/cloudflare-worker/remote-store.ts` and `examples/remote-store/app.ts` in the repository are a complete Worker and process.
+For local development with workerd, pass a local token with `wrangler dev --var STATE_TOKEN:local` and connect to `http://localhost:8787/<deployment-id>`.
 
 ## Connect a process
 
-The process builds the runtime with `connectRemoteRuntime`, and then builds the dispatcher and the SDK as it does for a SQLite file:
+Connect with `connectRemoteRuntime`, then wire `ExecutionDispatcher`, `WorkflowRunner`, and `createLocalSdk` as usual:
 
 ```ts [src/deploy.ts]
 import pino from "pino";
@@ -119,7 +113,7 @@ import { router } from "./workflows/router";
 const logger = pino({ level: "warn" });
 
 const runtime = await connectRemoteRuntime({
-  url: process.env.STATE_URL!, // https://durable-state.example.workers.dev/my-app:production
+  url: process.env.STATE_URL!,
   token: process.env.STATE_TOKEN!,
 });
 
@@ -128,7 +122,7 @@ const invoker = createInProcessInvoker({
   runner: new WorkflowRunner(runtime, { router, logger }),
 });
 const dispatcher = new ExecutionDispatcher(runtime, { invoker, logger });
-const sdk = createLocalSdk<typeof router>(runtime, { invoker, pollInterval: 5_000 }); // ← slow poll
+const sdk = createLocalSdk<typeof router>(runtime, { invoker, pollInterval: 5_000 }); // [!code highlight]
 
 dispatcher.start();
 try {
@@ -140,77 +134,60 @@ try {
 }
 ```
 
-- **`createInProcessInvoker`** runs each delivery in this process. The worker invoker of `@notation/durable/worker` also works, but each of its worker processes must call `connectRemoteRuntime` itself, so each worker opens its own WebSocket to the runtime object.
-- **`pollInterval: 5_000`** is explained in [Waiting for a result](#waiting-for-a-result).
-- **`runtime.close()`** closes the WebSocket. It does not release the leases that the process holds. A lease ends when it expires.
+- **`createInProcessInvoker`** – Runs deliveries inside the current process. You can also use `@notation/durable/worker`, though each forked worker must call `connectRemoteRuntime` and open its own WebSocket.
+- **`pollInterval: 5_000`** – Avoids excessive network polling while waiting on executions; see [Waiting for a result](#waiting-for-a-result).
+- **`runtime.close()`** – Closes the WebSocket without releasing active leases, which expire naturally.
 
-`connectRemoteRuntime` needs a global `WebSocket` that can send headers, which Node 22 and later and Bun have. On another platform, pass a `connect` function that opens the socket. See [`@notation/durable/remote`](../reference/remote.md).
+`connectRemoteRuntime` uses the global `WebSocket` with header support (available in Node 22+ and Bun). On other runtimes, pass a custom `connect` function as described in [`@notation/durable/remote`](../reference/remote.md).
 
 ## The URL and the token
 
-The URL is the Worker's URL with the deployment ID as its path. `connectRemoteRuntime` changes `https://` to `wss://` and `http://` to `ws://`.
+The URL combines the Worker's origin with the deployment ID as its path. `connectRemoteRuntime` converts `https://` to `wss://` and `http://` to `ws://`:
 
-```text
+```text [URL format]
 https://durable-state.example.workers.dev/my-app:production
                                           └─ deployment ID ─┘
 ```
 
-**Each deployment ID has its own runtime object.** `runtimeFetch` calls `idFromName` with the deployment ID, so two processes with the same path share every record, and two processes with different paths share nothing. This has two effects:
+Each deployment ID maps to an isolated `RuntimeObject` via `idFromName(deploymentId)`, giving every deployment independent request serialization and its own 10 GB Durable Object storage limit. Encode any `/` inside a deployment ID as `%2F`.
 
-- The calls of one deployment never wait behind the calls of another deployment. Each object runs its own calls one at a time.
-- Each deployment has its own storage limit, which is 10 GB for a SQLite-backed Durable Object.
+One bearer token protects every deployment on the Worker, checked in constant time before any Durable Object is woken. To isolate access between teams, deploy separate Workers with separate tokens.
 
-The deployment ID is the whole path, so it cannot hold another `/`. Encode a `/` in the ID as `%2F`. `runtimeFetch` answers a path with a second `/` with `400`, so that `/app` and `/app/` cannot open different objects.
+`runtimeFetch` rejects invalid requests before opening a WebSocket:
 
-**One token protects every runtime object of the Worker.** The process sends it as `Authorization: Bearer <token>` on the upgrade request. `runtimeFetch` checks it before the request reaches an object, so a request with a wrong token does not create or wake an object. Anyone with the token can read and write every deployment of the Worker. To give two groups of people separate access, deploy two Workers with separate tokens.
-
-`runtimeFetch` answers these requests without opening a socket:
-
-| Request | Status |
+| Request condition | Status |
 | :--- | :--- |
-| The Worker has no token set | `500` |
-| No `Authorization` header, or a wrong token | `401` |
+| Worker token is unset | `500` |
+| Missing or invalid bearer token | `401` |
 | Not a WebSocket upgrade | `426` |
-| A path with a `/` after the leading one, or a path that is not valid URI encoding | `400` |
-| An empty path | `404` |
+| Path contains an extra `/` or invalid URI encoding | `400` |
+| Empty path | `404` |
 
-`connectRemoteRuntime` rejects when its first connection fails for any of these reasons, with the message `Could not connect to the runtime object at <url>. Check the URL and the token.` The error's `cause` holds the reason that the socket reported.
+If the initial connection fails for any of these reasons, `connectRemoteRuntime` rejects with an `Error` containing the underlying socket failure in `cause`.
 
 ## The protocol version
 
-The process and the runtime object exchange messages whose format can change between releases of `@notation/durable`. The package has a version number for these messages, `RUNTIME_PROTOCOL`, and a release changes it only when it changes the messages. The changelog says so. The process sends its version when it connects, and **the runtime object refuses a process whose version differs from its own**.
+The client and `RuntimeObject` exchange messages versioned by `RUNTIME_PROTOCOL`, which changes only when the wire format changes (noted in the changelog). When versions differ, the runtime object refuses the connection with a message naming both versions:
 
-The refusal says which versions differ, for example:
-
-```text
+```text [Protocol mismatch]
 The runtime object uses protocol 2, and the process uses protocol 1. Use the same version of @notation/durable in both.
 ```
 
-- **At the first connection**, `connectRemoteRuntime` rejects with this message.
-- **At a later connection**, for example after the Worker was deployed with a new release, the client stops. Every call that waits and every later call rejects with an `InfrastructureError`, and `runtime.closed` resolves with the error.
-
-So when a release changes `RUNTIME_PROTOCOL`, upgrade the Worker and the processes together. A deploy of the Worker restarts the runtime objects, which closes their sockets. A process that runs the older release is then refused when it reconnects. Its leases are not released, and they expire.
+On initial connection, `connectRemoteRuntime` rejects with this message. On a reconnect after a Worker upgrade, the client stops, rejects pending and subsequent calls with `InfrastructureError`, and resolves `runtime.closed` with that error. Upgrade the Worker and connected processes together when a release increments `RUNTIME_PROTOCOL`.
 
 ## Reconnects
 
-The process holds one WebSocket to the runtime object. When the socket drops, the client opens it again:
+When the WebSocket drops, the client holds in-flight calls open and reconnects with randomized exponential backoff from 100 ms up to 10 seconds. After reconnecting, it resends every call that has not received a reply and triggers a dispatcher wake.
 
-1. **A call that is in progress waits.** Its promise does not reject while the client reconnects.
-2. **The client waits before each attempt.** The first wait is about 100 ms, and the wait doubles after each failed attempt, up to 10 seconds. Each wait is a random time between half and all of that value, so that many processes do not reconnect at the same moment.
-3. **After a reconnect, the client sends again every call that has no reply.** A call that writes and that ran before the drop does not run again: the object answers it with the reply it stored. See [A call that is sent again](#a-call-that-is-sent-again).
-4. **The client wakes the dispatcher once**, because wakes may have been lost while the socket was closed.
+If no connection succeeds within `reconnectTimeout` (90 seconds by default), the client stops, rejects pending and future calls with `InfrastructureError`, and resolves `runtime.closed`:
 
-**The client gives up when it has no connection for `reconnectTimeout`, 90 seconds by default.** It then rejects every call that waits, and every later call, with an `InfrastructureError`. It also resolves `runtime.closed` with that error.
-
-`runtime.closed` is a promise that resolves when the client stops, and never rejects:
-
-| How the client stopped | `runtime.closed` resolves with |
+| Stop reason | Resolution value |
 | :--- | :--- |
-| The code called `runtime.close()` | `undefined` |
-| No connection for `reconnectTimeout` | An `InfrastructureError` |
-| The runtime object refused the protocol version on a reconnect | An `InfrastructureError` |
+| `runtime.close()` was called | `undefined` |
+| Disconnected longer than `reconnectTimeout` | `InfrastructureError` |
+| Protocol version refused on reconnect | `InfrastructureError` |
 
-Without a connection, the dispatcher cannot make progress, so a CLI can wait on `closed`, stop the dispatcher and exit:
+A CLI or background process can watch `runtime.closed` to shut down cleanly if connectivity is lost:
 
 ```ts [src/deploy.ts]
 void runtime.closed.then(async (error) => {
@@ -221,83 +198,57 @@ void runtime.closed.then(async (error) => {
 });
 ```
 
-The leases that the process held are not released. They expire on the runtime object, and another process can then claim the executions.
+Keep `reconnectTimeout` under one hour because `RuntimeObject` retains stored write replies for one hour.
 
-**Keep `reconnectTimeout` under one hour.** The runtime object keeps the reply of a call that writes for one hour. A call that the client sends again after that time runs again. See [A call that is sent again](#a-call-that-is-sent-again).
-
-The client also finds a connection that is open but dead. Every `heartbeat` (10 seconds by default) it sends a ping, and it reconnects when a ping has no answer by the next heartbeat. So it finds a dead connection within two heartbeats. **Keep two heartbeats well under the dispatcher's `leaseDuration`** (30 seconds by default), so that the client finds a dead connection before the leases it holds expire. The runtime object answers the ping without waking from hibernation.
+The client sends a heartbeat ping every `heartbeat` interval (10 seconds by default) and reconnects if no pong arrives by the next interval. Keep twice `heartbeat` well below the dispatcher's `leaseDuration` (30 seconds by default) so dead connections are detected before leases expire. Heartbeat pings do not wake the Durable Object from hibernation.
 
 ## Waiting for a result
 
-**Give the SDK a slow `pollInterval`**, such as 5 seconds. By default, `wait` and `triggerAndWait` read the execution record every 25 ms. Against a remote store, each read is a WebSocket message of about 60 ms, so the default sends a message all the time.
+Set a slow `pollInterval` such as `5_000` ms on `createLocalSdk` or `createExecutionObserver`. The default 25 ms interval is tuned for local SQLite and sends continuous WebSocket reads against a remote store.
 
-A slow poll does not delay the result when the execution runs in the same process. The dispatcher tells the invoker when an execution ends, and `createLocalSdk(runtime, { invoker })` passes that signal to `wait`, which then reads the record at once. The poll only matters for an execution that another process runs.
+Passing `invoker` to `createLocalSdk` (or `invoker.workflowEndEmitter` as `notifier` to `createExecutionObserver`) resolves `wait` and `triggerAndWait` immediately for executions running in the same process; `pollInterval` only affects waiting on executions run by another process.
 
-The same reasoning applies to `createExecutionObserver` from `@notation/durable/runtime`: set a slow `pollInterval`, and pass the invoker's `workflowEndEmitter` as its `notifier`.
+## Claiming and latency
 
-## When the dispatcher claims
+Instead of polling every 10 ms as with local SQLite, the remote runtime pushes wakes from `RuntimeObject` whenever an execution becomes due, schedules local timers for `step.delay` and retries, and falls back to a 5-second poll for expired leases or missed wakes. Leases and due times always use the runtime object's clock.
 
-Against a SQLite file, the dispatcher polls for due executions every 10 ms. Against a remote store, it does not:
+To reduce round trips, each delivery fetches all recorded step results in one call at startup (up to 1,000,000 characters total; larger remaining steps fetch on demand) and batches reply confirmations with subsequent calls. Idle WebSockets hibernate on Cloudflare without incurring Durable Object duration charges.
 
-- **The runtime object sends a wake** to every connected process when an execution becomes due, for example after a trigger, a store commit that a workflow waits on, or a released lease. The dispatcher claims when the wake arrives.
-- **The dispatcher sets a timer** for the wake time of each delivery that ends at a `step.delay` or a retry, and claims at that time.
-- **The dispatcher still polls every 5 seconds** (`DEFAULT_WAKE_POLL_INTERVAL`), as a fallback for a lost wake and for an expired lease. The dispatcher's `pollInterval` option changes this.
+## Retried calls and stored replies
 
-Leases and due times are always timed with the runtime object's clock, so a wrong clock on one machine does not change who holds a lease. The process estimates the object's clock when the socket opens, and uses the estimate for the dispatcher's timers.
-
-## Speed and cost
-
-**A runtime call takes about 60 ms.** In a measurement from London against a deployed runtime object, a call that writes took 62 ms at the median and 73 ms at the 90th percentile. Opening the connection took 239 ms to an existing object and 448 ms to a new object. A workflow step makes at least one call to write its result, so a workflow with many short steps runs much slower than against a SQLite file.
-
-The client avoids some calls:
-
-- **At the start of each delivery, the process reads all the step records of the execution in one call.** It answers later step reads from that copy and from its own writes. A record that is too large to send in that call (over 1,000,000 characters of records in total) is left out, and a read of that step makes its own call.
-- **The client sends the confirmations of received replies together with the next call**, or alone after one second.
-
-**An idle connection costs nothing.** The runtime object accepts the WebSocket with Cloudflare's Hibernation API, so Cloudflare does not bill the object's duration while its sockets are idle, and the object answers the heartbeat's ping without waking. Cloudflare bills the Worker once for each connection, not for each call, and bills 20 incoming WebSocket messages as one Durable Object request.
-
-## A call that is sent again
-
-A connection can drop after the runtime object committed a call and before the reply reached the process. The process then sends the call again after the reconnect, and the call must not run a second time. For example, a second `claimDue` would find the execution already leased, and the execution would wait until that lease expired.
-
-So the runtime object stores the reply of each call that writes, in the same transaction as the call's writes, until the process confirms that it received the reply. A call that is sent again gets the stored reply. A call that only reads runs again, and its reply is not stored. The object deletes a reply that the process never confirms after one hour.
+If a connection drops after `RuntimeObject` commits a write but before the reply reaches the process, the client resends the call after reconnecting. To prevent duplicate writes or double-claims, `RuntimeObject` persists each write call's reply in the same transaction until the client confirms receipt (or for one hour). Read-only calls are not stored and simply re-execute on retry.
 
 ## Size limit of replies
 
-The runtime object stores the reply of each call that writes in a row, and a row of Durable Object storage holds at most 2 MB. Most replies are small. These replies can hold a large value:
+Durable Object storage limits each row to 2 MB. Most write replies are small, and `RuntimeObject` avoids storing large values when they can be reconstructed from the call arguments:
 
-| Call | The reply holds | What the object stores |
-| :--- | :--- | :--- |
-| `heap.writeStep` that writes the step record | The step's result | The reply without the result. When the call is sent again, the object builds the result again from the call's arguments |
-| `stores.insertStore` that creates the store | The store's state | The reply without the state, rebuilt in the same way |
-| `heap.writeStep` that finds a different record | That record | The full reply |
-| `stores.insertStore` that finds a store that another process created | That store's state | The full reply |
-| `stores.commitStoreMutation` that conflicts or was already applied | The store's state | The full reply |
-
-So **a step result or a new store's state has no extra size limit** in a remote store. It has only the limits that it has in any `SqliteRuntime` on Durable Object storage.
-
-When a full reply would be over 2 MB, the object undoes the call, and the call rejects with an ordinary `Error` whose message says that the reply is too large to store. The error is not an `InfrastructureError`, because the same call would fail again. So the dispatcher does not deliver the execution again for it. When the error reaches the workflow and the workflow does not catch it, the execution fails. For example, this happens to a store update that conflicts with a write of another process, on a store whose state is over 2 MB.
-
-A call that only reads, such as `stores.readStore`, does not store its reply, so this limit does not apply to it.
-
-## Several processes on one deployment
-
-Several processes can connect to the same deployment at once, for example two people who deploy the same application, or a person and a CI job. This table lists what holds in that case, and what provides it:
-
-| Guarantee | Provided by |
+| Write call | Reply storage behavior |
 | :--- | :--- |
-| A process runs only the executions that it should run | The dispatcher's `filter`, such as `filter: { executionIds: [executionId] }`. Without a filter, each process claims any due execution of the deployment and runs it with its own workflow code |
-| The lease of an execution has a single holder, across all machines | The runtime object runs each claim in a transaction, and runs its calls one at a time |
-| A process that lost its lease cannot write to the execution | The lease token, which the runtime object checks in the transaction of each write |
-| A wrong local clock does not change who holds a lease | Lease times come from the runtime object's clock only |
-| A record in a store is not overwritten by a process that read an older version | The store's compare-and-swap. See [Stores](./stores.md) |
-| A call that the client sends again does not run again | The stored replies |
-| An execution that waits on a store starts as soon as the store changes | The store commit wakes the waiting execution in the same transaction, and the runtime object sends a wake to every process |
+| `heap.writeStep` writing a new step record | Stores reply without the step result and rebuilds it on retry |
+| `stores.insertStore` creating a new store | Stores reply without the store state and rebuilds it on retry |
+| `heap.writeStep` returning an existing differing record | Stores full reply |
+| `stores.insertStore` returning an existing store | Stores full reply |
+| `stores.commitStoreMutation` on conflict or duplicate | Stores full reply |
 
-A filter on execution IDs applies to child executions too: a child has its own execution ID, so the filter must name it, or the process does not run it.
+Step results and newly created store states therefore carry no extra size limit beyond Durable Object SQLite itself. When a stored full reply would exceed 2 MB, `RuntimeObject` rolls back the write and rejects with a standard `Error` (not `InfrastructureError`) so the dispatcher does not retry a call that cannot succeed. Read-only calls such as `stores.readStore` do not store replies and are unaffected.
 
-Durable does not decide these cases. The application must decide them:
+## Multiple processes on one deployment
 
-- **Two runs that must not overlap.** Durable does not stop two processes from running two executions of the same workflow at once. To run them one after another, the application can keep a hold in a store: an execution takes the hold with a [conditional update](./stores.md#conditional-updates-and-deletions), and the next execution waits on the store with [`when`](./waiting-on-state.md) until the hold is released. The release wakes the waiting execution in the same transaction.
-- **A process that holds such a hold stops and does not return.** The executions that wait for the hold then wait for ever. When the holder's lease ends, the status of its execution changes from `running` back to `admitted` or `suspended`. The application can read that status and offer to take the hold over. If the old process was only slow and still runs, the lease token stops it at its next write.
-- **Another machine resumes an execution with different workflow code.** When a process stops, another process with a filter that names the execution can claim it after the lease expires. Replay needs the workflow code that the execution started with. If the code on the second machine differs, see [Changing workflows across deploys](./steps.md#changing-workflows-across-deploys).
+Multiple processes can connect to the same deployment simultaneously:
+
+| Guarantee | Mechanism |
+| :--- | :--- |
+| Process scoping | Pass a dispatcher `filter`, such as `filter: { executionIds: [id] }`, to claim only target executions |
+| Single lease holder | `RuntimeObject` serializes calls and runs claims transactionally |
+| Fenced writes | Every write verifies the caller's lease token inside the transaction |
+| Clock consistency | Lease expirations and due times use the runtime object's clock |
+| Store concurrency | Compare-and-swap prevents stale overwrites; see [Stores](./stores.md) |
+| At-most-once writes | Stored replies deduplicate calls resent after reconnects |
+| Immediate store wakes | Store commits wake waiters transactionally and broadcast wakes to connected processes |
+
+When filtering by `executionIds`, include child execution IDs if the process must also run child workflows.
+
+Two coordination cases remain application responsibilities:
+
+- **Mutual exclusion across workflows** – Durable allows multiple executions of the same workflow to run concurrently. To serialize them, hold a lock record in a store using [conditional updates](./stores.md#conditional-updates-and-deletions) and have later executions wait with [`when`](./waiting-on-state.md). If the holding process dies, its execution leaves `running` status after lease expiry so another process can take over.
+- **Divergent workflow code** – If another machine resumes an execution after a lease expires, replay runs against that machine's workflow code. See [Changing workflows across deploys](./steps.md#changing-workflows-across-deploys).

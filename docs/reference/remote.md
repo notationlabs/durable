@@ -1,6 +1,6 @@
 # @notation/durable/remote
 
-`@notation/durable/remote` exports `connectRemoteRuntime`, the client of a remote store. It returns a `Runtime` whose records are kept in a runtime object on Cloudflare, behind a Worker that [`runtimeFetch`](./cloudflare.md#runtimefetch) routes. See [Remote Store](../core/remote-store.md) for the setup.
+`@notation/durable/remote` exports `connectRemoteRuntime`, the client for a Notation Durable remote store backed by a Cloudflare `RuntimeObject` behind [`runtimeFetch`](./cloudflare.md#runtimefetch). See [Remote Store](../core/remote-store.md) for setup.
 
 ```ts [src/runtime.ts]
 import { connectRemoteRuntime } from "@notation/durable/remote";
@@ -12,6 +12,8 @@ export const runtime = await connectRemoteRuntime({
 ```
 
 ## connectRemoteRuntime
+
+Opens a WebSocket connection to a remote `RuntimeObject` and returns a `RemoteStoreRuntime`:
 
 ```ts [@notation/durable/remote]
 export function connectRemoteRuntime(
@@ -28,18 +30,20 @@ export type ConnectRemoteRuntimeOptions = {
 };
 ```
 
-Resolves when the runtime object accepts the first connection. Rejects with an `Error` when the first connection fails, with the message `Could not connect to the runtime object at <url>. Check the URL and the token.` and the reason in `cause`. Also rejects when the object refuses the protocol version.
+| Option | Description |
+| :--- | :--- |
+| `url` | Worker URL with the deployment ID as its path |
+| `token` | Shared bearer token sent as `Authorization: Bearer <token>` |
+| `connect` | Custom WebSocket factory accepting URL and request headers |
+| `heartbeat` | Interval in milliseconds between heartbeat pings |
+| `reconnectTimeout` | Maximum milliseconds without a connection before stopping |
+| `clock` | Clock function used for delay wake times and dispatcher timers |
 
-| Option | Default | Purpose |
-| :--- | :--- | :--- |
-| `url` | required | The Worker's URL, with the deployment ID as the path. `https://` and `http://` are changed to `wss://` and `ws://` |
-| `token` | required | The token that the Worker checks. It is sent as `Authorization: Bearer <token>` |
-| `connect` | the global `WebSocket` | Opens a WebSocket with these headers. The global `WebSocket` of Node 22 and later, and of Bun, can send headers. Browsers cannot |
-| `heartbeat` | `10000` | Milliseconds between pings. The client reconnects when a ping has no answer by the next ping. A new socket that does not send its first message within one interval is also opened again. Keep two intervals well under the dispatcher's `leaseDuration` |
-| `reconnectTimeout` | `90000` | Milliseconds without a connection after which the client stops. Keep it under one hour, the time for which the object keeps the reply of a call that writes |
-| `clock` | the object's clock | The runtime's `clock`. The default is estimated from the object's clock when the socket opens. Leases are always timed with the object's clock. This clock gives the wake times of delays and the dispatcher's timers |
+`url` and `token` are required; `https://` and `http://` are converted to `wss://` and `ws://`. `connect` defaults to the global `WebSocket` in Node 22+ and Bun. `heartbeat` defaults to `10_000` (keep two intervals well below `leaseDuration`), `reconnectTimeout` defaults to `90_000` (keep below one hour), and `clock` defaults to an estimate of the runtime object's clock taken on connect. Leases always use the runtime object's clock.
 
-After the first connection, the client opens the socket again each time it drops. It waits about 100 ms before the first attempt, and doubles the wait after each failed attempt, up to 10 seconds. Each wait is a random time between half and all of that value. Calls wait while the client reconnects, and the client sends every call without a reply again after the reconnect.
+Resolves once the first connection is accepted. Rejects with an `Error` (with the underlying failure in `cause`) if the initial connection fails or if the runtime object refuses the protocol version.
+
+After the initial connection, dropped sockets reconnect automatically with randomized exponential backoff from 100 ms up to 10 seconds, holding pending calls open and resending unacknowledged calls once reconnected.
 
 ## RemoteStoreRuntime
 
@@ -52,23 +56,23 @@ export type RemoteStoreRuntime = Runtime & {
 };
 ```
 
+Implements the five `Runtime` clients (`executions`, `heap`, `stores`, `effects`, `joins`) over the WebSocket, plus these members:
+
 | Member | Behavior |
 | :--- | :--- |
-| `executions`, `heap`, `stores`, `effects`, `joins` | The five runtime clients. Each call is one message on the WebSocket |
-| `clock` | See the `clock` option |
-| `wakes` | Calls each listener when the object reports that an execution became due, with its ID. After each reconnect, it calls each listener once without an ID |
-| `readStepRecords` | Reads the step records of one execution in one call. When the records are over 1,000,000 characters in total, the records beyond that are `null`, and a read of such a step makes its own call |
-| `close` | Closes the socket and stops reconnecting. Calls without a reply reject with an `InfrastructureError`. Leases that the process holds are not released, and end when they expire |
-| `closed` | Resolves when the client stops, and never rejects. See below |
+| `clock` | Clock function configured or estimated from the runtime object |
+| `wakes` | Notifies listeners when an execution becomes due and once without an ID after reconnect |
+| `readStepRecords` | Fetches all step records of an execution in one call up to 1,000,000 characters |
+| `close` | Closes the socket, stops reconnecting, and rejects pending calls with `InfrastructureError` |
+| `closed` | Resolves with `undefined` after `close` or `InfrastructureError` on unrecoverable stop |
 
-`closed` resolves with:
+Step records beyond the 1,000,000-character copy budget are returned as `null` in `readStepRecords` and fetched individually on demand. Calling `close()` does not release active leases; they expire on the runtime object.
 
-- **`undefined`** after `close()`.
-- **An `InfrastructureError`** when the client stops by itself: when it has no connection for `reconnectTimeout`, or when the object refuses the protocol version on a reconnect. Every call without a reply, and every later call, rejects with the same error.
+`closed` never rejects. When the client stops due to `reconnectTimeout` or a protocol mismatch on reconnect, pending and subsequent calls reject with the same `InfrastructureError`.
 
 ## RemoteSocket
 
-The part of the WebSocket API that the client uses. A `connect` function returns an object of this shape:
+Minimal WebSocket interface required when supplying a custom `connect` option:
 
 ```ts [@notation/durable/remote]
 export interface RemoteSocket {
