@@ -239,10 +239,12 @@ export async function invoke(call: RuntimeCall, client: ClientName, method: stri
   throw decodeError(reply);
 }
 
-// A method that is not in `allowedMethods` is undefined, as on a client that
-// does not have it. So code that checks whether a client has a method, such
-// as `heap.readSteps`, sees none, and `await` does not treat the client as a
-// promise.
+// A method in `allowedMethods` is sent through `call`, or runs from `methods`
+// when `methods` defines it. Any other method rejects with an error that
+// names it. `then` stays undefined, so `await` does not treat the client as a
+// promise, and the members of `Object.prototype` stay as they are. `in` is
+// true only for the methods in `allowedMethods`, so code that checks for a
+// method with `in` sees the methods that the client can call.
 function remoteClient<Client extends object>(
   call: RuntimeCall,
   allowedMethods: RuntimeMethods,
@@ -250,11 +252,22 @@ function remoteClient<Client extends object>(
   methods: Partial<Client> = {}
 ): Client {
   const allowed: readonly string[] = allowedMethods[client];
-  return new Proxy(methods, {
-    get: (target, method, receiver) =>
-      typeof method === "string" && !Reflect.has(target, method) && allowed.includes(method)
-        ? (...args: unknown[]) => invoke(call, client, method, args)
-        : Reflect.get(target, method, receiver),
+  const defined: Record<string, unknown> = Object.fromEntries(
+    Object.entries(methods).filter(([name]) => allowed.includes(name))
+  );
+  return new Proxy(defined, {
+    get: (target, method, receiver) => {
+      if (typeof method !== "string" || method === "then" || method in Object.prototype) {
+        return Reflect.get(target, method, receiver);
+      }
+      if (Object.hasOwn(target, method)) return target[method];
+      if (allowed.includes(method)) {
+        return (...args: unknown[]) => invoke(call, client, method, args);
+      }
+      return () => Promise.reject(new Error(`Cannot call "${client}.${method}" on this runtime`));
+    },
+    has: (target, method) =>
+      (typeof method === "string" && allowed.includes(method)) || Reflect.has(target, method),
   }) as Client;
 }
 
@@ -347,9 +360,9 @@ class RemoteStoreClient extends CasStoreClient {
  * A runtime whose clients send each call through `call`. By default it is
  * the runtime of a delivery that runs in a different isolate from the
  * runtime's database. It then supports only the methods that a delivery
- * calls. The other methods, such as those of a dispatcher or an SDK, are
- * undefined or reject. With `methods: RUNTIME_METHODS`, it supports every
- * method.
+ * calls. The other methods, such as those of a dispatcher or an SDK, reject
+ * with an error that names the method. With `methods: RUNTIME_METHODS`, it
+ * supports every method.
  */
 export class RemoteRuntime extends Runtime {
   readonly clock: () => number;

@@ -11,8 +11,9 @@ The dispatcher bounds concurrent work by reserving free slots from `concurrency`
 When the runtime has `wakes`, the dispatcher claims when the runtime tells it that an execution became due, and does not poll every 10 ms:
 
 - It subscribes in `start()` and unsubscribes in `stop()`. It ignores a wake for an execution outside `filter.executionIds`. A wake without an ID always counts.
-- A wake that arrives while a claim is in flight makes the dispatcher claim again when that claim ends. The end of a delivery counts as a wake.
+- A wake that arrives while a claim is in flight makes the dispatcher claim again when that claim ends. The end of a delivery counts as a wake, because a wake that arrives while every slot is busy is dropped.
 - After a claim that left slots free, the dispatcher does not claim again at once. Nothing else was due when the claim ran, and a later change brings a wake.
+- A claim that ends an execution at the delivery limit makes the dispatcher claim again at once. That execution used a slot of the claim without a lease, so other executions may still be due.
 - When a delivery ends `suspended` with a `wakeAt`, such as at a `step.delay`, the dispatcher sets a timer and claims at that time. It computes the delay with the runtime's `clock`.
 - The poll remains as a fallback, for a wake that was lost and for an expired lease. `pollInterval` then defaults to `5_000` ms.
 

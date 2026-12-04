@@ -46,8 +46,11 @@ export type ConnectRemoteRuntimeOptions = {
   connect?: (url: string, headers: Record<string, string>) => RemoteSocket | Promise<RemoteSocket>;
   /**
    * How often the client checks that the connection is alive, in
-   * milliseconds. A connection that does not answer within this time is
-   * closed and opened again. @default 30000
+   * milliseconds. The client sends a ping at each interval, and closes and
+   * opens the connection again when the ping has no answer by the next
+   * interval. So it finds a dead connection within two intervals. A new
+   * connection that does not send its first message within one interval is
+   * also closed and opened again. @default 30000
    */
   heartbeat?: number;
   /**
@@ -112,6 +115,7 @@ class Connection {
   #confirm: string[] = [];
   #confirmTimer: ReturnType<typeof setTimeout> | undefined;
   #reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  // The heartbeat's interval, or before `hello` the timer that waits for it.
   #heartbeatTimer: ReturnType<typeof setInterval> | undefined;
   #heard = true;
   #prefix = crypto.randomUUID();
@@ -220,6 +224,15 @@ class Connection {
     }
     this.#socket = socket;
     this.#heard = true;
+    // The heartbeat starts only after `hello`. Without this timer, a socket
+    // that opens and never sends `hello` would leave every call waiting.
+    clearInterval(this.#heartbeatTimer);
+    this.#heartbeatTimer = setTimeout(() => {
+      if (this.#socket === socket && !this.#ready) {
+        this.#dropped(socket, new Error("The runtime object did not send its first message"));
+      }
+    }, this.#heartbeatInterval);
+    unref(this.#heartbeatTimer);
     socket.addEventListener("message", (event) => {
       if (this.#socket !== socket) return;
       this.#heard = true;
@@ -311,8 +324,12 @@ class Connection {
       }
       this.#heard = false;
       this.#write(PING);
-    }, this.options.heartbeat ?? 30_000);
+    }, this.#heartbeatInterval);
     unref(this.#heartbeatTimer);
+  }
+
+  get #heartbeatInterval() {
+    return this.options.heartbeat ?? 30_000;
   }
 
   #dropped(socket: RemoteSocket | undefined, reason: unknown) {

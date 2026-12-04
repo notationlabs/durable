@@ -234,6 +234,27 @@ test("a claim that leaves slots free is not followed by another claim at once", 
   await until(() => runtime.claims === 2);
 });
 
+test("a claim that ends an execution at the delivery limit is followed by another claim at once", async () => {
+  const runtime = new WakingRuntime();
+  const claimDue = runtime.executions.claimDue;
+  // The first claim takes no lease and ends one execution at the limit, as
+  // a runtime does when that execution used the only slot of the claim.
+  runtime.executions.claimDue = async (request) => {
+    if (runtime.claims === 0) {
+      runtime.claims++;
+      request.onDeliveryLimit?.({ executionId: "limited", deliveries: 3 });
+      return [];
+    }
+    return claimDue(request);
+  };
+  const { invoker, delivered } = stubInvoker(async () => ({ status: "completed", result: 1 }));
+  await admit(runtime, "due");
+  startDispatcher(runtime, invoker, { pollInterval: 60_000 });
+
+  await until(() => delivered.length === 1);
+  expect(delivered).toEqual(["due"]);
+});
+
 test("the dispatcher claims at the wake time of a suspended delivery", async () => {
   const runtime = new WakingRuntime();
   let deliveries = 0;

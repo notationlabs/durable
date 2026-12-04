@@ -154,15 +154,18 @@ export class ExecutionsDao {
   }
 
   /**
-   * Up to `limit` claimable execution IDs, earliest due first. `now` is a
-   * millisecond Unix timestamp from the runtime clock. When `executionIds` or
-   * `workflowIds` is given, only the executions that match are considered.
+   * Up to `limit` claimable execution IDs, earliest due first, or latest due
+   * first when `order` is `"latest"`. `now` is a millisecond Unix timestamp
+   * from the runtime clock. When `executionIds` or `workflowIds` is given,
+   * only the executions that match are considered.
    */
   getClaimableIds(
     now: number,
     limit: number,
-    filter: { executionIds?: readonly string[]; workflowIds?: readonly string[] } = {}
+    filter: { executionIds?: readonly string[]; workflowIds?: readonly string[] } = {},
+    order: "earliest" | "latest" = "earliest"
   ) {
+    const direction = order === "latest" ? "DESC" : "ASC";
     const { executionIds, workflowIds } = filter;
     return this.db
       .query<ExecutionIdRow>(
@@ -172,7 +175,7 @@ export class ExecutionsDao {
              OR execution_id IN (SELECT value FROM json_each($executionIds)))
            AND ($workflowIds IS NULL
              OR +workflow_id IN (SELECT value FROM json_each($workflowIds)))
-         ORDER BY next_claim_at, execution_id
+         ORDER BY next_claim_at ${direction}, execution_id ${direction}
          LIMIT $limit`
       )
       .all({

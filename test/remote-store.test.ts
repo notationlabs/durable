@@ -8,6 +8,11 @@ import {
 } from "@durable/core";
 import { createLocalSdk, workflow } from "@durable/sdk";
 import { createWorkflowInvoker } from "@durable/test-invoker";
+import { createSqliteDb } from "@durable/cloudflare";
+import { SqliteRuntime } from "@durable/sqlite-runtime";
+import { RemoteRuntime, serveRuntime } from "../packages/cloudflare/src/remote-runtime";
+import type { RemoteSocket } from "../packages/cloudflare/src/remote";
+import { createFakeStorage } from "./durable-object-storage";
 import { createRemoteStore } from "./remote-store-harness";
 
 const logger = { info() {}, error() {}, warn() {}, debug() {} } as unknown as Logger;
@@ -296,4 +301,83 @@ test("a workflow runs to the end through the dispatcher, which claims on pushed 
 
   await dispatcher.stop();
   await runtime.close();
+});
+
+test("a call that the object fails to handle gets an InfrastructureError reply", async () => {
+  const remote = store();
+  const runtime = await remote.connect();
+  remote.fake.storage.sql.exec("DROP TABLE runtime_replies");
+
+  const error = await admit(runtime, "order").catch((err) => err);
+
+  expect(InfrastructureError.is(error)).toBe(true);
+  await runtime.close();
+});
+
+test("a failed wake does not change the reply of a call that committed", async () => {
+  const remote = store();
+  const runtime = await remote.connect();
+  vi.spyOn(remote.host.runtime.executions, "claimableIds").mockImplementation(() => {
+    throw new Error("The read failed");
+  });
+
+  expect(await admit(runtime, "order")).toEqual({ status: "accepted", executionId: "order" });
+  expect(await runtime.executions.get("order")).toMatchObject({ executionId: "order" });
+  await runtime.close();
+});
+
+test("the object ignores a message that is not an object", async () => {
+  const remote = store();
+
+  for (const text of ["null", "1", '"call"', "[]"]) {
+    expect(await remote.host.receive(text)).toBeUndefined();
+  }
+});
+
+test("a new execution is announced after 100 executions that nobody claims", async () => {
+  let now = 1_000;
+  const remote = createRemoteStore({ clock: () => now });
+  stores.push(remote);
+  const listening = await remote.connect();
+  const admitting = await remote.connect();
+  const wakes: (string | undefined)[] = [];
+  listening.wakes.subscribe((executionId) => wakes.push(executionId));
+  await Promise.all(Array.from({ length: 100 }, (_, i) => admit(admitting, `abandoned-${i}`)));
+  await vi.waitFor(() => expect(wakes).toHaveLength(100));
+
+  now = 2_000;
+  await admit(admitting, "new");
+
+  await vi.waitFor(() => expect(wakes.at(-1)).toBe("new"));
+  await listening.close();
+  await admitting.close();
+});
+
+test("connecting rejects when the object does not send its first message within one heartbeat", async () => {
+  const remote = store();
+  const silent: RemoteSocket = { send() {}, close() {}, addEventListener() {} };
+
+  await expect(remote.connect({ connect: () => silent, heartbeat: 20 })).rejects.toThrow(
+    /Could not connect to the runtime object/
+  );
+});
+
+test("a delivery runtime rejects a method that it may not call, and defines only the methods it may call", async () => {
+  const fake = createFakeStorage();
+  const runtime = new RemoteRuntime(serveRuntime(new SqliteRuntime(createSqliteDb(fake.storage))));
+
+  await expect(runtime.executions.claimDue({ limit: 1, duration: 1_000 })).rejects.toThrow(
+    'Cannot call "executions.claimDue" on this runtime'
+  );
+  await expect(runtime.executions.renew({} as never)).rejects.toThrow(
+    'Cannot call "executions.renew" on this runtime'
+  );
+  for (const method of ["admit", "get", "list", "acknowledge", "claimDue"]) {
+    expect(Object.hasOwn(runtime.executions, method)).toBe(false);
+  }
+  expect((runtime.heap as { then?: unknown }).then).toBeUndefined();
+  expect("writeStep" in runtime.heap).toBe(true);
+  expect("readSteps" in runtime.heap).toBe(false);
+  expect(await runtime.heap.readStep({ executionId: "order", stepKey: "a" })).toBeNull();
+  fake.close();
 });

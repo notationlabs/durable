@@ -96,7 +96,8 @@ export interface DispatcherOptions {
  *   left to expire rather than released.
  * - When the runtime has `wakes`, the dispatcher claims on each wake, and at
  *   the `wakeAt` of each delivery that ends `suspended`. A wake during a claim
- *   makes it claim again when that claim ends. After a claim that leaves
+ *   makes it claim again when that claim ends, and so does a claim that
+ *   ends an execution at the delivery limit. After a claim that leaves
  *   slots free, it waits for a wake, a wake time or the poll. Wakes for
  *   executions outside `filter.executionIds` are ignored.
  */
@@ -194,13 +195,17 @@ export class ExecutionDispatcher {
     if (slots <= 0) return 0;
     this.claiming += slots;
     let leases: ExecutionLease[];
+    let limited = 0;
     try {
       leases = await this.runtime.executions.claimDue({
         limit: slots,
         duration: this.leaseDuration,
         filter: this.filter,
         maxExpiredDeliveries: this.maxExpiredDeliveries,
-        onDeliveryLimit: (event) => this.onDeliveryLimit(event),
+        onDeliveryLimit: (event) => {
+          limited++;
+          this.onDeliveryLimit(event);
+        },
       });
     } finally {
       this.claiming -= slots;
@@ -210,11 +215,17 @@ export class ExecutionDispatcher {
         if (this.running) this.schedule(0);
       }
     }
+    // An execution that reached the delivery limit used a slot of the claim
+    // without a lease, so other executions may still be due.
+    if (limited > 0 && this.running) this.wake();
     for (const lease of leases) {
       const task: Promise<void> = this.dispatch(lease).finally(() => {
         this.inFlight.delete(task);
         if (!this.running) return;
-        // A slot is free: claim again now rather than at the next poll.
+        // A slot is free: claim again now rather than at the next poll. With
+        // wakes this is needed: `loop` drops a wake that arrives while every
+        // slot is busy, so an execution that became due then has no other
+        // claim until the poll.
         if (this.wakes) this.wake();
         else if (!this.looping) this.schedule(0);
       });

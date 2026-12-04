@@ -40,8 +40,13 @@ export type RuntimeObjectStorage = DurableObjectStorageLike & {
  * How long the object keeps a reply that the process has not confirmed, in
  * milliseconds. A process that sends the call again after this time runs the
  * call again.
+ *
+ * A process sends a call again only after it reconnects, and it stops
+ * reconnecting after about 40 seconds. A process that ends never confirms its
+ * last replies, so a long retention only keeps rows that nobody reads. One
+ * hour is far longer than any resend.
  */
-const REPLY_RETENTION = 7 * 24 * 60 * 60_000;
+const REPLY_RETENTION = 60 * 60_000;
 
 /** The most execution IDs that the object reads for one wake. */
 const WAKE_LIMIT = 100;
@@ -127,29 +132,43 @@ export class RuntimeHost {
     return result;
   }
 
+  // Every call gets a reply, also when its handling throws. Without a reply
+  // the process waits for ever, because the heartbeat keeps the socket open.
   async #handle(text: string): Promise<string | undefined> {
-    let message: ProcessMessage;
+    let message: Partial<ProcessMessage>;
     try {
       message = JSON.parse(text);
     } catch {
       return undefined;
     }
+    if (typeof message !== "object" || message === null) return undefined;
     if (message.type === "confirm") {
       this.#confirm(message.ids);
       return undefined;
     }
     if (message.type !== "call" || typeof message.id !== "string") return undefined;
     if (message.confirm) this.#confirm(message.confirm);
-    const reply = await this.#call(message);
+    let reply: RuntimeReply;
+    try {
+      reply = await this.#call(message as CallMessage);
+    } catch (err) {
+      reply = { ok: false, ...encodeError(new InfrastructureError(err)) };
+    }
     return send({ type: "reply", id: message.id, reply });
   }
 
+  // A row that is not deleted here is deleted after `REPLY_RETENTION`, so a
+  // failed delete does not fail the call that carries the confirmation.
   #confirm(ids: unknown) {
     if (!Array.isArray(ids)) return;
-    for (const id of ids) {
-      if (typeof id === "string") {
-        this.storage.sql.exec("DELETE FROM runtime_replies WHERE call_id = ?", id);
+    try {
+      for (const id of ids) {
+        if (typeof id === "string") {
+          this.storage.sql.exec("DELETE FROM runtime_replies WHERE call_id = ?", id);
+        }
       }
+    } catch {
+      // See above.
     }
   }
 
@@ -187,7 +206,13 @@ export class RuntimeHost {
       // repeated call runs again.
       return { ok: false, ...encodeError(new InfrastructureError(err)) };
     }
-    this.#wake();
+    // The call has committed, so a failed wake must not change its reply. A
+    // process that misses the wake claims at its next poll.
+    try {
+      this.#wake();
+    } catch {
+      // See above.
+    }
     return reply;
   }
 
