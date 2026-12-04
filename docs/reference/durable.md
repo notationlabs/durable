@@ -1,6 +1,6 @@
 # @notation/durable
 
-`@notation/durable` is the primary package entry point for defining workflows, driving steps and stores, creating local or HTTP SDK clients, and running executions with `WorkflowRunner` and `ExecutionDispatcher`.
+`@notation/durable` is the primary package entry point for defining workflows, driving steps and stores, creating local or HTTP SDK clients, and running executions with `WorkflowRunner`, `ExecutionDispatcher` and `createInProcessInvoker`.
 
 ## Workflows and routing
 
@@ -796,6 +796,30 @@ export class ExecutionDispatcher {
 | `activeDeliveries` | Count of deliveries currently in flight |
 
 See [Leases & Delivery](../authoring/delivery-guarantees.md) for lease renewal, fencing, and abandonment semantics.
+
+### `createInProcessInvoker`
+
+`createInProcessInvoker` creates a `WorkflowInvoker` that runs each delivery in the calling process through a `WorkflowRunner`:
+
+```ts [@notation/durable]
+import type { Logger } from "pino";
+
+export function createInProcessInvoker(params: {
+  logger: Logger;
+  runner: WorkflowRunner<any>;
+}): WorkflowInvoker;
+```
+
+| Parameter | Description |
+| :--- | :--- |
+| `logger` | Pino logger passed into `runner.run` and used to log delivery starts |
+| `runner` | `WorkflowRunner` instance that runs the workflow generators |
+
+Pass the same invoker to `ExecutionDispatcher` and to `createLocalSdk`. When an execution ends, the invoker emits an event on `workflowEndEmitter`, and a `wait` call of the SDK returns without waiting for its next poll.
+
+The invoker cannot stop a synchronous or hung step function when `options.signal` aborts, because the step runs in the same process as the dispatcher. `ExecutionDispatcher` abandons the delivery after `abortGracePeriod` instead. To run deliveries in separate processes, use the worker invoker of [`@notation/durable/worker`](./worker.md).
+
+`@notation/durable/testing` exports the same function, for tests.
 
 ## Durable values and errors
 

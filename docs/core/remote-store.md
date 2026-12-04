@@ -107,9 +107,13 @@ The process builds the runtime with `connectRemoteRuntime`, and then builds the 
 
 ```ts [src/deploy.ts]
 import pino from "pino";
-import { ExecutionDispatcher, WorkflowRunner, createLocalSdk } from "@notation/durable";
+import {
+  ExecutionDispatcher,
+  WorkflowRunner,
+  createInProcessInvoker,
+  createLocalSdk,
+} from "@notation/durable";
 import { connectRemoteRuntime } from "@notation/durable/remote";
-import { createInProcessInvoker } from "@notation/durable/testing";
 import { router } from "./workflows/router";
 
 const logger = pino({ level: "warn" });

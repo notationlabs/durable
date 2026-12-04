@@ -50,7 +50,7 @@ The `@notation/durable` package compiles eleven ESM entrypoints with code splitt
 
 | Entrypoint | Responsibility |
 | :--- | :--- |
-| `@notation/durable` | Workflow authoring, local SDK, router, dispatcher, runner, and error classes |
+| `@notation/durable` | Workflow authoring, local SDK, router, dispatcher, runner, in-process invoker, and error classes |
 | `@notation/durable/client` | Browser-safe HTTP SDK factory and client request errors |
 | `@notation/durable/runtime` | Runtime client contracts, state transitions, value codec, and runner primitives |
 | `@notation/durable/http` | HTTP route handlers and observation middleware |

@@ -229,6 +229,9 @@ importers:
       '@durable/core':
         specifier: workspace:*
         version: link:../core
+      '@durable/test-invoker':
+        specifier: workspace:*
+        version: link:../test-invoker
       pino:
         specifier: ^9.14.0
         version: 9.14.0

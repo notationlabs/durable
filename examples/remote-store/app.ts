@@ -2,11 +2,11 @@ import pino from "pino";
 import {
   ExecutionDispatcher,
   WorkflowRunner,
+  createInProcessInvoker,
   createLocalSdk,
   createWorkflowRouter,
 } from "@notation/durable";
 import { connectRemoteRuntime } from "@notation/durable/remote";
-import { createInProcessInvoker } from "@notation/durable/testing";
 import { simpleWorkflow } from "../workflows/simple";
 
 // Start the Worker first:
@@ -20,8 +20,7 @@ const logger = pino();
 const router = createWorkflowRouter({ "simple-workflow": simpleWorkflow });
 
 const runtime = await connectRemoteRuntime({ url, token });
-// This is the test invoker, which runs each delivery in this process. The
-// worker invoker of `@notation/durable/worker` also works, but each of its
+// The worker invoker of `@notation/durable/worker` also works, but each of its
 // worker processes would open its own socket to the runtime object.
 const invoker = createInProcessInvoker({
   logger,
