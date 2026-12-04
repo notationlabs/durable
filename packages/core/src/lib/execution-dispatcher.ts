@@ -122,6 +122,7 @@ export class ExecutionDispatcher {
   private inFlight = new Set<Promise<void>>();
   /** Slots reserved by claims that have not returned yet. */
   private claiming = 0;
+  private claims = new Set<Promise<number>>();
   private wakes: RuntimeWakes | undefined;
   private unsubscribe: (() => void) | undefined;
   /** Set by a wake that arrives while a claim is in flight. */
@@ -172,7 +173,10 @@ export class ExecutionDispatcher {
     void this.loop();
   }
 
-  /** Stops claiming and waits for in-flight deliveries to settle. */
+  /**
+   * Stops claiming and waits for the claims and deliveries in flight to
+   * settle. The executions that an in-flight claim leases are delivered.
+   */
   async stop() {
     this.running = false;
     this.unsubscribe?.();
@@ -181,6 +185,11 @@ export class ExecutionDispatcher {
     this.timer = undefined;
     for (const timer of this.wakeTimers.values()) clearTimeout(timer);
     this.wakeTimers.clear();
+    // A claim in flight may still lease executions and start deliveries, and
+    // the caller may close the runtime as soon as `stop` resolves.
+    while (this.claims.size > 0) {
+      await Promise.allSettled([...this.claims]);
+    }
     await this.drain();
   }
 
@@ -193,7 +202,15 @@ export class ExecutionDispatcher {
    * delivering them. Resolves with the number of deliveries claimed; it does
    * not wait for them to finish.
    */
-  async tick(): Promise<number> {
+  tick(): Promise<number> {
+    const claim = this.claimAndDispatch();
+    this.claims.add(claim);
+    const remove = () => this.claims.delete(claim);
+    claim.then(remove, remove);
+    return claim;
+  }
+
+  private async claimAndDispatch(): Promise<number> {
     const slots = this.concurrency - this.inFlight.size - this.claiming;
     if (slots <= 0) return 0;
     this.claiming += slots;

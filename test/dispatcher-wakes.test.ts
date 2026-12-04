@@ -367,6 +367,39 @@ test("stop removes the wake listener", async () => {
   expect(runtime.subscribers).toBe(0);
 });
 
+test("stop waits for a claim in flight, and no claim fails after the runtime closes", async () => {
+  const runtime = new WakingRuntime();
+  const { invoker, delivered } = stubInvoker(async () => ({ status: "completed", result: 1 }));
+  const errors: string[] = [];
+  const recording = { ...logger, error: (_: unknown, message: string) => errors.push(message) };
+  const hold = deferred();
+  runtime.holdClaim = hold.promise;
+  await admit(runtime, "a");
+  const dispatcher = startDispatcher(runtime, invoker, {
+    logger: recording as unknown as Logger,
+    pollInterval: 10,
+  });
+  await until(() => runtime.claims === 1);
+
+  let stopped = false;
+  const stopping = dispatcher.stop().then(() => (stopped = true));
+  await sleep(30);
+  expect(stopped).toBe(false);
+
+  hold.resolve();
+  await stopping;
+  expect(delivered).toEqual(["a"]);
+
+  // Closing the runtime makes every later claim throw.
+  runtime.executions.claimDue = async () => {
+    throw new InfrastructureError(new Error("The remote runtime was closed"));
+  };
+  runtime.wake();
+  await sleep(50);
+  expect(runtime.claims).toBe(1);
+  expect(errors).toEqual([]);
+});
+
 // The step records
 
 function stepsRouter(log: string[]) {
