@@ -1,6 +1,6 @@
 # @notation/durable/remote
 
-`@notation/durable/remote` exports `connectRemoteRuntime`, the client for a Notation Durable remote store backed by a Cloudflare `RuntimeObject` behind [`runtimeFetch`](./cloudflare.md#runtimefetch). See [Remote Store](../core/remote-store.md) for setup.
+`@notation/durable/remote` exports `connectRemoteRuntime`, the client for a Notation Durable remote store backed by a Cloudflare `RuntimeObject` behind [`runtimeFetch`](./cloudflare.md#runtimefetch). See [Cloudflare Coordination](../environments/cloudflare-coordination.md) for setup.
 
 ```ts [src/runtime.ts]
 import { connectRemoteRuntime } from "@notation/durable/remote";

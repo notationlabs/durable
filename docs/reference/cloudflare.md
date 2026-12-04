@@ -1,6 +1,6 @@
 # @notation/durable/cloudflare
 
-`@notation/durable/cloudflare` runs Notation Durable on Cloudflare Workers by backing `SqliteRuntime` with a Durable Object's SQLite storage and claiming due executions on the object's alarm. It also exports `RuntimeObject` and `runtimeFetch` for hosting a [remote store](../core/remote-store.md). For setup and destination trade-offs, see [Cloudflare Workers](../core/cloudflare.md).
+`@notation/durable/cloudflare` runs Notation Durable on Cloudflare Workers by backing `SqliteRuntime` with a Durable Object's SQLite storage and claiming due executions on the object's alarm. It also exports `RuntimeObject` and `runtimeFetch` for hosting [Cloudflare coordination](../environments/cloudflare-coordination.md). For setup and destination trade-offs, see [Cloudflare Execution](../environments/cloudflare-execution.md).
 
 ```ts [src/worker.ts]
 import { DispatcherObject, inDispatcher } from "@notation/durable/cloudflare";
@@ -238,7 +238,7 @@ Configure the consumer with `max_batch_timeout: 0` and `max_batch_size` above `1
 export const DELIVERY_PROTOCOL: number;
 ```
 
-Protocol version carried on every call between a dispatcher and a remote delivery. Releases increment this number only when call shapes or semantics change, as noted in the changelog. See [Deploying changes](../core/cloudflare.md#deploying-changes).
+Protocol version carried on every call between a dispatcher and a remote delivery. Releases increment this number only when call shapes or semantics change, as noted in the changelog. See [Deploying changes](../environments/cloudflare-execution.md#deploying-changes).
 
 ## DeliveryProtocolError
 
@@ -288,7 +288,7 @@ Call `createDispatcherObject` inside your Durable Object constructor or field in
 
 ## RuntimeObject
 
-Returns the Durable Object class backing a [remote store](../core/remote-store.md):
+Returns the Durable Object class backing [Cloudflare coordination](../environments/cloudflare-coordination.md):
 
 ```ts [@notation/durable/cloudflare]
 export function RuntimeObject(): RuntimeObjectClass;
@@ -316,7 +316,7 @@ export class State extends RuntimeObject() {}
 
 `fetch` responds `426` to non-upgrade requests. Auto-response replies `pong` to `ping` without waking the object from hibernation, and leases use the object's clock.
 
-Write-call replies are persisted for up to one hour until confirmed so retried calls return the stored reply without re-executing. If a stored reply would exceed 2 MB, the object rolls back the write and rejects the call with an `Error`; see [Size limit of replies](../core/remote-store.md#size-limit-of-replies).
+Write-call replies are persisted for up to one hour until confirmed so retried calls return the stored reply without re-executing. If a stored reply would exceed 2 MB, the object rolls back the write and rejects the call with an `Error`; see [Size limit of replies](../environments/cloudflare-coordination.md#size-limit-of-replies).
 
 ## runtimeFetch
 
@@ -357,7 +357,7 @@ Encode any `/` inside a deployment ID as `%2F`.
 export const RUNTIME_PROTOCOL: number;
 ```
 
-Wire protocol version exchanged between `connectRemoteRuntime` and `RuntimeObject`. See [The protocol version](../core/remote-store.md#the-protocol-version).
+Wire protocol version exchanged between `connectRemoteRuntime` and `RuntimeObject`. See [The protocol version](../environments/cloudflare-coordination.md#the-protocol-version).
 
 ## DurableObjectSqliteDriver
 

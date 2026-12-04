@@ -17,7 +17,7 @@ Notation Durable logs through a `pino` logger created and passed by your applica
 | Bun | 1.3 |
 | Node | 22.13 |
 
-Durable uses each runtime's built-in SQLite module – `bun:sqlite` on Bun and `node:sqlite` on Node – so no separate SQLite driver package is needed. Node 22.13 through 22.17 require `--experimental-strip-types` to execute TypeScript files directly, while Bun 1.3 and Node 22.18+ run them without flags. See [Bun & Node](./runtimes.md) for Node import and TypeScript configuration differences.
+Durable uses each runtime's built-in SQLite module – `bun:sqlite` on Bun and `node:sqlite` on Node – so no separate SQLite driver package is needed. Node 22.13 through 22.17 require `--experimental-strip-types` to execute TypeScript files directly, while Bun 1.3 and Node 22.18+ run them without flags. See [Bun/Node](../environments/bun-and-node.md) for Node import and TypeScript configuration differences.
 
 ## Project setup
 

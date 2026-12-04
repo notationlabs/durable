@@ -56,7 +56,7 @@ export function createWorkflowInvoker(params: {
 | `execPath` | Executable path used to fork the child process |
 | `handshakeTimeout` | Milliseconds to wait for the worker ready message |
 
-`execPath` defaults to the current executable path and `handshakeTimeout` defaults to 5,000 ms. Server and worker must run on matching JavaScript runtimes because IPC uses advanced serialization (see [Bun & Node](../core/runtimes.md) for cross-runtime and `DURABLE_WORKER_PATH` details).
+`execPath` defaults to the current executable path and `handshakeTimeout` defaults to 5,000 ms. Server and worker must run on matching JavaScript runtimes because IPC uses advanced serialization (see [Bun/Node](../environments/bun-and-node.md) for cross-runtime and `DURABLE_WORKER_PATH` details).
 
 ### Delivery lifecycle
 

@@ -53,14 +53,30 @@ export default {
           ],
         },
         {
-          heading: "Testing & Deployment",
-          icon: "cloud",
+          heading: "Testing",
+          icon: "bulb",
+          links: [{ label: "Testing", slug: "core/testing" }],
+        },
+      ],
+    },
+    {
+      label: "Environments",
+      slug: "environments",
+      sections: [
+        {
+          heading: "Workflow Execution",
+          icon: "cpu",
           links: [
-            { label: "Testing", slug: "core/testing" },
-            { label: "Running a Server", slug: "core/running-a-server" },
-            { label: "Bun & Node", slug: "core/runtimes" },
-            { label: "Cloudflare Workers", slug: "core/cloudflare" },
-            { label: "Remote Store", slug: "core/remote-store" },
+            { label: "Bun/Node", slug: "environments/bun-and-node" },
+            { label: "Cloudflare", slug: "environments/cloudflare-execution" },
+          ],
+        },
+        {
+          heading: "Workflow Coordination",
+          icon: "database",
+          links: [
+            { label: "Local SQLite", slug: "environments/local-sqlite" },
+            { label: "Cloudflare", slug: "environments/cloudflare-coordination" },
           ],
         },
       ],

@@ -1,6 +1,6 @@
 # Remote Runtime
 
-A remote store splits Notation Durable's `Runtime` across a WebSocket: the Node or Bun process runs `ExecutionDispatcher`, `WorkflowRunner`, and workflow code, while a Cloudflare `RuntimeObject` holds the SQLite state. For user setup, see [Remote Store](../core/remote-store.md).
+A remote store splits Notation Durable's `Runtime` across a WebSocket: the Node or Bun process runs `ExecutionDispatcher`, `WorkflowRunner`, and workflow code, while a Cloudflare `RuntimeObject` holds the SQLite state. For user setup, see [Cloudflare Coordination](../environments/cloudflare-coordination.md).
 
 | File | Role |
 | :--- | :--- |

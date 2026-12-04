@@ -1,8 +1,8 @@
-# Cloudflare Workers
+# Cloudflare Execution
 
-Notation Durable runs on Cloudflare Workers by storing execution records in a SQLite-backed Durable Object (the **dispatcher**) and running workflow code in one of four **destinations**: inside the dispatcher, in a pool of Durable Objects, in a stateless Worker over a service binding, or in a stateless Worker consuming a Queue. Workflow and router files stay identical to Bun and Node across every destination.
+Notation Durable runs on Cloudflare Workers by storing execution records in a SQLite-backed Durable Object (the **dispatcher**) and running workflow code in one of four **destinations**: inside the dispatcher, in a pool of Durable Objects, in a stateless Worker over a service binding, or in a stateless Worker consuming a Queue. Workflow and router files stay identical to Bun/Node across every destination.
 
-To run workflow code on Bun or Node while storing only execution records on Cloudflare, see [Remote Store](./remote-store.md).
+To execute workflow code on [Bun/Node](./bun-and-node.md) while coordinating state on Cloudflare, see [Cloudflare Coordination](./cloudflare-coordination.md).
 
 ## Quick setup
 
@@ -350,7 +350,7 @@ Each delivery Worker bundles only the workflows it runs. Triggering a workflow o
 
 ## Triggering executions
 
-The dispatcher serves the same routes as [`createRoutes`](./http-server.md) under `basePath`: `/trigger`, `/poll`, `/wait`, `/list`, `/events`, and `/cancel`. Protect public Worker endpoints with `middleware` and `observationMiddleware` as described in [HTTP Server](./http-server.md#auth-and-execution-privacy):
+The dispatcher serves the same routes as [`createRoutes`](../core/http-server.md) under `basePath`: `/trigger`, `/poll`, `/wait`, `/list`, `/events`, and `/cancel`. Protect public Worker endpoints with `middleware` and `observationMiddleware` as described in [HTTP Server](../core/http-server.md#auth-and-execution-privacy):
 
 ```ts [src/worker.ts]
 export class Dispatcher extends DispatcherObject<Router>({
@@ -361,7 +361,7 @@ export class Dispatcher extends DispatcherObject<Router>({
 }) {}
 ```
 
-Call the dispatcher from another Worker through the [HTTP SDK](./http-sdk.md) by forwarding `fetch` to the Durable Object stub:
+Call the dispatcher from another Worker through the [HTTP SDK](../core/http-sdk.md) by forwarding `fetch` to the Durable Object stub:
 
 ```ts [src/signup.ts]
 import { createHttpSdkFactory } from "@notation/durable/client";
@@ -381,7 +381,7 @@ export async function signup(env: Env, email: string, sessionToken: string) {
 }
 ```
 
-Requests forwarded to `dispatcher.fetch` still run `middleware` and `observationMiddleware`. To bypass HTTP middleware for trusted internal callers, add RPC methods to your `Dispatcher` subclass using the [local SDK](./local-sdk.md) on `this.durable.runtime`:
+Requests forwarded to `dispatcher.fetch` still run `middleware` and `observationMiddleware`. To bypass HTTP middleware for trusted internal callers, add RPC methods to your `Dispatcher` subclass using the [local SDK](../core/local-sdk.md) on `this.durable.runtime`:
 
 ```ts [src/worker.ts]
 import { createLocalSdk } from "@notation/durable";
@@ -422,7 +422,7 @@ Pass destination limits as the final argument to any destination helper, such as
 | CPU limit exceeded | The delivery stops and its running step re-runs after lease expiry |
 | Delivery time limit | `toService` stops at 30 s and `toQueue` at 15 minutes; the running step re-runs |
 
-Write every `step.run` body to be safe when executed more than once, and use [`step.effect`](./external-effects.md) for side effects that must happen once.
+Write every `step.run` body to be safe when executed more than once, and use [`step.effect`](../core/external-effects.md) for side effects that must happen once.
 
 ### Cancellation
 
@@ -477,7 +477,7 @@ Moving a workflow to a different destination in a deploy does not interrupt remo
 
 ### Changing workflow code
 
-New deliveries replay recorded steps by step key against the deployed code in the workflow's destination Worker. See [Changing workflows across deploys](./steps.md#changing-workflows-across-deploys) for step-evolution rules.
+New deliveries replay recorded steps by step key against the deployed code in the workflow's destination Worker. See [Changing workflows across deploys](../core/steps.md#changing-workflows-across-deploys) for step-evolution rules.
 
 ## Scaling and capacity
 

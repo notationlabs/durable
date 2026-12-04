@@ -58,7 +58,7 @@ A runtime that reaches its store over the network can set two optional members. 
 
 The copy is correct because the delivery holds the execution's lease, and every write to the execution's step records carries that lease.
 
-`connectRemoteRuntime` from `@notation/durable/remote` sets both members. See [Remote Store](../core/remote-store.md).
+`connectRemoteRuntime` from `@notation/durable/remote` sets both members. See [Cloudflare Coordination](../environments/cloudflare-coordination.md).
 
 ## Callers and multi-process sharing
 

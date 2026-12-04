@@ -40,7 +40,7 @@ export function createSqliteDb(opts?: SqliteDbOpts): NodeSqliteDriver;
 
 `path` defaults to `./.db/durable.sqlite` and `wal` defaults to true. When concurrent processes enable WAL mode on a new database simultaneously, `createSqliteDb` retries busy errors for up to 5 seconds.
 
-Keep WAL databases on a local filesystem rather than network-attached storage, and include `-wal` and `-shm` companion files in consistent backups as described in [Running a Server](../core/running-a-server.md). For table schemas and index layouts, see [SQLite Storage](../internals/sqlite-storage.md).
+Keep WAL databases on a local filesystem rather than network-attached storage, and include `-wal` and `-shm` companion files in consistent backups as described in [Local SQLite](../environments/local-sqlite.md). For table schemas and index layouts, see [SQLite Storage](../internals/sqlite-storage.md).
 
 ## SqliteRuntime
 
@@ -117,7 +117,7 @@ When `executions` is omitted on effect or store clients, the constructor creates
 - **Admission order and cursors** – `executions.list` orders executions newest first by SQLite `rowid`, assigned under the write lock regardless of process clock skew. Running `VACUUM` can renumber `rowid` values and invalidate active pagination cursors; restart pagination from the first page after a `VACUUM`.
 - **Filtered queries** – Filtering `executions.list` by workflow ID or non-running status uses indexes, whereas filtering by running status scans newest first because running state derives from lease expiration.
 - **Automatic schema migrations** – Opening an existing database adds any missing columns under the write lock, so concurrent processes apply each `ALTER TABLE` once.
-- **Cross-process rollouts** – Upgrade every process sharing a SQLite file to a release supporting `step.join`, `step.call`, or `cancel()` before any workflow or caller uses those features; see [Running a Server](../core/running-a-server.md).
+- **Cross-process rollouts** – Upgrade every process sharing a SQLite file to a release supporting `step.join`, `step.call`, or `cancel()` before any workflow or caller uses those features; see [Local SQLite](../environments/local-sqlite.md).
 
 ## Custom drivers
 

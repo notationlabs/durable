@@ -1,18 +1,18 @@
-# Remote Store
+# Cloudflare Coordination
 
-A remote store keeps Notation Durable's execution records, step records, and stores in a Durable Object on Cloudflare while a Node or Bun process runs the dispatcher and workflow code. Multiple machines, such as developer laptops and CI runners, share the same executions and stores by connecting to the same deployment URL.
+Cloudflare Durable Objects coordinate Notation Durable's execution records, step records, stores, effects, and joins using transactional SQLite storage. When workflows execute on [Cloudflare](./cloudflare-execution.md), `DispatcherObject` provides this coordination automatically. When workflows execute on [Bun/Node](./bun-and-node.md) across multiple machines, laptops, or CI runners, deploy `RuntimeObject` as a remote store and connect each process over WebSocket with `connectRemoteRuntime`.
 
-The process code works the same way as with a local SQLite file. Only the line that creates the runtime changes:
+Swapping a Bun/Node process from [Local SQLite](./local-sqlite.md) to Cloudflare coordination changes only how the runtime is created:
 
 ::code-group
 
-```ts [SQLite file]
+```ts [Local SQLite]
 import { SqliteRuntime, createSqliteDb } from "@notation/durable/sqlite/node";
 
 const runtime = new SqliteRuntime(createSqliteDb({ path: "./.db/durable.sqlite" }));
 ```
 
-```ts [Remote store]
+```ts [Cloudflare Remote Store]
 import { connectRemoteRuntime } from "@notation/durable/remote";
 
 const runtime = await connectRemoteRuntime({
@@ -23,15 +23,15 @@ const runtime = await connectRemoteRuntime({
 
 ::
 
-`ExecutionDispatcher`, `WorkflowRunner`, `createLocalSdk`, and `runtime.stores` accept this runtime identically to `SqliteRuntime`.
+`ExecutionDispatcher`, `WorkflowRunner`, `createLocalSdk`, and `runtime.stores` accept the remote runtime identically to `SqliteRuntime`.
 
 ## How it works
 
-A remote store splits storage from execution across a WebSocket:
+Each connected Bun/Node process opens a WebSocket through a Cloudflare Worker (`runtimeFetch`) to the `RuntimeObject` named by its deployment ID:
 
-```mermaid [Remote store architecture]
+```mermaid [Cloudflare coordination over WebSocket]
 sequenceDiagram
-  participant P as Process (Node or Bun)
+  participant P as Process (Bun or Node)
   participant W as Worker (runtimeFetch)
   participant R as RuntimeObject (DO)
   P->>W: WebSocket upgrade with Bearer token & deployment ID
@@ -39,16 +39,6 @@ sequenceDiagram
   P->>R: Runtime calls over WebSocket
   R->>P: Replies and pushed execution wakes
 ```
-
-Compared with Durable's other hosting modes:
-
-| Hosting mode | Where records and workflow code run |
-| :--- | :--- |
-| SQLite file | Records live in a local file; the local server runs the dispatcher and workflows |
-| Remote store | Records live in a Cloudflare `RuntimeObject`; each connected process runs its own dispatcher and workflows |
-| Cloudflare Workers | Records live in a Cloudflare `DispatcherObject`; workflows run in a [Cloudflare destination](./cloudflare.md) |
-
-Use a remote store when workflow code must execute on the caller's machine, such as a CLI deploy tool or CI job, while sharing durable state across machines.
 
 ## Set up the Worker
 
@@ -242,7 +232,7 @@ Multiple processes can connect to the same deployment simultaneously:
 | Single lease holder | `RuntimeObject` serializes calls and runs claims transactionally |
 | Fenced writes | Every write verifies the caller's lease token inside the transaction |
 | Clock consistency | Lease expirations and due times use the runtime object's clock |
-| Store concurrency | Compare-and-swap prevents stale overwrites; see [Stores](./stores.md) |
+| Store concurrency | Compare-and-swap prevents stale overwrites; see [Stores](../core/stores.md) |
 | At-most-once writes | Stored replies deduplicate calls resent after reconnects |
 | Immediate store wakes | Store commits wake waiters transactionally and broadcast wakes to connected processes |
 
@@ -250,5 +240,5 @@ When filtering by `executionIds`, include child execution IDs if the process mus
 
 Two coordination cases remain application responsibilities:
 
-- **Mutual exclusion across workflows** – Durable allows multiple executions of the same workflow to run concurrently. To serialize them, hold a lock record in a store using [conditional updates](./stores.md#conditional-updates-and-deletions) and have later executions wait with [`when`](./waiting-on-state.md). If the holding process dies, its execution leaves `running` status after lease expiry so another process can take over.
-- **Divergent workflow code** – If another machine resumes an execution after a lease expires, replay runs against that machine's workflow code. See [Changing workflows across deploys](./steps.md#changing-workflows-across-deploys).
+- **Mutual exclusion across workflows** – Durable allows multiple executions of the same workflow to run concurrently. To serialize them, hold a lock record in a store using [conditional updates](../core/stores.md#conditional-updates-and-deletions) and have later executions wait with [`when`](../core/waiting-on-state.md). If the holding process dies, its execution leaves `running` status after lease expiry so another process can take over.
+- **Divergent workflow code** – If another machine resumes an execution after a lease expires, replay runs against that machine's workflow code. See [Changing workflows across deploys](../core/steps.md#changing-workflows-across-deploys).
