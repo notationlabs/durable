@@ -16,7 +16,7 @@
     "concurrently": "^9.2.5",
     "inquirer": "^9.3.8",
     "pok-plugins": "github:djgrant/pok-plugins",
-    "pokit": "^0.5.1",
+    "pokit": "^0.5.2",
     "tsx": "^4.23.15",
     "typescript": "^5.9.3",
     "vitest": "^4.1.12"
