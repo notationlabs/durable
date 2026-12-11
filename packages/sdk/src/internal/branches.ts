@@ -42,13 +42,7 @@ declare const nodeValue: unique symbol;
 /** A node declared in a `step.dag` build. Pass it as a dependency or return it from the build. */
 export class DagNode<T> {
   declare readonly [nodeValue]: T;
-  constructor(
-    readonly id: string,
-    /** @internal The node's position in its build, which recorded decisions refer to. */
-    readonly index: number,
-    /** @internal Identifies the `step.dag` call that declared the node. */
-    readonly graph: object
-  ) {}
+  constructor(readonly id: string) {}
 }
 
 export type DagValues<D extends readonly DagNode<unknown>[]> = {

@@ -439,7 +439,8 @@ export function createStepRunner(params: {
       throw new TypeError("step.dag requires a build function");
     }
     const concurrency = assertConcurrency("step.dag", options);
-    const graph = {};
+    // A node from another build is not in this map, so it is rejected as a dependency.
+    const nodes = new Map<DagNode<unknown>, number>();
     const ids = new Set<string>();
     const branches: ((values: unknown[]) => Branch<unknown>)[] = [];
     const after: number[][] = [];
@@ -448,8 +449,8 @@ export function createStepRunner(params: {
       if (!building) throw new Error("step.dag nodes must be declared while build runs");
       assertNonEmpty("step.dag", "node ID", id);
       if (ids.has(id)) throw new Error(`step.dag node IDs must be unique: "${id}" is declared twice`);
-      const [deps, run] = rest.length < 2 ? [[], rest[0]] : rest;
-      if (!Array.isArray(deps) || !deps.every((dep) => isNodeOf(graph, dep))) {
+      const [deps, run] = Array.isArray(rest[0]) ? rest : [[], rest[0]];
+      if (!Array.isArray(deps) || !deps.every((dep) => isNodeOf(nodes, dep))) {
         throw new TypeError(
           `step.dag node "${id}" must depend on an array of nodes declared earlier in the same build`
         );
@@ -458,9 +459,11 @@ export function createStepRunner(params: {
         throw new TypeError(`step.dag node "${id}" requires a run function`);
       }
       ids.add(id);
-      after.push(deps.map((dep: DagNode<unknown>) => dep.index));
+      after.push(deps.map((dep: DagNode<unknown>) => nodes.get(dep)!));
       branches.push((values) => nodeBranch(id, run as (values: unknown[]) => unknown, values));
-      return new DagNode(id, branches.length - 1, graph);
+      const declared = new DagNode(id);
+      nodes.set(declared, branches.length - 1);
+      return declared;
     };
     let shape: unknown;
     try {
@@ -471,7 +474,7 @@ export function createStepRunner(params: {
     // An async build's promise is dropped, so a rejection inside it, such as
     // a call to node after an await, must not go unhandled.
     if (isThenable(shape)) shape.then(undefined, () => {});
-    const pick = shapeOf(graph, shape);
+    const pick = shapeOf(nodes, shape);
     const request = new StepBranches({
       combinator: "all",
       mode: "fail-fast",
@@ -519,30 +522,37 @@ function assertConcurrency(method: string, options: { concurrency?: number } | u
   return concurrency;
 }
 
-function isNodeOf(graph: object, value: unknown): value is DagNode<unknown> {
-  return value instanceof DagNode && value.graph === graph;
+/** Each node of a `step.dag` build, mapped to its index in the build. */
+type NodeIndexes = ReadonlyMap<DagNode<unknown>, number>;
+
+function isNodeOf(nodes: NodeIndexes, value: unknown): value is DagNode<unknown> {
+  return value instanceof DagNode && nodes.has(value);
 }
 
 /**
  * Reads the shape a `step.dag` build returned, and returns the function that
  * puts the nodes' values, by index, into that shape.
  */
-function shapeOf(graph: object, shape: unknown): (values: unknown[]) => unknown {
-  if (isNodeOf(graph, shape)) {
-    return (values) => values[shape.index];
+function shapeOf(nodes: NodeIndexes, shape: unknown): (values: unknown[]) => unknown {
+  const index = (node: DagNode<unknown>) => nodes.get(node)!;
+  if (isNodeOf(nodes, shape)) {
+    const i = index(shape);
+    return (values) => values[i];
   }
-  if (Array.isArray(shape) && shape.every((node) => isNodeOf(graph, node))) {
-    const nodes = shape as DagNode<unknown>[];
-    return (values) => nodes.map((node) => values[node.index]);
+  if (Array.isArray(shape) && shape.every((node) => isNodeOf(nodes, node))) {
+    const indexes = (shape as DagNode<unknown>[]).map(index);
+    return (values) => indexes.map((i) => values[i]);
   }
   if (
     typeof shape === "object" &&
     shape !== null &&
     Object.getPrototypeOf(shape) === Object.prototype &&
-    Object.values(shape).every((node) => isNodeOf(graph, node))
+    Object.values(shape).every((node) => isNodeOf(nodes, node))
   ) {
-    const entries = Object.entries(shape as Record<string, DagNode<unknown>>);
-    return (values) => Object.fromEntries(entries.map(([key, node]) => [key, values[node.index]]));
+    const entries = Object.entries(shape as Record<string, DagNode<unknown>>).map(
+      ([key, node]) => [key, index(node)] as const
+    );
+    return (values) => Object.fromEntries(entries.map(([key, i]) => [key, values[i]]));
   }
   throw new TypeError(
     "step.dag build must synchronously return a node, an array of nodes, or an object whose values are nodes, all declared by the same build"
