@@ -291,6 +291,8 @@ const queue = node("queue", () =>
 
 Code in `run` outside steps also runs again on every delivery that replays the node, as in any other branch.
 
+Dependents of a node receive the same value, so a dependent must not mutate it. Replay can start a set of dependents in the same task where the first run started them in different deliveries, so a mutation that one dependent makes can reach another on one delivery and not on the next.
+
 **Rule 3: `build` must declare the same nodes in the same order on every delivery.** The recorded outcome identifies a failed node by its position in `build`, as `step.all` identifies a branch by its position in the array. If a later delivery declares the nodes in another order, the recorded failure points at the wrong node. Build the graph from the workflow's params or from recorded step values, and iterate them in a fixed order.
 
 **Rule 4: Large graphs should move work into child workflows.** Each delivery replays every recorded step of every started node, so the cost of a delivery grows with the number of nodes and their steps. A graph of 100 nodes that wakes 20 times replays all of its finished steps on each of those 20 deliveries. Running each node's steps in a child workflow with `step.call` leaves one step per node in the parent, and each child replays only its own steps:
