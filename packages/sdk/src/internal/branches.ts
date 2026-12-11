@@ -44,9 +44,9 @@ export class DagNode<T> {
   declare readonly [nodeValue]: T;
   constructor(
     readonly id: string,
-    /** The node's position in its build, which recorded decisions refer to. */
+    /** @internal The node's position in its build, which recorded decisions refer to. */
     readonly index: number,
-    /** Identifies the `step.dag` call that declared the node. */
+    /** @internal Identifies the `step.dag` call that declared the node. */
     readonly graph: object
   ) {}
 }
@@ -94,10 +94,10 @@ export class StepBranches extends StepResponse {
       mode: "fail-fast" | "settle";
       concurrency: number;
       /**
-       * Under `step.dag`, each branch is a function that creates it from the
-       * values its dependencies returned.
+       * Creates each branch when it starts. Under `step.dag`, it receives the
+       * values its dependencies returned; otherwise it receives none.
        */
-      branches: readonly (Branch<unknown> | ((values: unknown[]) => Branch<unknown>))[];
+      branches: readonly ((values: unknown[]) => Branch<unknown>)[];
       /**
        * Under `step.dag`, the indexes of the branches each branch depends on.
        * A branch starts once all of them have returned.

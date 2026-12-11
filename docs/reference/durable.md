@@ -349,7 +349,6 @@ export type DagOptions = Pick<AllOptions, "concurrency">;
 /** A handle returned by `node`. Pass it as a dependency or return it from `build`. */
 export class DagNode<T> {
   readonly id: string;
-  readonly index: number; // position in build, which recorded decisions refer to
 }
 
 export type DagValues<D extends readonly DagNode<unknown>[]> = {
@@ -390,8 +389,8 @@ export type DagResult<S extends DagShape> =
 | :--- | :--- |
 | An empty `stepKey` or node ID | `Error` |
 | A node ID declared twice | `Error` |
-| A `build` that is not a function, or returns a promise or a generator | `TypeError` |
-| A `build` result that is not a node, an array of nodes, or a plain object of nodes from the same `build` | `TypeError` |
+| A `build` that is not a function | `TypeError` |
+| A `build` result that is not a node, an array of nodes, or a plain object of nodes from the same `build`, such as a promise | `TypeError` |
 | `deps` that is not an array of nodes declared earlier in the same `build` | `TypeError` |
 | A `run` that is not a function | `TypeError` |
 | A `concurrency` that is not `Infinity` or a positive integer | `TypeError` |

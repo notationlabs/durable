@@ -73,7 +73,7 @@ When all branches suspend or stop without a decision, the combinator collects su
 
 `step.dag` adds no decision and no record type. It builds a fail-fast `step.all` request (`StepBranches` in `packages/sdk/src/internal/branches.ts`) with two differences:
 
-- **`branches`** – Each entry is a function `(values) => Branch` that creates the node's generator from its dependencies' values, instead of a generator that already exists.
+- **`branches`** – Each entry is a function `(values) => Branch` that creates the node's generator from its dependencies' values. `step.all` and `step.race` pass functions too, `() => branch`, so the driver always calls the function when a branch starts.
 - **`after`** – For each branch, the indexes of the branches it depends on. A branch index is the node's position in `build`, which is why `build` must declare the same nodes in the same order on every delivery: a `"rejected"` decision stores that index.
 
 `runBranches` in `packages/sdk/src/exports/workflow.ts` marks every branch with a non-empty `after` entry as `pending` and starts the others. A pending branch keeps the state `running`, so the combinator cannot settle while it waits. When a branch finishes, `finish` walks the branches that depend on it:
@@ -82,9 +82,11 @@ When all branches suspend or stop without a decision, the combinator collects su
 | :--- | :--- |
 | Returned, and every other dependency has returned | Started with the dependencies' values in `after` order |
 | Returned, but another dependency has not | Stays pending |
-| Threw, suspended or stopped, or the dependent is stopped by a decision | Finished as `blocked`, which in turn blocks its own dependents |
+| Threw, suspended or stopped | Finished as `blocked`, which in turn blocks its own dependents |
 
 The same code runs on replay. A dependent starts again in the delivery where its last dependency's recorded steps replay to a return, so the driver stores no schedule. A node's value is rebuilt by that replay and is not recorded, which is why a node's value must come from its steps.
+
+A decision does not block a dependent whose dependencies returned. The dependent starts, so its `run` is called, and `drive` stops it at its first step key. Replay of a recorded `rejected` decision starts it in the same way, and the recorded `keys` stop it at the same point, so the first run and replay run the same code.
 
 ### The decision window
 

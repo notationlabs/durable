@@ -223,7 +223,7 @@ Every declared node runs, including nodes that `build` does not return. In the e
 
 `run` is a function rather than a step generator, because a node's generator needs its dependencies' values. Durable calls `run` when the node starts, and `run` must return a step generator, such as `step.run(...)`, an invoked `async function*`, or a nested combinator.
 
-`build` runs synchronously when `step.dag` is called. A `build` that returns a promise or a generator throws a `TypeError`, and so does a call to `node` after `build` has returned. When the graph depends on the result of a step, run that step first and call `step.dag` after it, or call `step.dag` inside a node.
+`build` runs synchronously when `step.dag` is called. A `build` that returns anything other than a handle, an array of handles or a plain object of handles, such as a promise from an `async` function, throws a `TypeError`. A call to `node` after `build` has returned throws an `Error`. When the graph depends on the result of a step, run that step first and call `step.dag` after it, or call `step.dag` inside a node.
 
 Node IDs must be non-empty and unique within one `build`. The ID does not prefix step keys, so the steps inside nodes need keys that are unique across the execution, as in any other branch.
 
@@ -232,7 +232,7 @@ Node IDs must be non-empty and unique within one `build`. The ID does not prefix
 `step.dag` fails fast in the same way as `step.all`:
 
 - **First failure** – `step.dag` throws the first error a node throws, unchanged, and records the rejection under `key`.
-- **Nodes not started** – A node that has not started when another node fails runs no steps, in this delivery or on replay. This includes every dependent of the failed node.
+- **Nodes not started** – A node that has not started when another node fails runs no steps, in this delivery or on replay. This includes every dependent of the failed node. A node whose dependencies return after the failure still starts, so Durable calls its `run`, but the node stops before its first step.
 - **Running nodes** – A running node starts no new step, but a `step.run` callback already in flight finishes and its result is recorded. A node can therefore stop between two of its steps.
 
 The `concurrency` option has the same meaning as in `step.all`: it caps the number of nodes with a live, uncached step in flight. A node that waits for its dependencies holds no slot. `step.dag` has no `mode` option.
@@ -249,7 +249,7 @@ import { workflow, type DagNode } from "@notation/durable";
 type Resource = { id: string; dependsOn: string[] };
 
 export const deployAll = workflow<{ resources: Resource[] }>(async function* (step, event) {
-  return yield* step.dag("deploy", (node) => {
+  yield* step.dag("deploy", (node) => {
     const nodes = new Map<string, DagNode<string>>();
     for (const resource of event.params.resources) {             // <- in dependency order
       const deps = resource.dependsOn.map((id) => nodes.get(id)!);
@@ -260,12 +260,14 @@ export const deployAll = workflow<{ resources: Resource[] }>(async function* (st
         )
       );
     }
-    return Object.fromEntries(nodes);
+    return [];                                                   // <- every node runs anyway
   });
 });
 ```
 
 The `resources` list must be in dependency order, because `nodes.get` only finds nodes that the loop has already declared.
+
+Every declared node runs whether or not `build` returns it, so this `build` returns none. Return only the nodes whose values the workflow uses: returning every node, for example with `Object.fromEntries(nodes)`, copies every node's value into the result, and into the workflow's recorded result if the workflow returns it.
 
 **Rule 2: A node's value must come from its steps.** Durable does not record a node's return value. A dependent that starts in a later delivery receives the value that replay rebuilds from the node's recorded steps. A value computed outside a step can differ between deliveries, so two dependents could see two different values without a replay error:
 

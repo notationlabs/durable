@@ -385,7 +385,12 @@ export function createStepRunner(params: {
     const concurrency = assertConcurrency("step.all", options);
     return branchesStep(
       stepKey,
-      new StepBranches({ combinator: "all", mode, concurrency, branches: [...branches] })
+      new StepBranches({
+        combinator: "all",
+        mode,
+        concurrency,
+        branches: branches.map((branch) => () => branch),
+      })
     );
   }
 
@@ -409,7 +414,7 @@ export function createStepRunner(params: {
         combinator: "race",
         mode: "fail-fast",
         concurrency: Infinity,
-        branches: [...branches],
+        branches: branches.map((branch) => () => branch),
       })
     ) as AsyncGenerator<StepResponse, RaceResult<B>, any>;
   }
@@ -463,16 +468,9 @@ export function createStepRunner(params: {
     } finally {
       building = false;
     }
-    if (
-      typeof shape === "object" &&
-      shape !== null &&
-      (typeof (shape as PromiseLike<unknown>).then === "function" ||
-        typeof (shape as Iterator<unknown>).next === "function")
-    ) {
-      throw new TypeError(
-        "step.dag build must be synchronous: it returns its nodes, not a promise or a generator"
-      );
-    }
+    // An async build's promise is dropped, so a rejection inside it, such as
+    // a call to node after an await, must not go unhandled.
+    if (isThenable(shape)) shape.then(undefined, () => {});
     const pick = shapeOf(graph, shape);
     const request = new StepBranches({
       combinator: "all",
@@ -530,22 +528,33 @@ function isNodeOf(graph: object, value: unknown): value is DagNode<unknown> {
  * puts the nodes' values, by index, into that shape.
  */
 function shapeOf(graph: object, shape: unknown): (values: unknown[]) => unknown {
-  if (isNodeOf(graph, shape)) return (values) => values[shape.index];
-  const entries =
-    Array.isArray(shape)
-      ? shape.map((node, i) => [i, node] as const)
-      : typeof shape === "object" && shape !== null && Object.getPrototypeOf(shape) === Object.prototype
-        ? Object.entries(shape)
-        : undefined;
-  if (!entries || !entries.every(([, node]) => isNodeOf(graph, node))) {
-    throw new TypeError(
-      "step.dag build must return a node, an array of nodes, or an object whose values are nodes of the same build"
-    );
+  if (isNodeOf(graph, shape)) {
+    return (values) => values[shape.index];
   }
-  const nodes = entries as (readonly [string | number, DagNode<unknown>])[];
-  return Array.isArray(shape)
-    ? (values) => nodes.map(([, node]) => values[node.index])
-    : (values) => Object.fromEntries(nodes.map(([key, node]) => [key, values[node.index]]));
+  if (Array.isArray(shape) && shape.every((node) => isNodeOf(graph, node))) {
+    const nodes = shape as DagNode<unknown>[];
+    return (values) => nodes.map((node) => values[node.index]);
+  }
+  if (
+    typeof shape === "object" &&
+    shape !== null &&
+    Object.getPrototypeOf(shape) === Object.prototype &&
+    Object.values(shape).every((node) => isNodeOf(graph, node))
+  ) {
+    const entries = Object.entries(shape as Record<string, DagNode<unknown>>);
+    return (values) => Object.fromEntries(entries.map(([key, node]) => [key, values[node.index]]));
+  }
+  throw new TypeError(
+    "step.dag build must synchronously return a node, an array of nodes, or an object whose values are nodes, all declared by the same build"
+  );
+}
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as PromiseLike<unknown>).then === "function"
+  );
 }
 
 /** A `step.dag` node's branch, created once its dependencies have returned. */

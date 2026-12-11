@@ -21,6 +21,7 @@ import {
   WorkflowRaceError,
   defineStore,
   workflow,
+  type DagNodeFn,
   type SettledResult,
 } from "@durable/sdk";
 
@@ -770,6 +771,43 @@ const router = {
       observed.push(describeError(err));
     }
     yield* step.delay("after", MINUTE);
+    return "done";
+  }),
+  "dag-late-return": workflow(async function* (step) {
+    try {
+      yield* step.dag("deploy", (node) => {
+        const a = node("a", () =>
+          (async function* () {
+            const value = yield* step.run("a", () => work("a", "a"));
+            // Not a step: a returns after the decision on the first run.
+            await gates.get("a-return")?.pass();
+            return value;
+          })()
+        );
+        const b = node("b", () => step.run("b", () => fail("b")));
+        const c = node("c", [a], () => {
+          observed.push("c run");
+          return step.run("c", () => work("c", "c"));
+        });
+        return [c, b];
+      });
+    } catch (err) {
+      observed.push(describeError(err));
+    }
+    yield* step.delay("after", MINUTE);
+    return "done";
+  }),
+  "dag-async-build": workflow(async function* (step) {
+    try {
+      yield* step.dag("deploy", (async (node: DagNodeFn) => {
+        await null;
+        return node("a", () => step.run("a", () => 1));
+      }) as never);
+    } catch (err) {
+      observed.push(describeError(err));
+    }
+    // Lets the dropped build's promise settle within the delivery.
+    await new Promise((resolve) => setTimeout(resolve, 10));
     return "done";
   }),
   "dag-shapes": workflow(async function* (step) {
@@ -2064,6 +2102,50 @@ describe.each(runtimes)("concurrent steps on $name", ({ create }) => {
       expect(observed).toEqual([{ name: "Error", message: "c failed" }]);
     });
 
+    test("a dependent whose dependency returns after a decision calls run on the first run and on replay, and runs no step", async () => {
+      const aReturn = closeGate("a-return");
+      const b = closeGate("b");
+      await admit("dag-late-return");
+      const lease = (await claim())!;
+      const delivery = run(lease);
+      await aReturn.entered;
+      b.open();
+      await until(async () => (await readStep("deploy")) !== null);
+      expect(await readStep("deploy")).toMatchObject({ decision: "rejected", index: 1 });
+      aReturn.open();
+      const first = await delivery;
+      await runtime.executions.acknowledge({ lease, outcome: first });
+      expect(first).toEqual({ status: "suspended", wakeAt: START + MINUTE });
+
+      advance(MINUTE);
+      expect(await deliver()).toEqual({ status: "completed", result: "done" });
+      const failure = { name: "Error", message: "b failed" };
+      expect(observed).toEqual(["c run", failure, "c run", failure]);
+      expect(ran.sort()).toEqual(["a", "b"]);
+      expect(await readStep("c")).toBeNull();
+    });
+
+    test("an async build that calls node after an await throws a TypeError without an unhandled rejection", async () => {
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => unhandled.push(reason);
+      process.on("unhandledRejection", onUnhandled);
+      try {
+        await admit("dag-async-build");
+        expect(await deliver()).toEqual({ status: "completed", result: "done" });
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      } finally {
+        process.off("unhandledRejection", onUnhandled);
+      }
+      expect(observed).toEqual([
+        {
+          name: "TypeError",
+          message:
+            "step.dag build must synchronously return a node, an array of nodes, or an object whose values are nodes, all declared by the same build",
+        },
+      ]);
+      expect(unhandled).toEqual([]);
+    });
+
     test("returns the shape the build returned, and an empty graph returns it at once", async () => {
       await admit("dag-shapes");
       expect(await deliver()).toEqual({
@@ -2089,9 +2171,8 @@ describe.each(runtimes)("concurrent steps on $name", ({ create }) => {
       await admit("dag-invalid");
       expect(await deliver()).toEqual({ status: "completed", result: "done" });
       const notNodes =
-        "step.dag build must return a node, an array of nodes, or an object whose values are nodes of the same build";
+        "step.dag build must synchronously return a node, an array of nodes, or an object whose values are nodes, all declared by the same build";
       const badDeps = 'step.dag node "a" must depend on an array of nodes declared earlier in the same build';
-      const notSync = "step.dag build must be synchronous: it returns its nodes, not a promise or a generator";
       expect(observed).toEqual([
         { name: "Error", message: "step.dag requires a non-empty step key" },
         { name: "TypeError", message: "step.dag requires a build function" },
@@ -2101,8 +2182,8 @@ describe.each(runtimes)("concurrent steps on $name", ({ create }) => {
         { name: "TypeError", message: badDeps },
         { name: "TypeError", message: badDeps },
         { name: "TypeError", message: 'step.dag node "a" requires a run function' },
-        { name: "TypeError", message: notSync },
-        { name: "TypeError", message: notSync },
+        { name: "TypeError", message: notNodes },
+        { name: "TypeError", message: notNodes },
         { name: "TypeError", message: notNodes },
         { name: "Error", message: "step.dag nodes must be declared while build runs" },
         {

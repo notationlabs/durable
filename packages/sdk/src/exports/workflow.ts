@@ -765,9 +765,11 @@ export function workflow<
           after?.forEach((deps, j) => {
             const dependent = children[j]!;
             if (!dependent.pending || !deps.includes(i)) return;
-            if (state.status !== "returned" || dependent.stopped) {
-              // A dependency that did not return, or a decision, keeps the
-              // dependent from starting in this delivery.
+            if (state.status !== "returned") {
+              // A dependency that did not return keeps the dependent from
+              // starting in this delivery. A dependent that a decision
+              // stopped still starts, and stops at its first step, so that
+              // replay, which starts it, runs the same code.
               dependent.pending = false;
               barrier.enter();
               finish(dependent, { status: "blocked" });
@@ -781,8 +783,7 @@ export function workflow<
         const start = (child: DrivenBranch, values: unknown[]) => {
           child.pending = false;
           barrier.enter();
-          const branch = branches[child.index]!;
-          drive(typeof branch === "function" ? branch(values) : branch, child).then(
+          drive(branches[child.index]!(values), child).then(
             (outcome) => finish(child, outcome),
             (err) => {
               if (err instanceof WorkflowThrew && !InfrastructureError.is(err.err)) {
