@@ -686,6 +686,198 @@ const router = {
       throw err;
     }
   }),
+  "dag-deploy": workflow(async function* (step) {
+    return yield* step.dag("deploy", (node) => {
+      const queue = node("queue", () => step.run("queue", () => work("queue", "q-1")));
+      const cdn = node("cdn", () =>
+        (async function* () {
+          const id = yield* step.run("cdn", () => work("cdn", "cdn-1"));
+          for (let poll = 0; poll < 3; poll++) {
+            yield* step.delay(`cdn-poll-${poll}`, MINUTE);
+          }
+          return id;
+        })()
+      );
+      const fn = node("fn", [queue], ([queueId]) =>
+        step.run("fn", () => work("fn", `fn(${queueId})`))
+      );
+      return { cdn, fn };
+    });
+  }),
+  "dag-fails": workflow(async function* (step) {
+    try {
+      yield* step.dag("deploy", (node) => {
+        const a = node("a", () => step.run("a", () => work("a", "a")));
+        const b = node("b", () => step.run("b", () => fail("b")));
+        const c = node("c", [a], () => step.run("c", () => work("c", "c")));
+        const d = node("d", [b], () => step.run("d", () => work("d", "d")));
+        return [c, d];
+      });
+    } catch (err) {
+      observed.push(describeError(err));
+    }
+    yield* step.delay("after", MINUTE);
+    return "done";
+  }),
+  "dag-mid-graph": workflow(async function* (step) {
+    return yield* step.dag("deploy", (node) => {
+      const a = node("a", () => step.run("a", () => work("a", "a")));
+      const b = node("b", [a], () => step.run("b", () => work("b", "b")));
+      const c = node("c", [b], () => step.run("c", () => work("c", "c")));
+      const x = node("x", () => step.run("x", () => work("x", "x")));
+      const y = node("y", [x], () => step.run("y", () => work("y", "y")));
+      const s = node("s", () =>
+        (async function* () {
+          yield* step.delay("s-wait", MINUTE);
+          return yield* step.run("s", () => work("s", "s"));
+        })()
+      );
+      return [c, y, s];
+    });
+  }),
+  "dag-same-value": workflow(async function* (step) {
+    return yield* step.dag("deploy", (node) => {
+      // The value differs on each run of the step function, so a dependent
+      // sees the recorded value only if it is replayed.
+      const src = node("src", () => step.run("src", () => work("src", `v${Date.now()}`)));
+      const wait = node("wait", () => step.delay("wait", MINUTE));
+      const early = node("early", [src], ([value]) => {
+        observed.push({ early: value });
+        return step.run("early", () => work("early", value));
+      });
+      const late = node("late", [src, wait], ([value]) => {
+        observed.push({ late: value });
+        return step.run("late", () => work("late", value));
+      });
+      return [early, late];
+    });
+  }),
+  "dag-decide-window": workflow(async function* (step) {
+    const payments = step.store(PaymentStore);
+    try {
+      yield* step.dag("deploy", (node) => {
+        const a = node("a", () => step.run("a", () => work("a", "a")));
+        const b = node("b", [a], () => payments.when("b-wait", (state) => state.paid));
+        const c = node("c", () =>
+          (async function* () {
+            yield* step.delay("c-wait", MINUTE);
+            return yield* step.run("c", () => fail("c"));
+          })()
+        );
+        return [b, c];
+      });
+    } catch (err) {
+      observed.push(describeError(err));
+    }
+    yield* step.delay("after", MINUTE);
+    return "done";
+  }),
+  "dag-shapes": workflow(async function* (step) {
+    const one = yield* step.dag("one", (node) => node("a", () => step.run("one-a", () => 1)));
+    const list = yield* step.dag("list", (node) => {
+      const a = node("a", () => step.run("list-a", () => "a"));
+      const b = node("b", [a], ([value]) => step.run("list-b", () => `${value}b`));
+      return [b, a];
+    });
+    const record = yield* step.dag("record", (node) => {
+      const a = node("a", () => step.run("record-a", () => 1));
+      const b = node("b", () => step.run("record-b", () => 2));
+      const sum = node("sum", [a, b], ([x, y]) => step.run("record-sum", () => x + y));
+      return { sum };
+    });
+    const emptyObject = yield* step.dag("empty-object", () => ({}));
+    const emptyArray = yield* step.dag("empty-array", () => []);
+    return { one, list, record, emptyObject, emptyArray };
+  }),
+  "dag-concurrency": workflow(async function* (step) {
+    return yield* step.dag(
+      "deploy",
+      (node) => {
+        const a = node("a", () => step.run("a", () => work("a", 1)));
+        const b = node("b", () => step.run("b", () => work("b", 2)));
+        const c = node("c", [a], ([n]) => step.run("c", () => work("c", n + 2)));
+        const d = node("d", () => step.run("d", () => work("d", 4)));
+        return [a, b, c, d];
+      },
+      { concurrency: 2 }
+    );
+  }),
+  "dag-invalid": workflow(async function* (step) {
+    const attempts: (() => unknown)[] = [
+      () => step.dag("", () => []),
+      () => step.dag("k", undefined as never),
+      () => step.dag("k", () => [], { concurrency: 0 }),
+      () =>
+        step.dag("k", (node) => [
+          node("a", () => step.run("a", () => 1)),
+          node("a", () => step.run("a2", () => 1)),
+        ]),
+      () => step.dag("k", (node) => node("", () => step.run("a", () => 1))),
+      () => {
+        let foreign: unknown;
+        step.dag("other", (node) => (foreign = node("x", () => step.run("x", () => 1))));
+        return step.dag("k", (node) => node("a", [foreign as never], () => step.run("a", () => 1)));
+      },
+      () => step.dag("k", (node) => node("a", ["x" as never], () => step.run("a", () => 1))),
+      () => step.dag("k", (node) => node("a", undefined as never)),
+      () => step.dag("k", (async () => []) as never),
+      () => step.dag("k", function* () {} as never),
+      () => step.dag("k", () => ({ a: "not a node" }) as never),
+      () => {
+        let later: Parameters<Parameters<typeof step.dag>[1]>[0];
+        step.dag("other", (node) => ((later = node), []));
+        return later!("a", () => step.run("a", () => 1));
+      },
+    ];
+    for (const attempt of attempts) {
+      try {
+        attempt();
+        observed.push("no error");
+      } catch (err) {
+        observed.push(describeError(err));
+      }
+    }
+    try {
+      yield* step.dag("not-a-generator", (node) => node("a", (() => 1) as never));
+    } catch (err) {
+      observed.push(describeError(err));
+    }
+    return "done";
+  }),
+  "dag-cancel": workflow(async function* (step) {
+    const waits = (key: string) =>
+      (async function* () {
+        try {
+          yield* step.delay(key, DAY);
+        } catch (err) {
+          observed.push(key);
+          throw err;
+        }
+      })();
+    yield* step.dag("deploy", (node) => {
+      const a = node("a", () => waits("a-wait"));
+      const b = node("b", [a], () => step.run("b", () => work("b", "b")));
+      const c = node("c", () => waits("c-wait"));
+      return [b, c];
+    });
+  }),
+  "dag-nested": workflow(async function* (step) {
+    return yield* step.dag("outer", (node) => {
+      const inner = node("inner", () =>
+        step.dag("inner", (inner) => {
+          const p = inner("p", () => step.run("p", () => work("p", "p")));
+          return inner("q", [p], ([value]) => step.run("q", () => work("q", `${value}q`)));
+        })
+      );
+      const all = node("all", [inner], ([value]) =>
+        step.all("all", [step.run("x", () => work("x", value)), step.delay("wait", MINUTE)])
+      );
+      const race = node("race", () =>
+        step.race("race", [step.run("r", () => work("r", "r")), step.delay("lose", DAY)])
+      );
+      return { all, race };
+    });
+  }),
 };
 
 type Harness = {
@@ -769,6 +961,27 @@ test("race narrows its value by index, and all types its results in branch order
     const mapped = yield* step.race("mapped", [1, 2].map((n) => step.run(`m${n}`, () => n)));
     expectTypeOf(mapped.index).toEqualTypeOf<number>();
     expectTypeOf(mapped.value).toEqualTypeOf<number>();
+  });
+});
+
+test("dag returns the shape its build returned, typed by each node's value", () => {
+  workflow(async function* (step) {
+    const out = yield* step.dag("dag", (node) => {
+      const a = node("a", () => step.run("a", () => 1));
+      const b = node("b", [a], ([n]) => {
+        expectTypeOf(n).toEqualTypeOf<number>();
+        return step.run("b", () => `${n}`);
+      });
+      return { a, b };
+    });
+    expectTypeOf(out).toEqualTypeOf<{ a: number; b: string }>();
+    const list = yield* step.dag("list", (node) => [
+      node("c", () => step.run("c", () => true)),
+      node("d", () => step.run("d", () => "d")),
+    ]);
+    expectTypeOf(list).toEqualTypeOf<[boolean, string]>();
+    const one = yield* step.dag("one", (node) => node("e", () => step.run("e", () => 1)));
+    expectTypeOf(one).toEqualTypeOf<number>();
   });
 });
 
@@ -1740,6 +1953,188 @@ describe.each(runtimes)("concurrent steps on $name", ({ create }) => {
       // The abandoned branch's delay received nothing.
       expect(await readStep("lose")).toMatchObject({ type: "step-delay", attempt: 0 });
       expect(await readStep("after")).toMatchObject({ type: "step-cancelled", attempt: 1 });
+    });
+  });
+
+  describe("dag", () => {
+    test("a node starts when its own dependencies return, without waiting for a slow node that polls over several deliveries", async () => {
+      await admit("dag-deploy");
+      expect(await deliver()).toEqual({ status: "suspended", wakeAt: START + MINUTE });
+      // fn depended only on queue, so it ran while cdn was still polling.
+      expect(ran.sort()).toEqual(["cdn", "fn", "queue"]);
+      expect(await readStep("fn")).toMatchObject({ result: "fn(q-1)", done: true });
+      expect(await readStep("deploy")).toBeNull();
+
+      for (let poll = 1; poll < 3; poll++) {
+        advance(MINUTE);
+        expect(await deliver()).toEqual({ status: "suspended", wakeAt: START + (poll + 1) * MINUTE });
+      }
+      advance(MINUTE);
+      expect(await deliver()).toEqual({
+        status: "completed",
+        result: { cdn: "cdn-1", fn: "fn(q-1)" },
+      });
+      expect(ran.sort()).toEqual(["cdn", "fn", "queue"]);
+    });
+
+    test("a node failure is thrown while another node has a step in flight; the in-flight step is recorded and nodes not started never start", async () => {
+      const a = closeGate("a");
+      await admit("dag-fails");
+      const lease = (await claim())!;
+      const delivery = run(lease);
+      await a.entered;
+      await until(async () => (await readStep("deploy")) !== null);
+      expect(await readStep("deploy")).toMatchObject({ decision: "rejected", index: 1 });
+      expect(await readStep("a")).toBeNull();
+      a.open();
+      const first = await delivery;
+      await runtime.executions.acknowledge({ lease, outcome: first });
+      expect(first).toEqual({ status: "suspended", wakeAt: START + MINUTE });
+      expect(await readStep("a")).toMatchObject({ result: "a", done: true });
+      expect(await readStep("c")).toBeNull();
+      expect(await readStep("d")).toBeNull();
+
+      // Replay reaches the same outcome and starts nothing new.
+      advance(MINUTE);
+      expect(await deliver()).toEqual({ status: "completed", result: "done" });
+      expect(ran.sort()).toEqual(["a", "b"]);
+      const failure = { name: "Error", message: "b failed" };
+      expect(observed).toEqual([failure, failure]);
+      expect(await readStep("c")).toBeNull();
+    });
+
+    test("after the process is lost mid-graph, the next delivery runs no completed step function again and completes the graph", async () => {
+      const b = closeGate("b");
+      await admit("dag-mid-graph");
+      const lease = (await claim())!;
+      const controller = new AbortController();
+      const delivery = run(lease, controller.signal).catch((err: unknown) => err);
+      await b.entered;
+      await until(async () => (await readStep("y")) !== null && (await readStep("s-wait")) !== null);
+      controller.abort(new Error("process lost"));
+      b.open();
+      expect(InfrastructureError.is(await delivery)).toBe(true);
+      // a, x and y finished, b was in flight, s was waiting and c had not started.
+      expect(await readStep("a")).toMatchObject({ done: true });
+      expect(await readStep("b")).toBeNull();
+      expect(await readStep("c")).toBeNull();
+
+      advance(DEFAULT_LEASE_DURATION + redeliveryDelay(1) + MINUTE);
+      expect(await deliver()).toEqual({ status: "completed", result: ["c", "y", "s"] });
+      // Only b, whose result was never recorded, ran twice.
+      expect(ran.sort()).toEqual(["a", "b", "b", "c", "s", "x", "y"]);
+    });
+
+    test("a dependent that starts in a later delivery receives the same dependency value as one that started in the first", async () => {
+      await admit("dag-same-value");
+      expect(await deliver()).toEqual({ status: "suspended", wakeAt: START + MINUTE });
+      const value = `v${START}`;
+      expect(observed).toEqual([{ early: value }]);
+
+      advance(MINUTE);
+      expect(await deliver()).toEqual({ status: "completed", result: [value, value] });
+      expect(observed).toEqual([{ early: value }, { early: value }, { late: value }]);
+      expect(ran.sort()).toEqual(["early", "late", "src"]);
+    });
+
+    test("does not decide between a node returning and its dependents replaying, so the decision deletes their waiters", async () => {
+      await admit("dag-decide-window");
+      expect(await deliver()).toEqual({ status: "suspended", wakeAt: START + MINUTE });
+      expect(harness.storeWaiters()).toEqual(["b-wait"]);
+
+      // a's replay is held until c has failed, so the decision becomes
+      // possible in the same task in which a returns.
+      const readStepOf = runtime.heap.readStep.bind(runtime.heap);
+      vi.spyOn(runtime.heap, "readStep").mockImplementation(async (params) => {
+        if (params.stepKey === "a") {
+          await until(async () => (await readStepOf({ ...params, stepKey: "c" })) !== null);
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        return readStepOf(params);
+      });
+      advance(MINUTE);
+      expect(await deliver()).toEqual({ status: "suspended", wakeAt: START + 2 * MINUTE });
+      expect(await readStep("deploy")).toMatchObject({
+        decision: "rejected",
+        index: 2,
+        keys: expect.arrayContaining(["a", "b-wait"]),
+        held: ["b-wait"],
+      });
+      expect(harness.storeWaiters()).toEqual([]);
+      expect(observed).toEqual([{ name: "Error", message: "c failed" }]);
+    });
+
+    test("returns the shape the build returned, and an empty graph returns it at once", async () => {
+      await admit("dag-shapes");
+      expect(await deliver()).toEqual({
+        status: "completed",
+        result: {
+          one: 1,
+          list: ["ab", "a"],
+          record: { sum: 3 },
+          emptyObject: {},
+          emptyArray: [],
+        },
+      });
+      expect(await readStep("empty-array")).toMatchObject({ decision: "fulfilled" });
+    });
+
+    test("with concurrency: 2, no more than two nodes have a step in flight at once", async () => {
+      await admit("dag-concurrency");
+      expect(await deliver()).toEqual({ status: "completed", result: [1, 2, 3, 4] });
+      expect(maxInFlight).toBe(2);
+    });
+
+    test("rejects an invalid key, build, node or result shape", async () => {
+      await admit("dag-invalid");
+      expect(await deliver()).toEqual({ status: "completed", result: "done" });
+      const notNodes =
+        "step.dag build must return a node, an array of nodes, or an object whose values are nodes of the same build";
+      const badDeps = 'step.dag node "a" must depend on an array of nodes declared earlier in the same build';
+      const notSync = "step.dag build must be synchronous: it returns its nodes, not a promise or a generator";
+      expect(observed).toEqual([
+        { name: "Error", message: "step.dag requires a non-empty step key" },
+        { name: "TypeError", message: "step.dag requires a build function" },
+        { name: "TypeError", message: "step.dag concurrency must be a positive integer" },
+        { name: "Error", message: 'step.dag node IDs must be unique: "a" is declared twice' },
+        { name: "Error", message: "step.dag requires a non-empty node ID" },
+        { name: "TypeError", message: badDeps },
+        { name: "TypeError", message: badDeps },
+        { name: "TypeError", message: 'step.dag node "a" requires a run function' },
+        { name: "TypeError", message: notSync },
+        { name: "TypeError", message: notSync },
+        { name: "TypeError", message: notNodes },
+        { name: "Error", message: "step.dag nodes must be declared while build runs" },
+        {
+          name: "TypeError",
+          message:
+            'step.dag node "a" must return a step generator, such as step.run(...) or the result of calling an async function*',
+        },
+      ]);
+    });
+
+    test("cancellation reaches every waiting node, nodes not started never start, and dag throws WorkflowCancelledError", async () => {
+      await admit("dag-cancel");
+      expect(await deliver()).toEqual({ status: "suspended", wakeAt: START + DAY });
+      await runtime.executions.cancel({ executionId: ORDER });
+      expect(await deliver()).toEqual({ status: "cancelled" });
+      expect([...(observed as string[])].sort()).toEqual(["a-wait", "c-wait"]);
+      expect(ran).toEqual([]);
+      expect(await readStep("a-wait")).toMatchObject({ type: "step-cancelled" });
+      expect(await readStep("c-wait")).toMatchObject({ type: "step-cancelled" });
+      expect(await readStep("deploy")).toMatchObject({ decision: "cancelled" });
+    });
+
+    test("a node can run step.all, step.race and another step.dag, on the first run and on replay", async () => {
+      await admit("dag-nested");
+      expect(await deliver()).toEqual({ status: "suspended", wakeAt: START + MINUTE });
+      advance(MINUTE);
+      expect(await deliver()).toEqual({
+        status: "completed",
+        result: { all: ["pq", undefined], race: { index: 0, value: "r" } },
+      });
+      expect(ran.sort()).toEqual(["p", "q", "r", "x"]);
+      expect(await readStep("inner")).toMatchObject({ decision: "fulfilled" });
     });
   });
 });
