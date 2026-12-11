@@ -778,13 +778,14 @@ export function workflow<
               // A dependent does not start in this delivery if a dependency
               // did not return. It also does not start if a dependency caught
               // the cancellation and returned, because the execution is
-              // cancelled and a node that starts would run its steps live. This checks
-              // the dependencies rather than the `cancelled` decision,
-              // because replay sets that decision before a dependency that
-              // returned before the cancellation replays to its return.
-              // A dependent that a `rejected` decision stopped still starts,
-              // and stops at its first step, so that replay, which starts it,
-              // runs the same code.
+              // cancelled and the dependent would run its steps live.
+              // This checks the dependencies rather than the `cancelled`
+              // decision, because replay sets that decision before a
+              // dependency that returned before the cancellation replays to
+              // its return. A `rejected` decision does not block a
+              // dependent. The dependent starts and stops at its first step,
+              // so the first run and replay, which also starts it, run the
+              // same code.
               markBlocked(j);
             } else if (after![j]!.every((d) => states[d]!.status === "returned")) {
               start(children[j]!, after![j]!.map((d) => (states[d] as { value: unknown }).value));
@@ -793,8 +794,8 @@ export function workflow<
           child.markDone();
           barrier.leave();
         };
-        // Whether branch `j` is a `step.dag` branch that waits for its
-        // dependencies to return.
+        // Whether branch `j` is a `step.dag` branch that is still waiting
+        // for its dependencies to return, and is not blocked.
         const notStarted = (j: number) => states[j]!.status === "running" && children[j]!.pending;
         // A blocked branch never starts, so it stays pending and is never
         // marked done. Marking it done would evaluate the combinator while
@@ -884,7 +885,7 @@ type StepAction =
   | Exclude<DriveOutcome, { status: "returned" }>;
 
 type BranchState =
-  /** Started and without an outcome yet, or a `step.dag` branch not yet started. */
+  /** A branch without an outcome yet, including a `step.dag` branch that has not started. */
   | { status: "running" }
   | { status: "threw"; err: unknown }
   /**

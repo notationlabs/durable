@@ -40,8 +40,10 @@ export type DagOptions = Pick<AllOptions, "concurrency">;
 
 declare const nodeValue: unique symbol;
 
-/** A node declared in a `step.dag` build. Pass it as a dependency or return it from the build. */
+/** The handle that `node` returns in a `step.dag` build. Pass it as a dependency or return it from the build. */
 export class DagNode<T> {
+  // Exists only in the type, so that TypeScript can infer `T` from a handle
+  // and does not treat `DagNode<string>` and `DagNode<number>` as the same type.
   declare readonly [nodeValue]: T;
   constructor(readonly id: string) {}
 }
@@ -91,13 +93,16 @@ export class StepBranches extends StepResponse {
       mode: "fail-fast" | "settle";
       concurrency: number;
       /**
-       * Creates each branch when it starts. Under `step.dag`, it receives the
-       * values its dependencies returned; otherwise it receives none.
+       * For each branch, the function that creates the branch when it starts.
+       * Under `step.dag`, the function receives the values the branch's
+       * dependencies returned. Under `step.all` and `step.race`, it receives
+       * an empty array.
        */
       branches: readonly ((values: unknown[]) => Branch<unknown>)[];
       /**
        * Under `step.dag`, the indexes of the branches each branch depends on.
-       * A branch starts once all of them have returned.
+       * A branch starts once all of them have returned. `step.all` and
+       * `step.race` leave it unset, so every branch starts at once.
        */
       after?: readonly (readonly number[])[];
     }
@@ -287,16 +292,17 @@ export class DrivenBranch {
   private live = false;
   private done = false;
   /**
-   * A `step.dag` branch whose dependencies have not all returned. It has no
-   * recorded step to reach until it starts, and it starts in the same task
-   * in which its last dependency is marked done. A branch blocked by a
-   * dependency that did not return stays pending for the rest of the
-   * delivery.
+   * Whether this is a `step.dag` branch whose dependencies have not all
+   * returned. The branch cannot reach a recorded step until it starts, and it
+   * starts in the same task in which its last dependency is marked done. A
+   * branch blocked by a dependency that did not return stays pending for the
+   * rest of the delivery.
    */
   pending = false;
   /**
-   * Whether a cancellation was thrown into this branch or a branch nested in
-   * it, when delivered or on replay of its record.
+   * Whether a cancellation was thrown into this branch or into a branch
+   * nested in it, either when the cancellation was delivered or when replay
+   * read its `StepCancelled` record.
    */
   cancelled = false;
   /** The combinator this branch reached last. */

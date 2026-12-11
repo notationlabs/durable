@@ -424,10 +424,10 @@ export function createStepRunner(params: {
    * `node` and returns a node, an array of nodes, or an object whose values
    * are nodes; `step.dag` returns the same shape with each node replaced by
    * the value it returned. A node starts once the nodes it depends on have
-   * returned. The outcome is recorded under `stepKey`. As in `step.all`, it
-   * fails fast. The first node failure is thrown, and nodes that have not
-   * started do not start. `build` runs on every delivery and must declare
-   * the same nodes in the same order.
+   * returned. The outcome is recorded under `stepKey`. It fails fast like
+   * `step.all`, so it throws the first node failure, and nodes that have not
+   * started by then run no steps. `build` runs on every delivery and must
+   * declare the same nodes in the same order.
    */
   function dag<const S extends DagShape>(
     stepKey: string,
@@ -474,8 +474,9 @@ export function createStepRunner(params: {
     } finally {
       building = false;
     }
-    // An async build's promise is dropped, so a rejection inside it, such as
-    // a call to `node` after an `await`, must not go unhandled.
+    // `shapeOf` rejects a promise from an async build and drops it. The
+    // handler stops a rejection inside that build, such as a call to `node`
+    // after an `await`, from being reported as unhandled.
     if (isThenable(shape)) shape.then(undefined, () => {});
     const pick = shapeOf(nodes, shape);
     const request = new StepBranches({
@@ -574,7 +575,11 @@ function isThenable(value: unknown): value is PromiseLike<unknown> {
   );
 }
 
-/** A `step.dag` node's branch, created once its dependencies have returned. */
+/**
+ * Calls a `step.dag` node's `run` with its dependencies' values and drives
+ * the step generator that `run` returns. Throws a `TypeError` if `run`
+ * returns anything else.
+ */
 async function* nodeBranch(
   id: string,
   run: (values: unknown[]) => unknown,

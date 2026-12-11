@@ -750,8 +750,9 @@ const router = {
   }),
   "dag-same-value": workflow(async function* (step) {
     return yield* step.dag("deploy", (node) => {
-      // The value differs on each run of the step function, so a dependent
-      // sees the recorded value only if it is replayed.
+      // The step function returns a different value each time it runs, so
+      // early and late receive the same value only if the delivery that
+      // starts late replays src from its record.
       const src = node("src", () => step.run("src", () => work("src", `v${Date.now()}`)));
       const wait = node("wait", () => step.delay("wait", MINUTE));
       const early = node("early", [src], ([value]) => {
@@ -791,7 +792,8 @@ const router = {
         const a = node("a", () =>
           (async function* () {
             const value = yield* step.run("a", () => work("a", "a"));
-            // This is not a step. On the first run, a returns after the decision.
+            // The gate is not a step, so it is not recorded. On the first run,
+            // it delays a's return until after the decision.
             await gates.get("a-return")?.pass();
             return value;
           })()
@@ -2163,7 +2165,7 @@ describe.each(runtimes)("concurrent steps on $name", ({ create }) => {
       expect(await deliver()).toEqual({ status: "suspended", wakeAt: START + MINUTE });
       expect(harness.storeWaiters()).toEqual(["b-wait"]);
 
-      // a's replay is held until c has failed, so the decision becomes
+      // a's replay is paused until c has failed, so the decision becomes
       // possible in the same task in which a returns.
       const readStepOf = runtime.heap.readStep.bind(runtime.heap);
       vi.spyOn(runtime.heap, "readStep").mockImplementation(async (params) => {
