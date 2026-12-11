@@ -185,15 +185,13 @@ export const deploy = workflow<{ app: string }>(async function* (step, event) {
     const queue = node("queue", () =>
       step.run("queue:create", () => cloud.createQueue(app))
     );
-    const cdn = node("cdn", () =>
-      (async function* () {
-        const id = yield* step.run("cdn:create", () => cloud.createCdn(app));
-        yield* step.poll("cdn:ready", { maxAttempts: 30, retryInterval: MINUTE }, () =>
-          cloud.isCdnReady(id)
-        );
-        return id;
-      })()
-    );
+    const cdn = node("cdn", async function* () {
+      const id = yield* step.run("cdn:create", () => cloud.createCdn(app));
+      yield* step.poll("cdn:ready", { maxAttempts: 30, retryInterval: MINUTE }, () =>
+        cloud.isCdnReady(id)
+      );
+      return id;
+    });
     const fn = node("fn", [queue], ([queueId]) =>   // <- runs once queue returns
       step.run("fn:create", () => cloud.createFunction(app, { queueId }))
     );
@@ -221,7 +219,7 @@ The `cdn` node polls over several deliveries, while `queue` and `fn` both finish
 
 Every declared node runs, including nodes that `build` does not return. In the example, `queue` runs although the result only contains `cdn` and `fn`.
 
-`run` is a function rather than a step generator, because a node's generator needs its dependencies' values. Durable calls `run` when the node starts, and `run` must return a step generator, such as `step.run(...)`, an invoked `async function*`, or a nested combinator.
+`run` is a function rather than a step generator, because a node's generator needs its dependencies' values. Durable calls `run` when the node starts, and `run` must return a step generator, such as `step.run(...)` or a nested combinator. An `async function*` can be passed as `run` directly, as the `cdn` node does.
 
 `build` runs synchronously when `step.dag` is called. A `build` that returns anything other than a handle, an array of handles or a plain object of handles, such as a promise from an `async` function, throws a `TypeError`. A call to `node` after `build` has returned throws an `Error`. When the graph depends on the result of a step, run that step first and call `step.dag` after it, or call `step.dag` inside a node.
 
@@ -273,12 +271,10 @@ Every declared node runs whether or not `build` returns it, so this `build` retu
 
 ```ts [src/workflows/deploy.ts]
 // Wrong: deployedAt differs on each delivery that replays the node
-const queue = node("queue", () =>
-  (async function* () {
-    const id = yield* step.run("queue:create", () => cloud.createQueue(app));
-    return { id, deployedAt: Date.now() };
-  })()
-);
+const queue = node("queue", async function* () {
+  const id = yield* step.run("queue:create", () => cloud.createQueue(app));
+  return { id, deployedAt: Date.now() };
+});
 
 // Right: the step records the whole value
 const queue = node("queue", () =>
