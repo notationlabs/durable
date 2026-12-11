@@ -869,6 +869,11 @@ const router = {
         return step.dag("k", (node) => node("a", [foreign as never], () => step.run("a", () => 1)));
       },
       () => step.dag("k", (node) => node("a", ["x" as never], () => step.run("a", () => 1))),
+      () =>
+        step.dag("k", (node) => {
+          const a = node("a", () => step.run("a", () => 1));
+          return node("b", a as never, () => step.run("b", () => 1));
+        }),
       () => step.dag("k", (node) => node("a", undefined as never)),
       () => step.dag("k", (async () => []) as never),
       () => step.dag("k", function* () {} as never),
@@ -2219,6 +2224,10 @@ describe.each(runtimes)("concurrent steps on $name", ({ create }) => {
         { name: "Error", message: "step.dag requires a non-empty node ID" },
         { name: "TypeError", message: badDeps },
         { name: "TypeError", message: badDeps },
+        {
+          name: "TypeError",
+          message: 'step.dag node "b" must depend on an array of nodes declared earlier in the same build',
+        },
         { name: "TypeError", message: 'step.dag node "a" requires a run function' },
         { name: "TypeError", message: notNodes },
         { name: "TypeError", message: notNodes },

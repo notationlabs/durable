@@ -449,7 +449,9 @@ export function createStepRunner(params: {
       if (!building) throw new Error("step.dag nodes must be declared while build runs");
       assertNonEmpty("step.dag", "node ID", id);
       if (ids.has(id)) throw new Error(`step.dag node IDs must be unique: "${id}" is declared twice`);
-      const [deps, run] = Array.isArray(rest[0]) ? rest : [[], rest[0]];
+      // The overload is chosen by argument count, so a bare node passed as
+      // `deps` is reported as a dependency error.
+      const [deps, run] = rest.length > 1 ? rest : [[], rest[0]];
       if (!Array.isArray(deps) || !deps.every((dep) => isNodeOf(nodes, dep))) {
         throw new TypeError(
           `step.dag node "${id}" must depend on an array of nodes declared earlier in the same build`
