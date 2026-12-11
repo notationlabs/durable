@@ -82,7 +82,9 @@ When all branches suspend or stop without a decision, the combinator collects su
 | :--- | :--- |
 | Returned, and every other dependency has returned | Started with the dependencies' values in `after` order |
 | Returned, but another dependency has not | Stays pending |
-| Threw, suspended or stopped | Finished as `blocked`, which in turn blocks its own dependents |
+| Threw, suspended or stopped | Set to `blocked`, as are its own pending dependents. It stays pending and is never marked done |
+
+A blocked branch is not marked done because `markDone` calls `evaluate`. When a node threw on the first run but its decision was never recorded, the node replays to the same throw, and `finish` blocks its dependents before it marks the node done. Marking a dependent done at that point would evaluate the combinator while the node still counts as replaying: the combinator would skip the decision and settle as suspended without a suspended branch. A blocked branch that stays pending never counts as replaying, so the first `evaluate` comes from the node's own `markDone`, and it records the decision.
 
 The same code runs on replay. A dependent starts again in the delivery where its last dependency's recorded steps replay to a return, so the driver stores no schedule. A node's value is rebuilt by that replay and is not recorded, which is why a node's value must come from its steps.
 

@@ -652,6 +652,11 @@ export function workflow<
         combinator.replayHeld = new Set(recorded.held);
       }
       const states: BranchState[] = children.map(() => ({ status: "running" }));
+      // Under `step.dag`, the indexes of the branches that depend on each branch.
+      const dependents: number[][] = children.map(() => []);
+      after?.forEach((deps, j) => {
+        for (const d of new Set(deps)) dependents[d]!.push(j);
+      });
       // Indexes of branches that returned or threw, in the order they did.
       const finished: number[] = [];
       let writing = false;
@@ -762,23 +767,29 @@ export function workflow<
           // Dependents start before this branch is marked done, so no
           // evaluation sees the combinator caught up while a dependent still
           // has recorded steps to replay.
-          after?.forEach((deps, j) => {
-            const dependent = children[j]!;
-            if (!dependent.pending || !deps.includes(i)) return;
+          for (const j of dependents[i]!) {
+            if (states[j]!.status !== "running" || !children[j]!.pending) continue;
             if (state.status !== "returned") {
               // A dependency that did not return keeps the dependent from
               // starting in this delivery. A dependent that a decision
               // stopped still starts, and stops at its first step, so that
               // replay, which starts it, runs the same code.
-              dependent.pending = false;
-              barrier.enter();
-              finish(dependent, { status: "blocked" });
-            } else if (deps.every((d) => states[d]!.status === "returned")) {
-              start(dependent, deps.map((d) => (states[d] as { value: unknown }).value));
+              markBlocked(j);
+            } else if (after![j]!.every((d) => states[d]!.status === "returned")) {
+              start(children[j]!, after![j]!.map((d) => (states[d] as { value: unknown }).value));
             }
-          });
+          }
           child.markDone();
           barrier.leave();
+        };
+        // A blocked branch never starts, so it stays pending and is never
+        // marked done: marking it done would evaluate the combinator while
+        // the dependency that blocked it may still be replaying.
+        const markBlocked = (j: number) => {
+          states[j] = { status: "blocked" };
+          for (const k of dependents[j]!) {
+            if (states[k]!.status === "running" && children[k]!.pending) markBlocked(k);
+          }
         };
         const start = (child: DrivenBranch, values: unknown[]) => {
           child.pending = false;
@@ -862,7 +873,10 @@ type BranchState =
   /** Started and without an outcome yet, or a `step.dag` branch not yet started. */
   | { status: "running" }
   | { status: "threw"; err: unknown }
-  /** A `step.dag` branch that cannot start in this delivery. */
+  /**
+   * A `step.dag` branch that cannot start in this delivery. It stays
+   * pending and is never marked done.
+   */
   | { status: "blocked" }
   | DriveOutcome;
 

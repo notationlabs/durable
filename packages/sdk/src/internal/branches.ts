@@ -292,7 +292,9 @@ export class DrivenBranch {
   /**
    * A `step.dag` branch whose dependencies have not all returned. It has no
    * recorded step to reach until it starts, and it starts in the same task
-   * in which its last dependency is marked done.
+   * in which its last dependency is marked done. A branch blocked by a
+   * dependency that did not return stays pending for the rest of the
+   * delivery.
    */
   pending = false;
   /** The combinator this branch reached last. */

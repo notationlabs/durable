@@ -720,6 +720,18 @@ const router = {
     yield* step.delay("after", MINUTE);
     return "done";
   }),
+  "dag-blocked-replay": workflow(async function* (step) {
+    try {
+      yield* step.dag("deploy", (node) => {
+        const b = node("b", () => step.run("b", () => fail("b")));
+        const d = node("d", [b], () => step.run("d", () => work("d", "d")));
+        return d;
+      });
+    } catch (err) {
+      observed.push(describeError(err));
+    }
+    return "done";
+  }),
   "dag-mid-graph": workflow(async function* (step) {
     return yield* step.dag("deploy", (node) => {
       const a = node("a", () => step.run("a", () => work("a", "a")));
@@ -2061,6 +2073,32 @@ describe.each(runtimes)("concurrent steps on $name", ({ create }) => {
       expect(await deliver()).toEqual({ status: "completed", result: ["c", "y", "s"] });
       // Only b, whose result was never recorded, ran twice.
       expect(ran.sort()).toEqual(["a", "b", "b", "c", "s", "x", "y"]);
+    });
+
+    test("a node that threw before the decision was recorded throws from dag on redelivery, and its dependent never starts", async () => {
+      // The decision write fails once, so b's failure is recorded but the
+      // decision is not.
+      const writeStep = runtime.heap.writeStep.bind(runtime.heap);
+      let failed = false;
+      vi.spyOn(runtime.heap, "writeStep").mockImplementation(async (params) => {
+        if (params.stepKey === "deploy" && !failed) {
+          failed = true;
+          throw new Error("heap unavailable");
+        }
+        return writeStep(params);
+      });
+      await admit("dag-blocked-replay");
+      const lease = (await claim())!;
+      expect(InfrastructureError.is(await run(lease).catch((err: unknown) => err))).toBe(true);
+      expect(await readStep("b")).toMatchObject({ done: true });
+      expect(await readStep("deploy")).toBeNull();
+
+      advance(DEFAULT_LEASE_DURATION + redeliveryDelay(1) + MINUTE);
+      expect(await deliver()).toEqual({ status: "completed", result: "done" });
+      expect(observed).toEqual([{ name: "Error", message: "b failed" }]);
+      expect(await readStep("deploy")).toMatchObject({ decision: "rejected", index: 0 });
+      expect(ran).toEqual(["b"]);
+      expect(await readStep("d")).toBeNull();
     });
 
     test("a dependent that starts in a later delivery receives the same dependency value as one that started in the first", async () => {
