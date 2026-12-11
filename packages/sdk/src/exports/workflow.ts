@@ -632,7 +632,7 @@ export function workflow<
       stepAttempt: number,
       recorded: StepBranchesDecision | undefined
     ): Promise<StepAction> {
-      const { combinator: kind, mode, concurrency, branches } = request.request;
+      const { combinator: kind, mode, concurrency, branches, after } = request.request;
       const combinator = new Combinator(owner, stepKey, stepAttempt, concurrency);
       combinator.decision = recorded?.decision;
       combinator.recorded = recorded !== undefined;
@@ -702,7 +702,10 @@ export function workflow<
           if (
             decision &&
             (decision.decision !== "cancelled" ||
-              states.every((state) => state.status === "returned" || state.status === "threw"))
+              states.every(
+                (state) =>
+                  state.status === "returned" || state.status === "threw" || state.status === "blocked"
+              ))
           ) {
             settle(() => applyDecision(stepKey, decision, states));
             return;
@@ -750,29 +753,53 @@ export function workflow<
             });
         };
 
-        combinator.evaluate = evaluate;
-        barrier.enter(children.length);
-        children.forEach((child) => {
+        // The state is set in the same task as markDone, so no evaluation
+        // sees a branch that has an outcome but is still replaying.
+        const finish = (child: DrivenBranch, state: BranchState) => {
           const i = child.index;
-          // The state is set in the same task as markDone, so no evaluation
-          // sees a branch that has an outcome but is still replaying.
-          const finish = (state: BranchState) => {
-            states[i] = state;
-            if (state.status === "returned" || state.status === "threw") finished.push(i);
-            child.markDone();
-            barrier.leave();
-          };
-          drive(branches[i]!, child).then(finish, (err) => {
-            if (err instanceof WorkflowThrew && !InfrastructureError.is(err.err)) {
-              finish({ status: "threw", err: err.err });
-              return;
+          states[i] = state;
+          if (state.status === "returned" || state.status === "threw") finished.push(i);
+          // Dependents start before this branch is marked done, so no
+          // evaluation sees the combinator caught up while a dependent still
+          // has recorded steps to replay.
+          after?.forEach((deps, j) => {
+            const dependent = children[j]!;
+            if (!dependent.pending || !deps.includes(i)) return;
+            if (state.status !== "returned" || dependent.stopped) {
+              // A dependency that did not return, or a decision, keeps the
+              // dependent from starting in this delivery.
+              dependent.pending = false;
+              barrier.enter();
+              finish(dependent, { status: "blocked" });
+            } else if (deps.every((d) => states[d]!.status === "returned")) {
+              start(dependent, deps.map((d) => (states[d] as { value: unknown }).value));
             }
-            states[i] = { status: "stopped" };
-            combinator.fatal ??= { err: err instanceof WorkflowThrew ? err.err : err };
-            barrier.releaseStopped();
-            finish({ status: "stopped" });
           });
-        });
+          child.markDone();
+          barrier.leave();
+        };
+        const start = (child: DrivenBranch, values: unknown[]) => {
+          child.pending = false;
+          barrier.enter();
+          const branch = branches[child.index]!;
+          drive(typeof branch === "function" ? branch(values) : branch, child).then(
+            (outcome) => finish(child, outcome),
+            (err) => {
+              if (err instanceof WorkflowThrew && !InfrastructureError.is(err.err)) {
+                finish(child, { status: "threw", err: err.err });
+                return;
+              }
+              states[child.index] = { status: "stopped" };
+              combinator.fatal ??= { err: err instanceof WorkflowThrew ? err.err : err };
+              barrier.releaseStopped();
+              finish(child, { status: "stopped" });
+            }
+          );
+        };
+
+        combinator.evaluate = evaluate;
+        for (const child of children) child.pending = (after?.[child.index]?.length ?? 0) > 0;
+        for (const child of children) if (!child.pending) start(child, []);
         evaluate();
         // The owner does not count as running while it waits for its branches.
         barrier.leave();
@@ -831,8 +858,11 @@ type StepAction =
   | Exclude<DriveOutcome, { status: "returned" }>;
 
 type BranchState =
+  /** Started and without an outcome yet, or a `step.dag` branch not yet started. */
   | { status: "running" }
   | { status: "threw"; err: unknown }
+  /** A `step.dag` branch that cannot start in this delivery. */
+  | { status: "blocked" }
   | DriveOutcome;
 
 /** The combinator's decision once `finished` (in order) have returned or thrown, if it has one. */

@@ -35,6 +35,48 @@ export type AllOptions = {
   mode?: "fail-fast" | "settle";
 };
 
+export type DagOptions = Pick<AllOptions, "concurrency">;
+
+declare const nodeValue: unique symbol;
+
+/** A node declared in a `step.dag` build. Pass it as a dependency or return it from the build. */
+export class DagNode<T> {
+  declare readonly [nodeValue]: T;
+  constructor(
+    readonly id: string,
+    /** The node's position in its build, which recorded decisions refer to. */
+    readonly index: number,
+    /** Identifies the `step.dag` call that declared the node. */
+    readonly graph: object
+  ) {}
+}
+
+export type DagValues<D extends readonly DagNode<unknown>[]> = {
+  -readonly [I in keyof D]: D[I] extends DagNode<infer T> ? T : never;
+};
+
+/** Declares a node of a `step.dag`. `run` receives the values its dependencies returned, in order. */
+export type DagNodeFn = {
+  <T>(id: string, run: () => Branch<T>): DagNode<T>;
+  <const D extends readonly DagNode<unknown>[], T>(
+    id: string,
+    deps: D,
+    run: (values: DagValues<D>) => Branch<T>
+  ): DagNode<T>;
+};
+
+/** What a `step.dag` build returns: a node, an array of nodes, or an object whose values are nodes. */
+export type DagShape =
+  | DagNode<unknown>
+  | readonly DagNode<unknown>[]
+  | { readonly [key: string]: DagNode<unknown> };
+
+/** The value of `step.dag`: the build's shape with each node replaced by the value it returned. */
+export type DagResult<S extends DagShape> =
+  S extends DagNode<infer T>
+    ? T
+    : { -readonly [K in keyof S]: S[K] extends DagNode<infer T> ? T : never };
+
 /** The `StepKey` of a combinator, which is never a cancellation point itself. */
 export class BranchesStepKey extends StepKey {}
 
@@ -51,7 +93,16 @@ export class StepBranches extends StepResponse {
       combinator: "all" | "race";
       mode: "fail-fast" | "settle";
       concurrency: number;
-      branches: readonly Branch<unknown>[];
+      /**
+       * Under `step.dag`, each branch is a function that creates it from the
+       * values its dependencies returned.
+       */
+      branches: readonly (Branch<unknown> | ((values: unknown[]) => Branch<unknown>))[];
+      /**
+       * Under `step.dag`, the indexes of the branches each branch depends on.
+       * A branch starts once all of them have returned.
+       */
+      after?: readonly (readonly number[])[];
     }
   ) {
     super();
@@ -238,6 +289,12 @@ export class DrivenBranch {
   private acquired: Promise<void> = Promise.resolve();
   private live = false;
   private done = false;
+  /**
+   * A `step.dag` branch whose dependencies have not all returned. It has no
+   * recorded step to reach until it starts, and it starts in the same task
+   * in which its last dependency is marked done.
+   */
+  pending = false;
   /** The combinator this branch reached last. */
   inner: Combinator | undefined;
   /**
@@ -258,7 +315,7 @@ export class DrivenBranch {
    * it, so a branch inside one is caught up once its branches are.
    */
   get replaying(): boolean {
-    if (this.done || this.live) return false;
+    if (this.done || this.live || this.pending) return false;
     if (!this.inner || this.inner.recorded) return true;
     return this.inner.replaying;
   }
