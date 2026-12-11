@@ -182,6 +182,12 @@ export type StepRunner = {
     stepKey: string,
     branches: B
   ): AsyncGenerator<StepResponse, RaceResult<B>, any>;
+
+  dag<const S extends DagShape>(
+    stepKey: string,
+    build: (node: DagNodeFn) => S,
+    options?: DagOptions
+  ): AsyncGenerator<StepResponse, DagResult<S>, any>;
 };
 ```
 
@@ -332,6 +338,66 @@ export type RaceResult<B extends readonly Branch<unknown>[]> = {
 Concurrency defaults to unbounded (`Infinity`) and requires either infinity or a positive integer; fail-fast mode throws the first branch error and abandons siblings, whereas settle mode collects `SettledResults` across all branches.
 
 `step.race` runs branches with unbounded concurrency and returns the winning branch index and value, throwing `WorkflowRaceError` if every branch fails or the list is empty.
+
+### `step.dag`
+
+Node, shape, and result types for `step.dag`:
+
+```ts [@notation/durable]
+export type DagOptions = Pick<AllOptions, "concurrency">;
+
+/** A handle returned by `node`. Pass it as a dependency or return it from `build`. */
+export class DagNode<T> {
+  readonly id: string;
+  readonly index: number; // position in build, which recorded decisions refer to
+}
+
+export type DagValues<D extends readonly DagNode<unknown>[]> = {
+  -readonly [I in keyof D]: D[I] extends DagNode<infer T> ? T : never;
+};
+
+export type DagNodeFn = {
+  <T>(id: string, run: () => Branch<T>): DagNode<T>;
+  <const D extends readonly DagNode<unknown>[], T>(
+    id: string,
+    deps: D,
+    run: (values: DagValues<D>) => Branch<T>
+  ): DagNode<T>;
+};
+
+export type DagShape =
+  | DagNode<unknown>
+  | readonly DagNode<unknown>[]
+  | { readonly [key: string]: DagNode<unknown> };
+
+export type DagResult<S extends DagShape> =
+  S extends DagNode<infer T>
+    ? T
+    : { -readonly [K in keyof S]: S[K] extends DagNode<infer T> ? T : never };
+```
+
+| Parameter | Description |
+| :--- | :--- |
+| `stepKey` | Key under which the outcome is recorded |
+| `build` | Synchronous function that declares nodes with `node` and returns a `DagShape` |
+| `options.concurrency` | Maximum number of nodes with a step in flight simultaneously, as in `step.all` |
+
+`step.dag` calls `build` synchronously each time it is called, so once in every delivery that reaches it. A node starts once every node in its `deps` has returned, and `run` receives their values in `deps` order. `step.dag` returns the shape `build` returned with each node replaced by its value, and fails fast like `step.all`. `build` must declare the same nodes in the same order on every delivery, and a node's value must come from its steps (see [Concurrent Steps](../core/concurrent-steps.md#stepdag)).
+
+`step.dag` throws when it is called with:
+
+| Input | Error |
+| :--- | :--- |
+| An empty `stepKey` or node ID | `Error` |
+| A node ID declared twice | `Error` |
+| A `build` that is not a function, or returns a promise or a generator | `TypeError` |
+| A `build` result that is not a node, an array of nodes, or a plain object of nodes from the same `build` | `TypeError` |
+| `deps` that is not an array of nodes declared earlier in the same `build` | `TypeError` |
+| A `run` that is not a function | `TypeError` |
+| A `concurrency` that is not `Infinity` or a positive integer | `TypeError` |
+| A call to `node` after `build` has returned | `Error` |
+
+A `run` that does not return a step generator fails its node when the node starts, so the fail-fast `step.dag` throws that `TypeError`.
 
 ## Stores
 
