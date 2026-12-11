@@ -237,7 +237,7 @@ The `concurrency` option has the same meaning as in `step.all`: it caps the numb
 
 ### Rules for replay
 
-`step.dag` records only its outcome under `key`, like `step.all`. On every delivery, Durable calls `build` again and replays each started node through its recorded steps to rebuild the node's value. Four rules follow from that.
+`step.dag` records only its outcome under `key`, like `step.all`. On every delivery, Durable calls `build` again and replays each started node through its recorded steps to rebuild the node's value. Five rules follow from that.
 
 **Rule 1: Nodes created in a loop need explicit step keys.** Nodes use the enclosing `step`, so their step keys are not scoped by node. A step without a key gets a key from its call site, and every node that runs the same function shares that call site. Give each step a key that includes the node:
 
@@ -291,7 +291,14 @@ Dependents of a node receive the same value, so a dependent must not mutate it. 
 
 **Rule 3: `build` must declare the same nodes in the same order on every delivery.** The recorded outcome identifies a failed node by its position in `build`, as `step.all` identifies a branch by its position in the array. If a later delivery declares the nodes in another order, the recorded failure points at the wrong node. Build the graph from the workflow's params or from recorded step values, and iterate them in a fixed order.
 
-**Rule 4: Large graphs should move work into child workflows.** Each delivery replays every recorded step of every started node, so the cost of a delivery grows with the number of nodes and their steps. A graph of 100 nodes that wakes 20 times replays all of its finished steps on each of those 20 deliveries. Running each node's steps in a child workflow with `step.call` leaves one step per node in the parent, and each child replays only its own steps:
+**Rule 4: Nodes that share state outside steps must be chained.** Nodes that are not connected by edges run in parallel. If they read and change the same state outside steps, for example an in-memory set of the resources handled so far, two problems follow:
+
+- A node can miss a change that another node makes while the first node is mid-flight.
+- A replay can make different choices from the first delivery, and no replay error is raised. On replay, recorded steps return at once, so the nodes reach the shared state in a different order.
+
+Give each of those nodes an edge to the node declared before it. Each node then starts only after the previous one has returned, so the nodes use the state one at a time and in the same order on every delivery. `step.dag` cannot see state outside steps, so it cannot detect a missing edge. The same applies to `step.all` branches that share state.
+
+**Rule 5: Large graphs should move work into child workflows.** Each delivery replays every recorded step of every started node, so the cost of a delivery grows with the number of nodes and their steps. A graph of 100 nodes that wakes 20 times replays all of its finished steps on each of those 20 deliveries. Running each node's steps in a child workflow with `step.call` leaves one step per node in the parent, and each child replays only its own steps:
 
 ```ts [src/workflows/deploy-all.ts]
 node(resource.id, deps, () =>
