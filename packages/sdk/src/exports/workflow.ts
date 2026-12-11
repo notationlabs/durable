@@ -622,10 +622,10 @@ export function workflow<
     /**
      * Drives the branches of `step.all`, `step.race` or `step.dag`
      * concurrently, records the decision under `stepKey` once the combinator
-     * settles, and resolves once no branch is running. A `recorded` decision is applied to the
-     * branches' replay instead; under `rejected` or `won`, the other branches
-     * stop where the record says. Rejects with an error that ends the
-     * delivery.
+     * settles, and resolves once no branch is running. A `recorded` decision
+     * is applied to the branches' replay instead; under `rejected` or `won`,
+     * the other branches stop where the record says. Rejects with an error
+     * that ends the delivery.
      */
     function runBranches(
       request: StepBranches,
@@ -775,10 +775,10 @@ export function workflow<
               state.status !== "returned" ||
               after![j]!.some((d) => children[d]!.cancelled)
             ) {
-              // A dependency that did not return keeps the dependent from
-              // starting in this delivery. So does a dependency that caught
-              // the cancellation and returned: the execution is cancelled,
-              // and a node that starts would run its steps live. This checks
+              // A dependent does not start in this delivery if a dependency
+              // did not return. It also does not start if a dependency caught
+              // the cancellation and returned, because the execution is
+              // cancelled and a node that starts would run its steps live. This checks
               // the dependencies rather than the `cancelled` decision,
               // because replay sets that decision before a dependency that
               // returned before the cancellation replays to its return.
@@ -793,10 +793,11 @@ export function workflow<
           child.markDone();
           barrier.leave();
         };
-        // Under `step.dag`, a branch whose dependencies have not all returned.
+        // Whether branch `j` is a `step.dag` branch that waits for its
+        // dependencies to return.
         const notStarted = (j: number) => states[j]!.status === "running" && children[j]!.pending;
         // A blocked branch never starts, so it stays pending and is never
-        // marked done: marking it done would evaluate the combinator while
+        // marked done. Marking it done would evaluate the combinator while
         // the dependency that blocked it may still be replaying.
         const markBlocked = (j: number) => {
           states[j] = { status: "blocked" };

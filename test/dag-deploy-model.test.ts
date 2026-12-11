@@ -104,7 +104,7 @@ function rotate(): string {
   return version;
 }
 
-/** An operation that reveals the credential: it fails if the process does not hold the value. */
+/** An operation that reveals the credential. It fails if the process does not hold the value. */
 function configure(id: string, version: string): string {
   if (!held.has(version)) throw new Error(`${id} receives ${version}, whose value is not held`);
   cloud.configured.set(id, version);
@@ -414,8 +414,8 @@ describe("a deploy-shaped model of the reconciler on step.dag", () => {
         { id: "c2", rotated: "v2", refreshed: ["c1"] },
         { id: "c3", rotated: "v3", refreshed: ["c1", "c2"] },
       ]);
-      // c3's apply step replays its recorded result, so nothing gives c3
-      // the version that its own rotation made. The same follows from the
+      // c3's apply step replays its recorded result, so c3 is never
+      // configured with the version that its own rotation made. The same follows from the
       // reconciler's step keys when it deploys one resource at a time.
       expect(ran.filter((name) => name.endsWith(":apply"))).toEqual(["c2:apply", "c3:apply"]);
       expect(stale()).toEqual(["c3"]);

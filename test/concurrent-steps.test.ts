@@ -791,7 +791,7 @@ const router = {
         const a = node("a", () =>
           (async function* () {
             const value = yield* step.run("a", () => work("a", "a"));
-            // Not a step: a returns after the decision on the first run.
+            // This is not a step. On the first run, a returns after the decision.
             await gates.get("a-return")?.pass();
             return value;
           })()

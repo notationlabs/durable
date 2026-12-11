@@ -424,8 +424,8 @@ export function createStepRunner(params: {
    * `node` and returns a node, an array of nodes, or an object whose values
    * are nodes; `step.dag` returns the same shape with each node replaced by
    * the value it returned. A node starts once the nodes it depends on have
-   * returned. The outcome is recorded under `stepKey` and fails fast, as in
-   * `step.all`: the first node failure is thrown, and nodes that have not
+   * returned. The outcome is recorded under `stepKey`. As in `step.all`, it
+   * fails fast. The first node failure is thrown, and nodes that have not
    * started do not start. `build` runs on every delivery and must declare
    * the same nodes in the same order.
    */
@@ -439,7 +439,8 @@ export function createStepRunner(params: {
       throw new TypeError("step.dag requires a build function");
     }
     const concurrency = assertConcurrency("step.dag", options);
-    // A node from another build is not in this map, so it is rejected as a dependency.
+    // Only nodes in this map are accepted as dependencies, so a node from
+    // another build is rejected.
     const nodes = new Map<DagNode<unknown>, number>();
     const ids = new Set<string>();
     const branches: ((values: unknown[]) => Branch<unknown>)[] = [];
@@ -474,7 +475,7 @@ export function createStepRunner(params: {
       building = false;
     }
     // An async build's promise is dropped, so a rejection inside it, such as
-    // a call to node after an await, must not go unhandled.
+    // a call to `node` after an `await`, must not go unhandled.
     if (isThenable(shape)) shape.then(undefined, () => {});
     const pick = shapeOf(nodes, shape);
     const request = new StepBranches({
@@ -516,6 +517,10 @@ function assertBranches(method: string, branches: unknown) {
   }
 }
 
+/**
+ * Returns the `concurrency` option, which defaults to `Infinity`. Throws if
+ * it is not a positive integer.
+ */
 function assertConcurrency(method: string, options: { concurrency?: number } | undefined) {
   const concurrency = options?.concurrency ?? Infinity;
   if (concurrency !== Infinity && (!Number.isInteger(concurrency) || concurrency < 1)) {

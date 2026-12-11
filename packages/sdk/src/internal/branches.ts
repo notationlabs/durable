@@ -35,6 +35,7 @@ export type AllOptions = {
   mode?: "fail-fast" | "settle";
 };
 
+/** Options of `step.dag`. */
 export type DagOptions = Pick<AllOptions, "concurrency">;
 
 declare const nodeValue: unique symbol;
@@ -45,6 +46,7 @@ export class DagNode<T> {
   constructor(readonly id: string) {}
 }
 
+/** The values that a list of dependencies returned, in the same order. */
 export type DagValues<D extends readonly DagNode<unknown>[]> = {
   -readonly [I in keyof D]: D[I] extends DagNode<infer T> ? T : never;
 };
