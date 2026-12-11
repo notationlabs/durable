@@ -4,7 +4,7 @@
 
 ## Spawning branches and concurrency limits
 
-All three combinators yield their key and cache check, then pass their branch generators and options into the combinator runner:
+`step.all`, `step.race` and `step.dag` yield their key and cache check, then pass their branch generators and options into the combinator runner:
 
 1. `BranchesStepKey` – Identifies the combinator step without acting as a cancellation point.
 2. `StepCacheCheck` – Checks the heap for an already settled `StepBranchesDecision`.
@@ -71,10 +71,10 @@ When all branches suspend or stop without a decision, the combinator collects su
 
 ## Late start in `step.dag`
 
-`step.dag` adds no decision and no record type. It builds a fail-fast `step.all` request (`StepBranches` in `packages/sdk/src/internal/branches.ts`) with two differences:
+`step.dag` adds no decision and no record type. It builds a fail-fast `step.all` request (`StepBranches` in `packages/sdk/src/internal/branches.ts`) that differs in these fields:
 
 - **`branches`** – Each entry is a function `(values) => Branch` that creates the node's generator from its dependencies' values. `step.all` and `step.race` pass functions too, `() => branch`, so the driver always calls the function when a branch starts.
-- **`after`** – For each branch, the indexes of the branches it depends on. A branch index is the node's position in `build`, which is why `build` must declare the same nodes in the same order on every delivery: a `"rejected"` decision stores that index.
+- **`after`** – For each branch, the indexes of the branches it depends on. A branch index is the node's position in `build`. A `"rejected"` decision stores that index, which is why `build` must declare the same nodes in the same order on every delivery.
 
 `runBranches` in `packages/sdk/src/exports/workflow.ts` marks every branch with a non-empty `after` entry as `pending` and starts the others. A pending branch keeps the state `running`, so the combinator cannot settle while it waits. When a branch finishes, `finish` walks the branches that depend on it:
 
@@ -85,7 +85,7 @@ When all branches suspend or stop without a decision, the combinator collects su
 | Threw, suspended or stopped | Set to `blocked`, as are its own pending dependents. It stays pending and is never marked done |
 | Returned, but this or another dependency received the cancellation | Set to `blocked`, as above |
 
-A blocked branch is not marked done because `markDone` calls `evaluate`. When a node threw on the first run but its decision was never recorded, the node replays to the same throw, and `finish` blocks its dependents before it marks the node done. Marking a dependent done at that point would evaluate the combinator while the node still counts as replaying: the combinator would skip the decision and settle as suspended without a suspended branch. A blocked branch that stays pending never counts as replaying, so the first `evaluate` comes from the node's own `markDone`, and it records the decision.
+A blocked branch is not marked done because `markDone` calls `evaluate`. When a node threw on the first run but its decision was never recorded, the node replays to the same throw, and `finish` blocks its dependents before it marks the node done. If `finish` marked a dependent done at that point, `evaluate` would run while the node still counts as replaying. The combinator would then skip the decision and settle as suspended without a suspended branch. A blocked branch that stays pending never counts as replaying, so the first `evaluate` comes from the node's own `markDone`, and it records the decision.
 
 The same code runs on replay. A dependent starts again in the delivery where its last dependency's recorded steps replay to a return, so the driver stores no schedule. A node's value is rebuilt by that replay and is not recorded, which is why a node's value must come from its steps.
 
@@ -93,17 +93,17 @@ A decision does not block a dependent whose dependencies returned. The dependent
 
 ### The decision window
 
-The combinator decides only once no branch is `replaying` (see "Branch abandonment and wake propagation" above), so that the decision's `keys` and `held` cover every step a branch will reach. Late start creates a window in which this check can pass too early: a dependency has finished, but its dependent has not yet started and still has recorded steps to replay. The driver closes the window with two rules:
+The combinator decides only once no branch is `replaying` (see "Branch abandonment and wake propagation" above), so that the decision's `keys` and `held` cover every step a branch will reach. Late start creates a window in which this check can pass too early: a dependency has finished, but its dependent has not yet started and still has recorded steps to replay. The driver closes the window with these rules:
 
 1. **Pending branches never count as replaying.** `DrivenBranch.replaying` returns `false` for a pending branch. A pending branch has no recorded step it can reach until it starts. Counting it would hold every decision until its dependencies finish, including a dependency that is running a live step, so a failure elsewhere would not stop the graph promptly.
 2. **Dependents start before the dependency is marked done.** `finish` starts each dependent, which makes it `replaying`, before it calls `markDone` on the finished branch. Each `markDone` triggers `evaluate`, so no evaluation sees the finished branch done while its dependent is still pending.
 
-Without rule 2, a failure in another branch could be decided in the gap between the two. The dependent's waiters would then be missing from `held`, and the decision write would leave them behind. The test "does not decide between a node returning and its dependents replaying" in `test/concurrent-steps.test.ts` holds a dependency's replay until another node has failed, and checks that the dependent's store waiter is in `held` and deleted.
+If `finish` marked the dependency done before it started the dependent, a failure in another branch could be decided in the gap between the two calls. The dependent's waiters would then be missing from `held`, and the decision write would not delete them. The test "does not decide between a node returning and its dependents replaying" in `test/concurrent-steps.test.ts` pauses a dependency's replay until another node has failed, and checks that the dependent's store waiter is in `held` and deleted.
 
 ### Cancellation and late start
 
-A dependency that catches `WorkflowCancelledError` and returns would otherwise start its dependents, and their first steps would run live in a cancelled execution. `finish` blocks them instead. It does not check for a `"cancelled"` decision, because replay sets a recorded decision before any branch replays: a dependency that returned before the cancellation landed would then block a dependent that started on the first run, and that dependent's recorded cancellation and cleanup would not replay.
+A dependency that catches `WorkflowCancelledError` and returns would otherwise start its dependents, and their first steps would run live in a cancelled execution. `finish` blocks them instead. It does not check for a `"cancelled"` decision, because replay sets a recorded decision before any branch replays. Suppose a dependency returned before the cancellation was delivered, and its dependent started on the first run. A check of the decision would block that dependent on replay, so the dependent's recorded cancellation and cleanup would not replay.
 
 The driver checks the dependencies instead. `drive` calls `DrivenBranch.markCancelled` when it throws a cancellation into a branch, whether `deliverCancellation` delivered it or replay read a `StepCancelled` record. `markCancelled` marks the branch and every branch it is nested in. On the first run, the barrier delivers the cancellation only once every running branch has parked, so a dependency returns after the cancellation exactly when the cancellation was thrown into it. Replay reads the same records, so it blocks the same dependents.
 
-A `"cancelled"` decision settles once every branch is `returned`, `threw` or `blocked`, so a node that cannot start does not hold a cancellation open.
+The combinator settles a `"cancelled"` decision once every branch is `returned`, `threw` or `blocked`, so a node that cannot start does not keep the combinator waiting after a cancellation.

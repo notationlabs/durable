@@ -75,6 +75,42 @@ export const payAndShip = workflow<{ orderId: string }>(async function* (step, e
 });
 ```
 
+### Variables shared between branches
+
+The `charged` example is safe for these reasons:
+
+- Only one branch writes `charged`.
+- The write comes after a recorded step, so replay sets `charged` again when it replays that step.
+- The `catch` block reads `charged` only after `step.all` has finished, so every branch has stopped by then.
+
+**A branch must not read a variable that another branch writes while both branches are running.** This is important because Durable does not record the variable and does not control the order in which branches reach it, so replay can take a different path from the first delivery. In this example, the second branch reads `charged` after its `pack` step, while the first branch may still be running `charge`:
+
+```ts [src/workflows/pay-and-ship.ts]
+// Wrong: whether ship runs depends on which branch reaches charged first
+let charged = false;
+
+yield* step.all("pay-and-ship", [
+  (async function* () {
+    yield* step.run("charge", () => payments.charge(event.params.orderId));
+    charged = true;
+  })(),
+  (async function* () {
+    yield* step.run("pack", () => warehouse.pack(event.params.orderId));
+    if (charged) {                                              // <- read while charge may still run
+      yield* step.run("ship", () => courier.ship(event.params.orderId));
+    }
+  })(),
+]);
+```
+
+On the first delivery, `pack` can finish before `charge`, so `charged` is still false and `ship` does not run. On a later delivery, both recorded steps return at once during replay, so `charge` can finish first, and `ship` then runs as a new step. The replay makes a different choice from the first delivery, and Durable does not raise a replay error. The same applies to `step.race` and `step.dag`.
+
+To share data between branches safely, use one of these patterns:
+
+- **Read after the combinator** – Read the variable only after `step.all`, `step.race` or `step.dag` has returned or thrown, as the `catch` block does in the `charged` example.
+- **Return values from branches** – Return the value from the branch and read it from the combinator's result, which Durable rebuilds from recorded steps.
+- **Order the branches** – If one branch must wait for another branch's result, use [`step.dag`](#stepdag) with an edge between them, or run the two steps one after the other.
+
 ## `step.all`
 
 `step.all(key, branches, options?)` drives every branch concurrently and returns results in branch order as a tuple matching `branches`. An empty array `step.all("empty", [])` returns `[]`.
@@ -211,7 +247,7 @@ The `cdn` node polls over several deliveries, while `queue` and `fn` both finish
 | `node(id, run)` | A node with no dependencies, which starts at once |
 | `node(id, deps, run)` | A node that starts once every node in `deps` has returned |
 
-`node` returns a handle (`DagNode<T>`, where `T` is the node's value). Handles serve three purposes:
+`node` returns a handle (`DagNode<T>`, where `T` is the node's value). You use handles in these ways:
 
 - **Dependencies** – `deps` is an array of handles. `run` receives the values those nodes returned, in the same order and with their types.
 - **Results** – `build` returns a handle, an array of handles, or a plain object whose values are handles. `step.dag` returns the same shape with each handle replaced by its node's value. An empty `[]` or `{}` is allowed and returns at once.
@@ -233,11 +269,11 @@ Node IDs must be non-empty and unique within one `build`. The ID does not prefix
 - **Nodes not started** – A node that has not started when another node fails runs no steps, in this delivery or on replay. This includes every dependent of the failed node. A node whose dependencies return after the failure still starts, so Durable calls its `run`, but the node stops before its first step.
 - **Running nodes** – A running node starts no new step, but a `step.run` callback already in flight finishes and its result is recorded. A node can therefore stop between two of its steps.
 
-The `concurrency` option has the same meaning as in `step.all`: it caps the number of nodes with a live, uncached step in flight. A node that waits for its dependencies holds no slot. `step.dag` has no `mode` option.
+The `concurrency` option has the same meaning as in `step.all`, so it caps the number of nodes with a live, uncached step in flight. A node that waits for its dependencies does not take a slot. `step.dag` has no `mode` option.
 
 ### Rules for replay
 
-`step.dag` records only its outcome under `key`, like `step.all`. On every delivery, Durable calls `build` again and replays each started node through its recorded steps to rebuild the node's value. Five rules follow from that.
+`step.dag` records only its outcome under `key`, like `step.all`. On every delivery, Durable calls `build` again and replays each started node through its recorded steps to rebuild the node's value. The rules below follow from that.
 
 **Rule 1: Nodes created in a loop need explicit step keys.** Nodes use the enclosing `step`, so their step keys are not scoped by node. A step without a key gets a key from its call site, and every node that runs the same function shares that call site. Give each step a key that includes the node:
 
@@ -265,7 +301,7 @@ export const deployAll = workflow<{ resources: Resource[] }>(async function* (st
 
 The `resources` list must be in dependency order, because `nodes.get` only finds nodes that the loop has already declared.
 
-Every declared node runs whether or not `build` returns it, so this `build` returns none. Return only the nodes whose values the workflow uses: returning every node, for example with `Object.fromEntries(nodes)`, copies every node's value into the result, and into the workflow's recorded result if the workflow returns it.
+Every declared node runs whether or not `build` returns it, so this `build` returns none. Return only the nodes whose values the workflow uses. If `build` returns every node, for example with `Object.fromEntries(nodes)`, `step.dag` copies every node's value into its result, and into the workflow's recorded result if the workflow returns it.
 
 **Rule 2: A node's value must come from its steps.** Durable does not record a node's return value. A dependent that starts in a later delivery receives the value that replay rebuilds from the node's recorded steps. A value computed outside a step can differ between deliveries, so two dependents could see two different values without a replay error:
 
@@ -289,9 +325,9 @@ Code in `run` outside steps also runs again on every delivery that replays the n
 
 Dependents of a node receive the same value, so a dependent must not mutate it. Replay can start a set of dependents in the same task where the first run started them in different deliveries, so a mutation that one dependent makes can reach another on one delivery and not on the next.
 
-**Rule 3: `build` must declare the same nodes in the same order on every delivery.** The recorded outcome identifies a failed node by its position in `build`, as `step.all` identifies a branch by its position in the array. If a later delivery declares the nodes in another order, the recorded failure points at the wrong node. Build the graph from the workflow's params or from recorded step values, and iterate them in a fixed order.
+**Rule 3: `build` must declare the same nodes in the same order on every delivery.** Durable records a failed node by its position in `build`, in the same way that `step.all` records a failed branch by its position in the array. If a later delivery declares the nodes in another order, Durable reads the recorded failure as the failure of a different node. Build the graph from the workflow's params or from recorded step values, and iterate them in a fixed order.
 
-**Rule 4: Nodes whose `run` functions capture the same variable must be chained.** A `run` function can capture variables from the code around it: a variable declared in the workflow body or in `build`, a module-level variable, or an object passed in from outside the workflow. `step.dag` only sees what you pass to `node`, which is the id, the dependency handles and `run`. It cannot tell that two `run` functions capture the same variable, and it does not record the variable, so the variable starts empty again on every delivery.
+**Rule 4: Nodes whose `run` functions capture the same variable must be chained.** A `run` function can capture variables from the code around it, such as a variable declared in the workflow body or in `build`, a module-level variable, or an object passed in from outside the workflow. `step.dag` only sees what you pass to `node`, which is the ID, the dependency handles and `run`. It cannot tell that two `run` functions capture the same variable, and it does not record the variable. A variable declared in the workflow body or in `build` starts empty again on every delivery, and a module-level variable keeps whatever earlier deliveries in the same process left in it.
 
 In this example, `a` and `b` both capture `reconciled`, and they are not connected by an edge:
 
@@ -314,16 +350,16 @@ yield* step.dag("deploy", (node) => {
 });
 ```
 
-`a` and `b` run in parallel, so two problems follow:
+`a` and `b` run in parallel, which causes these problems:
 
 - `b` can miss a change that `a` makes while `b` is mid-flight.
-- A replay can make different choices from the first delivery, and no replay error is raised. On replay, recorded steps return at once, so `a` and `b` reach `reconciled` in a different order. Here, `b:refresh` can run on a replay when it did not run on the first delivery.
+- A replay can make different choices from the first delivery, and Durable does not raise a replay error. On replay, recorded steps return at once, so `a` and `b` can reach `reconciled` in a different order. Here, `b:refresh` can run on a replay when it did not run on the first delivery.
 
-Give each node that captures the variable an edge to the node declared before it, for example `node("b", [a], ...)`. Each node then starts only after the previous one has returned, so the nodes use the variable one at a time and in the same order on every delivery. `step.dag` cannot detect a missing edge. Branches of `step.all` that capture the same variable have the same problem.
+Give each node that captures the variable an edge to the node declared before it, for example `node("b", [a], ...)`. Each node then starts only after the previous one has returned, so the nodes use the variable one at a time and in the same order on every delivery. `step.dag` cannot detect a missing edge. [Variables shared between branches](#variables-shared-between-branches) describes the same problem for every combinator.
 
 Values that a node receives through its dependencies are safe, because `step.dag` rebuilds them from step records.
 
-**Rule 5: Large graphs should move work into child workflows.** Each delivery replays every recorded step of every started node, so the cost of a delivery grows with the number of nodes and their steps. A graph of 100 nodes that wakes 20 times replays all of its finished steps on each of those 20 deliveries. Running each node's steps in a child workflow with `step.call` leaves one step per node in the parent, and each child replays only its own steps:
+**Rule 5: Move the work of large graphs into child workflows.** Each delivery replays every recorded step of every started node, so the cost of a delivery grows with the number of nodes and their steps. A graph of 100 nodes that wakes 20 times replays all of its finished steps on each of those 20 deliveries. Running each node's steps in a child workflow with `step.call` leaves one step per node in the parent, and each child replays only its own steps:
 
 ```ts [src/workflows/deploy-all.ts]
 node(resource.id, deps, () =>
@@ -432,5 +468,5 @@ Cleanup steps inside branch error handlers or `finally` blocks – including sus
 
 In `step.dag`, the cancellation also decides which nodes start:
 
-- **Node not started** – A node that is still waiting for a dependency when the cancellation lands does not start. This holds even when the dependency catches the error and returns, so a dependent never runs new steps in a cancelled execution.
-- **Dependencies already returned** – A node whose dependencies returned before the cancellation landed starts, even when they returned in the same delivery, for example by replaying their recorded steps. It receives `WorkflowCancelledError` at its first unfinished step, like any other running node.
+- **Node not started** – A node that is still waiting for a dependency when the cancellation is delivered does not start. This is also true when the dependency catches the error and returns, so a dependent never runs new steps in a cancelled execution.
+- **Dependencies already returned** – A node whose dependencies returned before the cancellation was delivered starts, even when they returned in the same delivery, for example by replaying their recorded steps. It receives `WorkflowCancelledError` at its first unfinished step, like any other running node.
