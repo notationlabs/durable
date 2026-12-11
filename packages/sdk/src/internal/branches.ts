@@ -4,7 +4,7 @@ import {
   type ExecutionCancellation,
 } from "@durable/core";
 
-/** A branch of `step.all` or `step.race`: any step generator. */
+/** A branch of `step.all`, `step.race` or `step.dag`: any step generator. */
 export type Branch<T> = AsyncGenerator<StepResponse, T, any>;
 
 export type BranchResults<B extends readonly Branch<unknown>[]> = {
@@ -35,13 +35,54 @@ export type AllOptions = {
   mode?: "fail-fast" | "settle";
 };
 
+/** Options of `step.dag`. */
+export type DagOptions = Pick<AllOptions, "concurrency">;
+
+declare const nodeValue: unique symbol;
+
+/** The handle that `node` returns in a `step.dag` build. Pass it as a dependency or return it from the build. */
+export class DagNode<T> {
+  // Exists only in the type, so that TypeScript can infer `T` from a handle
+  // and does not treat `DagNode<string>` and `DagNode<number>` as the same type.
+  declare readonly [nodeValue]: T;
+  constructor(readonly id: string) {}
+}
+
+/** The values that a list of dependencies returned, in the same order. */
+export type DagValues<D extends readonly DagNode<unknown>[]> = {
+  -readonly [I in keyof D]: D[I] extends DagNode<infer T> ? T : never;
+};
+
+/** Declares a node of a `step.dag`. `run` receives the values its dependencies returned, in order. */
+export type DagNodeFn = {
+  <T>(id: string, run: () => Branch<T>): DagNode<T>;
+  <const D extends readonly DagNode<unknown>[], T>(
+    id: string,
+    deps: D,
+    run: (values: DagValues<D>) => Branch<T>
+  ): DagNode<T>;
+};
+
+/** What a `step.dag` build returns: a node, an array of nodes, or an object whose values are nodes. */
+export type DagShape =
+  | DagNode<unknown>
+  | readonly DagNode<unknown>[]
+  | { readonly [key: string]: DagNode<unknown> };
+
+/** The value of `step.dag`: the build's shape with each node replaced by the value it returned. */
+export type DagResult<S extends DagShape> =
+  S extends DagNode<infer T>
+    ? T
+    : { -readonly [K in keyof S]: S[K] extends DagNode<infer T> ? T : never };
+
 /** The `StepKey` of a combinator, which is never a cancellation point itself. */
 export class BranchesStepKey extends StepKey {}
 
 /**
- * Yielded by `step.all` and `step.race` after their cache check. The driver
- * drives `branches` concurrently, records the decision under the combinator's
- * key, and resumes the combinator with its value or throws its error.
+ * Yielded by `step.all`, `step.race` and `step.dag` after their cache check.
+ * The driver drives `branches` concurrently, records the decision under the
+ * combinator's key, and resumes the combinator with its value or throws its
+ * error.
  */
 export class StepBranches extends StepResponse {
   static type = "branches";
@@ -51,7 +92,19 @@ export class StepBranches extends StepResponse {
       combinator: "all" | "race";
       mode: "fail-fast" | "settle";
       concurrency: number;
-      branches: readonly Branch<unknown>[];
+      /**
+       * For each branch, the function that creates the branch when it starts.
+       * Under `step.dag`, the function receives the values the branch's
+       * dependencies returned. Under `step.all` and `step.race`, it receives
+       * an empty array.
+       */
+      branches: readonly ((values: unknown[]) => Branch<unknown>)[];
+      /**
+       * Under `step.dag`, the indexes of the branches each branch depends on.
+       * A branch starts once all of them have returned. `step.all` and
+       * `step.race` leave it unset, so every branch starts at once.
+       */
+      after?: readonly (readonly number[])[];
     }
   ) {
     super();
@@ -238,6 +291,20 @@ export class DrivenBranch {
   private acquired: Promise<void> = Promise.resolve();
   private live = false;
   private done = false;
+  /**
+   * Whether this is a `step.dag` branch whose dependencies have not all
+   * returned. The branch cannot reach a recorded step until it starts, and it
+   * starts in the same task in which its last dependency is marked done. A
+   * branch blocked by a dependency that did not return stays pending for the
+   * rest of the delivery.
+   */
+  pending = false;
+  /**
+   * Whether a cancellation was thrown into this branch or into a branch
+   * nested in it, either when the cancellation was delivered or when replay
+   * read its `StepCancelled` record.
+   */
+  cancelled = false;
   /** The combinator this branch reached last. */
   inner: Combinator | undefined;
   /**
@@ -258,7 +325,7 @@ export class DrivenBranch {
    * it, so a branch inside one is caught up once its branches are.
    */
   get replaying(): boolean {
-    if (this.done || this.live) return false;
+    if (this.done || this.live || this.pending) return false;
     if (!this.inner || this.inner.recorded) return true;
     return this.inner.replaying;
   }
@@ -267,6 +334,13 @@ export class DrivenBranch {
   markLive() {
     this.live = true;
     this.notify();
+  }
+
+  /** Marks this branch and the branches it is nested in as cancelled. */
+  markCancelled() {
+    for (let branch: DrivenBranch | undefined = this; branch; branch = branch.parent?.owner) {
+      branch.cancelled = true;
+    }
   }
 
   /** Marks the branch as returned, failed, suspended or stopped. */
