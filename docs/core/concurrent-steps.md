@@ -363,7 +363,7 @@ Any step key an abandoned branch actually reached before the combinator decided 
 
 ## Cancellation
 
-When an execution is cancelled while branches are waiting inside `step.all`, `step.race` or `step.dag`, Durable delivers `WorkflowCancelledError` to every unfinished branch at once. A `step.dag` node that has not started never starts. Unlike losing branch abandonment, each cancelled branch executes its `catch` and `finally` blocks:
+When an execution is cancelled while branches are waiting inside `step.all`, `step.race` or `step.dag`, Durable delivers `WorkflowCancelledError` to every unfinished branch at once. Unlike losing branch abandonment, each cancelled branch executes its `catch` and `finally` blocks:
 
 ```ts [src/workflows/cancel-branches.ts]
 import { WorkflowCancelledError, workflow } from "@notation/durable";
@@ -397,3 +397,8 @@ export const parallelFulfillment = workflow<{ orderId: string }>(async function*
 ```
 
 Cleanup steps inside branch error handlers or `finally` blocks – including suspending delays – run to completion across deliveries. Once every branch finishes, the enclosing combinator throws `WorkflowCancelledError`, even if a branch caught the error and returned a value instead of rethrowing (see [Cancellation](./cancellation.md)).
+
+In `step.dag`, the cancellation also decides which nodes start:
+
+- **Node not started** – A node that is still waiting for a dependency when the cancellation lands does not start. This holds even when the dependency catches the error and returns, so a dependent never runs new steps in a cancelled execution.
+- **Dependencies already returned** – A node whose dependencies returned before the cancellation landed starts, even when they returned in the same delivery, for example by replaying their recorded steps. It receives `WorkflowCancelledError` at its first unfinished step, like any other running node.

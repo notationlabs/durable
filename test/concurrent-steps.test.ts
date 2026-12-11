@@ -916,6 +916,46 @@ const router = {
       return [b, c];
     });
   }),
+  "dag-cancel-caught": workflow(async function* (step) {
+    yield* step.dag("deploy", (node) => {
+      const a = node("a", async function* () {
+        try {
+          yield* step.delay("a-wait", DAY);
+        } catch {
+          observed.push("a caught");
+          return "a recovered";
+        }
+      });
+      const b = node("b", [a], () => {
+        observed.push("b run");
+        return step.run("b", () => work("b", "b"));
+      });
+      const c = node("c", async function* () {
+        try {
+          yield* step.delay("c-wait", DAY);
+        } catch (err) {
+          yield* step.delay("c-cool-off", MINUTE);
+          throw err;
+        }
+      });
+      return [b, c];
+    });
+  }),
+  "dag-cancel-late-start": workflow(async function* (step) {
+    yield* step.dag("deploy", (node) => {
+      const a = node("a", () => step.delay("a-wait", MINUTE));
+      return node("b", [a], async function* () {
+        try {
+          yield* step.run("b", () => work("b", "b"));
+        } catch (err) {
+          observed.push("b caught");
+          yield* step.delay("b-cool-off", MINUTE);
+          yield* step.run("undo-b", () => work("undo-b", 1));
+          throw err;
+        }
+      });
+    });
+  }),
   "dag-nested": workflow(async function* (step) {
     return yield* step.dag("outer", (node) => {
       const inner = node("inner", () =>
@@ -2250,6 +2290,40 @@ describe.each(runtimes)("concurrent steps on $name", ({ create }) => {
       expect(ran).toEqual([]);
       expect(await readStep("a-wait")).toMatchObject({ type: "step-cancelled" });
       expect(await readStep("c-wait")).toMatchObject({ type: "step-cancelled" });
+      expect(await readStep("deploy")).toMatchObject({ decision: "cancelled" });
+    });
+
+    test("a dependent of a node that catches the cancellation and returns does not start, on the first run or on replay", async () => {
+      await admit("dag-cancel-caught");
+      expect(await deliver()).toEqual({ status: "suspended", wakeAt: START + DAY });
+      await runtime.executions.cancel({ executionId: ORDER });
+      expect(await deliver()).toEqual({ status: "suspended", wakeAt: START + MINUTE });
+      expect(observed).toEqual(["a caught"]);
+      expect(await readStep("b")).toBeNull();
+
+      // Replay reads the recorded cancellation, and a returns again.
+      advance(MINUTE);
+      expect(await deliver()).toEqual({ status: "cancelled" });
+      expect(observed).toEqual(["a caught", "a caught"]);
+      expect(ran).toEqual([]);
+      expect(await readStep("b")).toBeNull();
+      expect(await readStep("deploy")).toMatchObject({ decision: "cancelled" });
+    });
+
+    test("a dependent whose dependency finished before the cancellation starts in the cancelling delivery and receives the cancellation", async () => {
+      await admit("dag-cancel-late-start");
+      expect(await deliver()).toEqual({ status: "suspended", wakeAt: START + MINUTE });
+      advance(MINUTE);
+      await runtime.executions.cancel({ executionId: ORDER });
+      expect(await deliver()).toEqual({ status: "suspended", wakeAt: START + 2 * MINUTE });
+      expect(observed).toEqual(["b caught"]);
+      expect(await readStep("b")).toMatchObject({ type: "step-cancelled" });
+
+      // Replay starts b again, so its cleanup continues.
+      advance(MINUTE);
+      expect(await deliver()).toEqual({ status: "cancelled" });
+      expect(observed).toEqual(["b caught", "b caught"]);
+      expect(ran).toEqual(["undo-b"]);
       expect(await readStep("deploy")).toMatchObject({ decision: "cancelled" });
     });
 

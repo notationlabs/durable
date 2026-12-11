@@ -314,6 +314,7 @@ export function workflow<
         let thrown: { err: unknown } | undefined;
         if (cached?.meta.done && recorded instanceof StepCancelled) {
           thrown = { err: recorded.err };
+          branch.markCancelled();
         } else if (!isCombinator && isUnfinishedStep(cached, recorded, clock())) {
           // A combinator is not a cancellation point. A store or join wait
           // checks its condition before it counts as caught up, so a wait
@@ -328,6 +329,7 @@ export function workflow<
             const err = await barrier.park(branch, stepKey, stepAttempt);
             if (err === STOPPED) return { status: "stopped" };
             thrown = { err };
+            branch.markCancelled();
           }
         }
         // A stopped branch still starts the branches of a combinator it
@@ -618,9 +620,9 @@ export function workflow<
     }
 
     /**
-     * Drives the branches of `step.all` or `step.race` concurrently, records
-     * the decision under `stepKey` once the combinator settles, and resolves
-     * once no branch is running. A `recorded` decision is applied to the
+     * Drives the branches of `step.all`, `step.race` or `step.dag`
+     * concurrently, records the decision under `stepKey` once the combinator
+     * settles, and resolves once no branch is running. A `recorded` decision is applied to the
      * branches' replay instead; under `rejected` or `won`, the other branches
      * stop where the record says. Rejects with an error that ends the
      * delivery.
@@ -768,12 +770,21 @@ export function workflow<
           // evaluation sees the combinator caught up while a dependent still
           // has recorded steps to replay.
           for (const j of dependents[i]!) {
-            if (states[j]!.status !== "running" || !children[j]!.pending) continue;
-            if (state.status !== "returned") {
+            if (!notStarted(j)) continue;
+            if (
+              state.status !== "returned" ||
+              after![j]!.some((d) => children[d]!.cancelled)
+            ) {
               // A dependency that did not return keeps the dependent from
-              // starting in this delivery. A dependent that a decision
-              // stopped still starts, and stops at its first step, so that
-              // replay, which starts it, runs the same code.
+              // starting in this delivery. So does a dependency that caught
+              // the cancellation and returned: the execution is cancelled,
+              // and a node that starts would run its steps live. This checks
+              // the dependencies rather than the `cancelled` decision,
+              // because replay sets that decision before a dependency that
+              // returned before the cancellation replays to its return.
+              // A dependent that a `rejected` decision stopped still starts,
+              // and stops at its first step, so that replay, which starts it,
+              // runs the same code.
               markBlocked(j);
             } else if (after![j]!.every((d) => states[d]!.status === "returned")) {
               start(children[j]!, after![j]!.map((d) => (states[d] as { value: unknown }).value));
@@ -782,13 +793,15 @@ export function workflow<
           child.markDone();
           barrier.leave();
         };
+        // Under `step.dag`, a branch whose dependencies have not all returned.
+        const notStarted = (j: number) => states[j]!.status === "running" && children[j]!.pending;
         // A blocked branch never starts, so it stays pending and is never
         // marked done: marking it done would evaluate the combinator while
         // the dependency that blocked it may still be replaying.
         const markBlocked = (j: number) => {
           states[j] = { status: "blocked" };
           for (const k of dependents[j]!) {
-            if (states[k]!.status === "running" && children[k]!.pending) markBlocked(k);
+            if (notStarted(k)) markBlocked(k);
           }
         };
         const start = (child: DrivenBranch, values: unknown[]) => {

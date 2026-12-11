@@ -83,6 +83,7 @@ When all branches suspend or stop without a decision, the combinator collects su
 | Returned, and every other dependency has returned | Started with the dependencies' values in `after` order |
 | Returned, but another dependency has not | Stays pending |
 | Threw, suspended or stopped | Set to `blocked`, as are its own pending dependents. It stays pending and is never marked done |
+| Returned, but this or another dependency received the cancellation | Set to `blocked`, as above |
 
 A blocked branch is not marked done because `markDone` calls `evaluate`. When a node threw on the first run but its decision was never recorded, the node replays to the same throw, and `finish` blocks its dependents before it marks the node done. Marking a dependent done at that point would evaluate the combinator while the node still counts as replaying: the combinator would skip the decision and settle as suspended without a suspended branch. A blocked branch that stays pending never counts as replaying, so the first `evaluate` comes from the node's own `markDone`, and it records the decision.
 
@@ -98,5 +99,11 @@ The combinator decides only once no branch is `replaying` (see "Branch abandonme
 2. **Dependents start before the dependency is marked done.** `finish` starts each dependent, which makes it `replaying`, before it calls `markDone` on the finished branch. Each `markDone` triggers `evaluate`, so no evaluation sees the finished branch done while its dependent is still pending.
 
 Without rule 2, a failure in another branch could be decided in the gap between the two. The dependent's waiters would then be missing from `held`, and the decision write would leave them behind. The test "does not decide between a node returning and its dependents replaying" in `test/concurrent-steps.test.ts` holds a dependency's replay until another node has failed, and checks that the dependent's store waiter is in `held` and deleted.
+
+### Cancellation and late start
+
+A dependency that catches `WorkflowCancelledError` and returns would otherwise start its dependents, and their first steps would run live in a cancelled execution. `finish` blocks them instead. It does not check for a `"cancelled"` decision, because replay sets a recorded decision before any branch replays: a dependency that returned before the cancellation landed would then block a dependent that started on the first run, and that dependent's recorded cancellation and cleanup would not replay.
+
+The driver checks the dependencies instead. `drive` calls `DrivenBranch.markCancelled` when it throws a cancellation into a branch, whether `deliverCancellation` delivered it or replay read a `StepCancelled` record. `markCancelled` marks the branch and every branch it is nested in. On the first run, the barrier delivers the cancellation only once every running branch has parked, so a dependency returns after the cancellation exactly when the cancellation was thrown into it. Replay reads the same records, so it blocks the same dependents.
 
 A `"cancelled"` decision settles once every branch is `returned`, `threw` or `blocked`, so a node that cannot start does not hold a cancellation open.

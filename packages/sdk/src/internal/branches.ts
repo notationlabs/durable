@@ -4,7 +4,7 @@ import {
   type ExecutionCancellation,
 } from "@durable/core";
 
-/** A branch of `step.all` or `step.race`: any step generator. */
+/** A branch of `step.all`, `step.race` or `step.dag`: any step generator. */
 export type Branch<T> = AsyncGenerator<StepResponse, T, any>;
 
 export type BranchResults<B extends readonly Branch<unknown>[]> = {
@@ -75,9 +75,10 @@ export type DagResult<S extends DagShape> =
 export class BranchesStepKey extends StepKey {}
 
 /**
- * Yielded by `step.all` and `step.race` after their cache check. The driver
- * drives `branches` concurrently, records the decision under the combinator's
- * key, and resumes the combinator with its value or throws its error.
+ * Yielded by `step.all`, `step.race` and `step.dag` after their cache check.
+ * The driver drives `branches` concurrently, records the decision under the
+ * combinator's key, and resumes the combinator with its value or throws its
+ * error.
  */
 export class StepBranches extends StepResponse {
   static type = "branches";
@@ -291,6 +292,11 @@ export class DrivenBranch {
    * delivery.
    */
   pending = false;
+  /**
+   * Whether a cancellation was thrown into this branch or a branch nested in
+   * it, when delivered or on replay of its record.
+   */
+  cancelled = false;
   /** The combinator this branch reached last. */
   inner: Combinator | undefined;
   /**
@@ -320,6 +326,13 @@ export class DrivenBranch {
   markLive() {
     this.live = true;
     this.notify();
+  }
+
+  /** Marks this branch and the branches it is nested in as cancelled. */
+  markCancelled() {
+    for (let branch: DrivenBranch | undefined = this; branch; branch = branch.parent?.owner) {
+      branch.cancelled = true;
+    }
   }
 
   /** Marks the branch as returned, failed, suspended or stopped. */
