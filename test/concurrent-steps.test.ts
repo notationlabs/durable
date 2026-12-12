@@ -47,6 +47,8 @@ let ran: string[] = [];
 let observed: unknown[] = [];
 let inFlight = 0;
 let maxInFlight = 0;
+/** Nodes of `dag-deep-chain` that started, other than the root and `shared`. */
+let started = 0;
 const gates = new Map<string, Gate>();
 
 class Gate {
@@ -786,6 +788,163 @@ const router = {
     yield* step.delay("after", MINUTE);
     return "done";
   }),
+  "fails-during-replay": workflow(async function* (step, event) {
+    const { combinator } = event.params as { combinator: "all" | "dag" };
+    // Slow is still replaying when bad throws, so the decision has to wait.
+    const bad = async function* () {
+      yield* step.delay("bad-wait", MINUTE);
+      yield* step.run("bad", () => fail("bad"));
+    };
+    const slow = async function* () {
+      yield* step.run("slow", () => work("slow", "slow"));
+      yield* step.delay("slow-wait", DAY);
+    };
+    const later = async function* () {
+      yield* step.delay("later-wait", MINUTE);
+      yield* step.run("later", () => work("later", "later"));
+    };
+    const nested = async function* () {
+      yield* step.delay("nested-wait", MINUTE);
+      yield* step.all("inner", [
+        step.run("inner-x", () => work("inner-x", "x")),
+        step.run("inner-y", () => work("inner-y", "y")),
+      ]);
+    };
+    try {
+      if (combinator === "all") {
+        yield* step.all("deploy", [bad(), slow(), later(), nested()]);
+      } else {
+        yield* step.dag("deploy", (node) => {
+          node("bad", bad);
+          node("slow", slow);
+          const wait = node("wait", () => step.delay("later-wait", MINUTE));
+          node("later", [wait], () => step.run("later", () => work("later", "later")));
+          node("nested", nested);
+          return [];
+        });
+      }
+    } catch (err) {
+      observed.push(describeError(err));
+    }
+    return "done";
+  }),
+  "fails-with-queued-step": workflow(async function* (step) {
+    try {
+      yield* step.dag(
+        "deploy",
+        (node) => {
+          node("replays", async function* () {
+            yield* step.run("replays", () => work("replays", 1));
+            yield* step.delay("replays-wait", DAY);
+          });
+          const wait = node("wait", () => step.delay("wait", MINUTE));
+          node("running", [wait], () => step.run("running", () => work("running", 1)));
+          node("queued", [wait], () => step.run("queued", () => work("queued", 1)));
+          node("bad", [wait], async function* () {
+            await gates.get("bad")?.pass();
+            throw new Error("bad failed");
+          });
+          return [];
+        },
+        { concurrency: 1 }
+      );
+    } catch (err) {
+      observed.push(describeError(err));
+    }
+    return "done";
+  }),
+  "fails-while-cancelling": workflow(async function* (step) {
+    yield* step.dag("deploy", (node) => {
+      node("bad", async function* () {
+        yield* step.delay("bad-wait", MINUTE);
+        throw new Error("bad failed");
+      });
+      node("cleans-up", async function* () {
+        try {
+          yield* step.delay("wait", DAY);
+        } catch (err) {
+          yield* step.run("undo", () => work("undo", 1));
+          throw err;
+        }
+      });
+      return [];
+    });
+  }),
+  "dag-deep-chain": workflow(async function* (step, event) {
+    const { length, root } = event.params as { length: number; root: "sleeps" | "throws" };
+    try {
+      yield* step.dag("deploy", (node) => {
+        const first = node("root", async function* () {
+          yield* step.delay("sleep", MINUTE);
+          if (root === "throws") throw new Error("root failed");
+        });
+        let last = first;
+        for (let i = 0; i < length; i++) {
+          last = node(`chain-${i}`, [last], async function* () {
+            started++;
+          });
+        }
+        // Reached from the root directly and at the end of the chain.
+        node("shared", [first, last], () => step.run("shared", () => work("shared", 1)));
+        return [];
+      });
+    } catch (err) {
+      observed.push(describeError(err));
+    }
+    return "done";
+  }),
+  "dag-outcome-map": workflow(async function* (step) {
+    // The pattern the notation reconciler uses: nodes report outcomes in a
+    // map that is rebuilt on each delivery, and build returns no nodes. The
+    // function in each outcome cannot be recorded.
+    type Outcome = { status: "done" | "failed" | "blocked"; describe(): string };
+    const outcomes = new Map<string, Outcome>();
+    const outcome = (id: string, status: Outcome["status"]) => {
+      const value = { status, describe: () => `${id} ${status}` };
+      outcomes.set(id, value);
+      return value;
+    };
+    const ids = ["bad", "dependent", "independent"];
+    yield* step.dag("deploy", (node) => {
+      const bad = node("bad", async function* () {
+        try {
+          yield* step.run("bad", () => fail("bad"));
+          return outcome("bad", "done");
+        } catch {
+          return outcome("bad", "failed");
+        }
+      });
+      node("dependent", [bad], async function* ([dependency]) {
+        if (dependency.status !== "done") return outcome("dependent", "blocked");
+        yield* step.run("dependent", () => work("dependent", 1));
+        return outcome("dependent", "done");
+      });
+      node("independent", async function* () {
+        yield* step.run("independent", () => work("independent", 1));
+        return outcome("independent", "done");
+      });
+      return [];
+    });
+    observed.push(ids.map((id) => outcomes.get(id)!.describe()));
+    yield* step.delay("after", MINUTE);
+    return ids.map((id) => outcomes.get(id)!.status);
+  }),
+  "dag-one-slot": workflow(async function* (step) {
+    yield* step.dag(
+      "deploy",
+      (node) => {
+        const root = node("root", () => step.delay("root-wait", MINUTE));
+        node("live", [root], () => step.run("live", () => work("live", 1)));
+        const cached = node("cached", () => step.run("cached", () => work("cached", "cached")));
+        node("reader", [cached], async function* ([value]) {
+          observed.push(value);
+        });
+        return [];
+      },
+      { concurrency: 1 }
+    );
+    return "done";
+  }),
   "dag-late-return": workflow(async function* (step) {
     try {
       yield* step.dag("deploy", (node) => {
@@ -1019,6 +1178,7 @@ const runtimes: { name: string; create(): Harness }[] = [
 beforeEach(() => {
   ran = [];
   observed = [];
+  started = 0;
   inFlight = 0;
   maxInFlight = 0;
   gates.clear();
@@ -2185,6 +2345,149 @@ describe.each(runtimes)("concurrent steps on $name", ({ create }) => {
       });
       expect(harness.storeWaiters()).toEqual([]);
       expect(observed).toEqual([{ name: "Error", message: "c failed" }]);
+    });
+
+    test.each(["all", "dag"] as const)(
+      "%s: a step reached while another branch is still replaying does not run after a failure",
+      async (combinator) => {
+        await admit("fails-during-replay", { combinator });
+        expect(await deliver()).toEqual({ status: "suspended", wakeAt: START + MINUTE });
+        expect(ran).toEqual(["slow"]);
+
+        // Slow replays only after later has reached its step, and later
+        // reaches its step only after bad has failed.
+        const readStepOf = runtime.heap.readStep.bind(runtime.heap);
+        const reached = new Set<string>();
+        vi.spyOn(runtime.heap, "readStep").mockImplementation(async (params) => {
+          const { stepKey } = params;
+          reached.add(stepKey);
+          if (stepKey === "slow") {
+            await until(() => ["later", "inner-x", "inner-y"].every((key) => reached.has(key)));
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+          if (stepKey === "later-wait" || stepKey === "nested-wait") {
+            await until(async () => (await readStepOf({ ...params, stepKey: "bad" })) !== null);
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+          return readStepOf(params);
+        });
+        advance(MINUTE);
+        const lease = (await claim())!;
+        expect(await run(lease)).toEqual({ status: "completed", result: "done" });
+        expect(await readStep("deploy")).toMatchObject({
+          decision: "rejected",
+          index: 0,
+          keys: expect.arrayContaining(["slow", "slow-wait", "later", "inner", "inner-x", "inner-y"]),
+          held: expect.arrayContaining(["slow-wait", "later", "inner-x", "inner-y"]),
+        });
+
+        // The first delivery is not acknowledged, so the same lease runs again.
+        expect(await run(lease)).toEqual({ status: "completed", result: "done" });
+        expect(ran).toEqual(["slow", "bad"]);
+        for (const stepKey of ["later", "inner", "inner-x", "inner-y"]) {
+          expect(await readStep(stepKey)).toBeNull();
+        }
+        const failure = { name: "Error", message: "bad failed" };
+        expect(observed).toEqual([failure, failure]);
+      }
+    );
+
+    test("a step queued for a slot when a node fails does not run, although another node is still replaying", async () => {
+      const bad = closeGate("bad");
+      const running = closeGate("running");
+      await admit("fails-with-queued-step");
+      expect(await deliver()).toEqual({ status: "suspended", wakeAt: START + MINUTE });
+
+      const replay = new Gate();
+      const readStepOf = runtime.heap.readStep.bind(runtime.heap);
+      vi.spyOn(runtime.heap, "readStep").mockImplementation(async (params) => {
+        if (params.stepKey === "replays") await replay.pass();
+        return readStepOf(params);
+      });
+      advance(MINUTE);
+      const delivery = deliver();
+      await Promise.all([bad.entered, running.entered, replay.entered]);
+      bad.open();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      // Releases the slot that queued waits for.
+      running.open();
+      await until(async () => (await readStep("running")) !== null);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(await readStep("deploy")).toBeNull();
+      replay.open();
+      expect(await delivery).toEqual({ status: "completed", result: "done" });
+      expect(ran).toEqual(["replays", "running"]);
+      expect(await readStep("queued")).toBeNull();
+      expect(observed).toEqual([{ name: "Error", message: "bad failed" }]);
+    });
+
+    test("a node that fails while a cancellation is pending does not stop the cancellation or another node's cleanup", async () => {
+      await admit("fails-while-cancelling");
+      expect(await deliver()).toEqual({ status: "suspended", wakeAt: START + MINUTE });
+      advance(MINUTE);
+      await runtime.executions.cancel({ executionId: ORDER });
+      expect(await deliver()).toEqual({ status: "cancelled" });
+      expect(ran).toEqual(["undo"]);
+      expect(await readStep("deploy")).toMatchObject({ decision: "cancelled" });
+    });
+
+    test.each(["sleeps", "throws"] as const)(
+      "a chain of 20,000 nodes is blocked without overflowing the call stack when its root %s",
+      async (root) => {
+        const length = 20_000;
+        await admit("dag-deep-chain", { length, root });
+        expect(await deliver()).toEqual({ status: "suspended", wakeAt: START + MINUTE });
+        expect(started).toBe(0);
+
+        advance(MINUTE);
+        expect(await deliver()).toEqual({ status: "completed", result: "done" });
+        if (root === "throws") {
+          expect(started).toBe(0);
+          expect(ran).toEqual([]);
+          expect(observed).toEqual([{ name: "Error", message: "root failed" }]);
+        } else {
+          expect(started).toBe(length);
+          expect(ran).toEqual(["shared"]);
+          expect(observed).toEqual([]);
+        }
+      }
+    );
+
+    test("nodes that report outcomes in a map report the same outcomes on replay, and their values are not recorded", async () => {
+      await admit("dag-outcome-map");
+      expect(await deliver()).toEqual({ status: "suspended", wakeAt: START + MINUTE });
+      const { attempt, done, ...decision } = (await readStep("deploy"))!;
+      expect(decision).toEqual({ type: "branches-decision", decision: "fulfilled" });
+
+      advance(MINUTE);
+      expect(await deliver()).toEqual({
+        status: "completed",
+        result: ["failed", "blocked", "done"],
+      });
+      const outcomes = ["bad failed", "dependent blocked", "independent done"];
+      expect(observed).toEqual([outcomes, outcomes]);
+      expect(ran.sort()).toEqual(["bad", "independent"]);
+    });
+
+    test("with concurrency: 1, a suspended node takes no slot, and a recorded node replays while another node uses the slot", async () => {
+      await admit("dag-one-slot");
+      expect(await deliver()).toEqual({ status: "suspended", wakeAt: START + MINUTE });
+      expect(ran).toEqual(["cached"]);
+      expect(observed).toEqual(["cached"]);
+
+      const live = closeGate("live");
+      const readStepOf = runtime.heap.readStep.bind(runtime.heap);
+      vi.spyOn(runtime.heap, "readStep").mockImplementation(async (params) => {
+        if (params.stepKey === "cached") await live.entered;
+        return readStepOf(params);
+      });
+      advance(MINUTE);
+      const delivery = deliver();
+      await until(() => observed.length === 2);
+      expect(await readStep("live")).toBeNull();
+      live.open();
+      expect(await delivery).toEqual({ status: "completed", result: "done" });
+      expect(ran).toEqual(["cached", "live"]);
     });
 
     test("a dependent whose dependency returns after a decision calls run on the first run and on replay, and runs no step", async () => {

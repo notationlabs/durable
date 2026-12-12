@@ -218,6 +218,14 @@ export class Combinator {
   recorded = false;
   /** An error that ends the delivery, raised by one of the branches. */
   fatal: { err: unknown } | undefined;
+  /**
+   * Whether a branch of a fail-fast `all` threw, so the combinator will decide
+   * `rejected`. The decision waits until the other branches have replayed
+   * their recorded steps. Meanwhile, those branches start no new work.
+   */
+  failing = false;
+  /** How many of its branches are `replaying`. */
+  replayingCount = 0;
   /** Step keys each branch and its nested branches reached, by branch index. */
   readonly keys: string[][] = [];
   /** Under a recorded `rejected` or `won`, the record's `keys` and `held`. */
@@ -278,11 +286,6 @@ export class Combinator {
     this.branches.forEach((branch, i) => i !== index && collect(branch));
     return held;
   }
-
-  /** Whether one of its branches may still reach a recorded step. */
-  get replaying(): boolean {
-    return this.branches.some((branch) => branch.replaying);
-  }
 }
 
 /** The workflow itself, or one branch of a combinator. */
@@ -291,6 +294,8 @@ export class DrivenBranch {
   private acquired: Promise<void> = Promise.resolve();
   private live = false;
   private done = false;
+  /** Whether the parent's `replayingCount` includes this branch. */
+  private counted = false;
   /**
    * Whether this is a `step.dag` branch whose dependencies have not all
    * returned. The branch cannot reach a recorded step until it starts, and it
@@ -298,7 +303,7 @@ export class DrivenBranch {
    * branch blocked by a dependency that did not return stays pending for the
    * rest of the delivery.
    */
-  pending = false;
+  pending: boolean;
   /**
    * Whether a cancellation was thrown into this branch or into a branch
    * nested in it, either when the cancellation was delivered or when replay
@@ -315,8 +320,12 @@ export class DrivenBranch {
 
   constructor(
     readonly parent?: Combinator,
-    readonly index = 0
-  ) {}
+    readonly index = 0,
+    pending = false
+  ) {
+    this.pending = pending;
+    this.recount();
+  }
 
   /**
    * Whether the branch may still reach a recorded step in this delivery. A
@@ -327,12 +336,39 @@ export class DrivenBranch {
   get replaying(): boolean {
     if (this.done || this.live || this.pending) return false;
     if (!this.inner || this.inner.recorded) return true;
-    return this.inner.replaying;
+    return this.inner.replayingCount > 0;
+  }
+
+  /**
+   * Updates the parent's `replayingCount` after a change to this branch. A
+   * change there can change whether the branch above is replaying, so this
+   * continues upwards until a branch is unchanged.
+   */
+  private recount() {
+    for (let branch: DrivenBranch = this; branch.parent; branch = branch.parent.owner) {
+      const { replaying } = branch;
+      if (replaying === branch.counted) return;
+      branch.counted = replaying;
+      branch.parent.replayingCount += replaying ? 1 : -1;
+    }
+  }
+
+  /** Marks a pending branch as started. */
+  markStarted() {
+    this.pending = false;
+    this.recount();
+  }
+
+  /** Sets the combinator this branch reached. Its branches must already exist. */
+  enter(combinator: Combinator) {
+    this.inner = combinator;
+    this.recount();
   }
 
   /** Marks the branch as at a step that needs new work. */
   markLive() {
     this.live = true;
+    this.recount();
     this.notify();
   }
 
@@ -346,6 +382,7 @@ export class DrivenBranch {
   /** Marks the branch as returned, failed, suspended or stopped. */
   markDone() {
     this.done = true;
+    this.recount();
     this.notify();
   }
 
@@ -363,6 +400,19 @@ export class DrivenBranch {
   get stopped(): boolean {
     for (let branch: DrivenBranch = this; branch.parent; branch = branch.parent.owner) {
       if (branch.parent.stops(branch)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Whether this branch must start no new work: it is stopped, or a
+   * combinator above it is failing. A halted branch that is not stopped still
+   * replays its recorded steps, because the decision lists the keys it reached.
+   */
+  get halted(): boolean {
+    if (this.stopped) return true;
+    for (let combinator = this.parent; combinator; combinator = combinator.owner.parent) {
+      if (combinator.failing) return true;
     }
     return false;
   }
