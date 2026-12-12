@@ -178,7 +178,7 @@ export class Limiter {
  * Orders a combinator's decision write against the runtime calls in its
  * branches. The write waits for the calls already in flight. Calls made
  * after the write starts wait for it to finish. Work done in shared mode
- * checks first whether its branch has stopped, so no waiter is registered
+ * checks first whether its branch is halted, so no waiter is registered
  * after the decision write deleted the waiters of stopped branches.
  */
 export class DecisionLock {
@@ -219,9 +219,10 @@ export class Combinator {
   /** An error that ends the delivery, raised by a branch or a nested branch. */
   fatal: { err: unknown } | undefined;
   /**
-   * Whether a branch of a fail-fast `all` threw, so the combinator will decide
-   * `rejected`. The decision waits until the other branches have replayed
-   * their recorded steps. Meanwhile, those branches start no new work.
+   * Whether a branch of a fail-fast `all` threw before the combinator decided.
+   * The other branches start no new work. They still replay their recorded
+   * steps, because a `rejected` decision lists the keys they reached. This
+   * stays unset while a cancellation is pending.
    */
   failing = false;
   /** How many of its branches are `replaying`. */
@@ -370,7 +371,10 @@ export class DrivenBranch {
     this.recount();
   }
 
-  /** Sets the combinator this branch reached. Its branches must already exist. */
+  /**
+   * Sets the combinator this branch reached. Create the combinator's branches
+   * first, because they set the `replayingCount` that is read here.
+   */
   enter(combinator: Combinator) {
     this.inner = combinator;
     this.recount();

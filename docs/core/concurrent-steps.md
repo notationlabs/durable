@@ -266,7 +266,7 @@ Node IDs must be non-empty and unique within one `build`. The ID does not prefix
 `step.dag` fails fast in the same way as `step.all`:
 
 - **First failure** – `step.dag` throws the first error a node throws, unchanged, and records the rejection under `key`.
-- **Nodes not started** – A node that has not started when another node fails runs no steps, in this delivery or on replay. This includes every dependent of the failed node. A node whose dependencies return after the failure still starts, so Durable calls its `run`, but the node stops before its first step. There is an exception when the delivery ends after the failure but before `step.dag` records it, for example because the process crashed. The next delivery replays the graph, and a node can start a step before the failed node throws again.
+- **Nodes not started** – A node that has not started when another node fails runs no steps, in this delivery or on replay. This includes every dependent of the failed node. A node whose dependencies return after the failure still starts, so Durable calls its `run`, but the node stops before its first step. See [Losing branch abandonment](#losing-branch-abandonment) for the exceptions.
 - **Running nodes** – A running node starts no new step, but a `step.run` callback already in flight finishes and its result is recorded. A node can therefore stop between two of its steps.
 
 The `concurrency` option has the same meaning as in `step.all`, so it caps the number of nodes with a live, uncached step in flight. A node that waits for its dependencies does not take a slot. `step.dag` has no `mode` option.
@@ -390,6 +390,13 @@ When `step.race` chooses a winner or a fail-fast `step.all` or `step.dag` hits i
 - **No `catch` or `finally` execution** – Generator `catch` and `finally` blocks in abandoned branches do not run.
 - **Waiter cleanup** – Pending store, join, and effect waiters belonging to abandoned branches are deleted when the decision is recorded so late events do not wake the workflow.
 - **Replay boundary** – Later deliveries replay abandoned branches only up to the steps they reached before the decision.
+
+A fail-fast `step.all` or `step.dag` can still start a step in these cases:
+
+- **A queued step** – A failed step releases its `concurrency` slot before its branch throws, because the branch can still catch the error. A step that was waiting for that slot can start.
+- **After a crash** – If the delivery ends after the failure but before the failure is recorded under `key`, the next delivery replays every branch. Another branch can start a step before the failed branch throws again.
+
+In both cases the combinator throws the failure, and the result of the extra step is recorded but not used.
 
 An in-flight `step.run` callback in a losing branch is not aborted mid-execution. Durable waits for that running step callback to finish and records its outcome before acknowledging the delivery, though the branch generator never resumes past it.
 
