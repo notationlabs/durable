@@ -102,6 +102,7 @@
 
 - `createSqliteDb` sets `busy_timeout` before it switches the file to WAL, and retries the switch while SQLite reports `SQLITE_BUSY`, for up to 5 seconds. A process that opened a file while another process was opening it, such as a second server or a worker, used to throw `database is locked` at once.
 - When a branch of a fail-fast `step.all` throws while another branch is still replaying recorded steps, the remaining branches no longer start new steps before the failure is recorded. Those steps used to run, although `step.all` then threw the failure.
+- When a heap or runtime call fails inside a combinator nested in another `step.all` or `step.race`, the outer combinator no longer records its outcome in that delivery. It could list only some of the steps that the nested branches had reached, and the next delivery then failed the execution with `no longer reaches its recorded outcome on replay`.
 - A `when` selector that throws records the error as the step's outcome, as `select` and `take` already did. The error used to escape the step unrecorded, so a workflow that caught it failed with `Workflow yielded an invalid step` or `Cannot record a step-key step response`.
 
 ## 0.6.1 - 2026-10-29

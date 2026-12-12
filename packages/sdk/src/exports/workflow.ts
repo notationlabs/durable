@@ -762,7 +762,7 @@ export function workflow<
               })
             )
             .catch((err) => {
-              combinator.fatal ??= { err };
+              combinator.endDelivery(err);
               barrier.releaseStopped();
             })
             .finally(() => {
@@ -844,7 +844,7 @@ export function workflow<
                 finish(child, { status: "threw", err: err.err });
                 return;
               }
-              combinator.fatal ??= { err: err instanceof WorkflowThrew ? err.err : err };
+              combinator.endDelivery(err instanceof WorkflowThrew ? err.err : err);
               barrier.releaseStopped();
               finish(child, { status: "stopped" });
             }

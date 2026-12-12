@@ -828,6 +828,29 @@ const router = {
     }
     return "done";
   }),
+  "fails-beside-nested-replay": workflow(async function* (step) {
+    try {
+      yield* step.all("outer", [
+        (async function* () {
+          yield* step.delay("bad-wait", MINUTE);
+          throw new Error("bad failed");
+        })(),
+        step.all("middle", [
+          step.delay("flaky", DAY),
+          (async function* () {
+            yield* step.all("recorded", [
+              step.run("a", () => work("a", 1)),
+              step.run("b", () => work("b", 1)),
+            ]);
+            yield* step.delay("wait", DAY);
+          })(),
+        ]),
+      ]);
+    } catch (err) {
+      observed.push(describeError(err));
+    }
+    return "done";
+  }),
   "fails-with-queued-step": workflow(async function* (step) {
     try {
       yield* step.dag(
@@ -2391,6 +2414,35 @@ describe.each(runtimes)("concurrent steps on $name", ({ create }) => {
         expect(observed).toEqual([failure, failure]);
       }
     );
+
+    test("a heap error in a nested combinator ends the delivery before an outer combinator decides from a partial replay", async () => {
+      await admit("fails-beside-nested-replay");
+      expect(await deliver()).toEqual({ status: "suspended", wakeAt: START + MINUTE });
+
+      // Bad throws first. The read of flaky then fails while b is replaying.
+      const readStepOf = runtime.heap.readStep.bind(runtime.heap);
+      const spy = vi.spyOn(runtime.heap, "readStep").mockImplementation(async (params) => {
+        if (params.stepKey === "flaky") {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          throw new Error("heap unavailable");
+        }
+        if (params.stepKey === "b") await new Promise((resolve) => setTimeout(resolve, 60));
+        return readStepOf(params);
+      });
+      advance(MINUTE);
+      const lease = (await claim())!;
+      expect(InfrastructureError.is(await run(lease).catch((err: unknown) => err))).toBe(true);
+      expect(await readStep("outer")).toBeNull();
+
+      spy.mockRestore();
+      expect(await run(lease)).toEqual({ status: "completed", result: "done" });
+      expect(observed).toEqual([{ name: "Error", message: "bad failed" }]);
+      expect(await readStep("outer")).toMatchObject({
+        decision: "rejected",
+        index: 0,
+        keys: expect.arrayContaining(["a", "b", "wait"]),
+      });
+    });
 
     test("a step queued for a slot when a node fails does not run, although another node is still replaying", async () => {
       const bad = closeGate("bad");

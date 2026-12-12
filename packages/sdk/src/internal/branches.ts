@@ -216,7 +216,7 @@ export class Combinator {
   decision: BranchesDecision | undefined;
   /** Whether the decision was recorded before this delivery. */
   recorded = false;
-  /** An error that ends the delivery, raised by one of the branches. */
+  /** An error that ends the delivery, raised by a branch or a nested branch. */
   fatal: { err: unknown } | undefined;
   /**
    * Whether a branch of a fail-fast `all` threw, so the combinator will decide
@@ -244,6 +244,17 @@ export class Combinator {
     concurrency: number
   ) {
     this.limiter = new Limiter(concurrency);
+  }
+
+  /**
+   * Sets `fatal` on this combinator and on every combinator above it. The
+   * branches here stop part-way through their replay, so a combinator above
+   * must not record a decision that lists only the keys they had reached.
+   */
+  endDelivery(err: unknown) {
+    for (let combinator: Combinator | undefined = this; combinator; combinator = combinator.owner.parent) {
+      combinator.fatal ??= { err };
+    }
   }
 
   /**
