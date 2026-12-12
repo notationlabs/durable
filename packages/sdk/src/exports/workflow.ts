@@ -314,6 +314,7 @@ export function workflow<
         let thrown: { err: unknown } | undefined;
         if (cached?.meta.done && recorded instanceof StepCancelled) {
           thrown = { err: recorded.err };
+          branch.markCancelled();
         } else if (!isCombinator && isUnfinishedStep(cached, recorded, clock())) {
           // A combinator is not a cancellation point. A store or join wait
           // checks its condition before it counts as caught up, so a wait
@@ -328,6 +329,11 @@ export function workflow<
             const err = await barrier.park(branch, stepKey, stepAttempt);
             if (err === STOPPED) return { status: "stopped" };
             thrown = { err };
+            branch.markCancelled();
+          } else if (branch.halted) {
+            // The step stays the one the branch is at, so the decision lists
+            // it as held and replay stops the branch here too.
+            return { status: "stopped" };
           }
         }
         // A stopped branch still starts the branches of a combinator it
@@ -372,7 +378,7 @@ export function workflow<
         const live = !cached && !isCombinator;
         if (live) {
           await branch.acquireSlot();
-          if (branch.stopped) {
+          if (branch.halted) {
             branch.releaseSlot();
             return { status: "stopped" };
           }
@@ -444,7 +450,7 @@ export function workflow<
 
       // A step that needs a runtime client yields a request, and the call is
       // made here, outside workflow code. An infrastructure error rejects the
-      // delivery without resuming the step. A stopped branch makes no new
+      // delivery without resuming the step. A halted branch makes no new
       // call, and a call in flight finishes before a combinator records its
       // decision (see DecisionLock).
       while (
@@ -453,7 +459,7 @@ export function workflow<
         stepResponse instanceof StepStoreWaitRequest
       ) {
         stopIfAborted(signal);
-        if (branch.stopped) return { status: "stopped" };
+        if (branch.halted) return { status: "stopped" };
         if (stepResponse instanceof StepStoreWaitRequest) {
           const { waiter } = stepResponse;
           // 1. Record the unfinished step. A timed wait's deadline must be
@@ -467,7 +473,7 @@ export function workflow<
           });
           // 2. Register the waiter.
           const registered = await branch.shared(async () =>
-            branch.stopped
+            branch.halted
               ? STOPPED
               : executeRuntimeCall(
                   new StepRuntimeCall(({ stores }) => stores.registerWaiter(waiter)),
@@ -489,7 +495,7 @@ export function workflow<
         }
         const call = stepResponse;
         const callResult = await branch.shared(async () => {
-          if (branch.stopped) return STOPPED;
+          if (branch.halted) return STOPPED;
           return call instanceof StepEffectCall
             ? executeEffectCall(call.request, {
                 effects: effectClient,
@@ -618,12 +624,12 @@ export function workflow<
     }
 
     /**
-     * Drives the branches of `step.all` or `step.race` concurrently, records
-     * the decision under `stepKey` once the combinator settles, and resolves
-     * once no branch is running. A `recorded` decision is applied to the
-     * branches' replay instead; under `rejected` or `won`, the other branches
-     * stop where the record says. Rejects with an error that ends the
-     * delivery.
+     * Drives the branches of `step.all`, `step.race` or `step.dag`
+     * concurrently, records the decision under `stepKey` once the combinator
+     * settles, and resolves once no branch is running. A `recorded` decision
+     * is applied to the branches' replay instead; under `rejected` or `won`,
+     * the other branches stop where the record says. Rejects with an error
+     * that ends the delivery.
      */
     function runBranches(
       request: StepBranches,
@@ -632,14 +638,18 @@ export function workflow<
       stepAttempt: number,
       recorded: StepBranchesDecision | undefined
     ): Promise<StepAction> {
-      const { combinator: kind, mode, concurrency, branches } = request.request;
+      const { combinator: kind, mode, concurrency, branches, after } = request.request;
       const combinator = new Combinator(owner, stepKey, stepAttempt, concurrency);
       combinator.decision = recorded?.decision;
       combinator.recorded = recorded !== undefined;
-      owner.inner = combinator;
-      const children = branches.map((_, i) => new DrivenBranch(combinator, i));
-      combinator.branches.push(...children);
-      combinator.keys.push(...branches.map(() => []));
+      const children = branches.map(
+        (_, i) => new DrivenBranch(combinator, i, (after?.[i]?.length ?? 0) > 0)
+      );
+      for (const child of children) {
+        combinator.branches.push(child);
+        combinator.keys.push([]);
+      }
+      owner.enter(combinator);
       if (recorded) {
         const { decision } = recorded;
         if (
@@ -652,8 +662,17 @@ export function workflow<
         combinator.replayHeld = new Set(recorded.held);
       }
       const states: BranchState[] = children.map(() => ({ status: "running" }));
-      // Indexes of branches that returned or threw, in the order they did.
-      const finished: number[] = [];
+      const tally: Tally = { total: children.length, running: children.length, returned: 0, threw: 0 };
+      // Under `step.dag`, the indexes of the branches that depend on each
+      // branch, and how many distinct dependencies of each branch have not
+      // returned yet.
+      const dependents: number[][] = children.map(() => []);
+      const unreturned: number[] = children.map(() => 0);
+      after?.forEach((deps, j) => {
+        const distinct = new Set(deps);
+        unreturned[j] = distinct.size;
+        for (const d of distinct) dependents[d]!.push(j);
+      });
       let writing = false;
       let done = false;
 
@@ -670,7 +689,7 @@ export function workflow<
 
         const evaluate = () => {
           if (done || writing) return;
-          const running = states.some((state) => state.status === "running");
+          const running = tally.running > 0;
           const fatal = combinator.fatal;
           if (fatal) {
             if (!running) {
@@ -686,12 +705,12 @@ export function workflow<
           // every branch: the delivery may land in one still running.
           if (
             !combinator.decision &&
-            !owner.stopped &&
+            !owner.halted &&
             !owner.limited &&
-            !combinator.replaying &&
+            combinator.replayingCount === 0 &&
             !(barrier.pending && running)
           ) {
-            const decision = decide(kind, mode, states, finished);
+            const decision = decide(kind, mode, tally);
             if (decision) {
               recordDecision(decision);
               return;
@@ -702,12 +721,15 @@ export function workflow<
           if (
             decision &&
             (decision.decision !== "cancelled" ||
-              states.every((state) => state.status === "returned" || state.status === "threw"))
+              states.every(
+                (state) =>
+                  state.status === "returned" || state.status === "threw" || state.status === "blocked"
+              ))
           ) {
             settle(() => applyDecision(stepKey, decision, states));
             return;
           }
-          if (owner.stopped || owner.limited) {
+          if (owner.halted || owner.limited) {
             settle(() => ({ status: "stopped" }));
             return;
           }
@@ -740,7 +762,7 @@ export function workflow<
               })
             )
             .catch((err) => {
-              combinator.fatal ??= { err };
+              combinator.endDelivery(err);
               barrier.releaseStopped();
             })
             .finally(() => {
@@ -750,29 +772,87 @@ export function workflow<
             });
         };
 
-        combinator.evaluate = evaluate;
-        barrier.enter(children.length);
-        children.forEach((child) => {
+        // The state is set in the same task as markDone, so no evaluation
+        // sees a branch that has an outcome but is still replaying.
+        const finish = (child: DrivenBranch, state: BranchState) => {
           const i = child.index;
-          // The state is set in the same task as markDone, so no evaluation
-          // sees a branch that has an outcome but is still replaying.
-          const finish = (state: BranchState) => {
-            states[i] = state;
-            if (state.status === "returned" || state.status === "threw") finished.push(i);
-            child.markDone();
-            barrier.leave();
-          };
-          drive(branches[i]!, child).then(finish, (err) => {
-            if (err instanceof WorkflowThrew && !InfrastructureError.is(err.err)) {
-              finish({ status: "threw", err: err.err });
-              return;
+          states[i] = state;
+          tally.running--;
+          if (state.status === "returned") {
+            tally.returned++;
+            tally.firstReturned ??= i;
+            if (!state.afterDelay) tally.firstReturnedInTime ??= i;
+          } else if (state.status === "threw") {
+            tally.threw++;
+            tally.firstThrew ??= i;
+            // While a cancellation is pending, the other branches keep going
+            // until it reaches them. The combinator then decides `cancelled`,
+            // and their cleanup runs new steps.
+            if (kind === "all" && mode === "fail-fast" && !combinator.decision && !barrier.pending) {
+              combinator.failing = true;
             }
-            states[i] = { status: "stopped" };
-            combinator.fatal ??= { err: err instanceof WorkflowThrew ? err.err : err };
-            barrier.releaseStopped();
-            finish({ status: "stopped" });
-          });
-        });
+          }
+          // Dependents start before this branch is marked done, so no
+          // evaluation sees the combinator caught up while a dependent still
+          // has recorded steps to replay.
+          for (const j of dependents[i]!) {
+            if (!notStarted(j)) continue;
+            if (state.status !== "returned" || child.cancelled) {
+              // A dependent does not start in this delivery if a dependency
+              // did not return. It also does not start if a dependency caught
+              // the cancellation and returned, because the execution is
+              // cancelled and the dependent would run its steps live.
+              // This checks the dependency rather than the `cancelled`
+              // decision, because replay sets that decision before a
+              // dependency that returned before the cancellation replays to
+              // its return. A `rejected` decision does not block a
+              // dependent. The dependent starts and stops at its first step,
+              // so the first run and replay, which also starts it, run the
+              // same code.
+              markBlocked(j);
+            } else if (--unreturned[j]! === 0) {
+              start(children[j]!, after![j]!.map((d) => (states[d] as { value: unknown }).value));
+            }
+          }
+          child.markDone();
+          barrier.leave();
+        };
+        // Whether branch `j` is a `step.dag` branch that is still waiting
+        // for its dependencies to return, and is not blocked.
+        const notStarted = (j: number) => states[j]!.status === "running" && children[j]!.pending;
+        // A blocked branch never starts, so it stays pending and is never
+        // marked done. Marking it done would evaluate the combinator while
+        // the dependency that blocked it may still be replaying.
+        // The loop, whose list grows as it runs, replaces recursion, which
+        // overflows the call stack on a long chain of nodes.
+        const markBlocked = (j: number) => {
+          const toBlock = [j];
+          for (const next of toBlock) {
+            if (!notStarted(next)) continue;
+            states[next] = { status: "blocked" };
+            tally.running--;
+            for (const k of dependents[next]!) toBlock.push(k);
+          }
+        };
+        const start = (child: DrivenBranch, values: unknown[]) => {
+          child.markStarted();
+          barrier.enter();
+          drive(branches[child.index]!(values), child).then(
+            (outcome) => finish(child, outcome),
+            (err) => {
+              if (err instanceof WorkflowThrew && !InfrastructureError.is(err.err)) {
+                finish(child, { status: "threw", err: err.err });
+                return;
+              }
+              combinator.endDelivery(err instanceof WorkflowThrew ? err.err : err);
+              barrier.releaseStopped();
+              finish(child, { status: "stopped" });
+            }
+          );
+        };
+
+        combinator.evaluate = evaluate;
+        for (const child of children) if (!child.pending) start(child, []);
         evaluate();
         // The owner does not count as running while it waits for its branches.
         barrier.leave();
@@ -831,35 +911,50 @@ type StepAction =
   | Exclude<DriveOutcome, { status: "returned" }>;
 
 type BranchState =
+  /** A branch without an outcome yet, including a `step.dag` branch that has not started. */
   | { status: "running" }
   | { status: "threw"; err: unknown }
+  /**
+   * A `step.dag` branch that cannot start in this delivery. It stays
+   * pending and is never marked done.
+   */
+  | { status: "blocked" }
   | DriveOutcome;
 
-/** The combinator's decision once `finished` (in order) have returned or thrown, if it has one. */
+/** What the branches of a combinator have done so far in this delivery. */
+type Tally = {
+  readonly total: number;
+  /** Branches whose state is `running`. */
+  running: number;
+  returned: number;
+  threw: number;
+  /** The index of the first branch to throw. */
+  firstThrew?: number;
+  /** The index of the first branch to return. */
+  firstReturned?: number;
+  /** The index of the first branch to return without `afterDelay`. */
+  firstReturnedInTime?: number;
+};
+
+/** The combinator's decision, if its branches have done enough for one. */
 function decide(
   kind: "all" | "race",
   mode: "fail-fast" | "settle",
-  states: readonly BranchState[],
-  finished: readonly number[]
+  tally: Tally
 ): BranchesDecision | undefined {
   if (kind === "race") {
     // A branch that passed an elapsed delay in this delivery loses to one
     // that returned without, as a timed `when` or `join` checks its
     // condition before its deadline.
-    const returned = finished.filter((i) => states[i]!.status === "returned");
-    const winner =
-      returned.find((i) => !(states[i] as { afterDelay?: boolean }).afterDelay) ?? returned[0];
+    const winner = tally.firstReturnedInTime ?? tally.firstReturned;
     if (winner !== undefined) return { decision: "won", index: winner };
-    return states.every((state) => state.status === "threw") ? { decision: "failed" } : undefined;
+    return tally.threw === tally.total ? { decision: "failed" } : undefined;
   }
   if (mode === "fail-fast") {
-    const failed = finished.find((i) => states[i]!.status === "threw");
-    if (failed !== undefined) return { decision: "rejected", index: failed };
-    return states.every((state) => state.status === "returned")
-      ? { decision: "fulfilled" }
-      : undefined;
+    if (tally.firstThrew !== undefined) return { decision: "rejected", index: tally.firstThrew };
+    return tally.returned === tally.total ? { decision: "fulfilled" } : undefined;
   }
-  return finished.length === states.length ? { decision: "settled" } : undefined;
+  return tally.returned + tally.threw === tally.total ? { decision: "settled" } : undefined;
 }
 
 /**

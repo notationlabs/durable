@@ -4,7 +4,7 @@ import {
   type ExecutionCancellation,
 } from "@durable/core";
 
-/** A branch of `step.all` or `step.race`: any step generator. */
+/** A branch of `step.all`, `step.race` or `step.dag`: any step generator. */
 export type Branch<T> = AsyncGenerator<StepResponse, T, any>;
 
 export type BranchResults<B extends readonly Branch<unknown>[]> = {
@@ -35,13 +35,54 @@ export type AllOptions = {
   mode?: "fail-fast" | "settle";
 };
 
+/** Options of `step.dag`. */
+export type DagOptions = Pick<AllOptions, "concurrency">;
+
+declare const nodeValue: unique symbol;
+
+/** The handle that `node` returns in a `step.dag` build. Pass it as a dependency or return it from the build. */
+export class DagNode<T> {
+  // Exists only in the type, so that TypeScript can infer `T` from a handle
+  // and does not treat `DagNode<string>` and `DagNode<number>` as the same type.
+  declare readonly [nodeValue]: T;
+  constructor(readonly id: string) {}
+}
+
+/** The values that a list of dependencies returned, in the same order. */
+export type DagValues<D extends readonly DagNode<unknown>[]> = {
+  -readonly [I in keyof D]: D[I] extends DagNode<infer T> ? T : never;
+};
+
+/** Declares a node of a `step.dag`. `run` receives the values its dependencies returned, in order. */
+export type DagNodeFn = {
+  <T>(id: string, run: () => Branch<T>): DagNode<T>;
+  <const D extends readonly DagNode<unknown>[], T>(
+    id: string,
+    deps: D,
+    run: (values: DagValues<D>) => Branch<T>
+  ): DagNode<T>;
+};
+
+/** What a `step.dag` build returns: a node, an array of nodes, or an object whose values are nodes. */
+export type DagShape =
+  | DagNode<unknown>
+  | readonly DagNode<unknown>[]
+  | { readonly [key: string]: DagNode<unknown> };
+
+/** The value of `step.dag`: the build's shape with each node replaced by the value it returned. */
+export type DagResult<S extends DagShape> =
+  S extends DagNode<infer T>
+    ? T
+    : { -readonly [K in keyof S]: S[K] extends DagNode<infer T> ? T : never };
+
 /** The `StepKey` of a combinator, which is never a cancellation point itself. */
 export class BranchesStepKey extends StepKey {}
 
 /**
- * Yielded by `step.all` and `step.race` after their cache check. The driver
- * drives `branches` concurrently, records the decision under the combinator's
- * key, and resumes the combinator with its value or throws its error.
+ * Yielded by `step.all`, `step.race` and `step.dag` after their cache check.
+ * The driver drives `branches` concurrently, records the decision under the
+ * combinator's key, and resumes the combinator with its value or throws its
+ * error.
  */
 export class StepBranches extends StepResponse {
   static type = "branches";
@@ -51,7 +92,19 @@ export class StepBranches extends StepResponse {
       combinator: "all" | "race";
       mode: "fail-fast" | "settle";
       concurrency: number;
-      branches: readonly Branch<unknown>[];
+      /**
+       * For each branch, the function that creates the branch when it starts.
+       * Under `step.dag`, the function receives the values the branch's
+       * dependencies returned. Under `step.all` and `step.race`, it receives
+       * an empty array.
+       */
+      branches: readonly ((values: unknown[]) => Branch<unknown>)[];
+      /**
+       * Under `step.dag`, the indexes of the branches each branch depends on.
+       * A branch starts once all of them have returned. `step.all` and
+       * `step.race` leave it unset, so every branch starts at once.
+       */
+      after?: readonly (readonly number[])[];
     }
   ) {
     super();
@@ -125,7 +178,7 @@ export class Limiter {
  * Orders a combinator's decision write against the runtime calls in its
  * branches. The write waits for the calls already in flight. Calls made
  * after the write starts wait for it to finish. Work done in shared mode
- * checks first whether its branch has stopped, so no waiter is registered
+ * checks first whether its branch is halted, so no waiter is registered
  * after the decision write deleted the waiters of stopped branches.
  */
 export class DecisionLock {
@@ -163,8 +216,17 @@ export class Combinator {
   decision: BranchesDecision | undefined;
   /** Whether the decision was recorded before this delivery. */
   recorded = false;
-  /** An error that ends the delivery, raised by one of the branches. */
+  /** An error that ends the delivery, raised by a branch or a nested branch. */
   fatal: { err: unknown } | undefined;
+  /**
+   * Whether a branch of a fail-fast `all` threw before the combinator decided.
+   * The other branches start no new work. They still replay their recorded
+   * steps, because a `rejected` decision lists the keys they reached. This
+   * stays unset while a cancellation is pending.
+   */
+  failing = false;
+  /** How many of its branches are `replaying`. */
+  replayingCount = 0;
   /** Step keys each branch and its nested branches reached, by branch index. */
   readonly keys: string[][] = [];
   /** Under a recorded `rejected` or `won`, the record's `keys` and `held`. */
@@ -183,6 +245,17 @@ export class Combinator {
     concurrency: number
   ) {
     this.limiter = new Limiter(concurrency);
+  }
+
+  /**
+   * Sets `fatal` on this combinator and on every combinator above it. The
+   * branches here stop part-way through their replay, so a combinator above
+   * must not record a decision that lists only the keys they had reached.
+   */
+  endDelivery(err: unknown) {
+    for (let combinator: Combinator | undefined = this; combinator; combinator = combinator.owner.parent) {
+      combinator.fatal ??= { err };
+    }
   }
 
   /**
@@ -225,11 +298,6 @@ export class Combinator {
     this.branches.forEach((branch, i) => i !== index && collect(branch));
     return held;
   }
-
-  /** Whether one of its branches may still reach a recorded step. */
-  get replaying(): boolean {
-    return this.branches.some((branch) => branch.replaying);
-  }
 }
 
 /** The workflow itself, or one branch of a combinator. */
@@ -238,6 +306,22 @@ export class DrivenBranch {
   private acquired: Promise<void> = Promise.resolve();
   private live = false;
   private done = false;
+  /** Whether the parent's `replayingCount` includes this branch. */
+  private counted = false;
+  /**
+   * Whether this is a `step.dag` branch whose dependencies have not all
+   * returned. The branch cannot reach a recorded step until it starts, and it
+   * starts in the same task in which its last dependency is marked done. A
+   * branch blocked by a dependency that did not return stays pending for the
+   * rest of the delivery.
+   */
+  pending: boolean;
+  /**
+   * Whether a cancellation was thrown into this branch or into a branch
+   * nested in it, either when the cancellation was delivered or when replay
+   * read its `StepCancelled` record.
+   */
+  cancelled = false;
   /** The combinator this branch reached last. */
   inner: Combinator | undefined;
   /**
@@ -248,8 +332,12 @@ export class DrivenBranch {
 
   constructor(
     readonly parent?: Combinator,
-    readonly index = 0
-  ) {}
+    readonly index = 0,
+    pending = false
+  ) {
+    this.pending = pending;
+    this.recount();
+  }
 
   /**
    * Whether the branch may still reach a recorded step in this delivery. A
@@ -258,20 +346,58 @@ export class DrivenBranch {
    * it, so a branch inside one is caught up once its branches are.
    */
   get replaying(): boolean {
-    if (this.done || this.live) return false;
+    if (this.done || this.live || this.pending) return false;
     if (!this.inner || this.inner.recorded) return true;
-    return this.inner.replaying;
+    return this.inner.replayingCount > 0;
+  }
+
+  /**
+   * Updates the parent's `replayingCount` after a change to this branch. A
+   * change there can change whether the branch above is replaying, so this
+   * continues upwards until a branch is unchanged.
+   */
+  private recount() {
+    for (let branch: DrivenBranch = this; branch.parent; branch = branch.parent.owner) {
+      const { replaying } = branch;
+      if (replaying === branch.counted) return;
+      branch.counted = replaying;
+      branch.parent.replayingCount += replaying ? 1 : -1;
+    }
+  }
+
+  /** Marks a pending branch as started. */
+  markStarted() {
+    this.pending = false;
+    this.recount();
+  }
+
+  /**
+   * Sets the combinator this branch reached. Create the combinator's branches
+   * first, because they set the `replayingCount` that is read here.
+   */
+  enter(combinator: Combinator) {
+    this.inner = combinator;
+    this.recount();
   }
 
   /** Marks the branch as at a step that needs new work. */
   markLive() {
     this.live = true;
+    this.recount();
     this.notify();
+  }
+
+  /** Marks this branch and the branches it is nested in as cancelled. */
+  markCancelled() {
+    for (let branch: DrivenBranch | undefined = this; branch; branch = branch.parent?.owner) {
+      branch.cancelled = true;
+    }
   }
 
   /** Marks the branch as returned, failed, suspended or stopped. */
   markDone() {
     this.done = true;
+    this.recount();
     this.notify();
   }
 
@@ -289,6 +415,19 @@ export class DrivenBranch {
   get stopped(): boolean {
     for (let branch: DrivenBranch = this; branch.parent; branch = branch.parent.owner) {
       if (branch.parent.stops(branch)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Whether this branch must start no new work: it is stopped, or a
+   * combinator above it is failing. A halted branch that is not stopped still
+   * replays its recorded steps, because the decision lists the keys it reached.
+   */
+  get halted(): boolean {
+    if (this.stopped) return true;
+    for (let combinator = this.parent; combinator; combinator = combinator.owner.parent) {
+      if (combinator.failing) return true;
     }
     return false;
   }

@@ -57,8 +57,13 @@ import {
 import type { WorkflowEvent } from "@durable/core";
 import {
   BranchesStepKey,
+  DagNode,
   StepBranches,
   type AllOptions,
+  type DagNodeFn,
+  type DagOptions,
+  type DagResult,
+  type DagShape,
   type Branch,
   type BranchResults,
   type RaceResult,
@@ -377,16 +382,15 @@ export function createStepRunner(params: {
     if (mode !== "fail-fast" && mode !== "settle") {
       throw new TypeError(`step.all mode must be "fail-fast" or "settle"`);
     }
-    const concurrency = options?.concurrency ?? Infinity;
-    if (
-      concurrency !== Infinity &&
-      (!Number.isInteger(concurrency) || concurrency < 1)
-    ) {
-      throw new TypeError("step.all concurrency must be a positive integer");
-    }
+    const concurrency = assertConcurrency("step.all", options);
     return branchesStep(
       stepKey,
-      new StepBranches({ combinator: "all", mode, concurrency, branches: [...branches] })
+      new StepBranches({
+        combinator: "all",
+        mode,
+        concurrency,
+        branches: branches.map((branch) => () => branch),
+      })
     );
   }
 
@@ -410,12 +414,95 @@ export function createStepRunner(params: {
         combinator: "race",
         mode: "fail-fast",
         concurrency: Infinity,
-        branches: [...branches],
+        branches: branches.map((branch) => () => branch),
       })
     ) as AsyncGenerator<StepResponse, RaceResult<B>, any>;
   }
 
-  return { run, delay: createDelay(clock), poll, store, start, effect, join, call, all, race };
+  /**
+   * Drives a graph of nodes concurrently. `build` declares the nodes with
+   * `node` and returns a node, an array of nodes, or an object whose values
+   * are nodes; `step.dag` returns the same shape with each node replaced by
+   * the value it returned. A node starts once the nodes it depends on have
+   * returned. The outcome is recorded under `stepKey`. It fails fast like
+   * `step.all`, so it throws the first node failure, and nodes that have not
+   * started by then run no steps. `build` runs on every delivery and must
+   * declare the same nodes in the same order.
+   */
+  function dag<const S extends DagShape>(
+    stepKey: string,
+    build: (node: DagNodeFn) => S,
+    options?: DagOptions
+  ): AsyncGenerator<StepResponse, DagResult<S>, any> {
+    assertNonEmpty("step.dag", "step key", stepKey);
+    if (typeof build !== "function") {
+      throw new TypeError("step.dag requires a build function");
+    }
+    const concurrency = assertConcurrency("step.dag", options);
+    // Only nodes in this map are accepted as dependencies, so a node from
+    // another build is rejected.
+    const nodes = new Map<DagNode<unknown>, number>();
+    const ids = new Set<string>();
+    const branches: ((values: unknown[]) => Branch<unknown>)[] = [];
+    const after: number[][] = [];
+    let building = true;
+    const node = (id: string, ...rest: unknown[]) => {
+      if (!building) throw new Error("step.dag nodes must be declared while build runs");
+      assertNonEmpty("step.dag", "node ID", id);
+      if (ids.has(id)) throw new Error(`step.dag node IDs must be unique: "${id}" is declared twice`);
+      // The overload is chosen by argument count, so a bare node passed as
+      // `deps` is reported as a dependency error.
+      const [deps, run] = rest.length > 1 ? rest : [[], rest[0]];
+      if (!Array.isArray(deps) || !deps.every((dep) => isNodeOf(nodes, dep))) {
+        throw new TypeError(
+          `step.dag node "${id}" must depend on an array of nodes declared earlier in the same build`
+        );
+      }
+      if (typeof run !== "function") {
+        throw new TypeError(`step.dag node "${id}" requires a run function`);
+      }
+      ids.add(id);
+      after.push(deps.map((dep: DagNode<unknown>) => nodes.get(dep)!));
+      branches.push((values) => nodeBranch(id, run as (values: unknown[]) => unknown, values));
+      const declared = new DagNode(id);
+      nodes.set(declared, branches.length - 1);
+      return declared;
+    };
+    let shape: unknown;
+    try {
+      shape = build(node as DagNodeFn);
+    } finally {
+      building = false;
+    }
+    // `shapeOf` rejects a promise from an async build and drops it. The
+    // handler stops a rejection inside that build, such as a call to `node`
+    // after an `await`, from being reported as unhandled.
+    if (isThenable(shape)) shape.then(undefined, () => {});
+    const pick = shapeOf(nodes, shape);
+    const request = new StepBranches({
+      combinator: "all",
+      mode: "fail-fast",
+      concurrency,
+      branches,
+      after,
+    });
+    return (async function* () {
+      const values: unknown[] = yield* branchesStep(stepKey, request);
+      return pick(values) as DagResult<S>;
+    })();
+  }
+
+  return { run, delay: createDelay(clock), poll, store, start, effect, join, call, all, race, dag };
+}
+
+function isStepGenerator(value: unknown): value is Branch<unknown> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as AsyncGenerator).next === "function" &&
+    typeof (value as AsyncGenerator).throw === "function" &&
+    Symbol.asyncIterator in value
+  );
 }
 
 function assertBranches(method: string, branches: unknown) {
@@ -423,18 +510,88 @@ function assertBranches(method: string, branches: unknown) {
     throw new TypeError(`${method} requires an array of branches`);
   }
   for (const branch of branches) {
-    if (
-      typeof branch !== "object" ||
-      branch === null ||
-      typeof (branch as AsyncGenerator).next !== "function" ||
-      typeof (branch as AsyncGenerator).throw !== "function" ||
-      !(Symbol.asyncIterator in branch)
-    ) {
+    if (!isStepGenerator(branch)) {
       throw new TypeError(
         `${method} branches must be step generators, such as step.run(...) or the result of calling an async function*`
       );
     }
   }
+}
+
+/**
+ * Returns the `concurrency` option, which defaults to `Infinity`. Throws if
+ * it is not a positive integer.
+ */
+function assertConcurrency(method: string, options: { concurrency?: number } | undefined) {
+  const concurrency = options?.concurrency ?? Infinity;
+  if (concurrency !== Infinity && (!Number.isInteger(concurrency) || concurrency < 1)) {
+    throw new TypeError(`${method} concurrency must be a positive integer`);
+  }
+  return concurrency;
+}
+
+/** Each node of a `step.dag` build, mapped to its index in the build. */
+type NodeIndexes = ReadonlyMap<DagNode<unknown>, number>;
+
+function isNodeOf(nodes: NodeIndexes, value: unknown): value is DagNode<unknown> {
+  return value instanceof DagNode && nodes.has(value);
+}
+
+/**
+ * Reads the shape a `step.dag` build returned, and returns the function that
+ * puts the nodes' values, by index, into that shape.
+ */
+function shapeOf(nodes: NodeIndexes, shape: unknown): (values: unknown[]) => unknown {
+  const index = (node: DagNode<unknown>) => nodes.get(node)!;
+  if (isNodeOf(nodes, shape)) {
+    const i = index(shape);
+    return (values) => values[i];
+  }
+  if (Array.isArray(shape) && shape.every((node) => isNodeOf(nodes, node))) {
+    const indexes = (shape as DagNode<unknown>[]).map(index);
+    return (values) => indexes.map((i) => values[i]);
+  }
+  if (
+    typeof shape === "object" &&
+    shape !== null &&
+    Object.getPrototypeOf(shape) === Object.prototype &&
+    Object.values(shape).every((node) => isNodeOf(nodes, node))
+  ) {
+    const entries = Object.entries(shape as Record<string, DagNode<unknown>>).map(
+      ([key, node]) => [key, index(node)] as const
+    );
+    return (values) => Object.fromEntries(entries.map(([key, i]) => [key, values[i]]));
+  }
+  throw new TypeError(
+    "step.dag build must synchronously return a node, an array of nodes, or an object whose values are nodes, all declared by the same build"
+  );
+}
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as PromiseLike<unknown>).then === "function"
+  );
+}
+
+/**
+ * Calls a `step.dag` node's `run` with its dependencies' values and drives
+ * the step generator that `run` returns. Throws a `TypeError` if `run`
+ * returns anything else.
+ */
+async function* nodeBranch(
+  id: string,
+  run: (values: unknown[]) => unknown,
+  values: unknown[]
+): AsyncGenerator<StepResponse, unknown, any> {
+  const branch = run(values);
+  if (!isStepGenerator(branch)) {
+    throw new TypeError(
+      `step.dag node "${id}" must return a step generator, such as step.run(...) or the result of calling an async function*`
+    );
+  }
+  return yield* branch;
 }
 
 async function* branchesStep(

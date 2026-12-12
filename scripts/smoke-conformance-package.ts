@@ -120,6 +120,65 @@ test("the testing entry point runs a workflow in memory", async () => {
 `
   );
   await writeFile(
+    join(directory, "dag.test.ts"),
+    `import { expect, test } from "vitest";
+import { workflow, type DagNode } from "@notation/durable";
+import { createTestSdk } from "@notation/durable/testing";
+
+type Outcome = { id: string; status: "done" | "failed" | "blocked" };
+type Resource = { id: string; dependsOn: string[]; fails?: boolean };
+
+const deploy = workflow<{ resources: Resource[] }, Outcome[]>(async function* (step, event) {
+  const outcomes = new Map<string, Outcome>();
+  yield* step.dag("deploy", (node) => {
+    const nodes = new Map<string, DagNode<Outcome>>();
+    for (const { id, dependsOn, fails } of event.params.resources) {
+      const deps: DagNode<Outcome>[] = dependsOn.map((dep) => nodes.get(dep)!);
+      nodes.set(
+        id,
+        node(id, deps, async function* (results) {
+          let status: Outcome["status"] = "done";
+          if (results.some((result) => result.status !== "done")) {
+            status = "blocked";
+          } else {
+            try {
+              yield* step.run("create:" + id, () => {
+                if (fails) throw new Error(id + " failed");
+              });
+            } catch {
+              status = "failed";
+            }
+          }
+          const outcome: Outcome = { id, status };
+          outcomes.set(id, outcome);
+          return outcome;
+        })
+      );
+    }
+    return [];
+  });
+  yield* step.delay("after", 1);
+  return event.params.resources.map(({ id }) => outcomes.get(id)!);
+});
+
+test("a graph built from params runs against the packed package", async () => {
+  const sdk = createTestSdk({ deploy });
+  const resources: Resource[] = [
+    { id: "queue", dependsOn: [], fails: true },
+    { id: "fn", dependsOn: ["queue"] },
+    { id: "cdn", dependsOn: [] },
+  ];
+  await expect(
+    sdk.triggerAndWait({ workflowId: "deploy", params: { resources } })
+  ).resolves.toEqual([
+    { id: "queue", status: "failed" },
+    { id: "fn", status: "blocked" },
+    { id: "cdn", status: "done" },
+  ]);
+});
+`
+  );
+  await writeFile(
     join(directory, "pnpm-workspace.yaml"),
     `allowBuilds:
   esbuild: true
@@ -127,8 +186,8 @@ test("the testing entry point runs a workflow in memory", async () => {
   );
 
   run(["pnpm", "install"], directory);
-  run(["pnpm", "exec", "tsc", "--noEmit", "--strict", "--module", "nodenext", "--moduleResolution", "nodenext", "--skipLibCheck", "false", "--types", "node", "conformance.test.ts", "testing.test.ts"], directory);
-  run(["pnpm", "exec", "vitest", "run", "conformance.test.ts", "testing.test.ts"], directory);
+  run(["pnpm", "exec", "tsc", "--noEmit", "--strict", "--module", "nodenext", "--moduleResolution", "nodenext", "--skipLibCheck", "false", "--types", "node", "conformance.test.ts", "testing.test.ts", "dag.test.ts"], directory);
+  run(["pnpm", "exec", "vitest", "run", "conformance.test.ts", "testing.test.ts", "dag.test.ts"], directory);
 
   // Bun's browser target replaces Node built-ins with polyfills, so the
   // output does not show them. The plugin records them as they resolve.
