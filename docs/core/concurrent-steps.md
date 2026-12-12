@@ -266,7 +266,7 @@ Node IDs must be non-empty and unique within one `build`. The ID does not prefix
 `step.dag` fails fast in the same way as `step.all`:
 
 - **First failure** – `step.dag` throws the first error a node throws, unchanged, and records the rejection under `key`.
-- **Nodes not started** – A node that has not started when another node fails runs no steps, in this delivery or on replay. This includes every dependent of the failed node. A node whose dependencies return after the failure still starts, so Durable calls its `run`, but the node stops before its first step.
+- **Nodes not started** – A node that has not started when another node fails runs no steps, in this delivery or on replay. This includes every dependent of the failed node. A node whose dependencies return after the failure still starts, so Durable calls its `run`, but the node stops before its first step. There is an exception when the delivery ends after the failure but before `step.dag` records it, for example because the process crashed. The next delivery replays the graph, and a node can start a step before the failed node throws again.
 - **Running nodes** – A running node starts no new step, but a `step.run` callback already in flight finishes and its result is recorded. A node can therefore stop between two of its steps.
 
 The `concurrency` option has the same meaning as in `step.all`, so it caps the number of nodes with a live, uncached step in flight. A node that waits for its dependencies does not take a slot. `step.dag` has no `mode` option.

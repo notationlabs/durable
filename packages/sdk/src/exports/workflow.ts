@@ -823,11 +823,11 @@ export function workflow<
         // A blocked branch never starts, so it stays pending and is never
         // marked done. Marking it done would evaluate the combinator while
         // the dependency that blocked it may still be replaying.
-        // The loop replaces recursion, which overflows the call stack on a
-        // long chain of nodes.
+        // The loop, whose list grows as it runs, replaces recursion, which
+        // overflows the call stack on a long chain of nodes.
         const markBlocked = (j: number) => {
           const toBlock = [j];
-          for (let next = toBlock.pop(); next !== undefined; next = toBlock.pop()) {
+          for (const next of toBlock) {
             if (!notStarted(next)) continue;
             states[next] = { status: "blocked" };
             tally.running--;
