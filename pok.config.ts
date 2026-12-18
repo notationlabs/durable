@@ -12,7 +12,10 @@ export default defineConfig({
   appName: "durable",
   plugins: [
     release({
-      // Lockstep: every manifest moves to the same version.
+      // `pok changeset` records changes and `pok version` consumes them.
+      // Lockstep comes from the `fixed` group in .changeset/config.json.
+      // `pok version` gives the version-only manifests the same version.
+      changesets: true,
       packages: [
         versionOnly("package.json"),
         published("durable"),
@@ -31,7 +34,6 @@ export default defineConfig({
         versionOnly("examples/package.json"),
         versionOnly("test/package.json"),
       ],
-      preid: "alpha",
     }),
   ],
 });
