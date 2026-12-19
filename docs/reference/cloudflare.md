@@ -344,6 +344,8 @@ export type RuntimeFetchOptions = {
 
 Requests are validated in order before reaching a Durable Object:
 
+::table{stack=false}
+
 | Validation check | Failure status |
 | :--- | :--- |
 | Worker token is configured and non-empty | `500` |
@@ -352,6 +354,8 @@ Requests are validated in order before reaching a Durable Object:
 | Path contains no extra slash after the leading slash | `400` |
 | Path is valid URI encoding | `400` |
 | Path is non-empty | `404` |
+
+::
 
 Encode any `/` inside a deployment ID as `%2F`.
 
