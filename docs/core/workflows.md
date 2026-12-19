@@ -43,7 +43,7 @@ The wrapped generator function receives three arguments:
 
 | Argument | Description |
 | :--- | :--- |
-| `step` | Step runner providing `run`, `delay`, `poll`, `store`, `start`, `join`, `call`, `effect`, `all`, and `race` |
+| `step` | Step runner providing `run`, `delay`, `poll`, `store`, `start`, `join`, `call`, `effect`, `all`, `race`, and `dag` |
 | `event` | `WorkflowEvent` containing the [execution]{term}'s ID, workflow ID, input `params`, and `context` map |
 | `logger` | Configured `pino` logger instance |
 

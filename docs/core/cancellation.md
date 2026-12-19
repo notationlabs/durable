@@ -130,11 +130,13 @@ Three categories of children do not receive propagated cancellation requests:
 
 If an in-flight delivery starts a non-detached child after `cancel` was requested on the parent (before delivery of the request), that child inherits the parent's pending cancellation request when created.
 
-## Inside `step.all` and `step.race`
+## Inside `step.all`, `step.race` and `step.dag`
 
-When cancellation arrives while execution is suspended inside [`step.all` or `step.race`](./concurrent-steps.md), every unfinished branch receives `WorkflowCancelledError` at its own next unfinished step.
+When cancellation arrives while execution is suspended inside [`step.all`, `step.race` or `step.dag`](./concurrent-steps.md), every unfinished branch receives `WorkflowCancelledError` at its own next unfinished step.
 
 Unlike losing branches in a race or siblings after a fail-fast failure, cancelled branches run their `catch` and `finally` blocks across deliveries, including any cleanup steps that suspend. Once every branch finishes, the enclosing [combinator]{term} throws `WorkflowCancelledError` even if a branch caught the error and returned a value.
+
+In `step.dag`, each node is a branch. A node that is still waiting for a dependency when the cancellation is delivered does not start, even if the dependency catches the error and returns. A node whose dependencies returned before that starts, and receives `WorkflowCancelledError` at its first unfinished step (see [Concurrent Steps](./concurrent-steps.md#cancellation)).
 
 A pending cancellation request takes precedence over an unrecorded combinator decision. If one branch of a `step.race` returned while another was waiting and cancellation arrives before the race records a winner, all unfinished branches receive `WorkflowCancelledError`.
 

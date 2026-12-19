@@ -4,12 +4,13 @@
 
 ## `createHttpSdkFactory`
 
-Pass your [router]{term="workflow router"} type such as `typeof router` as `W` to `createHttpSdkFactory<W>()`, then call the returned factory with the server base URL and optional `fetch` settings:
+Pass your [router]{term="workflow router"} type such as `typeof router` as `W` to `createHttpSdkFactory<W>()`, then call the returned factory with the server base URL and optional request settings:
 
 ```ts [@notation/durable/client]
 export function createHttpSdkFactory<W extends WorkflowRouter>(): (params: {
   url: string;
   fetchOptions?: Omit<RequestInit, "body" | "method">;
+  fetch?: (input: string, init: RequestInit) => Promise<Response>;
 }) => {
   trigger<K extends string & keyof W>(
     event: TriggerEvent<K, EventParamsOf<W[K]>>
@@ -39,6 +40,7 @@ export function createHttpSdkFactory<W extends WorkflowRouter>(): (params: {
 | :--- | :--- |
 | `url` | Base URL of the Notation Durable HTTP server without a trailing slash |
 | `fetchOptions` | Additional `RequestInit` options merged into every `POST` request |
+| `fetch` | Sends each request in place of the global `fetch`, such as a function that calls a [Durable Object stub](../environments/cloudflare-execution.md) |
 
 Each request uses HTTP `POST` with a JSON content type, preserving any extra headers passed in `fetchOptions`.
 

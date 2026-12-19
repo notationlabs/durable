@@ -595,6 +595,7 @@ export function createLocalSdk<W extends WorkflowRouter>(
 export function createHttpSdkFactory<W extends WorkflowRouter>(): (params: {
   url: string;
   fetchOptions?: Omit<RequestInit, "body" | "method">;
+  fetch?: (input: string, init: RequestInit) => Promise<Response>;
 }) => {
   trigger<K extends string & keyof W>(
     event: TriggerEvent<K, EventParamsOf<W[K]>>
