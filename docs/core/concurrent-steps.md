@@ -83,7 +83,9 @@ The `charged` example is safe for these reasons:
 - The write comes after a recorded step, so replay sets `charged` again when it replays that step.
 - The `catch` block reads `charged` only after `step.all` has finished, so every branch has stopped by then.
 
-**A branch must not read a variable that another branch writes while both branches are running.** This is important because Durable does not record the variable and does not control the order in which branches reach it, so replay can take a different path from the first delivery. In this example, the second branch reads `charged` after its `pack` step, while the first branch may still be running `charge`:
+Durable does not record a variable that branches share, and does not control the order in which branches reach it. If a branch reads the variable while another branch that writes it is still running, replay can take a different path from the first delivery. In this example, the second branch reads `charged` after its `pack` step, while the first branch may still be running `charge`:
+
+::dont[Don't read a variable that another branch can still change]
 
 ```ts [src/workflows/pay-and-ship.ts]
 // Wrong: whether ship runs depends on which branch reaches charged first
@@ -102,6 +104,8 @@ yield* step.all("pay-and-ship", [
   })(),
 ]);
 ```
+
+::
 
 On the first delivery, `pack` can finish before `charge`, so `charged` is still false and `ship` does not run. On a later delivery, both recorded steps return at once during replay, so `charge` can finish first, and `ship` then runs as a new step. The replay makes a different choice from the first delivery, and Durable does not raise a replay error. The same applies to `step.race` and `step.dag`.
 
@@ -305,13 +309,21 @@ Every declared node runs whether or not `build` returns it, so this `build` retu
 
 **Rule 2: A node's value must come from its steps.** Durable does not record a node's return value. A dependent that starts in a later delivery receives the value that replay rebuilds from the node's recorded steps. A value computed outside a step can differ between deliveries, so two dependents could see two different values without a replay error:
 
+::dont[Don't compute a value outside a step]
+
 ```ts [src/workflows/deploy.ts]
 // Wrong: deployedAt differs on each delivery that replays the node
 const queue = node("queue", async function* () {
   const id = yield* step.run("queue:create", () => cloud.createQueue(app));
   return { id, deployedAt: Date.now() };
 });
+```
 
+::
+
+::do[Compute the value inside the step]
+
+```ts [src/workflows/deploy.ts]
 // Right: the step records the whole value
 const queue = node("queue", () =>
   step.run("queue:create", async () => ({
@@ -320,6 +332,8 @@ const queue = node("queue", () =>
   }))
 );
 ```
+
+::
 
 Code in `run` outside steps also runs again on every delivery that replays the node, as in any other branch.
 

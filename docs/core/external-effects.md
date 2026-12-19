@@ -6,6 +6,8 @@
 
 Consider charging a customer inside `step.run`:
 
+::dont[`step.run` can charge a customer twice]
+
 ```ts [src/workflows/unsafe-charge.ts]
 import { workflow } from "@notation/durable";
 
@@ -21,6 +23,8 @@ export const unsafeCheckout = workflow<{ orderId: string; amount: number }>(
 );
 ```
 
+::
+
 If the worker crashes or loses its [lease]{term} after `payments.charge` succeeds at the payment provider – but before Notation Durable writes the step record – the step has no recorded outcome. On the next [delivery]{term}, `step.run` runs the callback again and charges the card twice.
 
 `step.effect` prevents the duplicate charge by separating **checking what happened** (`lookup`) from **executing the operation** (`perform`).
@@ -28,6 +32,8 @@ If the worker crashes or loses its [lease]{term} after `payments.charge` succeed
 ## Defining an effect with `step.effect`
 
 Pass a non-empty `stepKey` and an effect descriptor to `step.effect`:
+
+::do[`step.effect` looks for an earlier charge before it charges again]
 
 ```ts [src/workflows/charge-order.ts]
 import { workflow } from "@notation/durable";
@@ -62,6 +68,8 @@ export const chargeOrder = workflow<{ orderId: string; amount: number }>(
   }
 );
 ```
+
+::
 
 | Field | Description |
 | :--- | :--- |
