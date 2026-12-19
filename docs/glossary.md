@@ -2,72 +2,72 @@
 
 ## Admission
 
-Saving a new execution, so that it can run. Admission does not run workflow code. A dispatcher [starts the execution](./core/executions.md#starting-executions) afterwards.
+Saving a new execution without running workflow code. A dispatcher [starts the execution](./core/executions.md#starting-executions) later.
 
 ## Combinator
 
-`step.all`, `step.race` or `step.dag`. A combinator [runs several branches of steps concurrently](./core/concurrent-steps.md) and returns their combined result.
+A method for [running branches of steps concurrently](./core/concurrent-steps.md). Use `step.all` for all results, `step.race` for the first result or `step.dag` for branches with dependencies.
 
 ## Delivery
 
-One pass through the code of a workflow, from the first line until the workflow finishes or has to wait. An execution that waited [continues in a new delivery](./core/steps.md#deliveries-and-replay).
+A pass through workflow code from the first line until the workflow finishes or waits. After a wait, the execution [resumes in a new delivery](./core/steps.md#deliveries-and-replay).
 
 ## Detached child
 
-A child workflow that was started with `{ detached: true }`. It continues to run when [its parent is cancelled](./core/cancellation.md#child-workflow-propagation).
+A child workflow that keeps running if [its parent is cancelled](./core/cancellation.md#child-workflow-propagation). Start it with `{ detached: true }`.
 
 ## Dispatcher
 
-The part of Durable that finds executions that are ready to run, and starts a delivery for each of them. It runs [in your server process](./environments/bun-and-node.md#server-and-worker-processes) or [in a Durable Object](./environments/cloudflare-execution.md#quick-setup-how-a-delivery-runs).
+Finds executions that are ready to run and starts a delivery for each. It runs [in your server process](./environments/bun-and-node.md#server-and-worker-processes) or [in a Cloudflare Durable Object](./environments/cloudflare-execution.md#quick-setup-how-a-delivery-runs).
 
 ## Durable value
 
-A value that Durable can save and read back, such as a string, a plain object, a `Date` or an `Error`. Functions and most class instances [are not durable values](./core/step-values.md#durable-and-non-durable-types).
+A value Durable can save and restore, such as a string, a plain object, a `Date` or an `Error`. Functions and most class instances [cannot be saved](./core/step-values.md#durable-and-non-durable-types).
 
 ## Execution
 
-One run of a workflow, with its own ID, status and saved step results. An execution can wait for days and [continue in another process](./core/executions.md).
+A [workflow run](./core/executions.md) identified by a unique ID. Durable stores its status and step results so it can resume in another process.
 
 ## External effect
 
-An operation in another system, such as a card payment, that a workflow performs with `step.effect`. If the outcome is uncertain, Durable [checks the other system](./core/external-effects.md) before it performs the operation again.
+An operation in another system, such as charging a card. With `step.effect`, Durable [checks whether the operation succeeded](./core/external-effects.md) before retrying it.
 
 ## Fencing token
 
-A number in each lease that is higher than in all earlier leases of the same execution. Durable uses it to [reject step results and outcomes](./authoring/delivery-guarantees.md#fencing-tokens-and-leaselost) from a server that has lost its lease.
+A token that increases with each new lease of the same execution. Durable [accepts writes only with the current token](./authoring/delivery-guarantees.md#fencing-tokens-and-leaselost), so a server that has lost its lease cannot change the execution.
 
 ## Invoker
 
-The object that runs a delivery when the dispatcher asks for it. It can use [a separate worker process](./environments/bun-and-node.md#server-and-worker-processes) or the current process.
+Runs deliveries for the dispatcher, in the current process or [a worker process](./environments/bun-and-node.md#server-and-worker-processes).
 
 ## Lease
 
-The right to run a delivery of an execution until a set time. If the server crashes, the lease expires and [another server can continue the execution](./authoring/delivery-guarantees.md).
+The exclusive right to run a delivery for a limited time. When the lease expires, [another server can take over](./authoring/delivery-guarantees.md).
 
 ## Replay
 
-Running the code of a workflow again from the first line in a later delivery. Steps that have finished [return their saved results](./core/steps.md#deliveries-and-replay) and do not run again.
+Running workflow code again from the first line. Durable [reuses saved results](./core/steps.md#deliveries-and-replay) instead of rerunning completed steps.
 
 ## Runtime
 
-The object that saves executions, step results and stores for Durable, such as `SqliteRuntime`. It is [a part of Durable](./authoring/runtimes.md), and not a JavaScript runtime such as Node or Bun.
+Durable's [storage layer](./authoring/runtimes.md) for executions, step results and stores, such as `SqliteRuntime`. Not a JavaScript runtime such as Node or Bun.
 
 ## Step key
 
-The name of a step, which is unique in its execution. Durable uses the key to [find the saved result of the step](./core/steps.md#step-keys) during replay.
+A step's unique name within an execution. During replay, Durable uses the key to [look up the step's saved result](./core/steps.md#step-keys).
 
 ## Store
 
-State that Durable saves under a name and an ID, outside any execution. Workflows and other code can [read it and update it](./core/stores.md), and workflows can wait for it to change.
+Shared state identified by a name and an ID. Workflows and application code can [read and update it](./core/stores.md). Workflows can also wait for changes.
 
 ## Terminal status
 
-`completed`, `failed` or `cancelled`. An execution with one of [these statuses](./core/steps.md#execution-statuses) has ended, and Durable does not run it again.
+An execution's [final status](./core/steps.md#execution-statuses). Once an execution is `completed`, `failed` or `cancelled`, Durable never runs it again.
 
 ## Waiter
 
-A record that a step is waiting for a store, an external effect or another execution. Durable uses it to [wake the waiting execution](./core/waiting-on-state.md#path-tracking-and-wake-triggers).
+A record of what a step is waiting for. Durable uses it to [wake the execution](./core/waiting-on-state.md#path-tracking-and-wake-triggers).
 
 ## Workflow router
 
-An object that gives each workflow an ID. Workers use it to [find the code of a workflow](./core/workflows.md#workflow-router), and TypeScript uses it to check calls to the SDK.
+A [map of workflow IDs to functions](./core/workflows.md#workflow-router). Workers use it to find the function to run. TypeScript uses it to check SDK calls.
