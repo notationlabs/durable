@@ -40,7 +40,7 @@ export function createSqliteDb(opts?: SqliteDbOpts): NodeSqliteDriver;
 
 `path` defaults to `./.db/durable.sqlite` and `wal` defaults to true. When concurrent processes activate WAL mode on a new database simultaneously, `createSqliteDb` retries busy errors for up to 5 seconds.
 
-Keep WAL databases on a local filesystem rather than network-attached storage, and include `-wal` and `-shm` companion files in consistent backups as described in [Local SQLite](../environments/local-sqlite.md). For table schemas and index layouts, see [SQLite Storage](../internals/sqlite-storage.md).
+Keep WAL databases on a local filesystem rather than network-attached storage, and include `-wal` and `-shm` companion files in consistent backups as described in [Local SQLite](../environments/local-sqlite.md).
 
 ## SqliteRuntime
 
