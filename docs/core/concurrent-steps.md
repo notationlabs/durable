@@ -349,7 +349,7 @@ In this example, `a` and `b` both capture `reconciled`, and they are not connect
 
 ```ts [src/workflows/deploy.ts]
 yield* step.dag("deploy", (node) => {
-  const reconciled = new Set<string>();                   // <- captured by both run functions
+  const reconciled = new Set<string>();          // <- captured by both nodes
 
   const a = node("a", async function* () {
     const out = yield* step.run("a:create", () => cloud.create("a"));
@@ -357,7 +357,8 @@ yield* step.dag("deploy", (node) => {
     return out;
   });
   const b = node("b", async function* () {
-    if (reconciled.has("a")) {                            // <- true only if a got there first
+    yield* step.run("b:plan", () => cloud.plan("b"));
+    if (reconciled.has("a")) {                   // <- true if a got there first
       yield* step.run("b:refresh", () => cloud.refresh("b"));
     }
     return yield* step.run("b:create", () => cloud.create("b"));
@@ -387,6 +388,7 @@ yield* step.dag("deploy", (node) => {
     return out;
   });
   const b = node("b", [a], async function* () {  // <- starts after a returns
+    yield* step.run("b:plan", () => cloud.plan("b"));
     if (reconciled.has("a")) {                   // <- true on every delivery
       yield* step.run("b:refresh", () => cloud.refresh("b"));
     }
