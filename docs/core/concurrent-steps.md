@@ -343,113 +343,63 @@ Dependents of a node receive the same value, so a dependent must not mutate it. 
 
 **Rule 4: Nodes whose `run` functions capture the same variable must be chained.** A `run` function can capture variables from the code around it, such as a variable declared in the workflow body or in `build`, a module-level variable, or an object passed in from outside the workflow. `step.dag` only sees what you pass to `node`, which is the ID, the dependency handles and `run`. It cannot tell that two `run` functions capture the same variable, and it does not record the variable. A variable declared in the workflow body or in `build` starts empty again on every delivery, and a module-level variable keeps whatever earlier deliveries in the same process left in it.
 
-In this example, `a` and `b` both capture `reconciled`, and they are not connected by an edge, so they run in parallel. The order in which they reach `reconciled` depends on how long their steps take. Here, `a:create` takes longer than the steps of `b`:
+In this example, `charge` and `ship` both capture `charged`. There is no edge between them, so they run in parallel:
 
 ::dont[Don't share a variable between nodes that run in parallel]
 
-::stepper[How a replay can take a different path]
+```ts [src/workflows/pay-and-ship.ts]
+yield* step.dag("pay-and-ship", (node) => {
+  let charged = false;
 
-```ts [src/workflows/deploy.ts]
-export const deploy = workflow(async function* (step) {
-  yield* step.dag("deploy", (node) => {
-    const reconciled = new Set<string>();
-
-    const a = node("a", async function* () {
-      yield* step.run("a:create", () => cloud.create("a"));
-      reconciled.add("a");
-    });
-    const b = node("b", async function* () {
-      yield* step.run("b:plan", () => cloud.plan("b"));
-      if (reconciled.has("a")) {
-        yield* step.run("b:refresh", () => cloud.refresh("b"));
-      }
-      yield* step.run("b:create", () => cloud.create("b"));
-    });
-    return { a, b };
+  const charge = node("charge", async function* () {
+    yield* step.run("charge", () => payments.charge(orderId));
+    charged = true;
   });
-
-  yield* step.delay("settle", 60_000);
+  const ship = node("ship", async function* () {
+    yield* step.run("pack", () => warehouse.pack(orderId));
+    if (charged) {                               // <- charge may still run
+      yield* step.run("ship", () => courier.ship(orderId));
+    }
+  });
+  return { charge, ship };
 });
 ```
 
-#### Both start
-
-`a:create`, `b:plan`: `a` and `b` start at the same time. `b:plan` finishes first.
-
-- Delivery: 1
-- Saved: `b:plan`
-- `reconciled`: empty
-
-#### `b` checks
-
-`if (reconciled.has("a"))`: `b` looks for the change from `a`, but `a:create` is still running. `b` skips the refresh.
-
-- Delivery: 1
-- Saved: `b:plan`
-- `reconciled`: empty
-
-#### `a` finishes
-
-`reconciled.add`, `b:create`: `b:create` runs. Then `a:create` finishes, too late for `b`.
-
-- Delivery: 1
-- Saved: `b:plan` `b:create` `a:create`
-- `reconciled`: `a`
-
-#### Wait
-
-`settle`: The workflow waits, so the delivery ends and the variable is lost.
-
-- Delivery: 1
-- Saved: `b:plan` `b:create` `a:create` `deploy` `settle`
-- `reconciled`: lost
-
-#### Replay
-
-`const reconciled`, `a:create` to `reconciled.add`: The workflow runs again. Saved steps return at once, so `a` adds its change before `b` checks.
-
-- Delivery: 2
-- Saved: `b:plan` `b:create` `a:create` `deploy` `settle`
-- `reconciled`: `a`
-
-#### `b` refreshes
-
-`if (reconciled.has("a"))` to `b:refresh`: This time `b` finds the change, and `b:refresh` runs. Durable does not raise a replay error.
-
-- Delivery: 2
-- Saved: `b:plan` `b:create` `a:create` `deploy` `settle` `b:refresh`
-- `reconciled`: `a`
-
 ::
 
-::
+If `charge` takes longer than `pack`, a replay takes a different path from the first run, and Durable does not raise a replay error:
+
+| | First run | Replay |
+| :--- | :--- | :--- |
+| When `pack` finishes, `charge` is | still running | already saved |
+| `charged` is | `false` | `true` |
+| The `ship` step | is skipped | runs |
 
 Give each node that captures the variable an edge to the node declared before it. Each node then starts only after the previous one has returned, so the nodes use the variable one at a time and in the same order on every delivery:
 
-::do[Add an edge, so that `b` waits for `a`]
+::do[Add an edge, so that `ship` waits for `charge`]
 
-```ts [src/workflows/deploy.ts]
-yield* step.dag("deploy", (node) => {
-  const reconciled = new Set<string>();          // <- captured by both nodes
+```ts [src/workflows/pay-and-ship.ts]
+yield* step.dag("pay-and-ship", (node) => {
+  let charged = false;
 
-  const a = node("a", async function* () {
-    yield* step.run("a:create", () => cloud.create("a"));
-    reconciled.add("a");
+  const charge = node("charge", async function* () {
+    yield* step.run("charge", () => payments.charge(orderId));
+    charged = true;
   });
-  const b = node("b", [a], async function* () {  // <- starts after a returns
-    yield* step.run("b:plan", () => cloud.plan("b"));
-    if (reconciled.has("a")) {                   // <- true on every delivery
-      yield* step.run("b:refresh", () => cloud.refresh("b"));
+  const ship = node("ship", [charge], async function* () {  // <- the edge
+    yield* step.run("pack", () => warehouse.pack(orderId));
+    if (charged) {                               // <- true on every delivery
+      yield* step.run("ship", () => courier.ship(orderId));
     }
-    yield* step.run("b:create", () => cloud.create("b"));
   });
-  return { a, b };
+  return { charge, ship };
 });
 ```
 
 ::
 
-`step.dag` cannot detect a missing edge. [Variables shared between branches](#branches-variables-shared-between-branches) describes the same problem for every combinator.
+`step.dag` cannot detect a missing edge. [Variables shared between branches](#branches-variables-shared-between-branches) explains why the order can change, and shows other ways to share data.
 
 Values that a node receives through its dependencies are safe, because `step.dag` rebuilds them from step records.
 
