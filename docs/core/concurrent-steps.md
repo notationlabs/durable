@@ -355,7 +355,7 @@ yield* step.dag("deploy", (node) => {
 - `b` can miss a change that `a` makes while `b` is mid-flight.
 - A replay can make different choices from the first delivery, and Durable does not raise a replay error. On replay, recorded steps return at once, so `a` and `b` can reach `reconciled` in a different order. Here, `b:refresh` can run on a replay when it did not run on the first delivery.
 
-Give each node that captures the variable an edge to the node declared before it, for example `node("b", [a], ...)`. Each node then starts only after the previous one has returned, so the nodes use the variable one at a time and in the same order on every delivery. `step.dag` cannot detect a missing edge. [Variables shared between branches](#variables-shared-between-branches) describes the same problem for every combinator.
+Give each node that captures the variable an edge to the node declared before it, for example `node("b", [a], ...)`. Each node then starts only after the previous one has returned, so the nodes use the variable one at a time and in the same order on every delivery. `step.dag` cannot detect a missing edge. [Variables shared between branches](#branches-variables-shared-between-branches) describes the same problem for every combinator.
 
 Values that a node receives through its dependencies are safe, because `step.dag` rebuilds them from step records.
 
