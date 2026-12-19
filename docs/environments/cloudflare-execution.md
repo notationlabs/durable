@@ -87,12 +87,24 @@ Every destination uses the same workflow code. Start with `inDispatcher`, then m
 | `toService` | Workflows with many short I/O steps under 15 s where avoiding Durable Object wall-time billing lowers cost |
 | `toQueue` | Steps that wait longer than 15 s up to 15 minutes without paying Durable Object wall-time billing |
 
-Key trade-offs between destinations:
+The destinations differ in these ways:
 
-- **Billing while waiting** – Durable Objects bill wall time while active, whereas stateless Workers (`toService` and `toQueue`) bill CPU time only. For steps that mostly wait on external APIs, stateless destinations avoid wall-time charges.
-- **Startup latency** – `inDispatcher` starts steps immediately in the same isolate. `toDurableObject` and `toService` start from the dispatcher's alarm, and `toQueue` adds queue delivery latency.
-- **Delivery duration** – `inDispatcher` and `toDurableObject` have no hard delivery duration cap. Cloudflare stops `toService` deliveries after 30 s and `toQueue` consumer invocations after 15 minutes, so both hand over between steps before those limits.
-- **Isolation** – With `inDispatcher`, one step that exceeds the CPU limit resets the dispatcher and every delivery running in it. The other destinations isolate each delivery's CPU failures from the dispatcher.
+::table{open stack}
+
+| | `inDispatcher` | `toDurableObject` | `toService` | `toQueue` |
+| :--- | :--- | :--- | :--- | :--- |
+| Longest step | No fixed limit | No fixed limit | 30 s | 15 min |
+| Billed while a step waits | :yes[Yes]{red} | :yes[Yes]{red} | :no[No]{green} | :no[No]{green} |
+| CPU limit stops | Dispatcher and all its deliveries | One delivery | One delivery | One batch |
+| Extra setup | None | 1 Durable Object class | 1 Worker | 1 Worker, 1 Queue |
+
+::
+
+Durable Objects are billed for the time they are active, and stateless Workers only for the CPU time they use.
+
+`inDispatcher` starts steps immediately. `toDurableObject` and `toService` start from the dispatcher's alarm. `toQueue` starts more slowly, because the message goes through a Queue first.
+
+A workflow can run for longer than the time limit of `toService` or `toQueue`. Both hand over to a new delivery between steps before the limit, so only a single step has to fit within it.
 
 ## Destinations
 
