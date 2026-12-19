@@ -156,7 +156,7 @@ See [Cancellation](./cancellation.md) for how parent-to-child cancellation propa
 
 When a joined target fails, cancels, or cannot be joined, the step records and throws `WorkflowJoinError` carrying a reason code and the target execution ID:
 
-| Code | Cause |
+| [Code]{copy} | Cause |
 | :--- | :--- |
 | `JOINED_EXECUTION_FAILED` | Target execution failed, with the child's recorded error in `cause` |
 | `JOINED_EXECUTION_CANCELLED` | Target execution was cancelled, with optional `reason` and `source` |

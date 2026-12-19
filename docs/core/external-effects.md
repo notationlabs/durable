@@ -194,7 +194,7 @@ When `maxAttempts` uncertain attempts finish without settling, `step.effect` sto
 
 Durable validates effect descriptors and tracks request consistency across deliveries and concurrent workers:
 
-| Code | Cause |
+| [Code]{copy} | Cause |
 | :--- | :--- |
 | `INVALID_EFFECT_REQUEST` | Descriptor fields or `input` failed validation |
 | `EFFECT_REQUEST_MISMATCH` | `operation` or `input` changed for an existing `effectId` |

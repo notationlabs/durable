@@ -70,7 +70,7 @@ Canonical comparison follows four rules:
 
 Setting `idempotent: true` without `executionId` fails typechecking and throws `ExecutionAdmissionError` with code `IDEMPOTENT_TRIGGER_REQUIRES_ID` at runtime.
 
-| Error code | Cause |
+| [Error code]{copy} | Cause |
 | :--- | :--- |
 | `EXECUTION_ID_CONFLICT` | The `executionId` is in use and `idempotent` is not `true` |
 | `EXECUTION_REQUEST_MISMATCH` | The `executionId` exists with a different `workflowId` or `params` |
