@@ -1,6 +1,6 @@
 # Step Values
 
-Notation Durable records every step result, workflow parameter, workflow return value, and store state update, then decodes the recorded value on [replay]{term}. Every recorded value must survive encoding and decoding unchanged across [deliveries]{term="delivery"}.
+Notation Durable records every step result, workflow parameter, workflow return value, and store state update, then decodes the recorded value on [replay]{term}. Every recorded value must survive encoding and decoding unchanged across [deliveries]{term}.
 
 ```ts [src/workflows/reserve-stock.ts]
 import { workflow } from "@notation/durable";

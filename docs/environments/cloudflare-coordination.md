@@ -124,7 +124,7 @@ try {
 }
 ```
 
-- **`createInProcessInvoker`** – Runs [deliveries]{term="delivery"} inside the current process. You can also use `@notation/durable/worker`, though each forked worker must call `connectRemoteRuntime` and open its own WebSocket.
+- **`createInProcessInvoker`** – Runs [deliveries]{term} inside the current process. You can also use `@notation/durable/worker`, though each forked worker must call `connectRemoteRuntime` and open its own WebSocket.
 - **`pollInterval: 5_000`** – Avoids excessive network polling while waiting on executions; see [Waiting for a result](#waiting-for-a-result).
 - **`runtime.close()`** – Closes the WebSocket without releasing active [leases]{term}, which expire naturally.
 

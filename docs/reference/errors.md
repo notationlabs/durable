@@ -15,7 +15,7 @@ Workflow errors are thrown inside workflow code during step execution, store ope
 | `WorkflowRaceError` | Raised by `step.race` when every branch fails or the branch list is empty |
 | `WorkflowEffectError` | Raised by `step.effect` on invalid descriptors, mismatches, or exhausted attempts |
 | `WorkflowCancelledError` | Thrown into workflow code on cancellation delivery and by wait helpers on cancellation |
-| `DeliveryLimitError` | Recorded by the runtime when an execution's [deliveries]{term="delivery"} reach `maxExpiredDeliveries` |
+| `DeliveryLimitError` | Recorded by the runtime when an execution's [deliveries]{term} reach `maxExpiredDeliveries` |
 | `StoreValidationError` | Raised when initial or updated store state fails the store schema |
 
 ### `RetryableError`

@@ -1,6 +1,6 @@
 # Errors & Retries
 
-Workflows handle errors with standard `try` and `catch` blocks. When a step throws, Notation Durable records the error as that step's outcome so later [deliveries]{term="delivery"} throw the same error at the same step without running the step function again. To retry transient failures before throwing to the workflow, throw `RetryableError` inside `step.run`.
+Workflows handle errors with standard `try` and `catch` blocks. When a step throws, Notation Durable records the error as that step's outcome so later [deliveries]{term} throw the same error at the same step without running the step function again. To retry transient failures before throwing to the workflow, throw `RetryableError` inside `step.run`.
 
 ```ts [src/workflows/place-order.ts]
 import { RetryableError, workflow } from "@notation/durable";

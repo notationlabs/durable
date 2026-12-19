@@ -43,7 +43,7 @@ In WAL mode, SQLite maintains two companion files alongside the main database fi
 
 ## Sharing one SQLite file across processes
 
-Multiple server processes on the same machine can share a single SQLite file. Each process runs its own `ExecutionDispatcher` (claiming up to 10 concurrent [deliveries]{term="delivery"} by default), and any process sharing the file can claim and deliver any due [execution]{term} – including executions admitted by another process.
+Multiple server processes on the same machine can share a single SQLite file. Each process runs its own `ExecutionDispatcher` (claiming up to 10 concurrent [deliveries]{term} by default), and any process sharing the file can claim and deliver any due [execution]{term} – including executions admitted by another process.
 
 Concurrent writes across processes wait up to 5 seconds for the SQLite write lock before failing with `database is locked`, including when multiple processes open a new database simultaneously and activate WAL mode.
 

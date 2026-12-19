@@ -20,7 +20,7 @@
 | `claimedDueAt` | Wake timestamp covered by the current lease |
 | `leaseToken` | Highest [fencing token]{term} issued for this execution |
 | `leaseExpiresAt` | Current lease expiry timestamp |
-| `unacknowledgedDeliveryCount` | Consecutive unacknowledged [deliveries]{term="delivery"} |
+| `unacknowledgedDeliveryCount` | Consecutive unacknowledged [deliveries]{term} |
 | `expiredDeliveryCount` | Deliveries ended by lease expiry since the last progress, compared with the delivery limit |
 | `redeliverAt` | Earliest retry timestamp after a release |
 | `parent` | Immutable caller `executionId`, `stepKey`, and `detached` flag |

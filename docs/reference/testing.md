@@ -117,7 +117,7 @@ In tests, `runtime.stores.store` returns a handle for seeding or reading state, 
 
 ## `createInProcessInvoker`
 
-`createInProcessInvoker` creates a `WorkflowInvoker` that executes workflow [deliveries]{term="delivery"} in the calling process through a `WorkflowRunner`:
+`createInProcessInvoker` creates a `WorkflowInvoker` that executes workflow [deliveries]{term} in the calling process through a `WorkflowRunner`:
 
 ```ts [@notation/durable/testing]
 import type { Logger } from "pino";

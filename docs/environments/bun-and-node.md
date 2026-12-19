@@ -1,6 +1,6 @@
 # Bun/Node Execution
 
-Notation Durable runs on Bun 1.3 or newer and Node 22.13 or newer. Workflow and router files stay identical on both runtimes; your process runs `ExecutionDispatcher` and executes [deliveries]{term="delivery"} either in forked worker processes (`createWorkflowInvoker`) or in-process (`createInProcessInvoker`).
+Notation Durable runs on Bun 1.3 or newer and Node 22.13 or newer. Workflow and router files stay identical on both runtimes; your process runs `ExecutionDispatcher` and executes [deliveries]{term} either in forked worker processes (`createWorkflowInvoker`) or in-process (`createInProcessInvoker`).
 
 Pair Bun/Node execution with either [Local SQLite](./local-sqlite.md) on a single machine or [Cloudflare coordination](./cloudflare-coordination.md) when multiple machines or CI jobs need to share state.
 

@@ -1,6 +1,6 @@
 # Workflows
 
-A workflow is an async generator function wrapped with `workflow()`. Notation Durable runs the generator inside [deliveries]{term="delivery"}, passing a step runner, an execution event, and a logger.
+A workflow is an async generator function wrapped with `workflow()`. Notation Durable runs the generator inside [deliveries]{term}, passing a step runner, an execution event, and a logger.
 
 ```ts [src/workflows/send-invoice.ts]
 import { workflow } from "@notation/durable";

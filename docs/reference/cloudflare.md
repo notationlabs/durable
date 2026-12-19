@@ -53,7 +53,7 @@ When `workflows` is a map, triggering an unmapped workflow returns `400 INVALID_
 | :--- | :--- |
 | `durable` | Host object exposing `runtime`, `invoker`, `deliveries`, `fetch`, and `alarm` |
 | `fetch` | Serves the Durable [HTTP routes](./http.md) and returns `404` or `405` otherwise |
-| `alarm` | Claims due executions and starts [deliveries]{term="delivery"} on the object's alarm |
+| `alarm` | Claims due executions and starts [deliveries]{term} on the object's alarm |
 
 Reading `durable` for the first time initializes the SQLite tables and validates destination bindings, throwing `TypeError` if a required binding is missing. `DispatcherObject` throws `RangeError` when any destination limit is out of range.
 
