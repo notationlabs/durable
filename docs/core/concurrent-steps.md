@@ -345,6 +345,8 @@ Dependents of a node receive the same value, so a dependent must not mutate it. 
 
 In this example, `a` and `b` both capture `reconciled`, and they are not connected by an edge:
 
+::dont[Don't share a variable between nodes that run in parallel]
+
 ```ts [src/workflows/deploy.ts]
 yield* step.dag("deploy", (node) => {
   const reconciled = new Set<string>();                   // <- captured by both run functions
@@ -364,12 +366,39 @@ yield* step.dag("deploy", (node) => {
 });
 ```
 
+::
+
 `a` and `b` run in parallel, which causes these problems:
 
 - `b` can miss a change that `a` makes while `b` is mid-flight.
 - A replay can make different choices from the first delivery, and Durable does not raise a replay error. On replay, recorded steps return at once, so `a` and `b` can reach `reconciled` in a different order. Here, `b:refresh` can run on a replay when it did not run on the first delivery.
 
-Give each node that captures the variable an edge to the node declared before it, for example `node("b", [a], ...)`. Each node then starts only after the previous one has returned, so the nodes use the variable one at a time and in the same order on every delivery. `step.dag` cannot detect a missing edge. [Variables shared between branches](#branches-variables-shared-between-branches) describes the same problem for every combinator.
+Give each node that captures the variable an edge to the node declared before it. Each node then starts only after the previous one has returned, so the nodes use the variable one at a time and in the same order on every delivery:
+
+::do[Add an edge, so that `b` waits for `a`]
+
+```ts [src/workflows/deploy.ts]
+yield* step.dag("deploy", (node) => {
+  const reconciled = new Set<string>();          // <- captured by both nodes
+
+  const a = node("a", async function* () {
+    const out = yield* step.run("a:create", () => cloud.create("a"));
+    reconciled.add("a");
+    return out;
+  });
+  const b = node("b", [a], async function* () {  // <- starts after a returns
+    if (reconciled.has("a")) {                   // <- true on every delivery
+      yield* step.run("b:refresh", () => cloud.refresh("b"));
+    }
+    return yield* step.run("b:create", () => cloud.create("b"));
+  });
+  return { a, b };
+});
+```
+
+::
+
+`step.dag` cannot detect a missing edge. [Variables shared between branches](#branches-variables-shared-between-branches) describes the same problem for every combinator.
 
 Values that a node receives through its dependencies are safe, because `step.dag` rebuilds them from step records.
 
