@@ -1,8 +1,8 @@
 # Cloudflare Coordination
 
-Cloudflare Durable Objects coordinate Notation Durable's execution records, step records, stores, effects, and joins using transactional SQLite storage. When workflows execute on [Cloudflare](./cloudflare-execution.md), `DispatcherObject` provides this coordination automatically. When workflows execute on [Bun/Node](./bun-and-node.md) across multiple machines, laptops, or CI runners, deploy `RuntimeObject` as a remote store and connect each process over WebSocket with `connectRemoteRuntime`.
+Cloudflare Durable Objects coordinate Notation Durable's execution records, step records, [stores]{term}, [effects]{term="external effect"}, and joins using transactional SQLite storage. When workflows execute on [Cloudflare](./cloudflare-execution.md), `DispatcherObject` provides this coordination automatically. When workflows execute on [Bun/Node](./bun-and-node.md) across multiple machines, laptops, or CI runners, deploy `RuntimeObject` as a remote store and connect each process over WebSocket with `connectRemoteRuntime`.
 
-Swapping a Bun/Node process from [Local SQLite](./local-sqlite.md) to Cloudflare coordination changes only how the runtime is created:
+Swapping a Bun/Node process from [Local SQLite](./local-sqlite.md) to Cloudflare coordination changes only how the [runtime]{term} is created:
 
 ::code-group
 
@@ -124,9 +124,9 @@ try {
 }
 ```
 
-- **`createInProcessInvoker`** – Runs deliveries inside the current process. You can also use `@notation/durable/worker`, though each forked worker must call `connectRemoteRuntime` and open its own WebSocket.
+- **`createInProcessInvoker`** – Runs [deliveries]{term="delivery"} inside the current process. You can also use `@notation/durable/worker`, though each forked worker must call `connectRemoteRuntime` and open its own WebSocket.
 - **`pollInterval: 5_000`** – Avoids excessive network polling while waiting on executions; see [Waiting for a result](#waiting-for-a-result).
-- **`runtime.close()`** – Closes the WebSocket without releasing active leases, which expire naturally.
+- **`runtime.close()`** – Closes the WebSocket without releasing active [leases]{term}, which expire naturally.
 
 `connectRemoteRuntime` uses the global `WebSocket` with header support (available in Node 22+ and Bun). On other runtimes, pass a custom `connect` function as described in [`@notation/durable/remote`](../reference/remote.md).
 

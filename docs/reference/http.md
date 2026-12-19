@@ -1,6 +1,6 @@
 # @notation/durable/http
 
-`@notation/durable/http` builds standard Web `Request` and `Response` `POST` route handlers for triggering, polling, waiting on, listing, and cancelling workflow executions.
+`@notation/durable/http` builds standard Web `Request` and `Response` `POST` route handlers for triggering, polling, waiting on, listing, and cancelling workflow [executions]{term}.
 
 ```ts [src/durable/server.ts]
 import pino from "pino";
@@ -45,10 +45,10 @@ export function createRoutes(params: {
 
 | Option | Description |
 | :--- | :--- |
-| `runtime` | Runtime whose `executions` client serves reads and writes |
+| `runtime` | [Runtime]{term} whose `executions` client serves reads and writes |
 | `logger` | Pino logger instance for warnings and internal error logs |
 | `basePath` | Path prefix starting with `/` applied to every route |
-| `invoker` | In-process invoker whose `workflowEndEmitter` wakes open waits early |
+| `invoker` | In-process [invoker]{term} whose `workflowEndEmitter` wakes open waits early |
 | `middleware` | Trigger middleware array executed sequentially on `/trigger` |
 | `observationMiddleware` | Observation middleware array executed sequentially on all other routes |
 | `pollInterval` | Milliseconds between record reads while `/wait` and `/events` wait |
@@ -64,9 +64,9 @@ Every route accepts `POST` requests with a JSON body decoded through Notation Du
 
 | Path | Purpose |
 | :--- | :--- |
-| `/trigger` | Admits an execution or matches an idempotent repeat |
+| `/trigger` | [Admits]{term="admission"} an execution or matches an idempotent repeat |
 | `/poll` | Returns the current `ExecutionView` for an execution |
-| `/wait` | Waits up to `maxWait` for a terminal outcome or returns `timed-out` |
+| `/wait` | Waits up to `maxWait` for a [terminal]{term="terminal status"} outcome or returns `timed-out` |
 | `/list` | Returns a cursor-paginated `ExecutionViewPage` |
 | `/cancel` | Records a cancellation request and returns an active or terminal view |
 | `/events` | Deprecated terminal wait route kept for legacy callers |

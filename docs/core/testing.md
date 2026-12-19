@@ -2,7 +2,7 @@
 
 `@notation/durable/testing` executes workflows in memory inside your test process, with no SQLite file and no forked worker processes. Every call to `createTestSdk` isolates its own executions, step records, and stores so tests run cleanly in parallel or sequentially.
 
-The examples below test a trial-ending workflow that waits 11 days, reads an account's plan from a store, and sends a reminder email when the account is still on `"trial"`:
+The examples below test a trial-ending workflow that waits 11 days, reads an account's plan from a [store]{term}, and sends a reminder email when the account is still on `"trial"`:
 
 ```ts [src/workflows/trial-ending.ts]
 import { workflow } from "@notation/durable";
@@ -33,7 +33,7 @@ export const trialEnding = workflow<{ accountId: string; email: string }, "sent"
 
 ## Creating a test SDK
 
-Pass your workflow router to `createTestSdk` to build an in-memory SDK that shares the same methods as the [local SDK](./local-sdk.md):
+Pass your [workflow router]{term} to `createTestSdk` to build an in-memory SDK that shares the same methods as the [local SDK](./local-sdk.md):
 
 ```ts [test/trial-ending.test.ts]
 import { createTestSdk } from "@notation/durable/testing";
@@ -46,8 +46,8 @@ const sdk = createTestSdk(router);
 
 | Option | Purpose |
 | :--- | :--- |
-| `clock` | Returns the current timestamp in milliseconds for the runtime and steps |
-| `logger` | Overrides the pino logger used by the dispatcher and runner |
+| `clock` | Returns the current timestamp in milliseconds for the [runtime]{term} and steps |
+| `logger` | Overrides the pino logger used by the [dispatcher]{term} and runner |
 
 By default, `clock` reads `Date.now` and `logger` logs at level `"error"`.
 
@@ -140,7 +140,7 @@ test("completes after the 11-day trial delay", async () => {
 });
 ```
 
-Always wait for `"suspended"` before advancing `now`. Moving the clock before the first delivery runs causes `step.delay` to compute its wake timestamp from the already-advanced clock, leaving the execution suspended.
+Always wait for `"suspended"` before advancing `now`. Moving the clock before the first [delivery]{term} runs causes `step.delay` to compute its wake timestamp from the already-advanced clock, leaving the execution suspended.
 
 ### Deadlines in `when` and `join`
 

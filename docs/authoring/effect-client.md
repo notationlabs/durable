@@ -1,6 +1,6 @@
 # Effect Client
 
-`EffectClient` stores global effect records and effect waiters for [`step.effect`](../core/external-effects.md). Each record tracks whether an external operation has started, settled with a result, or failed definitely, preventing duplicate side effects across retries, crashes, and executions.
+`EffectClient` stores global effect records and effect [waiters]{term} for [`step.effect`](../core/external-effects.md). Each record tracks whether an external operation has started, settled with a result, or failed definitely, preventing duplicate side effects across retries, crashes, and executions.
 
 ## Effect records and eternal persistence
 
@@ -113,7 +113,7 @@ An `EffectOutcome` represents a terminal external outcome in one of two variants
 
 | Variant | Representation |
 | :--- | :--- |
-| `settled` | `{ status: "settled", result }` carrying any durable value including `undefined` |
+| `settled` | `{ status: "settled", result }` carrying any [durable value]{term} including `undefined` |
 | `failed` | `{ status: "failed", error }` carrying an `Error` instance for a definite failure |
 
 `settle` validates inputs with `prepareEffectSettle` and loads the effect inside an atomic transaction, throwing `effectNotFound` if missing. `settleEffect` then drives the transition:
@@ -133,13 +133,13 @@ Waiters stay alive across wakes and unfinished step attempts. They are removed a
 
 ## Unfenced writes and error handling
 
-`begin`, `settle`, and `watch` are intentionally unfenced. Every operation is keyed by effect ID, so a late call from a paused lease holder is idempotent and cannot corrupt a recorded outcome.
+`begin`, `settle`, and `watch` are intentionally [unfenced]{term="fencing token"}. Every operation is keyed by effect ID, so a late call from a paused lease holder is idempotent and cannot corrupt a recorded outcome.
 
 Errors rejected by `EffectClient` divide into invariant violations and availability failures:
 
 | Rejection kind | Delivery behavior |
 | :--- | :--- |
-| Invariant error | Worker ends the delivery with `EFFECT_RUNTIME_INVARIANT` without recording a step |
+| Invariant error | Worker ends the [delivery]{term} with `EFFECT_RUNTIME_INVARIANT` without recording a step |
 | Other rejection | Worker ends the delivery with `EFFECT_CLIENT_UNAVAILABLE` and redelivers later |
 
 Validation, state transition, and lookup helpers throw `EffectClientInvariantError` with `EFFECT_RUNTIME_INVARIANT` for malformed requests, unknown effects, mismatched settle operations, or corrupt stored data. Neither error category reaches workflow code (see [Runtime Reference](../reference/runtime.md)).

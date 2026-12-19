@@ -37,11 +37,11 @@ export type ConnectRemoteRuntimeOptions = {
 | `connect` | Custom WebSocket factory accepting URL and request headers |
 | `heartbeat` | Interval in milliseconds between heartbeat pings |
 | `reconnectTimeout` | Maximum milliseconds without a connection before stopping |
-| `clock` | Clock function used for delay wake times and dispatcher timers |
+| `clock` | Clock function used for delay wake times and [dispatcher]{term} timers |
 
 `url` and `token` are required; HTTP URLs convert to WebSocket schemes automatically. `connect` defaults to the global `WebSocket` in Node 22+ and Bun.
 
-Default timers are 10,000 ms for `heartbeat` (keep two intervals well below `leaseDuration`) and 90,000 ms for `reconnectTimeout` (keep below one hour). The clock defaults to an estimate of the runtime object's clock taken on connect, while leases always use the runtime object's clock.
+Default timers are 10,000 ms for `heartbeat` (keep two intervals well below `leaseDuration`) and 90,000 ms for `reconnectTimeout` (keep below one hour). The clock defaults to an estimate of the runtime object's clock taken on connect, while [leases]{term} always use the runtime object's clock.
 
 Resolves once the first connection is accepted. Rejects with an `Error` (with the underlying failure in `cause`) if the initial connection fails or if the runtime object refuses the protocol version.
 
@@ -49,7 +49,7 @@ After the initial connection, dropped sockets reconnect automatically with rando
 
 ## RemoteStoreRuntime
 
-Implements all five `Runtime` clients over WebSocket and adds connection lifecycle and wake members:
+Implements all five [`Runtime`]{term} clients over WebSocket and adds connection lifecycle and wake members:
 
 ```ts [@notation/durable/remote]
 export type RemoteStoreRuntime = Runtime & {

@@ -1,6 +1,6 @@
 # Cloudflare Execution
 
-Notation Durable runs on Cloudflare Workers by storing execution records in a SQLite-backed Durable Object (the **dispatcher**) and running workflow code in one of four **destinations**: inside the dispatcher, in a pool of Durable Objects, in a stateless Worker over a service binding, or in a stateless Worker consuming a Queue. Workflow and router files stay identical to Bun/Node across every destination.
+Notation Durable runs on Cloudflare Workers by storing [execution]{term} records in a SQLite-backed Durable Object (the **dispatcher**) and running workflow code in one of four **destinations**: inside the dispatcher, in a pool of Durable Objects, in a stateless Worker over a service binding, or in a stateless Worker consuming a Queue. Workflow and router files stay identical to Bun/Node across every destination.
 
 To execute workflow code on [Bun/Node](./bun-and-node.md) while coordinating state on Cloudflare, see [Cloudflare Coordination](./cloudflare-coordination.md).
 
@@ -61,7 +61,7 @@ If a Worker is missing a binding that Durable reads from `env`, Durable throws a
 
 ### How a delivery runs
 
-When an execution becomes due, the dispatcher claims a lease, hands the delivery to its destination, and returns without waiting for remote workflow code to finish:
+When an execution becomes due, the dispatcher claims a [lease]{term}, hands the [delivery]{term} to its destination, and returns without waiting for remote workflow code to finish:
 
 ```mermaid [Cloudflare delivery flow]
 sequenceDiagram

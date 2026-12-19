@@ -1,6 +1,6 @@
 # Leases & Delivery
 
-`ExecutionDispatcher` delivers due executions under time-bounded leases, and `ExecutionClient` and `HeapClient` reject stale writes using monotonic fencing tokens. Together, leases and fencing tokens let another server take over after a crash or network partition while preventing the paused server from corrupting step history.
+`ExecutionDispatcher` delivers due [executions]{term} under time-bounded leases, and `ExecutionClient` and `HeapClient` reject stale writes using monotonic fencing tokens. Together, leases and fencing tokens let another server take over after a crash or network partition while preventing the paused server from corrupting step history.
 
 ## Leases and clock expiry
 
@@ -14,7 +14,7 @@ type ExecutionLease = {
 };
 ```
 
-An execution has at most one live lease at a time across every runtime instance sharing the backend. While a delivery runs, `ExecutionDispatcher` renews the lease every `renewInterval` using `executions.renew`, and ends it with `executions.acknowledge` on completion or `executions.release` on failure.
+An execution has at most one live lease at a time across every runtime instance sharing the backend. While a [delivery]{term} runs, `ExecutionDispatcher` renews the lease every `renewInterval` using `executions.renew`, and ends it with `executions.acknowledge` on completion or `executions.release` on failure.
 
 By default, `ExecutionDispatcher` acquires 30,000 ms leases (`DEFAULT_LEASE_DURATION`) and renews every third of that interval (10,000 ms).
 
@@ -101,10 +101,10 @@ Non-fenced runtime methods are safe when called late by a paused delivery becaus
 
 | Write | Idempotency guarantee |
 | :--- | :--- |
-| `executions.start` | Keyed by caller execution ID and step key; repeats return the original child ID |
+| `executions.start` | Keyed by caller execution ID and [step key]{term}; repeats return the original child ID |
 | `stores` | Applied-steps ledger keyed by store, execution ID, and step key replays recorded results |
 | `effects` | Keyed by `effectId`; conflicting settlements keep the first outcome and record a conflict |
-| `joins.join` | Upserting an existing waiter causes at most one extra wake on target completion |
+| `joins.join` | Upserting an existing [waiter]{term} causes at most one extra wake on target completion |
 
 ## Unacknowledged deliveries and backoff
 

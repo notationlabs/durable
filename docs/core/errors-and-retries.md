@@ -1,6 +1,6 @@
 # Errors & Retries
 
-Workflows handle errors with standard `try` and `catch` blocks. When a step throws, Notation Durable records the error as that step's outcome so later deliveries throw the same error at the same step without running the step function again. To retry transient failures before throwing to the workflow, throw `RetryableError` inside `step.run`.
+Workflows handle errors with standard `try` and `catch` blocks. When a step throws, Notation Durable records the error as that step's outcome so later [deliveries]{term="delivery"} throw the same error at the same step without running the step function again. To retry transient failures before throwing to the workflow, throw `RetryableError` inside `step.run`.
 
 ```ts [src/workflows/place-order.ts]
 import { RetryableError, workflow } from "@notation/durable";
@@ -40,13 +40,13 @@ export const placeOrder = workflow<{ orderId: string }>(async function* (step, e
 
 ## Catching step errors across replays
 
-When `charge-card` throws `CardDeclinedError`, Durable saves the error as the step's recorded outcome and throws it into the `catch` block. If the workflow later suspends and replays, `charge-card` reads its recorded error and throws it again without calling `payments.charge`.
+When `charge-card` throws `CardDeclinedError`, Durable saves the error as the step's recorded outcome and throws it into the `catch` block. If the workflow later suspends and [replays]{term}, `charge-card` reads its recorded error and throws it again without calling `payments.charge`.
 
 Code outside steps – including code inside a `catch` block – runs on every delivery that reaches it. Keep all side effects such as `mailer.sendCardDeclined` inside `step.run`.
 
 ## Uncaught failures
 
-An error that escapes the workflow ends the execution with status `failed` and stores the error in the execution's `outcome`. This applies both to errors thrown by steps and to errors thrown outside steps.
+An error that escapes the workflow ends the [execution]{term} with status `failed` and stores the error in the execution's `outcome`. This applies both to errors thrown by steps and to errors thrown outside steps.
 
 Callers using `sdk.triggerAndWait` or the HTTP SDK's `waitForResult` reject with the recorded error:
 

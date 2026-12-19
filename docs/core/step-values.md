@@ -1,6 +1,6 @@
 # Step Values
 
-Notation Durable records every step result, workflow parameter, workflow return value, and store state update, then decodes the recorded value on replay. Every recorded value must survive encoding and decoding unchanged across deliveries.
+Notation Durable records every step result, workflow parameter, workflow return value, and store state update, then decodes the recorded value on [replay]{term}. Every recorded value must survive encoding and decoding unchanged across [deliveries]{term="delivery"}.
 
 ```ts [src/workflows/reserve-stock.ts]
 import { workflow } from "@notation/durable";
@@ -109,7 +109,7 @@ export const reserveStock = workflow(async function* (step) {
 });
 ```
 
-Returning a non-durable value from the workflow itself fails the execution with `WorkflowValueError` (`INVALID_STEP_VALUE`). Triggering an execution with non-durable parameters or context throws `ExecutionAdmissionError` immediately.
+Returning a non-durable value from the workflow itself fails the [execution]{term} with `WorkflowValueError` (`INVALID_STEP_VALUE`). Triggering an execution with non-durable parameters or context throws `ExecutionAdmissionError` immediately.
 
 ## Decode-copy guarantees
 

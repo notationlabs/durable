@@ -1,6 +1,6 @@
 # Custom Runtimes
 
-A `Runtime` persists workflow executions, step records, stores, external effects, and waiters across servers and worker processes.
+A `Runtime` persists workflow executions, step records, stores, external effects, and [waiters]{term} across servers and worker processes.
 
 Notation Durable ships `MemoryRuntime` for single-process tests and `SqliteRuntime` for single-node SQLite files. Implement a custom `Runtime` when multiple server or worker processes must share a remote database such as Postgres, Redis, or DynamoDB.
 
@@ -41,8 +41,8 @@ Default `clock` lazily with `() => Date.now()` rather than storing `Date.now` di
 
 | Client | Responsibility |
 | :--- | :--- |
-| `executions` | Execution records, admission, leases, wakes, and cancellation state |
-| `heap` | Step attempt records and fenced cancellation delivery |
+| `executions` | Execution records, admission, [leases]{term}, wakes, and cancellation state |
+| `heap` | Step attempt records and [fenced]{term="fencing token"} cancellation delivery |
 | `stores` | Versioned store snapshots, applied-step receipts, and state waiters |
 | `effects` | Effect state, conflict reports, and effect waiters |
 | `joins` | Waiters for `step.join` and `step.call` |
@@ -54,7 +54,7 @@ Each client has its own interface or abstract base class exported from `@notatio
 A runtime that reaches its store over the network can set two optional members. Both cut round trips when each call takes tens of milliseconds.
 
 - **`wakes`** – A `RuntimeWakes` whose `subscribe(listener)` calls the listener each time an execution may have become due, with the execution's ID when it is known. The dispatcher then claims on each wake, at the wake time of each suspended delivery, and at the end of the redelivery delay of each lease it releases. It polls only every 5 seconds as a fallback. After a reconnect in which wakes may have been lost, call each listener once without an ID. The runtime may call a listener at any time, also while one of its own calls is in progress. The dispatcher's listener does not throw and does no I/O itself.
-- **`readStepRecords(executionId)`** – Returns the latest record of each step of the execution, by step key. `WorkflowRunner` calls it once at the start of each delivery, and answers the delivery's later step reads from that copy and from the delivery's own writes. Return `null` for a record that you leave out, for example because it is too large; a read of that step then goes to `heap.readStep`. If the call rejects, the delivery rejects with an `InfrastructureError`.
+- **`readStepRecords(executionId)`** – Returns the latest record of each step of the execution, by step key. `WorkflowRunner` calls it once at the start of each [delivery]{term}, and answers the delivery's later step reads from that copy and from the delivery's own writes. Return `null` for a record that you leave out, for example because it is too large; a read of that step then goes to `heap.readStep`. If the call rejects, the delivery rejects with an `InfrastructureError`.
 
 The copy is correct because the delivery holds the execution's lease, and every write to the execution's step records carries that lease.
 
@@ -83,7 +83,7 @@ Several operations in one client require a companion write in another client. If
 | Effect settles or fails | Request a wake on every watching execution |
 | Execution reaches terminal status | Request a wake on every joining execution |
 | Heap records a finished step | Delete store, effect, and join waiters for the step and `deleteWaitersOf` |
-| Execution is cancelled | Propagate to non-detached children; force-cancel also deletes waiters and wakes joiners |
+| Execution is cancelled | Propagate to [non-detached children]{term="detached child"}; force-cancel also deletes waiters and wakes joiners |
 
 When all five clients share one transactional database such as Postgres or SQLite, execute both writes inside the same database transaction:
 

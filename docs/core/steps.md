@@ -61,9 +61,9 @@ You can also pass `{ schema }` as the options argument (`step.run("start-build",
 yield* step.delay("settle", 5 * 60_000);
 ```
 
-When `step.delay` is reached for the first time, it computes the wake timestamp from the runtime clock (`clock() + ms`) and suspends the delivery. No worker stays alive during the wait.
+When `step.delay` is reached for the first time, it computes the wake timestamp from the [runtime]{term} clock (`clock() + ms`) and suspends the delivery. No worker stays alive during the wait.
 
-Once the wake time passes, the dispatcher starts a new delivery, marks the delay as passed, and resumes past it. Subsequent replays pass a completed delay immediately without consulting the clock again.
+Once the wake time passes, the [dispatcher]{term} starts a new delivery, marks the delay as passed, and resumes past it. Subsequent replays pass a completed delay immediately without consulting the clock again.
 
 ## `step.poll`
 
@@ -97,7 +97,7 @@ Both `RetryableError` and errors thrown by the predicate can be caught with `try
 
 ## Deliveries and replay
 
-Every time a worker picks up an execution, it runs a **delivery** starting from the first line of the workflow generator:
+Every time a worker picks up an [execution]{term}, it runs a **delivery** starting from the first line of the workflow generator:
 
 ```mermaid [Delivery and replay lifecycle]
 sequenceDiagram

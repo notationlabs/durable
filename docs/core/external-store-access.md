@@ -1,6 +1,6 @@
 # External Store Access
 
-Code outside workflows – such as HTTP route handlers, webhook receivers, and admin scripts – can read and update stores through `runtime.stores`. Every mutation written through `runtime.stores` wakes any waiting workflow whose [`when` or `take`](./waiting-on-state.md) selector watches the changed paths.
+Code outside workflows – such as HTTP route handlers, webhook receivers, and admin scripts – can read and update [stores]{term} through `runtime.stores`. Every mutation written through `runtime.stores` wakes any waiting workflow whose [`when` or `take`](./waiting-on-state.md) selector watches the changed paths.
 
 ```ts [src/api/messages.ts]
 import { runtime } from "../durable/runtime";
@@ -23,7 +23,7 @@ export async function postMessage(
 
 ## Accessing a store handle
 
-`runtime.stores.store(definition, id)` returns a `RuntimeStore` handle bound to a store definition and ID. Always obtain the store client from the runtime passed to your server or SDK so store commits and execution wakes share the same atomic write.
+`runtime.stores.store(definition, id)` returns a `RuntimeStore` handle bound to a store definition and ID. Always obtain the store client from the [runtime]{term} passed to your server or SDK so store commits and execution wakes share the same atomic write.
 
 Unlike workflow store handles from `step.store`, `RuntimeStore` methods return standard Promises (`await`, not `yield*`), take no step keys, and record no workflow step entries:
 
@@ -38,7 +38,7 @@ Just like inside workflows, reading or updating a missing store ID creates it fr
 
 ## Making external updates idempotent
 
-Because external writes are not tied to a workflow step key, Notation Durable cannot automatically deduplicate repeated external calls. In addition, a rejected `update` promise does not prove the write rolled back – a connection drop or process error can occur after the store commit succeeded.
+Because external writes are not tied to a workflow [step key]{term}, Notation Durable cannot automatically deduplicate repeated external calls. In addition, a rejected `update` promise does not prove the write rolled back – a connection drop or process error can occur after the store commit succeeded.
 
 To make external writes safe to retry, check domain identifiers inside the updater itself as `postMessage` does above (`seen`). Updaters must be synchronous, deterministic, and side-effect-free because concurrent writers may cause `updater` to re-run against a newer snapshot before committing.
 
@@ -77,7 +77,7 @@ If another update arrived between your read and `updateFrom`, `result.updated` i
 | Method | Behavior |
 | :--- | :--- |
 | `listStores` | Returns all existing store IDs for the definition sorted in ascending order |
-| `deleteStore` | Removes the store and its waiters unconditionally |
+| `deleteStore` | Removes the store and its [waiters]{term} unconditionally |
 
 `deleteStore` is the only operation that never invokes `initial(id)`; calling it on a missing store is a no-op. Use `deleteFrom` instead when deletion depends on the store still matching a prior snapshot.
 

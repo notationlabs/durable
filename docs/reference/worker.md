@@ -78,7 +78,7 @@ Each `deliver` call receives `event` and `{ lease, signal, cancellation? }`:
 | Worker replies with an error frame | Sends `SIGTERM` and rejects with the decoded `Error` |
 | Process spawn or payload encoding fails | Rejects with the spawn or encoding `Error` |
 
-`ExecutionDispatcher` leaves the lease to expire when `deliver` rejects with `WorkerExitedError`, because the exited worker's last storage writes may still be completing, and releases the lease on all other rejections.
+`ExecutionDispatcher` leaves the [lease]{term} to expire when `deliver` rejects with `WorkerExitedError`, because the exited worker's last storage writes may still be completing, and releases the lease on all other rejections.
 
 ## createWorkflowWorker
 
@@ -95,11 +95,11 @@ export function createWorkflowWorker(
 };
 ```
 
-Calling `listen()` attaches IPC message and disconnect listeners and sends readiness to the parent process. For each delivery, it decodes the event, populates request context for `getContext()`, runs `workflowRunner.run`, and replies with the serialized outcome or error.
+Calling `listen()` attaches IPC message and disconnect listeners and sends readiness to the parent process. For each [delivery]{term}, it decodes the event, populates request context for `getContext()`, runs `workflowRunner.run`, and replies with the serialized outcome or error.
 
-If a completed workflow returns a non-durable value, `listen()` sends a failed outcome carrying `WorkflowValueError` (`INVALID_STEP_VALUE`) at the workflow result step key.
+If a completed workflow returns a [non-durable]{term="durable value"} value, `listen()` sends a failed outcome carrying `WorkflowValueError` (`INVALID_STEP_VALUE`) at the workflow result step key.
 
-When the IPC channel to the parent process closes on `disconnect`, `listen()` logs an error and exits with `WORKER_ORPHANED_EXIT_CODE`, which is `75`. Exiting immediately ensures an orphaned worker whose lease can no longer be renewed makes no further fenced writes.
+When the IPC channel to the parent process closes on `disconnect`, `listen()` logs an error and exits with `WORKER_ORPHANED_EXIT_CODE`, which is `75`. Exiting immediately ensures an orphaned worker whose lease can no longer be renewed makes no further [fenced]{term="fencing token"} writes.
 
 ## getContext
 

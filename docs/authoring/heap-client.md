@@ -1,6 +1,6 @@
 # Heap Client
 
-`HeapClient` stores immutable step attempt records, returns the latest attempt during replay, removes finished step waiters atomically, and records cancellation delivery across parked steps. Every step result, retryable error, and combinator decision passes through this client.
+`HeapClient` stores immutable step attempt records, returns the latest attempt during [replay]{term}, removes finished step [waiters]{term} atomically, and records cancellation delivery across parked steps. Every step result, retryable error, and [combinator]{term} decision passes through this client.
 
 ## Step records
 
@@ -29,7 +29,7 @@ type HeapRecord = {
 
 ## Writing step records
 
-`writeStep` records one attempt of a step, fenced by `lease`. Check the lease and write the record in one atomic step:
+`writeStep` records one attempt of a step, [fenced]{term="fencing token"} by `lease`. Check the [lease]{term} and write the record in one atomic step:
 
 ```ts [src/postgres-heap-write.ts]
 import {

@@ -1,6 +1,6 @@
 # Execution Client
 
-`ExecutionClient` stores execution records, assigns admission order, manages leases and wake timestamps, starts child workflows idempotently, and propagates cancellations. Every SDK trigger, HTTP route, and `ExecutionDispatcher` loop operates through this client.
+`ExecutionClient` stores execution records, assigns admission order, manages [leases]{term} and wake timestamps, starts child workflows idempotently, and propagates cancellations. Every SDK trigger, HTTP route, and `ExecutionDispatcher` loop operates through this client.
 
 ## `ExecutionState` and derived fields
 
@@ -18,9 +18,9 @@
 | `updatedAt` | Clock timestamp for non-lease state changes |
 | `dueAt` | Earliest pending wake timestamp |
 | `claimedDueAt` | Wake timestamp covered by the current lease |
-| `leaseToken` | Highest fencing token issued for this execution |
+| `leaseToken` | Highest [fencing token]{term} issued for this execution |
 | `leaseExpiresAt` | Current lease expiry timestamp |
-| `unacknowledgedDeliveryCount` | Consecutive unacknowledged deliveries |
+| `unacknowledgedDeliveryCount` | Consecutive unacknowledged [deliveries]{term="delivery"} |
 | `expiredDeliveryCount` | Deliveries ended by lease expiry since the last progress, compared with the delivery limit |
 | `redeliverAt` | Earliest retry timestamp after a release |
 | `parent` | Immutable caller `executionId`, `stepKey`, and `detached` flag |
@@ -111,7 +111,7 @@ Inside one atomic transaction:
 2. Load the caller state (throwing if absent) and construct the child execution and start record with `createStartedExecution`, regenerating the child ID if it collides.
 3. Insert both records together.
 
-`createStartedExecution` copies the parent's encoded context, attaches the parent reference, and propagates any undelivered parent cancellation request to non-detached children immediately. Child starts are unfenced.
+`createStartedExecution` copies the parent's encoded context, attaches the parent reference, and propagates any undelivered parent cancellation request to [non-detached children]{term="detached child"} immediately. Child starts are unfenced.
 
 ## Cursor pagination
 
@@ -190,7 +190,7 @@ export async function claimDueExecutions(
 }
 ```
 
-When `claimExecution` returns a null lease, the claim reached `maxExpiredDeliveries` and transitioned the execution to failed with `DeliveryLimitError`. Delete any waiters the execution holds and wake its join waiters in the same transaction, just like forced cancellation. After the transaction commits, call `onDeliveryLimit` once per failed execution using `expiredDeliveryCountAt(state, now)` from the pre-claim state.
+When `claimExecution` returns a null lease, the claim reached `maxExpiredDeliveries` and transitioned the execution to failed with `DeliveryLimitError`. Delete any [waiters]{term} the execution holds and wake its join waiters in the same transaction, just like forced cancellation. After the transaction commits, call `onDeliveryLimit` once per failed execution using `expiredDeliveryCountAt(state, now)` from the pre-claim state.
 
 A heap step write that inserts a new done record must apply `recordExecutionProgress` to the execution's state in the same transaction, and write the state back when the helper returns a different object. A write that inserts a record that is not done, or finds the record already stored, must not.
 

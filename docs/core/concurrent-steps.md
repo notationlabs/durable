@@ -1,6 +1,6 @@
 # Concurrent Steps
 
-A workflow runs its steps sequentially by default. `step.all` and `step.race` run multiple step generators – called branches – concurrently within a single delivery. `step.dag` runs a graph of branches in which each branch starts once the branches it depends on have returned.
+A workflow runs its steps sequentially by default. `step.all` and `step.race` run multiple step generators – called branches – concurrently within a single [delivery]{term}. `step.dag` runs a graph of branches in which each branch starts once the branches it depends on have returned.
 
 ```ts [src/workflows/checkout.ts]
 import { defineStore, workflow } from "@notation/durable";
@@ -51,7 +51,7 @@ A branch passed to `step.all` or `step.race` must be a step generator:
 
 `Promise.all` cannot run steps concurrently because steps yield generator commands for Notation Durable to record and replay rather than returning standalone promises.
 
-Code inside an `async function*` branch outside `yield*` steps re-executes on every delivery, just like code outside steps in the workflow body. A branch can update local variables between steps so downstream `catch` blocks make identical decisions on replay:
+Code inside an `async function*` branch outside `yield*` steps re-executes on every delivery, just like code outside steps in the workflow body. A branch can update local variables between steps so downstream `catch` blocks make identical decisions on [replay]{term}:
 
 ```ts [src/workflows/pay-and-ship.ts]
 import { workflow } from "@notation/durable";
@@ -259,7 +259,7 @@ Every declared node runs, including nodes that `build` does not return. In the e
 
 `build` runs synchronously when `step.dag` is called. A `build` that returns anything other than a handle, an array of handles or a plain object of handles, such as a promise from an `async` function, throws a `TypeError`. A call to `node` after `build` has returned throws an `Error`. When the graph depends on the result of a step, run that step first and call `step.dag` after it, or call `step.dag` inside a node.
 
-Node IDs must be non-empty and unique within one `build`. The ID does not prefix step keys, so the steps inside nodes need keys that are unique across the execution, as in any other branch.
+Node IDs must be non-empty and unique within one `build`. The ID does not prefix [step keys]{term}, so the steps inside nodes need keys that are unique across the execution, as in any other branch.
 
 ### Failure and concurrency
 
@@ -374,7 +374,7 @@ See [Child Workflows](./child-workflows.md) for `step.call`.
 
 ## Suspending branches
 
-A branch suspends whenever it reaches a delay, retry backoff, store wait, pending external effect, or unresolved child join.
+A branch suspends whenever it reaches a delay, retry backoff, store wait, pending [external effect]{term}, or unresolved child join.
 
 While one branch suspends, sibling branches continue executing within the same delivery. Once every branch has returned, failed, or suspended without deciding the combinator, the workflow suspends with the earliest wake time among the suspended branches.
 
@@ -388,7 +388,7 @@ When `step.race` chooses a winner or a fail-fast `step.all` or `step.dag` hits i
 
 - **No new steps** – Abandoned branches do not start any subsequent step, and `step.dag` nodes that have not started run no steps.
 - **No `catch` or `finally` execution** – Generator `catch` and `finally` blocks in abandoned branches do not run.
-- **Waiter cleanup** – Pending store, join, and effect waiters belonging to abandoned branches are deleted when the decision is recorded so late events do not wake the workflow.
+- **Waiter cleanup** – Pending store, join, and effect [waiters]{term} belonging to abandoned branches are deleted when the decision is recorded so late events do not wake the workflow.
 - **Replay boundary** – Later deliveries replay abandoned branches only up to the steps they reached before the decision.
 
 A fail-fast `step.all` or `step.dag` can still start a step in these cases:

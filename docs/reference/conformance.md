@@ -1,6 +1,6 @@
 # @notation/durable-conformance
 
-`@notation/durable-conformance` provides five Vitest suites that verify a custom `Runtime` implementation against Notation Durable's execution, store, effect, join, and cancellation guarantees.
+`@notation/durable-conformance` provides five Vitest suites that verify a custom [`Runtime`]{term} implementation against Notation Durable's execution, store, effect, join, and cancellation guarantees.
 
 ```sh [Terminal]
 @pm.dev("@notation/durable-conformance vitest")
@@ -78,8 +78,8 @@ export function registerCancellationClientConformance(
 
 | Function | Verifies |
 | :--- | :--- |
-| `registerExecutionClientConformance` | Admission, `start`, `list`, wakes, claims, leases, fencing, and acknowledgement |
-| `registerStoreClientConformance` | Store lifecycle, CAS updates, applied-step receipts, waiters, and commit wakes |
+| `registerExecutionClientConformance` | Admission, `start`, `list`, wakes, claims, [leases]{term}, [fencing]{term="fencing token"}, and acknowledgement |
+| `registerStoreClientConformance` | Store lifecycle, CAS updates, applied-step receipts, [waiters]{term}, and commit wakes |
 | `registerEffectClientConformance` | Effect `begin`, `settle`, conflicts, `watch`, wakes, and error invariants |
 | `registerJoinClientConformance` | Target reads, join waiter registration, terminal wakes, and waiter cleanup |
 | `registerCancellationClientConformance` | Graceful and forced `cancel`, descendant propagation, `detached`, and `recordCancellation` |

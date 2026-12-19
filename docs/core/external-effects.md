@@ -21,7 +21,7 @@ export const unsafeCheckout = workflow<{ orderId: string; amount: number }>(
 );
 ```
 
-If the worker crashes or loses its lease after `payments.charge` succeeds at the payment provider – but before Notation Durable writes the step record – the step has no recorded outcome. On the next delivery, `step.run` runs the callback again and charges the card twice.
+If the worker crashes or loses its [lease]{term} after `payments.charge` succeeds at the payment provider – but before Notation Durable writes the step record – the step has no recorded outcome. On the next [delivery]{term}, `step.run` runs the callback again and charges the card twice.
 
 `step.effect` prevents the duplicate charge by separating **checking what happened** (`lookup`) from **executing the operation** (`perform`).
 

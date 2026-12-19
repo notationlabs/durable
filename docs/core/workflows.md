@@ -1,6 +1,6 @@
 # Workflows
 
-A workflow is an async generator function wrapped with `workflow()`. Notation Durable runs the generator inside deliveries, passing a step runner, an execution event, and a logger.
+A workflow is an async generator function wrapped with `workflow()`. Notation Durable runs the generator inside [deliveries]{term="delivery"}, passing a step runner, an execution event, and a logger.
 
 ```ts [src/workflows/send-invoice.ts]
 import { workflow } from "@notation/durable";
@@ -44,7 +44,7 @@ The wrapped generator function receives three arguments:
 | Argument | Description |
 | :--- | :--- |
 | `step` | Step runner providing `run`, `delay`, `poll`, `store`, `start`, `join`, `call`, `effect`, `all`, and `race` |
-| `event` | `WorkflowEvent` containing the execution's ID, workflow ID, input `params`, and `context` map |
+| `event` | `WorkflowEvent` containing the [execution]{term}'s ID, workflow ID, input `params`, and `context` map |
 | `logger` | Configured `pino` logger instance |
 
 Every step call must use `yield*` so control delegates into the step generator. Calling a step with plain `yield` instead of `yield*` fails the execution immediately with an error.
@@ -99,7 +99,7 @@ const requestedBy = event.context.get("requestedBy");
 
 ::
 
-HTTP trigger middleware can also populate `context` entries before admission, such as the authenticated user ID from an incoming request. See [HTTP Server](./http-server.md) for middleware configuration.
+HTTP trigger middleware can also populate `context` entries before [admission]{term}, such as the authenticated user ID from an incoming request. See [HTTP Server](./http-server.md) for middleware configuration.
 
 ## Workflow router
 

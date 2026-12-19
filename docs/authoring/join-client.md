@@ -1,6 +1,6 @@
 # Join Client
 
-`JoinClient` records join waiters for executions waiting on other executions to reach a terminal status, backing `step.join` and `step.call` in [Child Workflows](../core/child-workflows.md).
+`JoinClient` records join [waiters]{term} for executions waiting on other executions to reach a terminal status, backing `step.join` and `step.call` in [Child Workflows](../core/child-workflows.md).
 
 ## The JoinClient contract
 
@@ -73,7 +73,7 @@ sequenceDiagram
 
 ## Why stale registrations are harmless
 
-`JoinClient.join` is intentionally not fenced by a lease. A paused lease holder whose lease expired can still invoke `join` after the current holder has already recorded the step with `done: true`, or after a workflow deploy has removed a waiting `step.join` call.
+`JoinClient.join` is intentionally not fenced by a lease. A paused [lease]{term} holder whose lease expired can still invoke `join` after the current holder has already recorded the step with `done: true`, or after a workflow deploy has removed a waiting `step.join` call.
 
 Such a waiter stays in storage until `targetExecutionId` ends. At that point, `ExecutionClient.acknowledge` or forced `cancel` schedules one wake for `executionId`.
 

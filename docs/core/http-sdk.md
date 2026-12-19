@@ -1,12 +1,12 @@
 # HTTP SDK
 
-The HTTP SDK calls a Notation Durable [HTTP server](./http-server.md) over `fetch` to start, inspect, list, wait on, and cancel executions from processes or browsers that cannot access the runtime directly.
+The HTTP SDK calls a Notation Durable [HTTP server](./http-server.md) over `fetch` to start, inspect, list, wait on, and cancel [executions]{term} from processes or browsers that cannot access the [runtime]{term} directly.
 
 ## Browser-safe client bundle
 
 Import `createHttpSdkFactory`, error classes, and view types from `@notation/durable/client`. That subpath omits Node built-ins, the logger, and the dispatcher, so it bundles cleanly for browsers and edge runtimes.
 
-Always import your workflow router type with `import type` so TypeScript validates workflow IDs, parameters, and return types without pulling workflow implementations into the client bundle.
+Always import your [workflow router]{term} type with `import type` so TypeScript validates workflow IDs, parameters, and return types without pulling workflow implementations into the client bundle.
 
 ## Creating a client
 
@@ -75,7 +75,7 @@ The observation and cancellation methods share the same arguments and return val
 
 | Method | Behavior |
 | :--- | :--- |
-| `trigger` | Admits an execution and returns `TriggerAck` with `ack` and `waitForResult` helpers |
+| `trigger` | [Admits]{term="admission"} an execution and returns `TriggerAck` with `ack` and `waitForResult` helpers |
 | `waitForResult` | Waits without a timeout for an execution and returns its typed result |
 
 Call `waitForResult()` on the handle returned by `trigger`, or pass a stored execution ID directly to the SDK:
@@ -98,7 +98,7 @@ export async function runExport(sessionToken: string, accountId: string, month: 
 }
 ```
 
-`trigger` encodes workflow parameters and context locally before sending, throwing `ExecutionAdmissionError` if any value is non-durable. `waitForResult` throws the workflow's error on failure, `WorkflowCancelledError` on cancellation, or `HttpRouteError` if the execution ID does not exist.
+`trigger` encodes workflow parameters and context locally before sending, throwing `ExecutionAdmissionError` if any value is [non-durable]{term="durable value"}. `waitForResult` throws the workflow's error on failure, `WorkflowCancelledError` on cancellation, or `HttpRouteError` if the execution ID does not exist.
 
 ### Automatic loop across server maxWait
 

@@ -1,6 +1,6 @@
 # Child Workflows
 
-A workflow can start another workflow registered in the same router as a step. Each child workflow runs as its own execution with its own execution ID, step records, and lifecycle, linked to the parent execution.
+A workflow can start another workflow registered in the same [router]{term="workflow router"} as a step. Each child workflow runs as its own execution with its own execution ID, step records, and lifecycle, linked to the parent execution.
 
 ::code-group
 
@@ -48,15 +48,15 @@ export const placeOrder = workflow<{ orderId: string }>(async function* (step, e
 
 Passing `<typeof shipOrder>` lets TypeScript check `target.params` and infer the return type. Because a workflow module cannot import the router directly, TypeScript does not verify that `workflowId` matches the type argument.
 
-Notation Durable identifies each child start by the parent's execution ID and `stepKey`. If a delivery fails after starting the child but before recording the step result, the next delivery repeats the start request and receives the same child execution ID instead of creating a second child.
+Notation Durable identifies each child start by the parent's execution ID and `stepKey`. If a [delivery]{term} fails after starting the child but before recording the step result, the next delivery repeats the start request and receives the same child execution ID instead of creating a second child.
 
-Once the child finishes, the parent wakes, records the result under `stepKey`, and returns that recorded value on replay without starting or joining again.
+Once the child finishes, the parent wakes, records the result under `stepKey`, and returns that recorded value on [replay]{term} without starting or joining again.
 
 Omitting `params` differs from passing an empty object. Child parameters must be [durable values](./step-values.md); passing invalid parameters throws `WorkflowStartError` with code `INVALID_START_PARAMETERS`.
 
 ## `step.start` and `step.join`
 
-`step.call` combines starting a child and waiting for it under one step key. When a parent needs to run other work while the child executes, launch multiple children, or wait on an execution started elsewhere, call `step.start` and `step.join` separately:
+`step.call` combines starting a child and waiting for it under one [step key]{term}. When a parent needs to run other work while the child executes, launch multiple children, or wait on an execution started elsewhere, call `step.start` and `step.join` separately:
 
 ```ts [src/workflows/place-order-async.ts]
 import { workflow } from "@notation/durable";
@@ -83,7 +83,7 @@ export const placeOrder = workflow<{ orderId: string }>(async function* (step, e
 
 `step.start(stepKey, target, options?)` records `{ executionId }` immediately without waiting for the child to finish.
 
-`step.join<Result>(stepKey, executionId, options?)` suspends until `executionId` reaches a terminal status and returns its result; Durable does not validate the type parameter at runtime.
+`step.join<Result>(stepKey, executionId, options?)` suspends until `executionId` reaches a [terminal status]{term} and returns its result; Durable does not validate the type parameter at runtime.
 
 Any workflow can join any execution ID – including executions started via the SDK or HTTP API – and multiple workflows can join the same target simultaneously.
 

@@ -1,6 +1,6 @@
 # Conformance
 
-`@notation/durable-conformance` provides five [Vitest](https://vitest.dev) qualification suites that verify any runtime adapter against Notation Durable's execution, heap, store, effect, join, and cancellation contracts.
+`@notation/durable-conformance` provides five [Vitest](https://vitest.dev) qualification suites that verify any [runtime]{term} adapter against Notation Durable's execution, heap, store, effect, join, and cancellation contracts.
 
 ## Installation
 
@@ -16,8 +16,8 @@ Each registration function registers its test cases directly with Vitest inside 
 
 | Suite | Verifies |
 | :--- | :--- |
-| `registerExecutionClientConformance` | Admission, `start`, `list`, wakes, claims, leases, fencing, and `acknowledge` |
-| `registerStoreClientConformance` | Lazy creation, CAS updates, applied receipts, waiters, and path wakes |
+| `registerExecutionClientConformance` | Admission, `start`, `list`, wakes, claims, [leases]{term}, [fencing]{term="fencing token"}, and `acknowledge` |
+| `registerStoreClientConformance` | Lazy creation, CAS updates, applied receipts, [waiters]{term}, and path wakes |
 | `registerEffectClientConformance` | `begin`, `settle` conflicts, `watch` wakes, invariants, and durability |
 | `registerJoinClientConformance` | `join`, terminal wakes, parent links, waiter deletion, and durability |
 | `registerCancellationClientConformance` | `cancel`, descendant propagation, `detached` children, and `recordCancellation` |

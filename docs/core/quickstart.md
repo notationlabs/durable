@@ -139,13 +139,13 @@ The pieces in `src/durable/` each handle one responsibility:
 
 | Component | Role |
 | :--- | :--- |
-| `runtime` | Opens `./.db/durable.sqlite` and persists all execution records, step outcomes, and stores |
+| `runtime` | Opens `./.db/durable.sqlite` and persists all [execution]{term} records, step outcomes, and stores |
 | `router` | Maps string workflow IDs to workflow functions and supplies `Router` types to the SDK |
-| `invoker` | Spawns a worker child process from `src/durable/worker.ts` for each delivery |
+| `invoker` | Spawns a worker child process from `src/durable/worker.ts` for each [delivery]{term} |
 | `dispatcher` | Polls SQLite for due executions and passes them to the invoker |
 | `sdk` | Admits new executions and reads their outcomes |
 
-Notice that `sdk.triggerAndWait` does not run workflow code inside `src/main.ts` – it admits the execution record into SQLite and waits for a terminal outcome while `dispatcher` drives deliveries through the worker.
+Notice that `sdk.triggerAndWait` does not run workflow code inside `src/main.ts` – it admits the execution record into SQLite and waits for a [terminal]{term="terminal status"} outcome while `dispatcher` drives deliveries through the worker.
 
 ## Why workers isolate deliveries
 

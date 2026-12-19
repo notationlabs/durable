@@ -1,8 +1,8 @@
 # Local SDK
 
-`createLocalSdk<Router>(runtime, options?)` creates an SDK that reads and writes execution records directly against a runtime. Use it in API servers, CLI commands, or background jobs that run in the same process as the dispatcher or share the same SQLite database file.
+`createLocalSdk<Router>(runtime, options?)` creates an SDK that reads and writes [execution]{term} records directly against a [runtime]{term}. Use it in API servers, CLI commands, or background jobs that run in the same process as the dispatcher or share the same SQLite database file.
 
-The local SDK only admits and updates execution records – it does not run workflow code. A running `ExecutionDispatcher` attached to the same runtime must be active for admitted executions to progress.
+The local SDK only [admits]{term="admission"} and updates execution records – it does not run workflow code. A running `ExecutionDispatcher` attached to the same runtime must be active for admitted executions to progress.
 
 ## Creating and using the SDK
 
@@ -83,7 +83,7 @@ export async function cancelExport(executionId: string) {
 
 ### In-process invoker fast path
 
-When an `ExecutionDispatcher` runs in the same process, passing `{ invoker }` connects `wait` and `triggerAndWait` to the invoker's completion notifications so they read the execution record as soon as an outcome is written instead of waiting for the next `pollInterval` tick.
+When an `ExecutionDispatcher` runs in the same process, passing `{ invoker }` connects `wait` and `triggerAndWait` to the [invoker]{term}'s completion notifications so they read the execution record as soon as an outcome is written instead of waiting for the next `pollInterval` tick.
 
 Passing `invoker` is strictly an optimization. Outcomes always come from the durable execution record, so omitting `invoker` – or waiting on an execution delivered by another process – produces the same result at the next `pollInterval` read.
 
@@ -96,6 +96,6 @@ The local SDK implements `ExecutionObserver & ExecutionControl` along with `trig
 | `trigger` | Admits an execution and returns `TriggerAck` |
 | `triggerAndWait` | Admits an execution and resolves with its typed return value |
 | `poll` | Reads the current `ExecutionView` once |
-| `wait` | Waits for a terminal outcome, timeout, or `AbortSignal` |
+| `wait` | Waits for a [terminal]{term="terminal status"} outcome, timeout, or `AbortSignal` |
 | `list` | Pages through `ExecutionView` records newest first |
 | `cancel` | Records a graceful or forced cancellation request |

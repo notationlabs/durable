@@ -4,7 +4,7 @@
 
 ## `createHttpSdkFactory`
 
-Pass your router type such as `typeof router` as `W` to `createHttpSdkFactory<W>()`, then call the returned factory with the server base URL and optional `fetch` settings:
+Pass your [router]{term="workflow router"} type such as `typeof router` as `W` to `createHttpSdkFactory<W>()`, then call the returned factory with the server base URL and optional `fetch` settings:
 
 ```ts [@notation/durable/client]
 export function createHttpSdkFactory<W extends WorkflowRouter>(): (params: {
@@ -42,15 +42,15 @@ export function createHttpSdkFactory<W extends WorkflowRouter>(): (params: {
 
 Each request uses HTTP `POST` with a JSON content type, preserving any extra headers passed in `fetchOptions`.
 
-The returned client satisfies `ExecutionObserver & ExecutionControl` and encodes trigger payloads and decodes execution views using the durable value codec. See [HTTP SDK](../core/http-sdk.md) for usage examples.
+The returned client satisfies `ExecutionObserver & ExecutionControl` and encodes trigger payloads and decodes execution views using the [durable value]{term} codec. See [HTTP SDK](../core/http-sdk.md) for usage examples.
 
 ## SDK methods
 
 | Method | Description |
 | :--- | :--- |
-| `trigger` | Admits an execution through `POST /trigger` and returns a `TriggerAck` handle |
+| `trigger` | [Admits]{term="admission"} an execution through `POST /trigger` and returns a `TriggerAck` handle |
 | `poll` | Reads the current `ExecutionView` through `POST /poll` |
-| `wait` | Waits for a terminal outcome or timeout through `POST /wait` |
+| `wait` | Waits for a [terminal]{term="terminal status"} outcome or timeout through `POST /wait` |
 | `list` | Pages through execution views newest first through `POST /list` |
 | `cancel` | Requests graceful or forced cancellation through `POST /cancel` |
 | `waitForResult` | Waits without a timeout and resolves the result or throws the recorded error |

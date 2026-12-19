@@ -4,18 +4,18 @@ This reference catalogs all workflow-facing errors, SDK client errors, HTTP serv
 
 ## Workflow errors
 
-Workflow errors are thrown inside workflow code during step execution, store operations, or cancellation, or thrown by `triggerAndWait` and `waitForResult` when an execution finishes in a failed or cancelled state. All nine classes are exported from `@notation/durable` and registered by default for durable error revival.
+Workflow errors are thrown inside workflow code during step execution, store operations, or cancellation, or thrown by `triggerAndWait` and `waitForResult` when an [execution]{term} finishes in a failed or cancelled state. All nine classes are exported from `@notation/durable` and registered by default for durable error revival.
 
 | Error | Description |
 | :--- | :--- |
 | `RetryableError` | Signals `step.run` to retry a failed step with fixed backoff |
 | `WorkflowValueError` | Raised when a step value, store state, or workflow result is invalid |
-| `WorkflowStartError` | Raised by `step.start` or `step.call` when the runtime rejects admission |
+| `WorkflowStartError` | Raised by `step.start` or `step.call` when the runtime rejects [admission]{term} |
 | `WorkflowJoinError` | Raised by `step.join` or `step.call` when the target fails, cancels, or is invalid |
 | `WorkflowRaceError` | Raised by `step.race` when every branch fails or the branch list is empty |
 | `WorkflowEffectError` | Raised by `step.effect` on invalid descriptors, mismatches, or exhausted attempts |
 | `WorkflowCancelledError` | Thrown into workflow code on cancellation delivery and by wait helpers on cancellation |
-| `DeliveryLimitError` | Recorded by the runtime when an execution's deliveries reach `maxExpiredDeliveries` |
+| `DeliveryLimitError` | Recorded by the runtime when an execution's [deliveries]{term="delivery"} reach `maxExpiredDeliveries` |
 | `StoreValidationError` | Raised when initial or updated store state fails the store schema |
 
 ### `RetryableError`
@@ -60,7 +60,7 @@ export class WorkflowValueError extends Error {
 | Code | Description |
 | :--- | :--- |
 | `"INVALID_STEP_VALUE"` | Step result, store state, `take` selection, or workflow result failed durable encoding |
-| `"STEP_SCHEMA_INVALID"` | Decoded `step.run` value failed its Standard Schema on first run or replay |
+| `"STEP_SCHEMA_INVALID"` | Decoded `step.run` value failed its Standard Schema on first run or [replay]{term} |
 
 `stepKey` identifies the failing step; invalid workflow return values use `WORKFLOW_RESULT_STEP_KEY`, replaying identically on later deliveries.
 
@@ -182,7 +182,7 @@ If workflow code catches the error and returns normally, the execution completes
 
 ### `DeliveryLimitError`
 
-Recorded when an execution reaches `maxExpiredDeliveries` consecutive expired leases:
+Recorded when an execution reaches `maxExpiredDeliveries` consecutive expired [leases]{term}:
 
 ```ts [@notation/durable]
 export class DeliveryLimitError extends Error {

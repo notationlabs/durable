@@ -1,6 +1,6 @@
 # Waiting on State
 
-Workflows can pause until a store's state meets a condition using `when`, wait with a timeout using `{ deadline }`, or atomically claim items from shared queues and mailboxes using `take`.
+Workflows can pause until a [store]{term}'s state meets a condition using `when`, wait with a timeout using `{ deadline }`, or atomically claim items from shared queues and mailboxes using `take`.
 
 ```ts [src/workflows/answer-messages.ts]
 import { workflow } from "@notation/durable";
@@ -66,8 +66,8 @@ const namedWait = yield* conversation.when("first-message", (state) => state.inb
 
 | Selector return | Behavior |
 | :--- | :--- |
-| Non-matching value | Suspends the execution until a matching store change wakes it |
-| Matching durable value | Records and returns the value immediately without modifying the store |
+| Non-matching value | Suspends the [execution]{term} until a matching store change wakes it |
+| Matching [durable value]{term} | Records and returns the value immediately without modifying the store |
 
 Returning `undefined`, `null`, or `false` keeps the step waiting, while any other value – including empty strings or zero – resolves `when` immediately.
 
@@ -75,14 +75,14 @@ Untimed `when` accepts an optional key as its first argument; inside loops, pass
 
 ## Path tracking and wake triggers
 
-When `selector` does not match, Notation Durable ends the delivery with status `suspended` and records the property paths the selector read while evaluating. A later mutation (from another workflow or [external store access](./external-store-access.md)) wakes the execution in the same atomic write only when its changed paths intersect those read paths:
+When `selector` does not match, Notation Durable ends the [delivery]{term} with status `suspended` and records the property paths the selector read while evaluating. A later mutation (from another workflow or [external store access](./external-store-access.md)) wakes the execution in the same atomic write only when its changed paths intersect those read paths:
 
 | Selector expression | Wake trigger |
 | :--- | :--- |
 | `state.inbox.length > 0` | Wakes on changes to `state.inbox` and ignores `state.status` |
 | `state.messages[0]?.role` | Wakes on changes to `state.messages[0]` or `state.messages` |
 
-Mutations inside `Date`, `Map`, or `Set` values also wake waiters watching that value's path. Multiple intersecting updates arriving before the workflow runs collapse into a single wake. When woken, the execution replays and re-evaluates `selector` against the current state; if it still does not match, it registers a fresh waiter and suspends again.
+Mutations inside `Date`, `Map`, or `Set` values also wake [waiters]{term} watching that value's path. Multiple intersecting updates arriving before the workflow runs collapse into a single wake. When woken, the execution replays and re-evaluates `selector` against the current state; if it still does not match, it registers a fresh waiter and suspends again.
 
 ## Timed waits with `when(key, selector, { deadline })`
 

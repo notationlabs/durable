@@ -1,8 +1,8 @@
 # HTTP Server
 
-`@notation/durable/http` serves Notation Durable's execution lifecycle over Web `Request` and `Response` POST routes. Mount the routes in `Bun.serve` or any Fetch-compatible server so the [HTTP SDK](./http-sdk.md) or plain JSON clients can trigger, inspect, list, wait on, and cancel executions.
+`@notation/durable/http` serves Notation Durable's execution lifecycle over Web `Request` and `Response` POST routes. Mount the routes in `Bun.serve` or any Fetch-compatible server so the [HTTP SDK](./http-sdk.md) or plain JSON clients can trigger, inspect, list, wait on, and cancel [executions]{term}.
 
-The routes only read and write execution records. Start an `ExecutionDispatcher` against the same runtime in this process or another process so admitted executions run:
+The routes only read and write execution records. Start an `ExecutionDispatcher` against the same [runtime]{term} in this process or another process so [admitted]{term="admission"} executions run:
 
 ::code-group
 
@@ -75,7 +75,7 @@ export const ownExecutionsOnly: ObservationMiddlewareFunction = async (req, requ
 | :--- | :--- |
 | `/trigger` | Admits an execution and responds `202` or `200` on idempotent match |
 | `/poll` | Returns an execution's current `ExecutionView` or `404` |
-| `/wait` | Holds open up to `maxWait` for a terminal outcome or `timed-out` |
+| `/wait` | Holds open up to `maxWait` for a [terminal]{term="terminal status"} outcome or `timed-out` |
 | `/list` | Returns a cursor-paginated `ExecutionViewPage` |
 | `/cancel` | Records a cancellation request and returns active or terminal view |
 | `/events` | Deprecated wait endpoint kept for legacy callers |
@@ -94,7 +94,7 @@ Because server failures also return 500, callers cannot tell a failed workflow a
 
 `maxWait` defaults to 8000 milliseconds so responses finish below Bun's default 10-second idle timeout. Keep `maxWait` shorter than the idle timeout of your HTTP server and any proxy or load balancer in front of it.
 
-Each open wait reads the execution record every `pollInterval` milliseconds, defaulting to 25. Passing `invoker` when the dispatcher runs in the same process lets open waits respond immediately when an execution finishes without waiting for the next poll tick.
+Each open wait reads the execution record every `pollInterval` milliseconds, defaulting to 25. Passing [`invoker`]{term} when the dispatcher runs in the same process lets open waits respond immediately when an execution finishes without waiting for the next poll tick.
 
 Both `maxWait` and `pollInterval` throw `RangeError` if set to a value that is not a positive, finite number.
 

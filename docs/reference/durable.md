@@ -56,20 +56,20 @@ export function createWorkflowRouter<W extends WorkflowRouter>(workflows: W): W;
 
 | Function | Description |
 | :--- | :--- |
-| `workflow` | Wraps an async generator workflow function for durable replay |
+| `workflow` | Wraps an async generator workflow function for durable [replay]{term} |
 | `createWorkflow` | Alias for `workflow` |
 | `createWorkflowRouter` | Returns a typed workflow router map for runners and SDKs |
 
 `WorkflowFn` receives a step runner, the admitted event, and a Pino `logger`, while `DurableWorkflowFn` enforces durable parameter and return types at compile time.
 
-`WorkflowEvent` provides the admitted event data on every delivery:
+`WorkflowEvent` provides the admitted event data on every [delivery]{term}:
 
 | Field | Description |
 | :--- | :--- |
 | `workflowId` | Registered workflow key from the router |
 | `executionId` | Unique identifier for the execution |
 | `params` | Admitted parameters for this execution |
-| `context` | Read-only map of context entries from admission or middleware |
+| `context` | Read-only map of context entries from [admission]{term} or middleware |
 
 A child execution started via `step.start` or `step.call` inherits its caller's `context`. See [Workflows](../core/workflows.md) for authoring patterns.
 
@@ -236,7 +236,7 @@ export type TimedJoinResult<R> =
 | Option | Description |
 | :--- | :--- |
 | `detached` | Records the child's parent link as detached so cancellation does not propagate |
-| `deadline` | Absolute epoch timestamp in milliseconds compared against the runtime clock |
+| `deadline` | Absolute epoch timestamp in milliseconds compared against the [runtime]{term} clock |
 
 Detached mode defaults to false. Altering the target workflow, canonical parameters, or detached mode on an unfinished repeated start throws `WorkflowStartError` (`START_REQUEST_MISMATCH`).
 
@@ -804,7 +804,7 @@ export interface ExecutionControl {
 
 ## Runner and dispatcher
 
-`WorkflowRunner` executes a single workflow delivery against a `Runtime`, and `ExecutionDispatcher` claims due executions under leases and delivers them through a `WorkflowInvoker`:
+`WorkflowRunner` executes a single workflow delivery against a `Runtime`, and `ExecutionDispatcher` claims due executions under [leases]{term} and delivers them through a `WorkflowInvoker`:
 
 ```ts [@notation/durable]
 export class WorkflowRunner<

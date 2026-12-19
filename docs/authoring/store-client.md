@@ -218,10 +218,10 @@ Evaluating the initial state factory only when the row is absent ensures existin
 | `conflict` | The store exists with a different `instanceId`, different `version`, or unexpected presence |
 | `missing` | The store did not exist for a non-creating mutation or a deletion |
 
-When a `stepId` is provided, store mutations and conditional deletions execute at most once per store name, store ID, execution ID, and step key:
+When a `stepId` is provided, store mutations and conditional deletions execute at most once per store name, store ID, execution ID, and [step key]{term}:
 
 1. **Receipt pre-check** – `CasStoreClient` checks `getAppliedStoreStep` before reading storage or running user callbacks. If a receipt exists, it returns the stored result directly without running initializers, callbacks, or version checks.
-2. **In-transaction check** – Inside `commitStoreMutation` and `commitStoreDeletion`, the receipt lookup runs before checking store presence or expectations. If a concurrent replay committed first, the transaction returns `already-applied` with the saved result without modifying state.
+2. **In-transaction check** – Inside `commitStoreMutation` and `commitStoreDeletion`, the receipt lookup runs before checking store presence or expectations. If a concurrent [replay]{term} committed first, the transaction returns `already-applied` with the saved result without modifying state.
 3. **Receipt persistence** – Receipts commit in the same transaction as the state mutation or deletion. Unmatched takes, validation failures, and thrown callback errors record no receipts.
 
 Applied-step receipts key by logical store name, store ID, execution ID, and step key rather than `instanceId`. Deleting a store removes its row and waiters while keeping receipts intact so a replayed step never runs twice across delete-and-recreate cycles.
@@ -274,8 +274,8 @@ Before committing any initial state or mutation, `CasStoreClient` validates the 
 | Error | Cause |
 | :--- | :--- |
 | `StoreValidationError` | Standard Schema validation returned `issues` for an initial or updated state |
-| `WorkflowValueError` | Schema output or `takeFromStore` selection is not a valid durable value |
+| `WorkflowValueError` | Schema output or `takeFromStore` selection is not a valid [durable value]{term} |
 
 When a value fails durability checks, `WorkflowValueError` throws with code `INVALID_STEP_VALUE` and the step key. Both validation and durability errors leave storage unchanged, record no receipts, and surface to workflow code.
 
-Any other error thrown by `StoreClient` methods aborts the delivery as an infrastructure error without recording a step or acknowledging an outcome; see [Runtime Reference](../reference/runtime.md).
+Any other error thrown by `StoreClient` methods aborts the [delivery]{term} as an infrastructure error without recording a step or acknowledging an outcome; see [Runtime Reference](../reference/runtime.md).

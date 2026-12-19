@@ -1,6 +1,6 @@
 # Introduction
 
-Notation Durable is a TypeScript workflow and state library that runs locally or anywhere with SQLite. Workflows are async generator functions whose steps persist their outcomes as they complete, so an execution can pause for days, survive restarts, and resume from its last completed step.
+Notation Durable is a TypeScript workflow and state library that runs locally or anywhere with SQLite. Workflows are async generator functions whose steps persist their outcomes as they complete, so an [execution]{term} can pause for days, survive restarts, and resume from its last completed step.
 
 ## Workflows
 
@@ -52,7 +52,7 @@ Use workflows for:
 
 ## Stores
 
-A store is durable state identified by a name, a Standard Schema validator, and an ID. Stores live outside any single execution – workflows read, update, and wait on stores as steps, while external code such as an HTTP route handler reads and mutates the same store through your runtime instance.
+A store is durable state identified by a name, a Standard Schema validator, and an ID. Stores live outside any single execution – workflows read, update, and wait on stores as steps, while external code such as an HTTP route handler reads and mutates the same store through your [runtime]{term} instance.
 
 This example defines an `approval` store, pauses an expense workflow until a manager approves it, and records the approval from application code:
 
@@ -129,6 +129,6 @@ Use stores for:
 
 Every workflow execution progresses through a sequence of deliveries. During a delivery, a worker process runs the workflow generator from the top, returns previously recorded step results immediately, and executes new steps until the workflow finishes or suspends at a wait condition.
 
-While an execution is suspended – waiting out a `step.delay`, an unsatisfied `step.poll`, or a `store.when` – no worker process stays running. When the wake time arrives or the awaited store updates, a dispatcher launches a fresh worker delivery to replay finished steps and continue from the waiting step.
+While an execution is suspended – waiting out a `step.delay`, an unsatisfied `step.poll`, or a `store.when` – no worker process stays running. When the wake time arrives or the awaited store updates, a [dispatcher]{term} launches a fresh worker delivery to replay finished steps and continue from the waiting step.
 
 Follow the [Quickstart](./quickstart.md) to wire up a SQLite runtime, worker process, and dispatcher in a runnable Bun application.

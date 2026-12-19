@@ -1,6 +1,6 @@
 # Cancellation
 
-Code outside a workflow can cancel an active execution with `sdk.cancel`. Graceful cancellation throws `WorkflowCancelledError` at the execution's next unfinished step so workflow code can run cleanup before ending `cancelled`. Forced cancellation ends the execution immediately without running workflow code.
+Code outside a workflow can cancel an active [execution]{term} with `sdk.cancel`. Graceful cancellation throws `WorkflowCancelledError` at the execution's next unfinished step so workflow code can run cleanup before ending `cancelled`. Forced cancellation ends the execution immediately without running workflow code.
 
 ```ts [src/workflows/hold-seats.ts]
 import { WorkflowCancelledError, workflow } from "@notation/durable";
@@ -52,7 +52,7 @@ if (result?.status === "requested") {
 | Execution state | Return value |
 | :--- | :--- |
 | Active execution | `{ status: "requested", execution }` |
-| Terminal execution | `TerminalExecutionView` |
+| [Terminal]{term="terminal status"} execution | `TerminalExecutionView` |
 | Unknown execution ID | `undefined` |
 
 After a forced cancel with `force` set to true, `cancel` returns the terminal cancelled execution view directly. Passing invalid arguments throws `ExecutionCancelRequestError` before any request is recorded or sent.
@@ -71,7 +71,7 @@ Execution views carry the recorded `cancellation` object once cancellation has b
 
 ## How graceful cancellation is delivered
 
-On the next delivery after a graceful request, Notation Durable replays completed steps from their records and throws `WorkflowCancelledError` at the first unfinished step instead of running or suspending it. An unfinished step is any of:
+On the next [delivery]{term} after a graceful request, Notation Durable replays completed steps from their records and throws `WorkflowCancelledError` at the first unfinished step instead of running or suspending it. An unfinished step is any of:
 
 - **New step** – A step with no recorded attempt yet
 - **Waiting store step** – A `when` or `take` waiting on a store
@@ -134,7 +134,7 @@ If an in-flight delivery starts a non-detached child after `cancel` was requeste
 
 When cancellation arrives while execution is suspended inside [`step.all` or `step.race`](./concurrent-steps.md), every unfinished branch receives `WorkflowCancelledError` at its own next unfinished step.
 
-Unlike losing branches in a race or siblings after a fail-fast failure, cancelled branches run their `catch` and `finally` blocks across deliveries, including any cleanup steps that suspend. Once every branch finishes, the enclosing combinator throws `WorkflowCancelledError` even if a branch caught the error and returned a value.
+Unlike losing branches in a race or siblings after a fail-fast failure, cancelled branches run their `catch` and `finally` blocks across deliveries, including any cleanup steps that suspend. Once every branch finishes, the enclosing [combinator]{term} throws `WorkflowCancelledError` even if a branch caught the error and returned a value.
 
 A pending cancellation request takes precedence over an unrecorded combinator decision. If one branch of a `step.race` returned while another was waiting and cancellation arrives before the race records a winner, all unfinished branches receive `WorkflowCancelledError`.
 
@@ -156,7 +156,7 @@ const view = await sdk.cancel("booking-42", {
 A forced cancellation performs four actions in one atomic operation:
 
 1. Sets the execution's status and outcome to `cancelled`
-2. Deletes all pending store, effect, and join waiters held by the execution
+2. Deletes all pending store, effect, and join [waiters]{term} held by the execution
 3. Fences out any in-flight delivery so it cannot record further steps or outcomes
 4. Wakes any parent or peer executions waiting on it via `step.join` or `step.call`
 

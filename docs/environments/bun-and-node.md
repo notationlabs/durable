@@ -1,6 +1,6 @@
 # Bun/Node Execution
 
-Notation Durable runs on Bun 1.3 or newer and Node 22.13 or newer. Workflow and router files stay identical on both runtimes; your process runs `ExecutionDispatcher` and executes deliveries either in forked worker processes (`createWorkflowInvoker`) or in-process (`createInProcessInvoker`).
+Notation Durable runs on Bun 1.3 or newer and Node 22.13 or newer. Workflow and router files stay identical on both runtimes; your process runs `ExecutionDispatcher` and executes [deliveries]{term="delivery"} either in forked worker processes (`createWorkflowInvoker`) or in-process (`createInProcessInvoker`).
 
 Pair Bun/Node execution with either [Local SQLite](./local-sqlite.md) on a single machine or [Cloudflare coordination](./cloudflare-coordination.md) when multiple machines or CI jobs need to share state.
 
@@ -11,7 +11,7 @@ A long-lived server runs your HTTP routes, SDK, and `ExecutionDispatcher`, deleg
 | Process | Role |
 | :--- | :--- |
 | Server | Runs HTTP routes, SDK calls, and `ExecutionDispatcher` until stopped |
-| Worker | Runs workflow code for a single delivery until the execution suspends or finishes |
+| Worker | Runs workflow code for a single delivery until the [execution]{term} suspends or finishes |
 
 Because each delivery starts a fresh worker process, module-level variables, in-memory caches, and database connection pools in `worker.ts` do not persist between deliveries, and top-level initialization runs on every delivery. Workers inherit the server's standard output and standard error streams.
 
@@ -232,7 +232,7 @@ DURABLE_WORKER_PATH=dist/durable/worker.js node dist/server.js
 
 Stop the HTTP server before calling `dispatcher.stop()`. `dispatcher.stop()` stops claiming new work and waits for every active delivery to finish and record its outcome before your process exits.
 
-**Send `SIGTERM` to the server process only.** Killing a worker mid-delivery prevents it from replying to the server and forces redelivery after its lease expires. Under `systemd`, the default `control-group` kill mode sends `SIGTERM` to every process in the cgroup, including forked workers. Switch `KillMode` to `mixed` so only the main server receives the stop signal:
+**Send `SIGTERM` to the server process only.** Killing a worker mid-delivery prevents it from replying to the server and forces redelivery after its [lease]{term} expires. Under `systemd`, the default `control-group` kill mode sends `SIGTERM` to every process in the cgroup, including forked workers. Switch `KillMode` to `mixed` so only the main server receives the stop signal:
 
 ```ini [durable.service]
 [Service]
@@ -245,7 +245,7 @@ If a server process crashes or is killed forcefully before draining:
 
 1. Each active worker detects that its IPC channel closed and exits immediately without writing further steps.
 2. The execution's 30-second lease stops renewing and expires.
-3. Another dispatcher sharing the runtime – or the restarted server – claims the execution, replays recorded steps, and runs the interrupted step again.
+3. Another dispatcher sharing the [runtime]{term} – or the restarted server – claims the execution, replays recorded steps, and runs the interrupted step again.
 
 Because an interrupted step may have already called an external API before the crash, wrap non-idempotent side effects with `step.effect` as described in [External Effects](../core/external-effects.md).
 

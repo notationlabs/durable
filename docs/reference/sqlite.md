@@ -1,6 +1,6 @@
 # @notation/durable/sqlite
 
-`@notation/durable/sqlite` stores execution records, step records, stores, effects, and waiters in a single SQLite database file so multi-record guarantees commit atomically in synchronous `IMMEDIATE` transactions.
+`@notation/durable/sqlite` stores execution records, step records, [stores]{term}, effects, and [waiters]{term} in a single SQLite database file so multi-record guarantees commit atomically in synchronous `IMMEDIATE` transactions.
 
 | Entry point | Exports |
 | :--- | :--- |

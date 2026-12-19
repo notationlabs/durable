@@ -2,7 +2,7 @@
 
 An execution is one admitted run of a workflow. The [local SDK](./local-sdk.md) and the [HTTP SDK](./http-sdk.md) expose the same lifecycle operations – starting executions, inspecting status, waiting for outcomes, paging through history, and requesting cancellation.
 
-Neither SDK runs workflow code itself. A trigger writes an execution record and returns, while an `ExecutionDispatcher` sharing the same runtime claims due executions and delivers them to workers.
+Neither SDK runs workflow code itself. A trigger writes an execution record and returns, while an `ExecutionDispatcher` sharing the same [runtime]{term} claims due executions and [delivers]{term="delivery"} them to workers.
 
 These helpers manage a monthly CSV export workflow (`export-report`) using the local SDK:
 
@@ -41,7 +41,7 @@ export async function cancelExport(executionId: string) {
 
 | Field | Purpose |
 | :--- | :--- |
-| `workflowId` | Workflow key registered in the router |
+| `workflowId` | Workflow key registered in the [router]{term="workflow router"} |
 | `params` | Input payload read in the workflow as `event.params` |
 | `context` | Per-request metadata read in the workflow as `event.context` |
 | `executionId` | Caller-chosen unique identifier for the execution |
@@ -191,7 +191,7 @@ Invalid filters, non-positive limits, or malformed cursors throw `ExecutionListR
 
 ## Cancelling executions
 
-`cancel(executionId, options?)` records a cancellation request on an execution and its non-detached descendants, then returns immediately without waiting for workflow code to stop:
+`cancel(executionId, options?)` records a cancellation request on an execution and its [non-detached]{term="detached child"} descendants, then returns immediately without waiting for workflow code to stop:
 
 ```ts [src/api/cancel-export.ts]
 import { sdk } from "../durable/client";

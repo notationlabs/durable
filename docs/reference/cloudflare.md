@@ -1,6 +1,6 @@
 # @notation/durable/cloudflare
 
-`@notation/durable/cloudflare` runs Notation Durable on Cloudflare Workers by backing `SqliteRuntime` with a Durable Object's SQLite storage and claiming due executions on the object's alarm. It also exports `RuntimeObject` and `runtimeFetch` for hosting [Cloudflare coordination](../environments/cloudflare-coordination.md). For setup and destination trade-offs, see [Cloudflare Execution](../environments/cloudflare-execution.md).
+`@notation/durable/cloudflare` runs Notation Durable on Cloudflare Workers by backing `SqliteRuntime` with a Durable Object's SQLite storage and claiming due [executions]{term} on the object's alarm. It also exports `RuntimeObject` and `runtimeFetch` for hosting [Cloudflare coordination](../environments/cloudflare-coordination.md). For setup and destination trade-offs, see [Cloudflare Execution](../environments/cloudflare-execution.md).
 
 ```ts [src/worker.ts]
 import { DispatcherObject, inDispatcher } from "@notation/durable/cloudflare";
@@ -41,7 +41,7 @@ export type WorkflowDestinations<Router extends WorkflowRouter> =
 | `workflows` | Required destination or per-workflow destination map for `Router` |
 | `logger` | Pino-compatible logger |
 | `basePath` | Path prefix for the HTTP routes |
-| `middleware` | Middleware running before admission on `/trigger` |
+| `middleware` | Middleware running before [admission]{term} on `/trigger` |
 | `observationMiddleware` | Middleware running before `/poll`, `/wait`, `/list`, `/events`, and `/cancel` |
 | `maxWait` | Longest time a `/wait` request stays open in milliseconds |
 
@@ -53,7 +53,7 @@ When `workflows` is a map, triggering an unmapped workflow returns `400 INVALID_
 | :--- | :--- |
 | `durable` | Host object exposing `runtime`, `invoker`, `deliveries`, `fetch`, and `alarm` |
 | `fetch` | Serves the Durable [HTTP routes](./http.md) and returns `404` or `405` otherwise |
-| `alarm` | Claims due executions and starts deliveries on the object's alarm |
+| `alarm` | Claims due executions and starts [deliveries]{term="delivery"} on the object's alarm |
 
 Reading `durable` for the first time initializes the SQLite tables and validates destination bindings, throwing `TypeError` if a required binding is missing. `DispatcherObject` throws `RangeError` when any destination limit is out of range.
 
@@ -82,7 +82,7 @@ export interface WorkflowDestination<Router extends WorkflowRouter = WorkflowRou
 
 | Option | Description |
 | :--- | :--- |
-| `concurrency` | Positive integer capping simultaneous leased deliveries for this destination |
+| `concurrency` | Positive integer capping simultaneous [leased]{term="lease"} deliveries for this destination |
 | `leaseDuration` | Positive lease lifetime in milliseconds unless renewed |
 | `maxExpiredDeliveries` | Positive integer capping consecutive expired deliveries before failing with `DeliveryLimitError` |
 

@@ -1,6 +1,6 @@
 # Stores
 
-A store holds schema-validated state outside any single execution, identified by a store name and ID. Multiple workflows and [external application handlers](./external-store-access.md) can read, update, and wait on the same store concurrently.
+A store holds schema-validated state outside any single [execution]{term}, identified by a store name and ID. Multiple workflows and [external application handlers](./external-store-access.md) can read, update, and wait on the same store concurrently.
 
 ```ts [src/stores/conversation.ts]
 import { defineStore } from "@notation/durable";
@@ -84,9 +84,9 @@ const lastMessage = yield* conversation.select("last-message", (state) => {
 });
 ```
 
-`get` accepts an optional step key (`conversation.get()`), while `select` requires an explicit key. `select` passes a cloned copy of the state to your synchronous selector and records only the selector's return value (which must be a durable value). Mutating the argument inside `select` never affects stored state.
+`get` accepts an optional [step key]{term} (`conversation.get()`), while `select` requires an explicit key. `select` passes a cloned copy of the state to your synchronous selector and records only the selector's return value (which must be a durable value). Mutating the argument inside `select` never affects stored state.
 
-Because `get` and `select` are recorded steps, replays return the originally recorded snapshot or selection without reading the store again. Use a fresh step key to observe newer state later in the workflow.
+Because `get` and `select` are recorded steps, [replays]{term} return the originally recorded snapshot or selection without reading the store again. Use a fresh step key to observe newer state later in the workflow.
 
 ## Mutating with `update`
 
@@ -171,7 +171,7 @@ if (!result.updated) {
 
 | Result | Fields |
 | :--- | :--- |
-| `{ deleted: true }` | Store and its waiters are removed |
+| `{ deleted: true }` | Store and its [waiters]{term} are removed |
 | `{ deleted: false }` | `reason: "conflict"`, `expectedInstanceId`, `actualInstanceId`, `expectedVersion`, and `actualVersion` |
 
 Checking `instanceId` ensures that deleting and recreating a store at `version: 0` cannot be confused with an earlier instance that happened to have the same version number. After a deletion, the next store operation creates a fresh instance from `initial(id)` with a new `instanceId` and `version: 0`.

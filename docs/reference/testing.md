@@ -1,6 +1,6 @@
 # @notation/durable/testing
 
-`@notation/durable/testing` exports an in-memory test SDK, an in-memory runtime, and an in-process workflow invoker for executing and inspecting workflows without worker processes or database files.
+`@notation/durable/testing` exports an in-memory test SDK, an in-memory [runtime]{term}, and an in-process workflow [invoker]{term} for executing and inspecting workflows without worker processes or database files.
 
 ## `createTestSdk`
 
@@ -105,9 +105,9 @@ export class MemoryRuntime extends Runtime {
 | Property | Description |
 | :--- | :--- |
 | `clock` | Clock function returning current epoch milliseconds |
-| `executions` | In-memory `ExecutionClient` tracking records, leases, and wakes |
+| `executions` | In-memory `ExecutionClient` tracking records, [leases]{term}, and wakes |
 | `effects` | In-memory `EffectClient` tracking external effects and conflict reports |
-| `heap` | In-memory `HeapClient` storing step records and deleting waiters on completion |
+| `heap` | In-memory `HeapClient` storing step records and deleting [waiters]{term} on completion |
 | `joins` | In-memory `JoinClient` tracking execution join waiters |
 | `stores` | In-memory `StoreClient` supporting `store`, mutations, and store waiters |
 
@@ -117,7 +117,7 @@ In tests, `runtime.stores.store` returns a handle for seeding or reading state, 
 
 ## `createInProcessInvoker`
 
-`createInProcessInvoker` creates a `WorkflowInvoker` that executes workflow deliveries in the calling process through a `WorkflowRunner`:
+`createInProcessInvoker` creates a `WorkflowInvoker` that executes workflow [deliveries]{term="delivery"} in the calling process through a `WorkflowRunner`:
 
 ```ts [@notation/durable/testing]
 import type { Logger } from "pino";

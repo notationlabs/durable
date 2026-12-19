@@ -38,9 +38,9 @@ export type StepRecordCopy = ReadonlyMap<string, HeapRecord | null>;
 | Property | Contract |
 | :--- | :--- |
 | `clock` | Returns current Unix epoch milliseconds used for due times and leases |
-| `executions` | Execution admission, leasing, acknowledgement, listing, and cancellation |
+| `executions` | Execution admission, [leasing]{term="lease"}, acknowledgement, listing, and cancellation |
 | `effects` | External effect coordination and settlement records |
-| `heap` | Fenced step-record storage and waiter cleanup |
+| `heap` | [Fenced]{term="fencing token"} step-record storage and [waiter]{term} cleanup |
 | `joins` | Child and sibling workflow join waiter registration |
 | `stores` | Versioned durable state stores and store waiters |
 | `wakes` | Optional. Calls each listener when an execution may have become due, with the execution's ID when it is known. `subscribe` returns a function that removes the listener |
@@ -591,7 +591,7 @@ See [Join Client](../authoring/join-client.md) for waiter registration and termi
 
 ### WorkflowRunner
 
-`WorkflowRunner` executes a single workflow delivery against a router and returns a `WorkflowRunOutcome`:
+`WorkflowRunner` executes a single workflow [delivery]{term} against a router and returns a `WorkflowRunOutcome`:
 
 ```ts [@notation/durable/runtime]
 export class WorkflowRunner<
@@ -1004,7 +1004,7 @@ export type SequencedExecutionState = {
 | `prepareExecutionStart` | Validates a child workflow `start` request and encodes `params` |
 | `matchStartRequest` | Resolves a repeated `start` request against a stored `StartRequestState` |
 | `createStartedExecution` | Builds child target state and `StartRequestState` with inherited context |
-| `cancellationForStartedChild` | Computes inherited cancellation for a newly started non-detached child |
+| `cancellationForStartedChild` | Computes inherited cancellation for a newly started [non-detached child]{term="detached child"} |
 | `claimExecution` | Leases a claimable state with an incremented `leaseToken`, or records it `failed` with `DeliveryLimitError` and returns `lease: null` when `maxExpiredDeliveries` is reached |
 | `isExecutionClaimable` | Checks whether the next claim timestamp is at or before `now` |
 | `nextClaimAt` | Computes earliest claim timestamp or `null` when nothing is pending |
