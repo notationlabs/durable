@@ -6,8 +6,6 @@ This reference catalogs all workflow-facing errors, SDK client errors, HTTP serv
 
 Workflow errors are thrown inside workflow code during step execution, store operations, or cancellation, or thrown by `triggerAndWait` and `waitForResult` when an [execution]{term} finishes in a failed or cancelled state. All nine classes are exported from `@notation/durable` and registered by default for durable error revival.
 
-::table{stack}
-
 | Error | Description |
 | :--- | :--- |
 | `RetryableError` | Signals `step.run` to retry a failed step with fixed backoff |
@@ -19,8 +17,6 @@ Workflow errors are thrown inside workflow code during step execution, store ope
 | `WorkflowCancelledError` | Thrown into workflow code on cancellation delivery and by wait helpers on cancellation |
 | `DeliveryLimitError` | Recorded by the runtime when an execution's [deliveries]{term} reach `maxExpiredDeliveries` |
 | `StoreValidationError` | Raised when initial or updated store state fails the store schema |
-
-::
 
 ### `RetryableError`
 
@@ -61,14 +57,10 @@ export class WorkflowValueError extends Error {
 }
 ```
 
-::table{stack}
-
 | Code | Description |
 | :--- | :--- |
 | `"INVALID_STEP_VALUE"` | Step result, store state, `take` selection, or workflow result failed durable encoding |
 | `"STEP_SCHEMA_INVALID"` | Decoded `step.run` value failed its Standard Schema on first run or [replay]{term} |
-
-::
 
 `stepKey` identifies the failing step; invalid workflow return values use `WORKFLOW_RESULT_STEP_KEY`, replaying identically on later deliveries.
 
@@ -88,14 +80,10 @@ export class WorkflowStartError extends Error {
 }
 ```
 
-::table{stack}
-
 | Code | Description |
 | :--- | :--- |
 | `"INVALID_START_PARAMETERS"` | `workflowId` is empty, `detached` is not boolean, or `params` is not a plain durable object |
 | `"START_REQUEST_MISMATCH"` | Repeated `step.start` or `step.call` changed `workflowId`, canonical `params`, or `detached` |
-
-::
 
 `step.start` and `step.call` record `WorkflowStartError` as the step error so replay throws the same class and code without starting a child execution.
 
@@ -126,16 +114,12 @@ export class WorkflowJoinError extends Error {
 }
 ```
 
-::table{stack}
-
 | Code | Description |
 | :--- | :--- |
 | `"JOINED_EXECUTION_FAILED"` | Target execution ended `"failed"` with its recorded error attached as `cause` |
 | `"JOINED_EXECUTION_CANCELLED"` | Target execution ended `"cancelled"` with `reason` and `source` copied when present |
 | `"JOIN_TARGET_NOT_FOUND"` | No execution record exists for `executionId` |
 | `"JOIN_SELF"` | Workflow attempted to join its own `executionId` |
-
-::
 
 `executionId` holds the target execution ID. Both `step.join` and `step.call` record `WorkflowJoinError` under their step key so replay throws the same error without re-reading the target.
 
@@ -171,15 +155,11 @@ export class WorkflowEffectError extends Error {
 }
 ```
 
-::table{stack}
-
 | Code | Description |
 | :--- | :--- |
 | `"INVALID_EFFECT_REQUEST"` | Effect descriptor failed validation before running |
 | `"EFFECT_REQUEST_MISMATCH"` | `effectId` was already begun with a different `operation` or canonical `input` |
 | `"EFFECT_OUTCOME_UNKNOWN"` | Effect remained uncertain after reaching `maxAttempts` attempts |
-
-::
 
 `WorkflowEffectError` is recorded as the step's error so replay throws it again without re-running `lookup` or `perform`.
 
@@ -231,16 +211,12 @@ export class StoreValidationError extends Error {
 
 SDK errors are thrown by local and HTTP SDK methods and exported from both `@notation/durable` and `@notation/durable/client`.
 
-::table{stack}
-
 | Error | Description |
 | :--- | :--- |
 | `ExecutionAdmissionError` | Thrown by `trigger` and `triggerAndWait` when admission is rejected |
 | `ExecutionListRequestError` | Thrown by `list` on an invalid filter, limit, or cursor |
 | `ExecutionCancelRequestError` | Thrown by `cancel` before recording or sending invalid arguments |
 | `HttpRouteError` | Thrown by the HTTP SDK for unhandled HTTP error responses |
-
-::
 
 ### `ExecutionAdmissionError`
 
@@ -260,16 +236,12 @@ export class ExecutionAdmissionError extends Error {
 }
 ```
 
-::table{stack}
-
 | Code | Description |
 | :--- | :--- |
 | `"EXECUTION_ID_CONFLICT"` | Requested `executionId` already exists and `idempotent` is not `true` |
 | `"INVALID_EXECUTION_EVENT"` | `workflowId` or `executionId` is invalid, or `params` or `context` failed encoding |
 | `"EXECUTION_REQUEST_MISMATCH"` | Idempotent trigger reused `executionId` with a different `workflowId` or `params` |
 | `"IDEMPOTENT_TRIGGER_REQUIRES_ID"` | `idempotent: true` was passed without an `executionId` |
-
-::
 
 The HTTP SDK also throws `ExecutionAdmissionError` locally before sending if parameters or context fail durable value encoding.
 
@@ -325,7 +297,7 @@ The HTTP SDK throws `HttpRouteError` for any error response without a dedicated 
 
 Error responses returned by routes from `@notation/durable/http` use a JSON body with `{ code, message }`:
 
-::table{filter stack}
+::table{filter}
 
 | Code | Description |
 | :--- | :--- |
@@ -345,8 +317,6 @@ Error responses returned by routes from `@notation/durable/http` use a JSON body
 
 HTTP status codes and routes for each response code:
 
-::table{stack}
-
 | Status | Mapped codes and routes |
 | :--- | :--- |
 | `400 Bad Request` | `INVALID_EXECUTION_EVENT` and `IDEMPOTENT_TRIGGER_REQUIRES_ID` on `/trigger`; `INVALID_OBSERVATION_REQUEST` on `/poll`, `/wait`, and `/events`; `INVALID_LIST_REQUEST` on `/list`; `INVALID_CANCEL_REQUEST` on `/cancel` |
@@ -356,15 +326,11 @@ HTTP status codes and routes for each response code:
 | `409 Conflict` | `EXECUTION_ID_CONFLICT` and `EXECUTION_REQUEST_MISMATCH` on `/trigger` |
 | `500 Internal Server Error` | `INTERNAL_ERROR` with `"Internal error"` on unhandled server errors |
 
-::
-
 Trigger middleware may also return custom HTTP responses before admission. On deprecated `/events`, terminal failures return HTTP 500 with a durable-encoded error body rather than `{ code, message }` (see [HTTP Server](../core/http-server.md)).
 
 ## Delivery and runtime errors
 
 Delivery and runtime invariant errors indicate failures in runtime adapters, worker processes, lease ownership, or external effect handlers. They never reach workflow `try`/`catch` blocks; instead, they end the delivery without acknowledgement so the execution is redelivered after the redelivery delay.
-
-::table{stack}
 
 | Error | Description |
 | :--- | :--- |
@@ -374,8 +340,6 @@ Delivery and runtime invariant errors indicate failures in runtime adapters, wor
 | `LeaseLostError` | Signals that another claim superseded the delivery's lease token |
 | `StepConflictError` | Signals that a fenced write encountered a conflicting existing step record |
 | `WorkerExitedError` | Rejects `WorkflowInvoker.deliver` when a worker exits before replying |
-
-::
 
 Effect errors export from both `@notation/durable` and `@notation/durable/runtime`, whereas the remaining four delivery invariant errors export only from `@notation/durable/runtime`.
 
@@ -402,15 +366,11 @@ export class EffectDeliveryError extends Error {
 }
 ```
 
-::table{stack}
-
 | Code | Description |
 | :--- | :--- |
 | `"EFFECT_CLIENT_UNAVAILABLE"` | `EffectClient` call rejected with a transient or non-invariant error |
 | `"EFFECT_HANDLER_INVALID"` | `lookup` or `perform` returned an invalid shape or non-durable value, or `failsOn` threw |
 | `"EFFECT_RUNTIME_INVARIANT"` | `EffectClient` threw `EffectClientInvariantError` or returned a malformed response |
-
-::
 
 `step.effect` wraps `EffectDeliveryError` inside `InfrastructureError` so its error code surfaces in infrastructure logs.
 
@@ -501,15 +461,11 @@ Registration is per process. Unregistered classes revive as plain `Error` instan
 
 Default registered classes:
 
-::table{stack}
-
 | Category | Registered classes |
 | :--- | :--- |
 | Built-in JavaScript | `TypeError`, `RangeError`, `SyntaxError`, `ReferenceError`, `EvalError`, `URIError`, `AggregateError` |
 | Workflow errors | `RetryableError`, `StoreValidationError`, `WorkflowStartError`, `WorkflowJoinError`, `WorkflowCancelledError`, `WorkflowValueError`, `WorkflowRaceError`, `WorkflowEffectError`, `DeliveryLimitError` |
 | Runtime errors | `EffectClientInvariantError`, `EffectDeliveryError` |
-
-::
 
 `RetryableError` registers whenever `@notation/durable` or `@notation/durable/client` loads, while the remaining 17 default classes register in `@notation/durable/runtime` as well.
 
