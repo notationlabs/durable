@@ -373,7 +373,7 @@ If `charge` takes longer than `pack`, a replay takes a different path from the f
 | :--- | :--- | :--- |
 | When `pack` finishes, `charge` is | still running | already saved |
 | `charged` is | `false` | `true` |
-| The `ship` step | is skipped | runs |
+| The `ship` step | is skipped | [runs]{wrong} |
 
 Give each node that captures the variable an edge to the node declared before it. Each node then starts only after the previous one has returned, so the nodes use the variable one at a time and in the same order on every delivery:
 
