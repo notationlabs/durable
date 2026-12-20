@@ -26,41 +26,55 @@ import { sendEmail } from "../email.ts";
 
 type Params = { email: string };
 
-export const onboarding = workflow<Params, void>(async function* (step, event) {
-  const { email } = event.params;
+export const onboarding = workflow<Params, void>(
+  async function* (step, event) {
+    const { email } = event.params;
 
-  yield* step.run("send-welcome", () =>
-    sendEmail(email, "Welcome to Acme")
-  );
+    yield* step.run("send-welcome", () =>
+      sendEmail(email, "Welcome to Acme")
+    );
 
-  yield* step.delay("wait", 3_000);
+    yield* step.delay("wait", 3_000);
 
-  yield* step.run("send-tips", () =>
-    sendEmail(email, "Three tips for your first week")
-  );
-});
+    yield* step.run("send-tips", () =>
+      sendEmail(email, "Tips for your first week")
+    );
+  }
+);
 ```
 
 ```ts [src/workflows/router.ts]
-import { createWorkflowRouter } from "@notation/durable";
+import {
+  createWorkflowRouter,
+} from "@notation/durable";
 import { onboarding } from "./onboarding.ts";
 
-export const router = createWorkflowRouter({ onboarding });
+export const router = createWorkflowRouter({
+  onboarding,
+});
 
 export type Router = typeof router;
 ```
 
 ```ts [src/email.ts]
-export async function sendEmail(to: string, subject: string) {
+export async function sendEmail(
+  to: string,
+  subject: string
+) {
   console.log(`Sending "${subject}" to ${to}`);
 }
 ```
 
 ```ts [src/durable/runtime.ts]
 // On Node, use "@notation/durable/sqlite/node"
-import { SqliteRuntime, createSqliteDb } from "@notation/durable/sqlite/bun";
+import {
+  SqliteRuntime,
+  createSqliteDb,
+} from "@notation/durable/sqlite/bun";
 
-const db = createSqliteDb({ path: "./.db/durable.sqlite" });
+const db = createSqliteDb({
+  path: "./.db/durable.sqlite",
+});
 
 export const runtime = new SqliteRuntime(db);
 ```
@@ -68,34 +82,50 @@ export const runtime = new SqliteRuntime(db);
 ```ts [src/durable/worker.ts]
 import pino from "pino";
 import { WorkflowRunner } from "@notation/durable";
-import { createWorkflowWorker } from "@notation/durable/worker";
+import {
+  createWorkflowWorker,
+} from "@notation/durable/worker";
 import { router } from "../workflows/router.ts";
 import { runtime } from "./runtime.ts";
 
 const logger = pino({ level: "warn" });
 
-const runner = new WorkflowRunner(runtime, { router, logger });
+const runner = new WorkflowRunner(runtime, {
+  router,
+  logger,
+});
 
 createWorkflowWorker(runner, logger).listen();
 ```
 
 ```ts [src/durable/client.ts]
 import pino from "pino";
-import { ExecutionDispatcher, createLocalSdk } from "@notation/durable";
-import { createWorkflowInvoker } from "@notation/durable/worker";
+import {
+  ExecutionDispatcher,
+  createLocalSdk,
+} from "@notation/durable";
+import {
+  createWorkflowInvoker,
+} from "@notation/durable/worker";
 import type { Router } from "../workflows/router.ts";
 import { runtime } from "./runtime.ts";
 
 const logger = pino({ level: "warn" });
 
 export const invoker = createWorkflowInvoker({
-  workerPath: new URL("./worker.ts", import.meta.url).href,
+  workerPath: new URL("./worker.ts", import.meta.url)
+    .href,
   logger,
 });
 
-export const dispatcher = new ExecutionDispatcher(runtime, { invoker, logger });
+export const dispatcher = new ExecutionDispatcher(
+  runtime,
+  { invoker, logger }
+);
 
-export const sdk = createLocalSdk<Router>(runtime, { invoker });
+export const sdk = createLocalSdk<Router>(runtime, {
+  invoker,
+});
 ```
 
 ```ts [src/main.ts]
@@ -136,7 +166,7 @@ node src/main.ts
 
 ```text output
 Sending "Welcome to Acme" to ada@example.com
-Sending "Three tips for your first week" to ada@example.com
+Sending "Tips for your first week" to ada@example.com
 Onboarding finished
 ```
 
