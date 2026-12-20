@@ -10,7 +10,7 @@ A workflow is an async generator function made of steps. Durable records the res
 
 ```ts
 import { workflow } from "@notation/durable";
-import { sendEmail } from "./email";
+import { sendEmail } from "./email.ts";
 
 export const onboarding = workflow<{ email: string }>(async function* (step, event) {
   const { email } = event.params;
