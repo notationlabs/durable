@@ -27,6 +27,7 @@ export default {
             { label: "Steps", slug: "core/steps" },
             { label: "Step Values", slug: "core/step-values" },
             { label: "Concurrent Steps", slug: "core/concurrent-steps" },
+            { label: "Step Graphs", slug: "core/step-graphs" },
             { label: "Child Workflows", slug: "core/child-workflows" },
             { label: "External Effects", slug: "core/external-effects" },
             { label: "Errors & Retries", slug: "core/errors-and-retries" },

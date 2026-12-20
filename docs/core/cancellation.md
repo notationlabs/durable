@@ -136,7 +136,7 @@ When cancellation arrives while execution is suspended inside [`step.all`, `step
 
 Unlike losing branches in a race or siblings after a fail-fast failure, cancelled branches run their `catch` and `finally` blocks across deliveries, including any cleanup steps that suspend. Once every branch finishes, the enclosing [combinator]{term} throws `WorkflowCancelledError` even if a branch caught the error and returned a value.
 
-In `step.dag`, each node is a branch. A node that is still waiting for a dependency when the cancellation is delivered does not start, even if the dependency catches the error and returns. A node whose dependencies returned before that starts, and receives `WorkflowCancelledError` at its first unfinished step (see [Concurrent Steps](./concurrent-steps.md#cancellation)).
+In `step.dag`, each node is a branch. A node that is still waiting for a dependency when the cancellation is delivered does not start, even if the dependency catches the error and returns. A node whose dependencies returned before that starts, and receives `WorkflowCancelledError` at its first unfinished step (see [Step Graphs](./step-graphs.md#cancellation)).
 
 A pending cancellation request takes precedence over an unrecorded combinator decision. If one branch of a `step.race` returned while another was waiting and cancellation arrives before the race records a winner, all unfinished branches receive `WorkflowCancelledError`.
 

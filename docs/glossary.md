@@ -6,7 +6,7 @@ Saving a new execution without running workflow code. A dispatcher [starts the e
 
 ## Combinator
 
-A method for [running branches of steps concurrently](./core/concurrent-steps.md). Use `step.all` for all results, `step.race` for the first result or `step.dag` for branches with dependencies.
+A method for [running branches of steps concurrently](./core/concurrent-steps.md). Use `step.all` for all results, `step.race` for the first result or [`step.dag`](./core/step-graphs.md) for branches with dependencies.
 
 ## Delivery
 

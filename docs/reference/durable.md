@@ -381,7 +381,7 @@ export type DagResult<S extends DagShape> =
 | `build` | Synchronous function that declares nodes with `node` and returns a `DagShape` |
 | `options.concurrency` | Maximum number of nodes with a step in flight simultaneously, as in `step.all` |
 
-`step.dag` calls `build` synchronously each time it is called, so once in every delivery that reaches it. A node starts once every node in its `deps` has returned, and `run` receives their values in `deps` order. `step.dag` returns the shape `build` returned with each node replaced by its value, and fails fast like `step.all`. `build` must declare the same nodes in the same order on every delivery, and a node's value must come from its steps (see [Concurrent Steps](../core/concurrent-steps.md#stepdag)).
+`step.dag` calls `build` synchronously each time it is called, so once in every delivery that reaches it. A node starts once every node in its `deps` has returned, and `run` receives their values in `deps` order. `step.dag` returns the shape `build` returned with each node replaced by its value, and fails fast like `step.all`. `build` must declare the same nodes in the same order on every delivery, and a node's value must come from its steps (see [Step Graphs](../core/step-graphs.md#rules-for-replay)).
 
 `step.dag` throws when it is called with:
 
