@@ -6,7 +6,6 @@ Notation Durable is a TypeScript workflow and state library that runs locally or
 - :yes Waits for days, with no worker running
 - :yes Shares state between workflows and your app
 - :yes Needs no database server or message queue
-- :no Starts workflows on a schedule, like cron
 
 ::facts
 
