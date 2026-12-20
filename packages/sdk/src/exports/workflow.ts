@@ -10,6 +10,7 @@ import type {
 } from "@durable/core";
 import type { StepRunner } from "../internal/step-runner";
 import { isIterable } from "../internal/utils";
+import { MadeSteps } from "../internal/made-steps";
 import {
   StepCancelled,
   StepUnfinished,
@@ -111,7 +112,8 @@ export function workflow<
     clock,
     logger,
   }) {
-    const stepRunner = createStepRunner({ event, clock });
+    const madeSteps = new MadeSteps();
+    const stepRunner = createStepRunner({ event, clock, madeSteps });
     const workflowIterator = workflowFn(stepRunner, event, logger);
     const { executionId } = event;
     const clients: RuntimeClients = {
@@ -269,7 +271,10 @@ export function workflow<
           return { status: "returned", value: iteratorResult.value, afterDelay };
         }
         if (!(iteratorResult.value instanceof StepKey)) {
-          throw new Error("Step runners must yield a StepKey object");
+          const label = madeSteps.labelOf(iteratorResult.value);
+          throw new Error(
+            `${label ? `${label} was called with yield` : "The workflow yielded a value that is not a step"}. Use yield* to run a step.`
+          );
         }
         // A stopped branch reaches no key after its combinator decided, so
         // the keys recorded with the decision are all the keys it reached.
@@ -281,7 +286,12 @@ export function workflow<
         // reaching a key it was waiting at.
         if (!branch.allows(stepKey)) return { status: "stopped" };
         if (stepKeys.has(stepKey)) {
-          throw new Error("Each step in a loop must have a unique cache key.");
+          const keyless = madeSteps.keylessLabel(stepKey);
+          throw new Error(
+            keyless
+              ? `${keyless} ran more than once. Give it a step key that is different each time.`
+              : `Step key "${stepKey}" is already used in this execution. Give each step its own key.`
+          );
         }
         stepKeys.add(stepKey);
         branch.reach(stepKey);

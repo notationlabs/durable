@@ -45,7 +45,8 @@ import {
   type WorkflowGeneratorReturnType,
 } from "@durable/core";
 import { RetryableError } from "../exports/errors";
-import { getCallSiteHash } from "./utils";
+import { getCallSite, type CallSite } from "./utils";
+import type { MadeSteps } from "./made-steps";
 import { StepUnfinished, UnfinishedCacheCheck } from "./step-record";
 import {
   StepRuntimeCall,
@@ -177,8 +178,9 @@ export type StepRunner = ReturnType<typeof createStepRunner>;
 export function createStepRunner(params: {
   event: WorkflowEvent;
   clock: () => number;
+  madeSteps: MadeSteps;
 }) {
-  const { event, clock } = params;
+  const { event, clock, madeSteps } = params;
 
   /**
    * Returns a handle to the store `definition.name` + `id`, where `id`
@@ -197,6 +199,7 @@ export function createStepRunner(params: {
       id: params?.id ?? event.executionId,
       event,
       clock,
+      madeSteps,
     });
   }
 
@@ -230,7 +233,7 @@ export function createStepRunner(params: {
     }
     const detached = startDetached("step.start", options);
     if (detached !== undefined) request.detached = detached;
-    return startStep(stepKey, request);
+    return madeSteps.add("step.start", stepKey, startStep(stepKey, request));
   }
 
   /**
@@ -245,11 +248,11 @@ export function createStepRunner(params: {
     if (typeof stepKey !== "string" || stepKey === "") {
       throw new Error("step.effect requires a non-empty step key");
     }
-    return effectStep(stepKey, descriptor) as AsyncGenerator<
-      StepResponse,
-      T,
-      StepResult | StepError
-    >;
+    return madeSteps.add(
+      "step.effect",
+      stepKey,
+      effectStep(stepKey, descriptor) as AsyncGenerator<StepResponse, T, StepResult | StepError>
+    );
   }
 
   /**
@@ -283,13 +286,17 @@ export function createStepRunner(params: {
   ): AsyncGenerator<StepResponse, unknown, StepResult | StepError> {
     assertNonEmpty("step.join", "step key", stepKey);
     assertNonEmpty("step.join", "execution ID", executionId);
-    return joinStep({
+    return madeSteps.add(
+      "step.join",
       stepKey,
-      event,
-      clock,
-      deadline: joinDeadline("step.join", options),
-      target: { executionId },
-    });
+      joinStep({
+        stepKey,
+        event,
+        clock,
+        deadline: joinDeadline("step.join", options),
+        target: { executionId },
+      })
+    );
   }
 
   /**
@@ -335,17 +342,21 @@ export function createStepRunner(params: {
     }
     const detached = startDetached("step.call", options);
     if (detached !== undefined) request.detached = detached;
-    return joinStep({
+    return madeSteps.add(
+      "step.call",
       stepKey,
-      event,
-      clock,
-      // `detached` alone does not make the call timed.
-      deadline: joinDeadline(
-        "step.call",
-        options && "deadline" in options ? { deadline: options.deadline! } : undefined
-      ),
-      target: { start: request },
-    });
+      joinStep({
+        stepKey,
+        event,
+        clock,
+        // `detached` alone does not make the call timed.
+        deadline: joinDeadline(
+          "step.call",
+          options && "deadline" in options ? { deadline: options.deadline! } : undefined
+        ),
+        target: { start: request },
+      })
+    );
   }
 
   /**
@@ -383,7 +394,7 @@ export function createStepRunner(params: {
       throw new TypeError(`step.all mode must be "fail-fast" or "settle"`);
     }
     const concurrency = assertConcurrency("step.all", options);
-    return branchesStep(
+    const combinator = branchesStep(
       stepKey,
       new StepBranches({
         combinator: "all",
@@ -392,6 +403,7 @@ export function createStepRunner(params: {
         branches: branches.map((branch) => () => branch),
       })
     );
+    return madeSteps.add("step.all", stepKey, combinator);
   }
 
   /**
@@ -408,7 +420,7 @@ export function createStepRunner(params: {
   ): AsyncGenerator<StepResponse, RaceResult<B>, any> {
     assertNonEmpty("step.race", "step key", stepKey);
     assertBranches("step.race", branches);
-    return branchesStep(
+    const combinator = branchesStep(
       stepKey,
       new StepBranches({
         combinator: "race",
@@ -417,6 +429,7 @@ export function createStepRunner(params: {
         branches: branches.map((branch) => () => branch),
       })
     ) as AsyncGenerator<StepResponse, RaceResult<B>, any>;
+    return madeSteps.add("step.race", stepKey, combinator);
   }
 
   /**
@@ -486,13 +499,26 @@ export function createStepRunner(params: {
       branches,
       after,
     });
-    return (async function* () {
+    const combinator = (async function* () {
       const values: unknown[] = yield* branchesStep(stepKey, request);
       return pick(values) as DagResult<S>;
     })();
+    return madeSteps.add("step.dag", stepKey, combinator);
   }
 
-  return { run, delay: createDelay(clock), poll, store, start, effect, join, call, all, race, dag };
+  return {
+    run: createRun(madeSteps),
+    delay: createDelay(clock, madeSteps),
+    poll: createPoll(madeSteps),
+    store,
+    start,
+    effect,
+    join,
+    call,
+    all,
+    race,
+    dag,
+  };
 }
 
 function isStepGenerator(value: unknown): value is Branch<unknown> {
@@ -945,13 +971,18 @@ async function* startTarget(
   return outcome.executionId;
 }
 
+function keyOf(key: string | CallSite): string {
+  return typeof key === "string" ? key : key.hash;
+}
+
 function createWorkflowStore<T>(params: {
   definition: StoreDefinition<any>;
   id: string;
   event: WorkflowEvent;
   clock: () => number;
+  madeSteps: MadeSteps;
 }): WorkflowStore<T> {
-  const { id, event, clock } = params;
+  const { id, event, clock, madeSteps } = params;
   const key = { storeName: params.definition.name, storeId: id };
   // Any operation may run `initial` on a missing store, so its errors must
   // reach workflow code instead of ending the delivery as infrastructure.
@@ -965,57 +996,78 @@ function createWorkflowStore<T>(params: {
     id,
     key,
     get(stepKey?: string) {
-      return runtimeStep(
-        stepKey ?? getCallSiteHash(this.get),
-        async ({ stores }) =>
-          (await stores.getStore({ definition, id })) as StoreSnapshot<T>
+      const key = stepKey ?? getCallSite(this.get);
+      return madeSteps.add(
+        "store.get",
+        key,
+        runtimeStep(
+          keyOf(key),
+          async ({ stores }) =>
+            (await stores.getStore({ definition, id })) as StoreSnapshot<T>
+        )
       );
     },
     select<R>(stepKey: string, selector: StoreSelector<T, R>) {
-      return runtimeStep(stepKey, async ({ stores }) => {
-        const snapshot = await stores.getStore({ definition, id });
-        // Run the selector against a clone so accidental mutation cannot
-        // corrupt shared state (consistent with when, which throws via
-        // its tracking proxy).
-        return workflowCallback(selector)(cloneStoreState(snapshot.state as T));
-      });
+      return madeSteps.add(
+        "store.select",
+        stepKey,
+        runtimeStep(stepKey, async ({ stores }) => {
+          const snapshot = await stores.getStore({ definition, id });
+          // Run the selector against a clone so accidental mutation cannot
+          // corrupt shared state (consistent with when, which throws via
+          // its tracking proxy).
+          return workflowCallback(selector)(cloneStoreState(snapshot.state as T));
+        })
+      );
     },
     update(stepKey, updater) {
-      return runtimeStep(
+      return madeSteps.add(
+        "store.update",
         stepKey,
-        async ({ stores }) =>
-          (await stores.updateStore({
-            definition,
-            id,
-            updater: workflowCallback(updater, assertSynchronousUpdater) as any,
-            // Exactly-once across the store-commit/heap-write gap: on replay
-            // after a crash, the store's applied-steps ledger returns the
-            // recorded result instead of re-running the updater.
-            stepId: { executionId: event.executionId, stepKey },
-          })) as StoreUpdateResult<T>
+        runtimeStep(
+          stepKey,
+          async ({ stores }) =>
+            (await stores.updateStore({
+              definition,
+              id,
+              updater: workflowCallback(updater, assertSynchronousUpdater) as any,
+              // Exactly-once across the store-commit/heap-write gap: on replay
+              // after a crash, the store's applied-steps ledger returns the
+              // recorded result instead of re-running the updater.
+              stepId: { executionId: event.executionId, stepKey },
+            })) as StoreUpdateResult<T>
+        )
       );
     },
     updateFrom(stepKey, snapshot, updater) {
-      return runtimeStep(
+      return madeSteps.add(
+        "store.updateFrom",
         stepKey,
-        async ({ stores }) =>
-          (await stores.updateStoreFrom({
-            definition,
-            id,
-            snapshot,
-            updater: workflowCallback(updater, assertSynchronousUpdater) as any,
-            stepId: { executionId: event.executionId, stepKey },
-          })) as StoreUpdateFromResult<T>
+        runtimeStep(
+          stepKey,
+          async ({ stores }) =>
+            (await stores.updateStoreFrom({
+              definition,
+              id,
+              snapshot,
+              updater: workflowCallback(updater, assertSynchronousUpdater) as any,
+              stepId: { executionId: event.executionId, stepKey },
+            })) as StoreUpdateFromResult<T>
+        )
       );
     },
     deleteFrom(stepKey, snapshot) {
-      return runtimeStep<StoreDeleteFromResult>(stepKey, ({ stores }) =>
-        stores.deleteStoreFrom({
-          definition,
-          id,
-          snapshot,
-          stepId: { executionId: event.executionId, stepKey },
-        })
+      return madeSteps.add(
+        "store.deleteFrom",
+        stepKey,
+        runtimeStep<StoreDeleteFromResult>(stepKey, ({ stores }) =>
+          stores.deleteStoreFrom({
+            definition,
+            id,
+            snapshot,
+            stepId: { executionId: event.executionId, stepKey },
+          })
+        )
       );
     },
     when<R>(
@@ -1039,44 +1091,55 @@ function createWorkflowStore<T>(params: {
         if (typeof deadline !== "number" || !Number.isFinite(deadline)) {
           throw new TypeError("store.when deadline must be a finite number");
         }
-        return timedWhenStep({
-          definition,
-          id,
-          event,
-          stepKey: arg1,
-          selector: arg2!,
-          deadline,
-          clock,
-        });
+        return madeSteps.add(
+          "store.when",
+          arg1,
+          timedWhenStep({
+            definition,
+            id,
+            event,
+            stepKey: arg1,
+            selector: arg2!,
+            deadline,
+            clock,
+          })
+        );
       }
 
-      const stepKey =
-        typeof arg1 === "string" ? arg1 : getCallSiteHash(this.when);
+      const key = typeof arg1 === "string" ? arg1 : getCallSite(this.when);
       const selector = (
         typeof arg1 === "string" ? arg2 : arg1
       ) as StoreSelector<T, R | undefined | null | false>;
 
-      return whenStep({
-        definition,
-        id,
-        event,
-        stepKey,
-        selector,
-      });
+      return madeSteps.add(
+        "store.when",
+        key,
+        whenStep({
+          definition,
+          id,
+          event,
+          stepKey: keyOf(key),
+          selector,
+        })
+      );
     },
     take<R>(
       stepKey: string,
       selector: StoreSelector<T, R | undefined | null | false>,
       claim: (draft: Draft<T>, selected: NonNullable<R>) => void
     ) {
-      return takeStep({
-        definition,
-        id,
-        event,
+      return madeSteps.add(
+        "store.take",
         stepKey,
-        selector,
-        claim,
-      });
+        takeStep({
+          definition,
+          id,
+          event,
+          stepKey,
+          selector,
+          claim,
+        })
+      );
     },
   };
 }
@@ -1101,53 +1164,57 @@ export type DurableStepFn<F> = F extends () => infer R
 
 type DurableUnion<T> = T extends unknown ? Durable<T> : never;
 
-function run<F extends () => unknown>(
-  fn: F & DurableStepFn<F>
-): AsyncGenerator<StepResponse, Awaited<ReturnType<F>>, StepResponse>;
-
-function run<F extends () => unknown>(
-  key: string,
-  fn: F & DurableStepFn<F>
-): AsyncGenerator<StepResponse, Awaited<ReturnType<F>>, StepResponse>;
-
-function run<S extends StandardSchemaV1>(
-  fn: () => StepSchemaInput<S> | PromiseLike<StepSchemaInput<S>>,
-  options: StepRunOptions<S>
-): AsyncGenerator<StepResponse, StandardSchemaV1.InferOutput<S>, StepResponse>;
-
-function run<S extends StandardSchemaV1>(
-  key: string,
-  fn: () => StepSchemaInput<S> | PromiseLike<StepSchemaInput<S>>,
-  options: StepRunOptions<S>
-): AsyncGenerator<StepResponse, StandardSchemaV1.InferOutput<S>, StepResponse>;
-
 // NOTE: run/delay/poll are plain (synchronous) functions that delegate to
 // async generators. This matters for keyless steps: the call-site hash must be
 // captured while the user's call site is still on the stack. An async
 // generator body doesn't execute until its first .next(), which happens inside
 // the workflow driver, so hashing there would give every keyless step the same
 // key.
-function run(
-  arg1: string | (() => unknown),
-  arg2?: (() => unknown) | StepRunOptions<StandardSchemaV1>,
-  arg3?: StepRunOptions<StandardSchemaV1>
-): AsyncGenerator<StepResponse, any, StepResponse> {
-  let key: string | null = null;
-  let fn: () => unknown;
-  let options: StepRunOptions<StandardSchemaV1> | undefined;
+function createRun(madeSteps: MadeSteps) {
+  function run<F extends () => unknown>(
+    fn: F & DurableStepFn<F>
+  ): AsyncGenerator<StepResponse, Awaited<ReturnType<F>>, StepResponse>;
 
-  if (typeof arg1 === "string") {
-    key = arg1;
-    fn = arg2 as () => unknown;
-    options = arg3;
-  } else {
-    fn = arg1;
-    options = arg2 as StepRunOptions<StandardSchemaV1> | undefined;
+  function run<F extends () => unknown>(
+    key: string,
+    fn: F & DurableStepFn<F>
+  ): AsyncGenerator<StepResponse, Awaited<ReturnType<F>>, StepResponse>;
+
+  function run<S extends StandardSchemaV1>(
+    fn: () => StepSchemaInput<S> | PromiseLike<StepSchemaInput<S>>,
+    options: StepRunOptions<S>
+  ): AsyncGenerator<StepResponse, StandardSchemaV1.InferOutput<S>, StepResponse>;
+
+  function run<S extends StandardSchemaV1>(
+    key: string,
+    fn: () => StepSchemaInput<S> | PromiseLike<StepSchemaInput<S>>,
+    options: StepRunOptions<S>
+  ): AsyncGenerator<StepResponse, StandardSchemaV1.InferOutput<S>, StepResponse>;
+
+  function run(
+    arg1: string | (() => unknown),
+    arg2?: (() => unknown) | StepRunOptions<StandardSchemaV1>,
+    arg3?: StepRunOptions<StandardSchemaV1>
+  ): AsyncGenerator<StepResponse, any, StepResponse> {
+    let key: string | CallSite | null = null;
+    let fn: () => unknown;
+    let options: StepRunOptions<StandardSchemaV1> | undefined;
+
+    if (typeof arg1 === "string") {
+      key = arg1;
+      fn = arg2 as () => unknown;
+      options = arg3;
+    } else {
+      fn = arg1;
+      options = arg2 as StepRunOptions<StandardSchemaV1> | undefined;
+    }
+
+    if (!key) key = getCallSite(run);
+
+    return madeSteps.add("step.run", key, durableStep(keyOf(key), fn, options?.schema));
   }
 
-  if (!key) key = getCallSiteHash(run);
-
-  return durableStep(key, fn, options?.schema);
+  return run;
 }
 
 type StepSchemaInput<S extends StandardSchemaV1> = Durable<
@@ -1155,14 +1222,14 @@ type StepSchemaInput<S extends StandardSchemaV1> = Durable<
 >;
 
 /** `step.delay`, reading its wake time from the runtime clock. */
-function createDelay(clock: () => number) {
+function createDelay(clock: () => number, madeSteps: MadeSteps) {
   function delay(retryInterval: number): AsyncGenerator<StepResponse, void, any>;
   function delay(key: string, retryInterval: number): AsyncGenerator<StepResponse, void, any>;
   function delay(
     arg1: string | number,
     arg2?: number
   ): AsyncGenerator<any, void, StepDelay> {
-    let key: string | null = null;
+    let key: string | CallSite | null = null;
     let retryInterval: number;
 
     if (typeof arg1 === "string") {
@@ -1172,9 +1239,9 @@ function createDelay(clock: () => number) {
       retryInterval = arg1;
     }
 
-    if (!key) key = getCallSiteHash(delay);
+    if (!key) key = getCallSite(delay);
 
-    return delayStep(key, retryInterval, clock);
+    return madeSteps.add("step.delay", key, delayStep(keyOf(key), retryInterval, clock));
   }
 
   return delay;
@@ -1199,43 +1266,47 @@ async function* delayStep(
 type PollOpts = { maxAttempts: number; retryInterval: number };
 type PollPredicate = () => boolean | Promise<boolean>;
 
-function poll(opts: PollOpts, predicate: PollPredicate): AsyncGenerator<StepResponse, void, any>;
-function poll(
-  key: string,
-  opts: PollOpts,
-  predicate: PollPredicate
-): AsyncGenerator<StepResponse, void, any>;
+function createPoll(madeSteps: MadeSteps) {
+  function poll(opts: PollOpts, predicate: PollPredicate): AsyncGenerator<StepResponse, void, any>;
+  function poll(
+    key: string,
+    opts: PollOpts,
+    predicate: PollPredicate
+  ): AsyncGenerator<StepResponse, void, any>;
 
-function poll(
-  arg1: string | PollOpts,
-  arg2: PollOpts | PollPredicate,
-  arg3?: PollPredicate
-) {
-  let key: string | null = null;
-  let opts: PollOpts;
-  let predicate: PollPredicate;
+  function poll(
+    arg1: string | PollOpts,
+    arg2: PollOpts | PollPredicate,
+    arg3?: PollPredicate
+  ) {
+    let key: string | CallSite | null = null;
+    let opts: PollOpts;
+    let predicate: PollPredicate;
 
-  if (typeof arg1 === "string") {
-    key = arg1;
-    opts = arg2 as PollOpts;
-    predicate = arg3 as PollPredicate;
-  } else {
-    opts = arg1;
-    predicate = arg2 as PollPredicate;
+    if (typeof arg1 === "string") {
+      key = arg1;
+      opts = arg2 as PollOpts;
+      predicate = arg3 as PollPredicate;
+    } else {
+      opts = arg1;
+      predicate = arg2 as PollPredicate;
+    }
+
+    if (!key) key = getCallSite(poll);
+
+    const task = async () => {
+      if (!(await predicate())) {
+        throw new RetryableError("Polling reached max retries", {
+          maxAttempts: opts.maxAttempts,
+          retryInterval: opts.retryInterval,
+        });
+      }
+    };
+
+    return madeSteps.add("step.poll", key, durableStep(keyOf(key), task, undefined));
   }
 
-  if (!key) key  = getCallSiteHash(poll);
-
-  const task = async () => {
-    if (!(await predicate())) {
-      throw new RetryableError("Polling reached max retries", {
-        maxAttempts: opts.maxAttempts,
-        retryInterval: opts.retryInterval,
-      });
-    }
-  };
-
-  return run(key, task);
+  return poll;
 }
 
 async function* durableStep(

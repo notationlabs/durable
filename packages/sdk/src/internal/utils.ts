@@ -7,8 +7,15 @@ export const isIterable = <T>(i: T | Iterable<T>): i is Iterable<T> => {
 };
 
 
+/** The place in workflow code that made a step without a key. */
+export type CallSite = {
+  /** The key of the step. */
+  hash: string;
+  location: string;
+};
+
 /**
- * Derives a replay-stable cache key from the call site of a keyless step.
+ * Derives a replay-stable step key from the call site of a keyless step.
  *
  * IMPORTANT: `stepFn` must be the synchronously-executing function that the
  * user called directly (e.g. the `step.run` wrapper) – NOT an async generator
@@ -18,7 +25,7 @@ export const isIterable = <T>(i: T | Iterable<T>): i is Iterable<T> => {
  * frame is the user's call site (file:line:column), which is deterministic
  * across executions of the same workflow code.
  */
-export function getCallSiteHash(stepFn: Function): string {
+export function getCallSite(stepFn: Function): CallSite {
   const holder: { stack?: string } = {};
 
   Error.captureStackTrace(holder, stepFn);
@@ -31,9 +38,12 @@ export function getCallSiteHash(stepFn: Function): string {
 
   if (!callSite) {
     throw new Error(
-      "Could not derive a cache key from the call site. Pass an explicit key to this step."
+      "Could not derive a step key from the call site. Pass an explicit key to this step."
     );
   }
 
-  return createHash("sha1").update(callSite).digest("hex");
+  return {
+    hash: createHash("sha1").update(callSite).digest("hex"),
+    location: callSite.replace(/^at\s+/, ""),
+  };
 }

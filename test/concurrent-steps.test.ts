@@ -1978,13 +1978,13 @@ describe.each(runtimes)("concurrent steps on $name", ({ create }) => {
       await admit("duplicate-in-branches");
       const result = await deliver();
       expect(result).toMatchObject({ status: "failed" });
-      expect((result as { error: Error }).error.message).toMatch(/unique cache key/);
+      expect((result as { error: Error }).error.message).toMatch(/^Step key ".+" is already used/);
     });
 
     test("a step after a race that reuses a key a losing branch reached is rejected on the first run", async () => {
       await admit("loser-key-reused");
       const result = await deliver();
-      expect((result as { error: Error }).error.message).toMatch(/unique cache key/);
+      expect((result as { error: Error }).error.message).toMatch(/^Step key ".+" is already used/);
     });
 
     test("a step after a race that reuses a key a losing branch reached is rejected on replay", async () => {
@@ -1992,7 +1992,7 @@ describe.each(runtimes)("concurrent steps on $name", ({ create }) => {
       expect(await deliver()).toEqual({ status: "suspended", wakeAt: START + MINUTE });
       advance(MINUTE);
       const result = await deliver();
-      expect((result as { error: Error }).error.message).toMatch(/unique cache key/);
+      expect((result as { error: Error }).error.message).toMatch(/^Step key ".+" is already used/);
       expect(ran).toEqual([]);
     });
 
@@ -2010,7 +2010,7 @@ describe.each(runtimes)("concurrent steps on $name", ({ create }) => {
 
       advance(MINUTE);
       const result = await deliver();
-      expect((result as { error: Error }).error.message).toMatch(/unique cache key/);
+      expect((result as { error: Error }).error.message).toMatch(/^Step key ".+" is already used/);
     });
 
     test("compensation after a fail-fast all sees the branches that finished before the failure, on every delivery", async () => {
@@ -2046,7 +2046,7 @@ describe.each(runtimes)("concurrent steps on $name", ({ create }) => {
       expect(await deliver()).toEqual({ status: "suspended", wakeAt: START + 2 * MINUTE });
       advance(MINUTE);
       const result = await deliver();
-      expect((result as { error: Error }).error.message).toMatch(/unique cache key/);
+      expect((result as { error: Error }).error.message).toMatch(/^Step key ".+" is already used/);
       expect(ran).not.toContain("K-after");
     });
 
