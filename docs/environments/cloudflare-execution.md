@@ -6,6 +6,12 @@ To execute workflow code on [Bun/Node](./bun-and-node.md) while coordinating sta
 
 ## Quick setup
 
+Install `@notation/durable`:
+
+```sh [Terminal]
+@pm.add("@notation/durable")
+```
+
 Start with `inDispatcher`, which runs both the dispatcher and workflow code inside one Durable Object. Every Worker using `@notation/durable/cloudflare` requires the `nodejs_compat` compatibility flag, and the dispatcher class requires a `new_sqlite_classes` migration:
 
 ::code-group
@@ -55,7 +61,38 @@ export const onboarding = workflow<{ email: string }, void>(async function* (ste
 });
 ```
 
+```ts [src/email.ts]
+export async function sendEmail(to: string, subject: string) {
+  console.log(`Sending "${subject}" to ${to}`);
+}
+```
+
 ::
+
+Start the Worker on your computer:
+
+```sh [Terminal]
+@pm.dlx("wrangler dev")
+```
+
+In another terminal, start the workflow:
+
+```sh [Terminal]
+curl http://localhost:8787/trigger \
+  -H "content-type: application/json" \
+  -d '{"workflowId":"onboarding","params":{"email":"ada@example.com"}}'
+```
+
+```json output
+{"executionId":"cb73563c-7040-442d-a68b-17bf11ca4d47","status":"accepted"}
+```
+
+The first terminal shows the welcome email at once, and the tips email three seconds later.
+
+> [!CAUTION]
+> **Add authentication before you deploy**
+>
+> This Worker has no middleware. After you deploy it, anyone who can reach its URL can start, read and cancel executions. See [Triggering executions](#triggering-executions).
 
 If a Worker is missing a binding that Durable reads from `env`, Durable throws a `TypeError` naming the missing binding on the first request or delivery.
 
