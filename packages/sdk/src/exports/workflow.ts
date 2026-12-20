@@ -10,7 +10,7 @@ import type {
 } from "@durable/core";
 import type { StepRunner } from "../internal/step-runner";
 import { isIterable } from "../internal/utils";
-import { MadeSteps } from "../internal/made-steps";
+import { MadeSteps, listLabels } from "../internal/made-steps";
 import {
   StepCancelled,
   StepUnfinished,
@@ -240,6 +240,7 @@ export function workflow<
       };
       const throwInto = async (err: unknown) => {
         stopIfAborted(signal);
+        madeSteps.codeWasSkipped();
         try {
           return await iterator.throw(err);
         } catch (thrown) {
@@ -788,6 +789,7 @@ export function workflow<
           const i = child.index;
           states[i] = state;
           tally.running--;
+          if (state.status !== "returned") madeSteps.codeWasSkipped();
           if (state.status === "returned") {
             tally.returned++;
             tally.firstReturned ??= i;
@@ -869,11 +871,32 @@ export function workflow<
       });
     }
 
+    /**
+     * Fails a workflow that returned although a step never ran because it was
+     * called without `yield*`.
+     */
+    function checkEveryStepRan() {
+      const { mistakes, maybeSkipped } = madeSteps.neverRan();
+      if (mistakes.length > 0) {
+        throw new Error(
+          `The workflow finished, but ${listLabels(mistakes)} never ran. Use yield* to run a step.`
+        );
+      }
+      if (maybeSkipped.length > 0) {
+        logger.warn(
+          { workflowId: event.workflowId, executionId, steps: maybeSkipped.slice(0, 10) },
+          "The workflow finished, but some of its steps never ran. If they should have run, use yield* to run them."
+        );
+      }
+    }
+
     async function recordWorkflowResult(value: unknown) {
       const stepKey = WORKFLOW_RESULT_STEP_KEY;
       const cached = await infrastructure(() =>
         heapClient.readStep({ executionId, stepKey })
       );
+      // An execution whose result is recorded has finished, so it keeps it.
+      if (!cached) checkEveryStepRan();
       // The workflow result is encoded on every delivery, so that an invalid
       // result fails the same way whether or not it is already recorded.
       const record = encodeStepRecord(new WorkflowResult(value), stepKey);

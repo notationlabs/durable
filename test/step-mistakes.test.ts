@@ -1,6 +1,6 @@
 import { expect, test, vi } from "vitest";
 import type { Logger } from "pino";
-import { WorkflowRunner, type WorkflowGenerator } from "@durable/core";
+import { WORKFLOW_RESULT_STEP_KEY, WorkflowRunner, type WorkflowGenerator } from "@durable/core";
 import { defineStore, workflow } from "@durable/sdk";
 import { MemoryRuntime } from "@durable/test-runtime";
 import { createTestSdk, testSchema } from "@durable/test-utils";
@@ -44,6 +44,9 @@ const effect = {
   perform: async () => charge(),
 };
 
+const neverRan = (step: string) =>
+  `The workflow finished, but ${step} never ran. Use yield* to run a step.`;
+
 const everyStep: [label: string, make: (step: any) => unknown][] = [
   ['step.run "a"', (step) => step.run("a", charge)],
   ['step.delay "a"', (step) => step.delay("a", 1)],
@@ -65,12 +68,183 @@ const everyStep: [label: string, make: (step: any) => unknown][] = [
   ['store.take "a"', (step) => step.store(Stock).take("a", (s: any) => s.left, () => {})],
 ];
 
+test.each(everyStep)("%s without yield* fails the workflow", async (label, make) => {
+  expect(
+    await outcome(async function* (step) {
+      make(step);
+    })
+  ).toEqual({ error: neverRan(label) });
+  expect(
+    await outcome(async function* (step) {
+      await make(step);
+    })
+  ).toEqual({ error: neverRan(label) });
+  expect(charge).not.toHaveBeenCalled();
+});
+
 test.each(everyStep)("%s with plain yield says to use yield*", async (label, make) => {
   expect(
     await outcome(async function* (step) {
       yield make(step);
     })
   ).toEqual({ error: `${label} was called with yield. Use yield* to run a step.` });
+});
+
+test("a step without a key is named by the place that calls it", async () => {
+  const { error } = await outcome(async function* (step) {
+    step.run(charge);
+  });
+  expect(error).toMatch(
+    /^The workflow finished, but step\.run without a key, at .*step-mistakes\.test\.ts:\d+:\d+\)?, never ran\./
+  );
+});
+
+test("names the first steps of many that never ran", async () => {
+  expect(
+    await outcome(async function* (step) {
+      for (let i = 0; i < 5; i++) step.run(`item-${i}`, charge);
+    })
+  ).toEqual({
+    error: neverRan('step.run "item-0", step.run "item-1", step.run "item-2" and 2 more'),
+  });
+});
+
+test("returning a step instead of its result names the step", async () => {
+  const error = neverRan('step.run "a"');
+  expect(
+    await outcome(async function* (step) {
+      return step.run("a", charge);
+    })
+  ).toEqual({ error });
+  expect(
+    await outcome(async function* (step) {
+      return { a: step.run("a", charge) };
+    })
+  ).toEqual({ error });
+});
+
+test("a step in a branch without yield* fails the workflow", async () => {
+  expect(
+    await outcome(async function* (step) {
+      async function* branch() {
+        await step.run("a", charge);
+        return yield* step.run("b", charge);
+      }
+      return yield* step.all("all", [branch()]);
+    })
+  ).toEqual({ error: neverRan('step.run "a"') });
+});
+
+test("a step without yield* fails the workflow after a delay that ended a delivery", async () => {
+  expect(
+    await outcome(async function* (step) {
+      step.run("a", charge);
+      yield* step.delay("wait", 20);
+      return "done";
+    })
+  ).toEqual({ error: neverRan('step.run "a"') });
+});
+
+test("an error from the workflow is kept", async () => {
+  expect(
+    await outcome(async function* (step) {
+      step.run("a", charge);
+      throw new Error("card declined");
+    })
+  ).toEqual({ error: "card declined" });
+});
+
+test("a step made first and run later, or passed on, works", async () => {
+  expect(
+    await outcome(async function* (step) {
+      const later = step.run("later", () => 1);
+      yield* step.delay("wait", 20);
+      const make = async () => step.run("from-async", () => 2);
+      const fromAsync = await make();
+      async function* wrap(inner: any) {
+        return yield* inner;
+      }
+      const branches = [step.run("x", () => 3), wrap(step.run("y", () => 4))];
+      const inDag = step.run("z", () => 5);
+      return [
+        yield* later,
+        yield* fromAsync,
+        yield* step.all("all", branches),
+        yield* step.dag("dag", (node: any) => node("n", () => inDag)),
+      ];
+    })
+  ).toEqual({ result: [1, 2, [3, 4], 5] });
+});
+
+test("a step made for a branch that loses a race does not fail the workflow", async () => {
+  const warn = vi.fn();
+  expect(
+    await outcome(
+      async function* (step) {
+        const reminder = step.run("remind", charge);
+        async function* remindLater() {
+          const note = step.run("note", charge);
+          yield* step.delay("wait", 60_000);
+          yield* reminder;
+          yield* note;
+        }
+        const { value } = yield* step.race("race", [step.run("quick", () => "paid"), remindLater()]);
+        yield* step.delay("replay", 20);
+        return value;
+      },
+      { warn }
+    )
+  ).toEqual({ result: "paid" });
+  expect(warn.mock.calls).toEqual([
+    [
+      expect.objectContaining({ workflowId: "main", steps: ['step.run "remind"', 'step.run "note"'] }),
+      expect.stringContaining("never ran"),
+    ],
+  ]);
+});
+
+test("a step made for code that an error skipped does not fail the workflow", async () => {
+  expect(
+    await outcome(async function* (step) {
+      const ship = step.run("ship", charge);
+      try {
+        yield* step.run("charge", () => {
+          throw new Error("declined");
+        });
+        yield* ship;
+      } catch {
+        return "not shipped";
+      }
+    })
+  ).toEqual({ result: "not shipped" });
+});
+
+test("an awaited step fails the workflow even when a branch lost a race", async () => {
+  expect(
+    await outcome(async function* (step) {
+      await step.run("a", charge);
+      yield* step.race("race", [step.run("quick", () => 1), step.delay("timeout", 60_000)]);
+    })
+  ).toEqual({ error: neverRan('step.run "a"') });
+});
+
+test("a step made after a race without yield* fails the workflow", async () => {
+  expect(
+    await outcome(async function* (step) {
+      yield* step.race("race", [step.run("quick", () => 1), step.delay("timeout", 60_000)]);
+      step.run("a", charge);
+    })
+  ).toEqual({ error: neverRan('step.run "a"') });
+});
+
+test("a step that the workflow closes with return() may stay unused", async () => {
+  expect(
+    await outcome(async function* (step) {
+      const unused = step.run("a", charge);
+      await unused.return();
+      return "done";
+    })
+  ).toEqual({ result: "done" });
 });
 
 test("a repeated key is named", async () => {
@@ -170,6 +344,18 @@ async function deliverWithRecords(
     { lease: lease!, signal: new AbortController().signal }
   );
 }
+
+test("an execution whose result is already recorded keeps it", async () => {
+  expect(
+    await deliverWithRecords(
+      async function* (step) {
+        step.run("a", charge);
+        return "done";
+      },
+      { [WORKFLOW_RESULT_STEP_KEY]: { result: "done", type: "workflow-result" } }
+    )
+  ).toEqual({ status: "completed", result: "done" });
+});
 
 test("replay throws a recorded error with the text that it was recorded with", async () => {
   const message = 'Step "a" result is not a durable value: $: StockHold instances are not plain objects';

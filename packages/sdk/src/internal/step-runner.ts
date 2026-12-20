@@ -394,6 +394,8 @@ export function createStepRunner(params: {
       throw new TypeError(`step.all mode must be "fail-fast" or "settle"`);
     }
     const concurrency = assertConcurrency("step.all", options);
+    // Replay can stop a branch before it starts, so passing a step counts as use.
+    branches.forEach((branch) => madeSteps.markUsed(branch));
     const combinator = branchesStep(
       stepKey,
       new StepBranches({
@@ -420,6 +422,7 @@ export function createStepRunner(params: {
   ): AsyncGenerator<StepResponse, RaceResult<B>, any> {
     assertNonEmpty("step.race", "step key", stepKey);
     assertBranches("step.race", branches);
+    branches.forEach((branch) => madeSteps.markUsed(branch));
     const combinator = branchesStep(
       stepKey,
       new StepBranches({
