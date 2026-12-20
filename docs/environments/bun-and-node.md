@@ -21,12 +21,46 @@ For short-lived CLIs or CI jobs where process isolation per delivery is unnecess
 
 ## Setup on Bun vs. Node
 
-Swap `@notation/durable/sqlite/bun` for `@notation/durable/sqlite/node`, replace `Bun.serve` with `node:http`, and include `.ts` extensions on relative imports when running TypeScript directly on Node:
+Start with the files in the [Quickstart](../core/quickstart.md#project-setup). On Bun and Node, only the runtime file and the server file are different.
+
+Use the `.ts` extension in relative imports. Node needs it to run TypeScript files, and Bun accepts it. Node also has [other requirements](#running-and-compiling-on-node-node-typescript-requirements).
+
+### The runtime file
+
+Import the SQLite runtime for Bun or Node in `src/durable/runtime.ts`:
 
 ::code-group
 
-```ts [src/server.ts (Bun)]
-import { dispatcher, sdk } from "./durable/client";
+```ts [Bun]
+import { SqliteRuntime, createSqliteDb } from "@notation/durable/sqlite/bun";
+
+const db = createSqliteDb({
+  path: "./.db/durable.sqlite",
+});
+
+export const runtime = new SqliteRuntime(db);
+```
+
+```ts [Node]
+import { SqliteRuntime, createSqliteDb } from "@notation/durable/sqlite/node";
+
+const db = createSqliteDb({
+  path: "./.db/durable.sqlite",
+});
+
+export const runtime = new SqliteRuntime(db);
+```
+
+::
+
+### The server file
+
+This server starts the onboarding workflow for each request to `/signup`. Save it as `src/server.ts`, in place of `src/main.ts` from the Quickstart:
+
+::code-group
+
+```ts [Bun]
+import { dispatcher, sdk } from "./durable/client.ts";
 
 dispatcher.start();
 
@@ -55,7 +89,7 @@ process.on("SIGTERM", async () => {
 });
 ```
 
-```ts [src/server.ts (Node)]
+```ts [Node]
 import { createServer } from "node:http";
 import { dispatcher, sdk } from "./durable/client.ts";
 
@@ -89,43 +123,6 @@ process.on("SIGTERM", async () => {
 });
 ```
 
-```ts [src/durable/worker.ts (Node)]
-import pino from "pino";
-import { WorkflowRunner } from "@notation/durable";
-import { createWorkflowWorker } from "@notation/durable/worker";
-import { router } from "../workflows/router.ts";
-import { runtime } from "./runtime.ts";
-
-const logger = pino({ level: "warn" });
-
-const runner = new WorkflowRunner(runtime, {
-  router,
-  logger,
-});
-
-createWorkflowWorker(runner, logger).listen();
-```
-
-```ts [src/durable/runtime.ts (Bun)]
-import { SqliteRuntime, createSqliteDb } from "@notation/durable/sqlite/bun";
-
-const db = createSqliteDb({
-  path: "./.db/durable.sqlite",
-});
-
-export const runtime = new SqliteRuntime(db);
-```
-
-```ts [src/durable/runtime.ts (Node)]
-import { SqliteRuntime, createSqliteDb } from "@notation/durable/sqlite/node";
-
-const db = createSqliteDb({
-  path: "./.db/durable.sqlite",
-});
-
-export const runtime = new SqliteRuntime(db);
-```
-
 ::
 
 `createRoutes` from `@notation/durable/http` works with Web `Request` and `Response` objects, mounting directly into Bun or into Node through any Web-to-Node HTTP adapter.
@@ -153,7 +150,9 @@ import { runtime } from "./runtime.ts";
 const logger = pino({ level: "warn" });
 
 export const invoker = createWorkflowInvoker({
-  workerPath: process.env.DURABLE_WORKER_PATH ?? new URL("./worker.ts", import.meta.url).href,
+  workerPath:
+    process.env.DURABLE_WORKER_PATH ??
+    new URL("./worker.ts", import.meta.url).href,
   logger,
 });
 
