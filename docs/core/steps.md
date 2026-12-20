@@ -175,17 +175,30 @@ const overdue = yield* step.run("load-overdue", async () => {
 
 ### Unique keys and loops
 
-No two steps in the same execution may share a key. If an execution reaches a key that has already been used in the same delivery, Durable fails the execution immediately with `Each step in a loop must have a unique cache key.`.
+No two steps in the same execution may share a key. Inside a loop, put something that is different in each iteration in the key, such as an ID or the loop index:
 
-Workflow `try` / `catch` blocks cannot catch this error. Inside a loop, include a per-iteration identifier such as an entity ID or loop index in the step key:
+::dont[Every reminder has the same key]
 
 ```ts [src/workflows/reminders.ts]
 for (const invoice of overdue) {
-  yield* step.run(`remind:${invoice.id}`, async () => {
-    await mailer.sendReminder(invoice);
-  });
+  yield* step.run("remind", () => mailer.sendReminder(invoice));
+  //              ^^^^^^^^! Error: Each step in a loop must have a unique cache key.
 }
 ```
+
+::
+
+::do[Put the invoice ID in the key]
+
+```ts [src/workflows/reminders.ts]
+for (const invoice of overdue) {
+  yield* step.run(`remind:${invoice.id}`, () => mailer.sendReminder(invoice));
+}
+```
+
+::
+
+Workflow `try` / `catch` blocks cannot catch this error.
 
 Every step other than `step.run`, `step.delay`, `step.poll`, `store.get`, and untimed `store.when` requires an explicit key.
 

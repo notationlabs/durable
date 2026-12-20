@@ -47,7 +47,24 @@ The wrapped generator function receives three arguments:
 | `event` | `WorkflowEvent` containing the [execution]{term}'s ID, workflow ID, input `params`, and `context` map |
 | `logger` | Configured `pino` logger instance |
 
-Every step call must use `yield*` so control delegates into the step generator. Calling a step with plain `yield` instead of `yield*` fails the execution immediately with an error.
+Call every step with `yield*`:
+
+::dont[`yield` without the `*`]
+
+```ts [src/workflows/send-invoice.ts]
+const pdf = yield step.run("render-pdf", () => invoices.renderPdf(invoiceId));
+//          ^^^^^! Error: Step runners must yield a StepKey object
+```
+
+::
+
+::do[`yield*` runs the step and returns its result]
+
+```ts [src/workflows/send-invoice.ts]
+const pdf = yield* step.run("render-pdf", () => invoices.renderPdf(invoiceId));
+```
+
+::
 
 `createWorkflow` is an alias for `workflow` – both functions share the exact same implementation and type signature.
 

@@ -86,32 +86,29 @@ Durable enforces value durability at every persistence boundary:
 
 TypeScript checks durability at compile time and rejects return types containing functions or symbols before the code runs. Because TypeScript cannot distinguish a custom class instance from a plain object with the same shape, Durable also validates every value at runtime.
 
-When a step returns a non-durable value at runtime, Durable records `WorkflowValueError` with `code: "INVALID_STEP_VALUE"` and `stepKey` as the step's error, then throws it without re-running the step function on replay:
+::dont[`stock.reserve` returns an instance of the class `StockHold`]
 
-```ts [src/workflows/bad-reservation.ts]
-import { WorkflowValueError, workflow } from "@notation/durable";
-
-class StockHold {
-  id: string;
-
-  constructor(id: string) {
-    this.id = id;
-  }
-}
-
-export const reserveStock = workflow(async function* (step) {
-  try {
-    return yield* step.run("reserve-stock", async () => {
-      return new StockHold("hold-42");
-    });
-  } catch (err) {
-    if (err instanceof WorkflowValueError && err.code === "INVALID_STEP_VALUE") {
-      return { status: "invalid-value", failedStep: err.stepKey };
-    }
-    throw err;
-  }
+```ts [src/workflows/reserve-stock.ts]
+const hold = yield* step.run("reserve-stock", async () => {
+  return await stock.reserve(sku);
+  //           ^^^^^^^^^^^^^^^^^^! WorkflowValueError: Step "reserve-stock" result is not a durable value: $: StockHold instances are not plain objects
 });
 ```
+
+::
+
+::do[Return a plain object with the fields that you need]
+
+```ts [src/workflows/reserve-stock.ts]
+const hold = yield* step.run("reserve-stock", async () => {
+  const { id, expiresAt } = await stock.reserve(sku);
+  return { id, expiresAt };
+});
+```
+
+::
+
+Durable records the `WorkflowValueError` with `code: "INVALID_STEP_VALUE"` and `stepKey` as the step's error, so a replay throws it again without running the step function. To get a class instance in the workflow, use a [step schema](#step-schemas).
 
 Returning a non-durable value from the workflow itself fails the [execution]{term} with `WorkflowValueError` (`INVALID_STEP_VALUE`). Triggering an execution with non-durable parameters or context throws `ExecutionAdmissionError` immediately.
 

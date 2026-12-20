@@ -18,6 +18,8 @@ Workflow errors are thrown inside workflow code during step execution, store ope
 | `DeliveryLimitError` | Recorded by the runtime when an execution's [deliveries]{term} reach `maxExpiredDeliveries` |
 | `StoreValidationError` | Raised when initial or updated store state fails the store schema |
 
+A [repeated step key](../core/steps.md#step-keys-unique-keys-and-loops) and a [`yield` without the `*`](../core/workflows.md#function-signature) fail the execution with a plain `Error`.
+
 ### `RetryableError`
 
 Signals `step.run` to retry a failed attempt after a fixed backoff:
@@ -59,7 +61,7 @@ export class WorkflowValueError extends Error {
 
 | Code | Description |
 | :--- | :--- |
-| `"INVALID_STEP_VALUE"` | Step result, store state, `take` selection, or workflow result failed durable encoding |
+| `"INVALID_STEP_VALUE"` | Step result, store state, `take` selection, or workflow result [failed durable encoding](../core/step-values.md#non-durable-rejections) |
 | `"STEP_SCHEMA_INVALID"` | Decoded `step.run` value failed its Standard Schema on first run or [replay]{term} |
 
 `stepKey` identifies the failing step; invalid workflow return values use `WORKFLOW_RESULT_STEP_KEY`, replaying identically on later deliveries.
@@ -238,7 +240,7 @@ export class ExecutionAdmissionError extends Error {
 
 | Code | Description |
 | :--- | :--- |
-| `"EXECUTION_ID_CONFLICT"` | Requested `executionId` already exists and `idempotent` is not `true` |
+| `"EXECUTION_ID_CONFLICT"` | Requested `executionId` [already exists](../core/executions.md#starting-executions-chosen-ids-and-idempotent-triggers) and `idempotent` is not `true` |
 | `"INVALID_EXECUTION_EVENT"` | `workflowId` or `executionId` is invalid, or `params` or `context` failed encoding |
 | `"EXECUTION_REQUEST_MISMATCH"` | Idempotent trigger reused `executionId` with a different `workflowId` or `params` |
 | `"IDEMPOTENT_TRIGGER_REQUIRES_ID"` | `idempotent: true` was passed without an `executionId` |

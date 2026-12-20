@@ -51,7 +51,33 @@ export async function cancelExport(executionId: string) {
 
 ### Chosen IDs and idempotent triggers
 
-Execution IDs are unique and never reused, even after an execution completes, fails, or is cancelled. Calling `trigger` with an existing ID when `idempotent` is omitted or false throws `ExecutionAdmissionError` (`EXECUTION_ID_CONFLICT`).
+Execution IDs are unique and never reused, even after an execution completes, fails, or is cancelled. To start the same work only once, choose the ID and set `idempotent`:
+
+::dont[The second request for this export fails]
+
+```ts [src/api/exports.ts]
+await sdk.trigger({
+  workflowId: "export-report",
+  executionId: "export:acme:2026-11",
+  //           ^^^^^^^^^^^^^^^^^^^^^! ExecutionAdmissionError: Execution "export:acme:2026-11" already exists
+  params: { accountId: "acme", month: "2026-11" },
+});
+```
+
+::
+
+::do[The second request gets the same execution]
+
+```ts [src/api/exports.ts]
+await sdk.trigger({
+  workflowId: "export-report",
+  executionId: "export:acme:2026-11",
+  idempotent: true, // [!code highlight]
+  params: { accountId: "acme", month: "2026-11" },
+});
+```
+
+::
 
 With `idempotent: true` and an explicit `executionId`, `trigger` checks whether the ID already exists and compares the incoming request against the recorded execution:
 
@@ -70,12 +96,7 @@ Canonical comparison follows four rules:
 
 Setting `idempotent: true` without `executionId` fails typechecking and throws `ExecutionAdmissionError` with code `IDEMPOTENT_TRIGGER_REQUIRES_ID` at runtime.
 
-| [Error code]{copy} | Cause |
-| :--- | :--- |
-| `EXECUTION_ID_CONFLICT` | The `executionId` is in use and `idempotent` is not `true` |
-| `EXECUTION_REQUEST_MISMATCH` | The `executionId` exists with a different `workflowId` or `params` |
-| `IDEMPOTENT_TRIGGER_REQUIRES_ID` | `idempotent` is `true` without an `executionId` |
-| `INVALID_EXECUTION_EVENT` | The event fails validation or contains non-durable values |
+For all the codes of `ExecutionAdmissionError`, see [Errors](../reference/errors.md#sdk-errors-executionadmissionerror).
 
 ## Inspecting status with poll
 
