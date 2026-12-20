@@ -105,26 +105,47 @@ Both `RetryableError` and errors thrown by the predicate can be caught with `try
 
 ## Deliveries and replay
 
-Every time a worker picks up an [execution]{term}, it runs a **delivery** starting from the first line of the workflow generator:
+A workflow runs in **deliveries**. Each delivery runs the workflow from its first line. When the workflow has to wait, the delivery ends and the worker stops. When the wait is over, the [dispatcher]{term} starts a new delivery.
 
-```mermaid [Delivery and replay lifecycle]
-sequenceDiagram
-  participant D as Dispatcher
-  participant W as Worker
-  participant S as Storage
-  D->>W: Start delivery 1
-  W->>S: Run "start-build" and record result
-  W->>S: Record "settle" wake timestamp
-  W-->>D: Outcome: suspended
-  Note over D,W: Worker exits while delay elapses
-  D->>W: Start delivery 2 when wake time arrives
-  W->>S: Read "start-build" (returns cached result)
-  W->>S: Mark "settle" passed
-  W->>S: Run "purge-cache" and record result
-  W-->>D: Outcome: completed
+For example, the workflow in the [Quickstart](./quickstart.md) sends an email, waits three seconds and sends another email. It needs two deliveries:
+
+| Step | Delivery 1 | Delivery 2 |
+| :--- | :--- | :--- |
+| `send-welcome` | Runs | Returns the saved result |
+| `wait` | Starts to wait | Has finished |
+| `send-tips` | Not reached | Runs |
+
+A step that has finished returns its saved result, or throws its saved error. Its function does not run again.
+
+### Code outside steps
+
+Code outside steps runs again in every delivery that reaches it. Put random values, the current time and side effects inside a step, so that every delivery sees the same result.
+
+::dont[The saved code is not the code in the email]
+
+```ts [src/workflows/verify-email.ts]
+const code = crypto.randomUUID(); // [!code highlight]
+
+yield* step.run("email-code", () => sendCode(email, code));
+yield* step.delay("wait", 60_000);
+yield* step.run("save-code", () => saveCode(email, code));
 ```
 
-Steps that already have a finished record return their saved value (or rethrow their saved error) without executing their callback again. Only steps with no finished record run live.
+The wait ends the first delivery. The second delivery creates a new code, and saves that one.
+
+::
+
+::do[Create the code in a step]
+
+```ts [src/workflows/verify-email.ts]
+const code = yield* step.run("create-code", () => crypto.randomUUID()); // [!code highlight]
+
+yield* step.run("email-code", () => sendCode(email, code));
+yield* step.delay("wait", 60_000);
+yield* step.run("save-code", () => saveCode(email, code));
+```
+
+::
 
 ## Execution statuses
 
