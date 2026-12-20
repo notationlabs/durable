@@ -1,20 +1,20 @@
 # Waiting on State
 
-A workflow can wait until a [store]{term} changes. This workflow waits until a manager approves an expense, and then pays it:
+A workflow can wait until a [store]{term} changes. This workflow waits until a manager approves an expense, and then emails the employee:
 
 ```ts [src/workflows/expense.ts]
 import { workflow } from "@notation/durable";
-import { payExpense } from "../payments.ts";
+import { sendEmail } from "../email.ts";
 import { Approval } from "../stores/approval.ts";
 
-export const expense = workflow<{ expenseId: string }>(
+export const expense = workflow<{ expenseId: string; email: string }>(
   async function* (step, event) {
-    const { expenseId } = event.params;
+    const { expenseId, email } = event.params;
     const approval = step.store(Approval, { id: expenseId });
 
     yield* approval.when("approved", (state) => state.approved); // [!code highlight]
 
-    yield* step.run("pay-expense", () => payExpense(expenseId));
+    yield* step.run("send-email", () => sendEmail(email, "Expense approved"));
   }
 );
 ```

@@ -54,27 +54,25 @@ Use workflows for:
 
 A store is durable state identified by a name, a Standard Schema validator, and an ID. Stores live outside any single execution – workflows read, update, and wait on stores as steps, while external code such as an HTTP route handler reads and mutates the same store through your [runtime]{term} instance.
 
-This example defines an `approval` store, pauses an expense workflow until a manager approves it, and records the approval from application code:
+This example defines an `approval` store, pauses a workflow until a manager approves an expense, and then emails the employee. Application code records the approval:
 
 ::code-group
 
 ```ts [src/workflows/expense.ts]
 import { workflow } from "@notation/durable";
-import { payExpense } from "../payments.ts";
+import { sendEmail } from "../email.ts";
 import { Approval } from "../stores/approval.ts";
 
-export const expense = workflow<{ expenseId: string }, void>(async function* (
-  step,
-  event
-) {
-  const approval = step.store(Approval, { id: event.params.expenseId });
+export const expense = workflow<{ expenseId: string; email: string }>(
+  async function* (step, event) {
+    const { expenseId, email } = event.params;
+    const approval = step.store(Approval, { id: expenseId });
 
-  yield* approval.when("approved", (state) => state.approved);
+    yield* approval.when("approved", (state) => state.approved);
 
-  yield* step.run("pay-expense", async () => {
-    await payExpense(event.params.expenseId);
-  });
-});
+    yield* step.run("send-email", () => sendEmail(email, "Expense approved"));
+  }
+);
 ```
 
 ```ts [src/durable/runtime.ts]
@@ -109,15 +107,15 @@ export const Approval = defineStore(
 );
 ```
 
-```ts [src/payments.ts]
-export async function payExpense(expenseId: string) {
-  console.log(`Paying expense ${expenseId}`);
+```ts [src/email.ts]
+export async function sendEmail(to: string, subject: string) {
+  console.log(`Sending "${subject}" to ${to}`);
 }
 ```
 
 ::
 
-Once `approveExpense` sets `approved` to true, Durable automatically schedules the waiting workflow to resume and run the payment step.
+Once `approveExpense` sets `approved` to true, Durable automatically schedules the waiting workflow to resume and email the employee.
 
 Use stores for:
 
