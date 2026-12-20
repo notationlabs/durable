@@ -202,6 +202,41 @@ export const quoteWithFallback = workflow<{ address: string }>(async function* (
 
 A single branch failure does not end `step.race`; the remaining branches keep running until one succeeds. If every branch fails, or if `branches` is empty, the race throws `WorkflowRaceError` with code `ALL_BRANCHES_FAILED` and every branch error in order.
 
+### Timeouts
+
+To limit how long a workflow waits, race the wait against `step.delay`. The first example on this page does this, and waits up to 30 minutes for a payment.
+
+A delay can win against a step that suspends the workflow, such as a store wait, `step.join` or `step.call`. It can also win while `step.effect` waits between two attempts. It cannot stop a function that is already running in `step.run`:
+
+::dont[A delay does not stop a slow `step.run`]
+
+```ts [src/workflows/quote-shipping.ts]
+const first = yield* step.race("quote-or-timeout", [
+  step.run("quote", () => courier.quote(address)),
+  step.delay("timeout", 5_000), // [!code highlight]
+]);
+```
+
+Durable waits for the function to finish. If it returns a quote after a minute, the race also takes a minute, and the quote wins.
+
+::
+
+::do[Set the timeout inside the step]
+
+```ts [src/workflows/quote-shipping.ts]
+const quote = yield* step.run("quote", () =>
+  courier.quote(address, {
+    signal: AbortSignal.timeout(5_000), // [!code highlight]
+  })
+);
+```
+
+`courier.quote` must use the signal, for example by passing it to `fetch`. After five seconds, the request stops and the step throws a `TimeoutError`.
+
+::
+
+If you cannot stop the function, run it in a child workflow, and call the child with a [deadline](./child-workflows.md#deadlines). The parent continues after the deadline, and the child keeps running.
+
 ## `step.dag`
 
 `step.all` starts every branch at once, so a branch that needs another branch's result has to wait for a second `step.all`. That second `step.all` waits for every branch of the first one, including branches it does not need.
@@ -448,25 +483,7 @@ In both cases the combinator throws the failure, and the result of the extra ste
 
 An in-flight `step.run` callback in a losing branch is not aborted mid-execution. Durable waits for that running step callback to finish and records its outcome before acknowledging the delivery, though the branch generator never resumes past it.
 
-Because running `step.run` callbacks cannot be cancelled mid-flight, `step.race` with `step.delay` does not act as a timeout for a slow `step.run` call:
-
-```ts [src/workflows/race-limitations.ts]
-import { workflow } from "@notation/durable";
-
-const SECOND = 1_000;
-
-export const waitWithTimeout = workflow<{ orderId: string }>(async function* (step, event) {
-  // Effective timeout: step.call suspends immediately so delay(5 * SECOND) can win.
-  const settled = yield* step.race("confirm-or-timeout", [
-    step.call("confirm", { workflowId: "confirm-order", params: event.params }),
-    step.delay("timeout", 5 * SECOND),
-  ]);
-
-  return settled;
-});
-```
-
-A `step.delay` branch can only outrace suspending operations such as store waits, child joins, or external effects.
+This is why a `step.delay` is not a timeout for a slow `step.run`. See [Timeouts](#steprace-timeouts).
 
 ## Delay and wait race priority
 
