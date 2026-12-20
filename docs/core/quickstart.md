@@ -1,130 +1,53 @@
 # Quickstart
 
-This guide installs `@notation/durable`, wires up a SQLite runtime, worker, and dispatcher on Bun, and runs an onboarding workflow that sends two emails three seconds apart.
+In this guide, you run a workflow that sends an email, waits three seconds, and then sends another email.
+
+You need Bun 1.3 or newer, or Node 24 or newer. Node 22.13 and later 22 versions also work, but some of them [need a flag](../environments/bun-and-node.md#running-and-compiling-on-node-node-versions).
 
 ## Install
 
-Install `@notation/durable` and `pino`:
+In a new folder, install `@notation/durable` and the `pino` logger:
 
 ```sh [Terminal]
 @pm.add("@notation/durable pino")
 ```
 
-Notation Durable logs through a `pino` logger created and passed by your application, so your project installs `pino` directly.
-
-| Runtime | Minimum version |
-| :--- | :--- |
-| Bun | 1.3 |
-| Node | 22.13 |
-
-Durable uses each runtime's built-in SQLite module – `bun:sqlite` on Bun and `node:sqlite` on Node – so no separate SQLite driver package is needed. Bun runs TypeScript files directly. Node 22.18 and later 22 versions do too, and so do Node 23.6 and newer. Node 22.13 to 22.17 need the `--experimental-strip-types` flag. See [Bun/Node](../environments/bun-and-node.md) for Node import and TypeScript configuration differences.
+You do not need a database package, because Durable uses the SQLite module that is built into Bun and Node.
 
 ## Project setup
 
-Create the email helper, workflow, router, Durable runtime wiring, and entry point across these files:
+Create these seven files:
 
-::code-group
+::code-tree{expand-all default-value="src/workflows/onboarding.ts"}
 
 ```ts [src/workflows/onboarding.ts]
 import { workflow } from "@notation/durable";
-import { sendEmail } from "../email";
+import { sendEmail } from "../email.ts";
 
-type Params = {
-  email: string;
-};
+type Params = { email: string };
 
 export const onboarding = workflow<Params, void>(async function* (step, event) {
   const { email } = event.params;
 
-  yield* step.run("send-welcome", async () => {
-    await sendEmail(email, "Welcome to Acme");
-  });
+  yield* step.run("send-welcome", () =>
+    sendEmail(email, "Welcome to Acme")
+  );
 
   yield* step.delay("wait", 3_000);
 
-  yield* step.run("send-tips", async () => {
-    await sendEmail(email, "Three tips for your first week");
-  });
+  yield* step.run("send-tips", () =>
+    sendEmail(email, "Three tips for your first week")
+  );
 });
 ```
 
 ```ts [src/workflows/router.ts]
 import { createWorkflowRouter } from "@notation/durable";
-import { onboarding } from "./onboarding";
+import { onboarding } from "./onboarding.ts";
 
-export const router = createWorkflowRouter({
-  onboarding,
-});
+export const router = createWorkflowRouter({ onboarding });
 
 export type Router = typeof router;
-```
-
-```ts [src/durable/runtime.ts]
-import { SqliteRuntime, createSqliteDb } from "@notation/durable/sqlite/bun";
-
-const db = createSqliteDb({
-  path: "./.db/durable.sqlite",
-});
-
-export const runtime = new SqliteRuntime(db);
-```
-
-```ts [src/durable/worker.ts]
-import pino from "pino";
-import { WorkflowRunner } from "@notation/durable";
-import { createWorkflowWorker } from "@notation/durable/worker";
-import { router } from "../workflows/router";
-import { runtime } from "./runtime";
-
-const logger = pino({ level: "warn" });
-
-const runner = new WorkflowRunner(runtime, {
-  router,
-  logger,
-});
-
-createWorkflowWorker(runner, logger).listen();
-```
-
-```ts [src/durable/client.ts]
-import pino from "pino";
-import { ExecutionDispatcher, createLocalSdk } from "@notation/durable";
-import { createWorkflowInvoker } from "@notation/durable/worker";
-import type { Router } from "../workflows/router";
-import { runtime } from "./runtime";
-
-const logger = pino({ level: "warn" });
-
-export const invoker = createWorkflowInvoker({
-  workerPath: new URL("./worker.ts", import.meta.url).href,
-  logger,
-});
-
-export const dispatcher = new ExecutionDispatcher(runtime, {
-  invoker,
-  logger,
-});
-
-export const sdk = createLocalSdk<Router>(runtime, {
-  invoker,
-});
-```
-
-```ts [src/main.ts]
-import { dispatcher, sdk } from "./durable/client";
-
-dispatcher.start();
-
-try {
-  await sdk.triggerAndWait({
-    workflowId: "onboarding",
-    params: { email: "ada@example.com" },
-  });
-
-  console.log("Onboarding finished");
-} finally {
-  await dispatcher.stop();
-}
 ```
 
 ```ts [src/email.ts]
@@ -133,40 +56,112 @@ export async function sendEmail(to: string, subject: string) {
 }
 ```
 
+```ts [src/durable/runtime.ts]
+// On Node, use "@notation/durable/sqlite/node"
+import { SqliteRuntime, createSqliteDb } from "@notation/durable/sqlite/bun";
+
+const db = createSqliteDb({ path: "./.db/durable.sqlite" });
+
+export const runtime = new SqliteRuntime(db);
+```
+
+```ts [src/durable/worker.ts]
+import pino from "pino";
+import { WorkflowRunner } from "@notation/durable";
+import { createWorkflowWorker } from "@notation/durable/worker";
+import { router } from "../workflows/router.ts";
+import { runtime } from "./runtime.ts";
+
+const logger = pino({ level: "warn" });
+
+const runner = new WorkflowRunner(runtime, { router, logger });
+
+createWorkflowWorker(runner, logger).listen();
+```
+
+```ts [src/durable/client.ts]
+import pino from "pino";
+import { ExecutionDispatcher, createLocalSdk } from "@notation/durable";
+import { createWorkflowInvoker } from "@notation/durable/worker";
+import type { Router } from "../workflows/router.ts";
+import { runtime } from "./runtime.ts";
+
+const logger = pino({ level: "warn" });
+
+export const invoker = createWorkflowInvoker({
+  workerPath: new URL("./worker.ts", import.meta.url).href,
+  logger,
+});
+
+export const dispatcher = new ExecutionDispatcher(runtime, { invoker, logger });
+
+export const sdk = createLocalSdk<Router>(runtime, { invoker });
+```
+
+```ts [src/main.ts]
+import { dispatcher, sdk } from "./durable/client.ts";
+
+dispatcher.start();
+
+await sdk.triggerAndWait({
+  workflowId: "onboarding",
+  params: { email: "ada@example.com" },
+});
+
+console.log("Onboarding finished");
+
+await dispatcher.stop();
+```
+
 ::
 
-The pieces in `src/durable/` each handle one responsibility:
+On Node, also make these changes:
 
-| Component | Role |
-| :--- | :--- |
-| `runtime` | Opens `./.db/durable.sqlite` and persists all [execution]{term} records, step outcomes, and stores |
-| `router` | Maps string workflow IDs to workflow functions and supplies `Router` types to the SDK |
-| `invoker` | Spawns a worker child process from `src/durable/worker.ts` for each [delivery]{term} |
-| `dispatcher` | Polls SQLite for due executions and passes them to the invoker |
-| `sdk` | Admits new executions and reads their outcomes |
-
-Notice that `sdk.triggerAndWait` does not run workflow code inside `src/main.ts` – it admits the execution record into SQLite and waits for a [terminal]{term="terminal status"} outcome while `dispatcher` drives deliveries through the worker.
-
-## Why workers isolate deliveries
-
-`createWorkflowInvoker` runs every delivery in a dedicated child process instead of executing workflow generators inside your main application process:
-
-- **Fault isolation** – An uncaught crash, memory spike, or CPU-heavy step inside a workflow cannot take down your server or corrupt other in-flight deliveries.
-- **Clean interruption** – If the parent process crashes, its workers exit and save no more steps. In a normal shutdown, `dispatcher.stop()` waits for running deliveries to finish.
-- **Zero idle processes** – Once a delivery reaches `step.delay` or another wait point, it reports `suspended` and the worker exits. During the three-second delay in `onboarding`, no worker process exists in memory; when the delay elapses, the dispatcher starts a new worker that replays `send-welcome` from its saved record and runs `send-tips`.
+- In `src/durable/runtime.ts`, import from `@notation/durable/sqlite/node`.
+- Run `npm pkg set type=module`, so that Node reads the files as ES modules.
 
 ## Run the workflow
 
-Execute `src/main.ts` with Bun:
+::code-group
 
-```sh [Terminal]
+```sh [Bun]
 bun src/main.ts
 ```
 
-```text [Output]
+```sh [Node]
+node src/main.ts
+```
+
+::
+
+```text output
 Sending "Welcome to Acme" to ada@example.com
 Sending "Three tips for your first week" to ada@example.com
 Onboarding finished
 ```
 
-The second email prints three seconds after the first. All execution history and step records remain stored in `./.db/durable.sqlite`.
+The second email is sent three seconds after the first.
+
+Some versions of Node also print a warning that SQLite is experimental. You can [turn it off](../environments/bun-and-node.md#running-and-compiling-on-node-node-versions).
+
+## What each file does
+
+| File | What it does |
+| :--- | :--- |
+| `workflows/onboarding.ts` | Defines the steps of the workflow |
+| `workflows/router.ts` | Gives each workflow the ID that you use to start it, and gives the SDK its types |
+| `email.ts` | Prints each email instead of sending it |
+| `durable/runtime.ts` | Opens the SQLite database, which stores every [execution]{term}, step result and [store]{term} |
+| `durable/worker.ts` | Runs the workflow code in a separate process |
+| `durable/client.ts` | Creates the `dispatcher`, the `invoker` and the `sdk` |
+| `main.ts` | Starts the workflow and waits for it to finish |
+
+The exports of `durable/client.ts` work together:
+
+1. The `sdk` saves a new execution in the database. It does not run the workflow code itself.
+2. The `dispatcher` finds executions that are ready to run, and passes them to the `invoker`.
+3. The `invoker` starts a worker process for each [delivery]{term}.
+
+The worker exits when the workflow reaches `step.delay`, so no worker runs during the three seconds. The dispatcher then starts a new worker, which uses the saved result of `send-welcome` and runs `send-tips`.
+
+[Bun/Node](../environments/bun-and-node.md#server-and-worker-processes) explains why workers are separate processes, and how to use Durable in a server.

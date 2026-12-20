@@ -131,4 +131,4 @@ Every workflow execution progresses through a sequence of deliveries. During a d
 
 While an execution is suspended – waiting out a `step.delay`, an unsatisfied `step.poll`, or a `store.when` – no worker process stays running. When the wake time arrives or the awaited store updates, a [dispatcher]{term} launches a fresh worker delivery to replay finished steps and continue from the waiting step.
 
-Follow the [Quickstart](./quickstart.md) to wire up a SQLite runtime, worker process, and dispatcher in a runnable Bun application.
+Follow the [Quickstart](./quickstart.md) to wire up a SQLite runtime, worker process, and dispatcher in an application that runs on Bun or Node.

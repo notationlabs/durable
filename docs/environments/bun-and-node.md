@@ -13,6 +13,8 @@ A long-lived server runs your HTTP routes, SDK, and `ExecutionDispatcher`, deleg
 | Server | Runs HTTP routes, SDK calls, and `ExecutionDispatcher` until stopped |
 | Worker | Runs workflow code for a single delivery until the [execution]{term} suspends or finishes |
 
+If workflow code crashes, uses too much memory or keeps the CPU busy, the server and the other deliveries keep running, because each delivery has its own process.
+
 Because each delivery starts a fresh worker process, module-level variables, in-memory caches, and database connection pools in `worker.ts` do not persist between deliveries, and top-level initialization runs on every delivery. Workers inherit the server's standard output and standard error streams.
 
 For short-lived CLIs or CI jobs where process isolation per delivery is unnecessary, pass `createInProcessInvoker` from `@notation/durable` to `ExecutionDispatcher` to run deliveries inside the current process.
