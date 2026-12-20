@@ -9,7 +9,7 @@ Notation Durable is a TypeScript workflow and state library that runs locally or
 
 ::facts
 
-- Version: 0.11.0
+- Version: :version
 - Licence: MIT
 - Runs on: [Bun/Node](../environments/bun-and-node.md), [Cloudflare](../environments/cloudflare-execution.md)
 - Source: [GitHub](https://github.com/notationlabs/durable)
