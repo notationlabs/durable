@@ -4,8 +4,8 @@ A workflow is an async generator function wrapped with `workflow()`. Notation Du
 
 ```ts [src/workflows/send-invoice.ts]
 import { workflow } from "@notation/durable";
-import { invoices } from "../invoices";
-import { mailer } from "../mailer";
+import { invoices } from "../invoices.ts";
+import { mailer } from "../mailer.ts";
 
 type Params = {
   invoiceId: string;
@@ -107,8 +107,8 @@ HTTP trigger middleware can also populate `context` entries before [admission]{t
 
 ```ts [src/workflows/router.ts]
 import { createWorkflowRouter } from "@notation/durable";
-import { sendInvoice } from "./send-invoice";
-import { sendReminder } from "./send-reminder";
+import { sendInvoice } from "./send-invoice.ts";
+import { sendReminder } from "./send-reminder.ts";
 
 export const router = createWorkflowRouter({
   "send-invoice": sendInvoice,

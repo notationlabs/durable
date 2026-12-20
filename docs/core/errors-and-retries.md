@@ -4,7 +4,7 @@ Workflows handle errors with standard `try` and `catch` blocks. When a step thro
 
 ```ts [src/workflows/sync-contact.ts]
 import { RetryableError, workflow } from "@notation/durable";
-import { InvalidContactError } from "./errors";
+import { InvalidContactError } from "./errors.ts";
 
 export const syncContact = workflow<{ customerId: string }>(async function* (step, event) {
   const { customerId } = event.params;
@@ -54,7 +54,7 @@ Callers using `sdk.triggerAndWait` or the HTTP SDK's `waitForResult` reject with
 
 ```ts [src/api/sync-contact.ts]
 import { RetryableError } from "@notation/durable";
-import { sdk } from "../durable/client";
+import { sdk } from "../durable/client.ts";
 
 try {
   await sdk.triggerAndWait({

@@ -4,7 +4,7 @@ Code outside a workflow can cancel an active [execution]{term} with `sdk.cancel`
 
 ```ts [src/workflows/hold-seats.ts]
 import { WorkflowCancelledError, workflow } from "@notation/durable";
-import { Booking } from "../stores/booking";
+import { Booking } from "../stores/booking.ts";
 
 export const holdSeats = workflow<{ bookingId: string; seats: string[] }>(
   async function* (step, event) {
@@ -40,7 +40,7 @@ export const holdSeats = workflow<{ bookingId: string; seats: string[] }>(
 Call `sdk.cancel(executionId, options?)` on either the [Local SDK](./local-sdk.md) or [HTTP SDK](./http-sdk.md). `cancel` records the request, makes the execution due when graceful, and returns without waiting for the workflow to stop:
 
 ```ts [src/api/cancel-booking.ts]
-import { sdk } from "../durable/client";
+import { sdk } from "../durable/client.ts";
 
 const result = await sdk.cancel("booking-42", { reason: "abandoned" });
 
@@ -147,7 +147,7 @@ A combinator whose decision was already recorded before cancellation replays nor
 When cleanup steps are stuck or immediate termination is required, pass `{ force: true }`:
 
 ```ts [src/api/force-cancel.ts]
-import { sdk } from "../durable/client";
+import { sdk } from "../durable/client.ts";
 
 const view = await sdk.cancel("booking-42", {
   reason: "operator-abort",

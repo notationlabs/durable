@@ -55,7 +55,7 @@ To restrict a dedicated process or dispatcher to specific executions in a shared
 import pino from "pino";
 import { ExecutionDispatcher } from "@notation/durable";
 import { createWorkflowInvoker } from "@notation/durable/worker";
-import { runtime } from "./durable/runtime";
+import { runtime } from "./durable/runtime.ts";
 
 const logger = pino({ level: "warn" });
 

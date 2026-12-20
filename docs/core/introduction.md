@@ -12,7 +12,7 @@ This onboarding workflow sends a welcome email, waits three days without holding
 
 ```ts [src/workflows/onboarding.ts]
 import { workflow } from "@notation/durable";
-import { sendEmail } from "../email";
+import { sendEmail } from "../email.ts";
 
 const THREE_DAYS_MS = 3 * 24 * 60 * 60 * 1000;
 
@@ -60,8 +60,8 @@ This example defines an `approval` store, pauses an expense workflow until a man
 
 ```ts [src/workflows/expense.ts]
 import { workflow } from "@notation/durable";
-import { payExpense } from "../payments";
-import { Approval } from "../stores/approval";
+import { payExpense } from "../payments.ts";
+import { Approval } from "../stores/approval.ts";
 
 export const expense = workflow<{ expenseId: string }, void>(async function* (
   step,
@@ -86,8 +86,8 @@ export const runtime = new SqliteRuntime(db);
 ```
 
 ```ts [src/routes/approve.ts]
-import { runtime } from "../durable/runtime";
-import { Approval } from "../stores/approval";
+import { runtime } from "../durable/runtime.ts";
+import { Approval } from "../stores/approval.ts";
 
 export async function approveExpense(expenseId: string) {
   const approval = runtime.stores.store(Approval, expenseId);

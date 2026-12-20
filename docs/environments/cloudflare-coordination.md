@@ -98,7 +98,7 @@ import {
   createLocalSdk,
 } from "@notation/durable";
 import { connectRemoteRuntime } from "@notation/durable/remote";
-import { router } from "./workflows/router";
+import { router } from "./workflows/router.ts";
 
 const logger = pino({ level: "warn" });
 

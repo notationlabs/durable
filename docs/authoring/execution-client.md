@@ -62,7 +62,7 @@ import {
   type ExecutionAdmissionResult,
 } from "@notation/durable/runtime";
 import type { Pool } from "pg";
-import { withTransaction } from "./postgres-tx";
+import { withTransaction } from "./postgres-tx.ts";
 
 export async function admitExecution(
   pool: Pool,
@@ -140,7 +140,7 @@ import {
   type ExecutionLease,
 } from "@notation/durable/runtime";
 import type { Pool } from "pg";
-import { withTransaction } from "./postgres-tx";
+import { withTransaction } from "./postgres-tx.ts";
 
 export async function claimDueExecutions(
   pool: Pool,

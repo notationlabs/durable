@@ -41,7 +41,7 @@ Inside a workflow, call `step.store(definition, { id? })` to obtain a `WorkflowS
 
 ```ts [src/workflows/append-message.ts]
 import { workflow } from "@notation/durable";
-import { Conversation } from "../stores/conversation";
+import { Conversation } from "../stores/conversation.ts";
 
 export const appendMessage = workflow<{ conversationId: string; text: string }>(
   async function* (step, event) {

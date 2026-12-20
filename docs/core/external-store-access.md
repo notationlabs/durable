@@ -3,8 +3,8 @@
 Code outside workflows – such as HTTP route handlers, webhook receivers, and admin scripts – can read and update [stores]{term} through `runtime.stores`. Every mutation written through `runtime.stores` wakes any waiting workflow whose [`when` or `take`](./waiting-on-state.md) selector watches the changed paths.
 
 ```ts [src/api/messages.ts]
-import { runtime } from "../durable/runtime";
-import { Conversation } from "../stores/conversation";
+import { runtime } from "../durable/runtime.ts";
+import { Conversation } from "../stores/conversation.ts";
 
 export async function postMessage(
   conversationId: string,
@@ -47,8 +47,8 @@ To make external writes safe to retry, check domain identifiers inside the updat
 Use `updateFrom` when external code reads state, makes a decision, and must abort if a concurrent writer modified the store before the write:
 
 ```ts [src/api/close-conversation.ts]
-import { runtime } from "../durable/runtime";
-import { Conversation } from "../stores/conversation";
+import { runtime } from "../durable/runtime.ts";
+import { Conversation } from "../stores/conversation.ts";
 
 export async function closeIfAnswered(conversationId: string) {
   const conversation = runtime.stores.store(Conversation, conversationId);

@@ -16,7 +16,7 @@ Call `createHttpSdkFactory<Router>()` once to create a factory, then instantiate
 
 ```ts [src/durable-client.ts]
 import { createHttpSdkFactory } from "@notation/durable/client";
-import type { Router } from "./workflows/router";
+import type { Router } from "./workflows/router.ts";
 
 const createSdk = createHttpSdkFactory<Router>();
 
@@ -31,7 +31,7 @@ export function sdkForUser(sessionToken: string) {
 ```
 
 ```ts [src/api/exports.ts]
-import { sdkForUser } from "../durable-client";
+import { sdkForUser } from "../durable-client.ts";
 
 export async function startExport(sessionToken: string, accountId: string, month: string) {
   const sdk = sdkForUser(sessionToken);
@@ -81,7 +81,7 @@ The observation and cancellation methods share the same arguments and return val
 Call `waitForResult()` on the handle returned by `trigger`, or pass a stored execution ID directly to the SDK:
 
 ```ts [src/api/trigger-and-wait.ts]
-import { sdkForUser } from "../durable-client";
+import { sdkForUser } from "../durable-client.ts";
 
 export async function runExport(sessionToken: string, accountId: string, month: string) {
   const sdk = sdkForUser(sessionToken);
@@ -144,7 +144,7 @@ Client-side validation also rejects bad arguments before any request is sent, th
 
 ```ts [src/api/check-export.ts]
 import { HttpRouteError } from "@notation/durable/client";
-import { sdkForUser } from "../durable-client";
+import { sdkForUser } from "../durable-client.ts";
 
 export async function checkExport(sessionToken: string, executionId: string) {
   const sdk = sdkForUser(sessionToken);

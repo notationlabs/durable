@@ -11,11 +11,11 @@ Extend the abstract `Runtime` class from `@notation/durable/runtime` and expose 
 ```ts [src/postgres-runtime.ts]
 import { Runtime, type RuntimeOptions } from "@notation/durable/runtime";
 import type { Pool } from "pg";
-import { PostgresEffectClient } from "./postgres-effect";
-import { PostgresExecutionClient } from "./postgres-execution";
-import { PostgresHeapClient } from "./postgres-heap";
-import { PostgresJoinClient } from "./postgres-join";
-import { PostgresStoreClient } from "./postgres-store";
+import { PostgresEffectClient } from "./postgres-effect.ts";
+import { PostgresExecutionClient } from "./postgres-execution.ts";
+import { PostgresHeapClient } from "./postgres-heap.ts";
+import { PostgresJoinClient } from "./postgres-join.ts";
+import { PostgresStoreClient } from "./postgres-store.ts";
 
 export class PostgresRuntime extends Runtime {
   readonly clock: () => number;
@@ -95,7 +95,7 @@ import {
   type JoinWaiter,
 } from "@notation/durable/runtime";
 import type { Pool } from "pg";
-import { withTransaction } from "./postgres-tx";
+import { withTransaction } from "./postgres-tx.ts";
 
 export class PostgresJoinClient implements JoinClient {
   constructor(private pool: Pool) {}

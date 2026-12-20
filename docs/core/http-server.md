@@ -9,9 +9,9 @@ The routes only read and write execution records. Start an `ExecutionDispatcher`
 ```ts [src/durable/server.ts]
 import pino from "pino";
 import { createRoutes } from "@notation/durable/http";
-import { dispatcher, invoker } from "./client";
-import { ownExecutionsOnly, requireUser } from "./auth";
-import { runtime } from "./runtime";
+import { dispatcher, invoker } from "./client.ts";
+import { ownExecutionsOnly, requireUser } from "./auth.ts";
+import { runtime } from "./runtime.ts";
 
 const logger = pino();
 
@@ -35,7 +35,7 @@ import {
   createMiddleware,
   type ObservationMiddlewareFunction,
 } from "@notation/durable/http";
-import { userFromRequest } from "../auth";
+import { userFromRequest } from "../auth.ts";
 
 export const requireUser = createMiddleware(async (req, event, next) => {
   const userId = await userFromRequest(req);

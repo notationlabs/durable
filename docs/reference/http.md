@@ -5,8 +5,8 @@
 ```ts [src/durable/server.ts]
 import pino from "pino";
 import { createRoutes } from "@notation/durable/http";
-import { invoker } from "./client";
-import { runtime } from "./runtime";
+import { invoker } from "./client.ts";
+import { runtime } from "./runtime.ts";
 
 const logger = pino();
 

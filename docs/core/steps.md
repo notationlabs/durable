@@ -4,7 +4,7 @@ Steps perform actions, pauses, and polling inside a workflow. Notation Durable r
 
 ```ts [src/workflows/deploy-site.ts]
 import { workflow } from "@notation/durable";
-import { builds, cdn, hosting } from "../services";
+import { builds, cdn, hosting } from "../services.ts";
 
 export const deploySite = workflow<{ siteId: string }, void>(async function* (
   step,

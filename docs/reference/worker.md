@@ -8,7 +8,7 @@
 import pino from "pino";
 import { ExecutionDispatcher } from "@notation/durable";
 import { createWorkflowInvoker } from "@notation/durable/worker";
-import { runtime } from "./runtime";
+import { runtime } from "./runtime.ts";
 
 const logger = pino({ level: "warn" });
 
@@ -24,8 +24,8 @@ export const dispatcher = new ExecutionDispatcher(runtime, { invoker, logger });
 import pino from "pino";
 import { WorkflowRunner } from "@notation/durable";
 import { createWorkflowWorker } from "@notation/durable/worker";
-import { router } from "../workflows/router";
-import { runtime } from "./runtime";
+import { router } from "../workflows/router.ts";
+import { runtime } from "./runtime.ts";
 
 const logger = pino({ level: "warn" });
 

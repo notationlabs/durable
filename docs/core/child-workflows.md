@@ -24,7 +24,7 @@ export const shipOrder = workflow<{ orderId: string }, { tracking: string }>(
 
 ```ts [src/workflows/place-order.ts]
 import { workflow } from "@notation/durable";
-import type { shipOrder } from "./ship-order";
+import type { shipOrder } from "./ship-order.ts";
 
 export const placeOrder = workflow<{ orderId: string }>(async function* (step, event) {
   const { orderId } = event.params;
@@ -93,7 +93,7 @@ Both `step.call` and `step.join` accept an optional `deadline` – an absolute U
 
 ```ts [src/workflows/place-order-timed.ts]
 import { workflow } from "@notation/durable";
-import type { shipOrder } from "./ship-order";
+import type { shipOrder } from "./ship-order.ts";
 
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -165,7 +165,7 @@ When a joined target fails, cancels, or cannot be joined, the step records and t
 
 ```ts [src/workflows/place-order-fallback.ts]
 import { WorkflowJoinError, workflow } from "@notation/durable";
-import type { shipOrder } from "./ship-order";
+import type { shipOrder } from "./ship-order.ts";
 
 export const placeOrder = workflow<{ orderId: string }>(async function* (step, event) {
   try {

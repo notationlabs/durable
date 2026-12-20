@@ -4,7 +4,7 @@ Workflows can pause until a [store]{term}'s state meets a condition using `when`
 
 ```ts [src/workflows/answer-messages.ts]
 import { workflow } from "@notation/durable";
-import { Conversation } from "../stores/conversation";
+import { Conversation } from "../stores/conversation.ts";
 
 const THIRTY_MINUTES = 30 * 60 * 1000;
 
@@ -90,7 +90,7 @@ Pass `{ deadline }` (an absolute epoch timestamp in milliseconds) to bound how l
 
 ```ts [src/workflows/wait-approval.ts]
 import { workflow, type TimedWhenResult } from "@notation/durable";
-import { Approval } from "../stores/approval";
+import { Approval } from "../stores/approval.ts";
 
 export const awaitApproval = workflow<{ orderId: string; deadline: number }>(
   async function* (step, event) {

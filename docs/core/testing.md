@@ -6,8 +6,8 @@ The examples below test a trial-ending workflow that waits 11 days, reads an acc
 
 ```ts [src/workflows/trial-ending.ts]
 import { workflow } from "@notation/durable";
-import { Account } from "../stores/account";
-import { email } from "../email";
+import { Account } from "../stores/account.ts";
+import { email } from "../email.ts";
 
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -37,7 +37,7 @@ Pass your [workflow router]{term} to `createTestSdk` to build an in-memory SDK t
 
 ```ts [test/trial-ending.test.ts]
 import { createTestSdk } from "@notation/durable/testing";
-import { router } from "../src/workflows/router";
+import { router } from "../src/workflows/router.ts";
 
 const sdk = createTestSdk(router);
 ```
@@ -67,7 +67,7 @@ For workflows without long delays, call `sdk.triggerAndWait` to start an executi
 ```ts [test/welcome.test.ts]
 import { expect, test } from "bun:test";
 import { createTestSdk } from "@notation/durable/testing";
-import { router } from "../src/workflows/router";
+import { router } from "../src/workflows/router.ts";
 
 test("returns the welcome receipt", async () => {
   const sdk = createTestSdk(router);
@@ -92,7 +92,7 @@ Step delays, poll retries, and dispatcher due checks all read time from the runt
 ```ts [test/clock-setup.ts]
 import { createTestSdk } from "@notation/durable/testing";
 import type { ExecutionObserver, ExecutionStatus } from "@notation/durable";
-import { router } from "../src/workflows/router";
+import { router } from "../src/workflows/router.ts";
 
 export function setup() {
   let now = 1_700_000_000_000;
@@ -120,7 +120,7 @@ Trigger the workflow with `sdk.trigger`, wait until the execution status becomes
 
 ```ts [test/delay.test.ts]
 import { expect, test } from "bun:test";
-import { setup, waitForStatus } from "./clock-setup";
+import { setup, waitForStatus } from "./clock-setup.ts";
 
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -154,8 +154,8 @@ Because `createTestSdk` runs workflow steps inside your test process, test-runne
 
 ```ts [test/trial-ending.test.ts]
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
-import { email } from "../src/email";
-import { setup, waitForStatus } from "./clock-setup";
+import { email } from "../src/email.ts";
+import { setup, waitForStatus } from "./clock-setup.ts";
 
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -190,9 +190,9 @@ Use `sdk.runtime.stores.store(Definition, id)` to seed store state before trigge
 
 ```ts [test/paid-account.test.ts]
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
-import { Account } from "../src/stores/account";
-import { email } from "../src/email";
-import { setup, waitForStatus } from "./clock-setup";
+import { Account } from "../src/stores/account.ts";
+import { email } from "../src/email.ts";
+import { setup, waitForStatus } from "./clock-setup.ts";
 
 const DAY = 24 * 60 * 60 * 1000;
 

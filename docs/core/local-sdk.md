@@ -14,8 +14,8 @@ Pass your workflow `Router` type as a type parameter to `createLocalSdk` so Type
 import pino from "pino";
 import { ExecutionDispatcher, createLocalSdk } from "@notation/durable";
 import { createWorkflowInvoker } from "@notation/durable/worker";
-import type { Router } from "../workflows/router";
-import { runtime } from "./runtime";
+import type { Router } from "../workflows/router.ts";
+import { runtime } from "./runtime.ts";
 
 const logger = pino({ level: "warn" });
 
@@ -33,7 +33,7 @@ export const sdk = createLocalSdk<Router>(runtime, { invoker });
 ```
 
 ```ts [src/api/exports.ts]
-import { sdk } from "../durable/client";
+import { sdk } from "../durable/client.ts";
 
 export async function startExport(accountId: string, month: string) {
   const { executionId } = await sdk.trigger({

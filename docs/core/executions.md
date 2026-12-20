@@ -7,7 +7,7 @@ Neither SDK runs workflow code itself. A trigger writes an execution record and 
 These helpers manage a monthly CSV export workflow (`export-report`) using the local SDK:
 
 ```ts [src/api/exports.ts]
-import { sdk } from "../durable/client";
+import { sdk } from "../durable/client.ts";
 
 export async function startExport(accountId: string, month: string) {
   const { executionId } = await sdk.trigger({
@@ -108,7 +108,7 @@ Active executions have `status` `"admitted"`, `"running"`, or `"suspended"` and 
 `wait(executionId, options?)` reads the execution record and waits until the execution reaches a terminal status, an optional `timeout` in milliseconds elapses, or an `AbortSignal` aborts:
 
 ```ts [src/api/wait-export.ts]
-import { sdk } from "../durable/client";
+import { sdk } from "../durable/client.ts";
 
 export async function waitForExport(executionId: string, signal?: AbortSignal) {
   const outcome = await sdk.wait(executionId, { timeout: 30_000, signal });
@@ -139,7 +139,7 @@ Omitting `timeout` waits indefinitely until the execution terminates. Passing a 
 In the local SDK, `triggerAndWait(event)` admits an execution and waits without a timeout, returning the workflow's return value with its inferred TypeScript type:
 
 ```ts [src/api/run-export.ts]
-import { sdk } from "../durable/client";
+import { sdk } from "../durable/client.ts";
 
 export async function runExport(accountId: string, month: string) {
   const { url } = await sdk.triggerAndWait({
@@ -158,7 +158,7 @@ If the execution fails, `triggerAndWait` throws the recorded error; if cancelled
 `list(request?)` returns an `ExecutionViewPage` (`{ executions, cursor? }`) ordered newest first by admission sequence, including child executions.
 
 ```ts [src/api/export-history.ts]
-import { sdk } from "../durable/client";
+import { sdk } from "../durable/client.ts";
 
 export async function listExports(accountId?: string) {
   const results = [];
@@ -194,7 +194,7 @@ Invalid filters, non-positive limits, or malformed cursors throw `ExecutionListR
 `cancel(executionId, options?)` records a cancellation request on an execution and its [non-detached]{term="detached child"} descendants, then returns immediately without waiting for workflow code to stop:
 
 ```ts [src/api/cancel-export.ts]
-import { sdk } from "../durable/client";
+import { sdk } from "../durable/client.ts";
 
 export async function abortExport(executionId: string, force = false) {
   return sdk.cancel(executionId, {

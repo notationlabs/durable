@@ -39,7 +39,7 @@ import {
   type LeaseLost,
 } from "@notation/durable/runtime";
 import type { Pool } from "pg";
-import { withTransaction } from "./postgres-tx";
+import { withTransaction } from "./postgres-tx.ts";
 
 export async function writeStepRecord(
   pool: Pool,
@@ -102,7 +102,7 @@ import {
   type LeaseLost,
 } from "@notation/durable/runtime";
 import type { Pool } from "pg";
-import { withTransaction } from "./postgres-tx";
+import { withTransaction } from "./postgres-tx.ts";
 
 export async function recordHeapCancellation(
   pool: Pool,

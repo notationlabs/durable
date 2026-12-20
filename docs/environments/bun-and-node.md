@@ -147,8 +147,8 @@ Resolving the worker with `new URL("./worker.ts", import.meta.url).href` breaks 
 import pino from "pino";
 import { ExecutionDispatcher, createLocalSdk } from "@notation/durable";
 import { createWorkflowInvoker } from "@notation/durable/worker";
-import type { Router } from "../workflows/router";
-import { runtime } from "./runtime";
+import type { Router } from "../workflows/router.ts";
+import { runtime } from "./runtime.ts";
 
 const logger = pino({ level: "warn" });
 
