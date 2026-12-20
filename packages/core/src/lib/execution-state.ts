@@ -137,7 +137,7 @@ export function encodeExecutionEvent(event: {
 }): { params: string; context: string } {
   const params = durableValueCodec.encode(event.params);
   if (params.status === "invalid") {
-    throw new ExecutionEventEncodingError(`params${params.message.slice(1)}`);
+    throw new ExecutionEventEncodingError(`params: ${params.message}`);
   }
   const entries: unknown[] = [];
   for (const [key, value] of event.context?.entries() ?? []) {
@@ -150,7 +150,13 @@ export function encodeExecutionEvent(event: {
   }
   const context = durableValueCodec.encode(entries);
   if (context.status === "invalid") {
-    throw new ExecutionEventEncodingError(`context${context.message.slice(1)}`);
+    for (const [key, value] of event.context?.entries() ?? []) {
+      const entry = durableValueCodec.encode(value);
+      if (entry.status === "invalid") {
+        throw new ExecutionEventEncodingError(`context "${key}": ${entry.message}`);
+      }
+    }
+    throw new ExecutionEventEncodingError(`context: ${context.message}`);
   }
   return { params: params.canonical, context: context.canonical };
 }

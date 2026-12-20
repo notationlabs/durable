@@ -226,7 +226,7 @@ test("INVALID_START_PARAMETERS is recorded and thrown after one client call", as
   const start = fakeStart(() => ({
     status: "rejected",
     code: "INVALID_START_PARAMETERS",
-    message: '$["notify"]: function is not a durable value',
+    message: 'params: the value at "notify" is a function',
   }));
   vi.spyOn(runtime.executions, "start").mockImplementation(start);
 
