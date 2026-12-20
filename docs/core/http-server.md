@@ -67,6 +67,11 @@ export const ownExecutionsOnly: ObservationMiddlewareFunction = async (req, requ
 
 ::
 
+> [!CAUTION]
+> **`middleware` only protects `/trigger`**
+>
+> Without `observationMiddleware`, anyone who can reach the server can read every execution and its result, and cancel any execution that has not finished.
+
 ## Mounting routes
 
 `createRoutes(options)` builds handlers mapping each endpoint path to a `POST` handler. Passing a `basePath` such as `"/durable"` prefixes every route; omitting it mounts them at the root:
@@ -123,7 +128,7 @@ Functions created with `createMiddleware` run sequentially on `/trigger` before 
 
 ### Observation middleware
 
-Trigger `middleware` does not run on observation or cancel endpoints. When `observationMiddleware` is omitted or empty, any caller who can reach the server can read execution outcomes through `/list` and cancel active runs.
+`observationMiddleware` runs on every route except `/trigger`.
 
 If `middleware` is configured without `observationMiddleware`, `createRoutes` logs a startup warning; pass an empty array explicitly if open observation is intentional.
 
