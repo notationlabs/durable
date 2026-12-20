@@ -47,6 +47,10 @@ const build = yield* step.run("start-build", async () => {
 });
 ```
 
+- The [key]{mark='"start-build"'} is the name of the step.
+- The function [starts the build]{mark="builds.start(siteId)"}.
+- Durable saves the [result]{mark="const build"} under the key.
+
 On both the initial run and every subsequent replay, `step.run` returns the decoded copy of the recorded value so workflow code always observes the same representation.
 
 If the step function throws a standard error, `step.run` records it and throws it into the workflow for handling. When it throws `RetryableError`, the step suspends and retries up to its configured attempt limit and interval before throwing the final error (see [Errors & Retries](./errors-and-retries.md)).
