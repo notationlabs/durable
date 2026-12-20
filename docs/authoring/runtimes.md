@@ -98,7 +98,11 @@ import type { Pool } from "pg";
 import { withTransaction } from "./postgres-tx.ts";
 
 export class PostgresJoinClient implements JoinClient {
-  constructor(private pool: Pool) {}
+  private readonly pool: Pool;
+
+  constructor(pool: Pool) {
+    this.pool = pool;
+  }
 
   async join(waiter: JoinWaiter): Promise<JoinResult> {
     return withTransaction(this.pool, async (tx) => {
