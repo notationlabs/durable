@@ -175,8 +175,8 @@ export const placeOrder = workflow<{ orderId: string }>(async function* (step, e
     });
   } catch (err) {
     if (err instanceof WorkflowJoinError && err.code === "JOINED_EXECUTION_FAILED") {
-      yield* step.run("refund", async () => {
-        await payments.refund(event.params.orderId);
+      yield* step.run("cancel-order", async () => {
+        await orders.cancel(event.params.orderId);
       });
       return { tracking: null };
     }
