@@ -1,12 +1,27 @@
 # Introduction
 
-Notation Durable is a TypeScript workflow and state library that runs locally or anywhere with SQLite. Workflows are async generator functions whose steps persist their outcomes as they complete, so an [execution]{term} can pause for days, survive restarts, and resume from its last completed step.
+Notation Durable is a TypeScript workflow and state library that runs locally or anywhere with SQLite. A workflow is made of steps, and Durable saves the result of each step.
+
+- :yes Continues after a crash or restart
+- :yes Waits for days, with no worker running
+- :yes Shares state between workflows and your app
+- :yes Needs no database server or message queue
+- :no Starts workflows on a schedule, like cron
+
+::facts
+
+- Version: 0.11.0
+- Licence: MIT
+- Runs on: [Bun/Node](../environments/bun-and-node.md), [Cloudflare](../environments/cloudflare-execution.md)
+- Source: [GitHub](https://github.com/notationlabs/durable)
+
+::
 
 ## Workflows
 
 A workflow is an async generator function wrapped with `workflow()`. Each durable action inside the generator runs through `yield*`, which records the step result before the function advances to the next line.
 
-This onboarding workflow sends a welcome email, waits three days without holding a process open, and sends a follow-up email:
+This onboarding workflow sends a welcome email, waits three days, and sends a follow-up email:
 
 ::code-group
 
@@ -44,15 +59,15 @@ export async function sendEmail(to: string, subject: string) {
 
 Use workflows for:
 
-- **Delayed sequences** – Onboarding emails, trial reminders, and scheduled follow-ups that pause for hours or days between steps.
-- **Retried calls** – Requests to external services that retry on a configured interval when transient failures occur.
-- **Idempotent side effects** – Payments and external mutations guarded against duplicate execution after a crash.
-- **Child workflows** – Coordinator flows that start other workflows and wait for their outcomes.
-- **Concurrent branches** – Independent steps executed together and combined with all-settled, fail-fast, or race semantics.
+- **Delayed sequences** – Onboarding emails, trial reminders and follow-ups.
+- **Retried calls** – Requests to external services that sometimes fail.
+- **Payments** – Charges that [must not happen twice](./external-effects.md) after a crash.
+- **Child workflows** – Workflows that start other workflows and wait for them.
+- **Concurrent branches** – Independent steps that run at the same time.
 
 ## Stores
 
-A store is durable state identified by a name, a Standard Schema validator, and an ID. Stores live outside any single execution – workflows read, update, and wait on stores as steps, while external code such as an HTTP route handler reads and mutates the same store through your [runtime]{term} instance.
+A store is durable state identified by a name, a Standard Schema validator, and an ID. Stores live outside any single [execution]{term} – workflows read, update, and wait on stores as steps, while external code such as an HTTP route handler reads and mutates the same store through your [runtime]{term} instance.
 
 This example defines an `approval` store, pauses a workflow until a manager approves an expense, and then emails the employee. Application code records the approval:
 
@@ -119,14 +134,14 @@ Once `approveExpense` sets `approved` to true, Durable automatically schedules t
 
 Use stores for:
 
-- **Approvals and callbacks** – Workflows that wait for a person or webhook to record a decision.
-- **Mailboxes and queues** – Long-lived state that receives messages over time and lets workflows claim items atomically.
-- **Shared coordination** – Counters, locks, or records shared across multiple workflows and HTTP handlers.
+- **Approvals and callbacks** – Decisions from a person or a webhook.
+- **Mailboxes and queues** – Messages that arrive over time, each claimed by one workflow.
+- **Shared coordination** – Counters, locks or records that workflows and HTTP handlers share.
 
 ## How Durable runs in your app
 
-Every workflow execution progresses through a sequence of deliveries. During a delivery, a worker process runs the workflow generator from the top, returns previously recorded step results immediately, and executes new steps until the workflow finishes or suspends at a wait condition.
+An execution runs in [deliveries]{term}. In each delivery, a worker runs the workflow from the top. Finished steps return their saved results, and new steps run until the workflow finishes or has to wait.
 
-While an execution is suspended – waiting out a `step.delay`, an unsatisfied `step.poll`, or a `store.when` – no worker process stays running. When the wake time arrives or the awaited store updates, a [dispatcher]{term} launches a fresh worker delivery to replay finished steps and continue from the waiting step.
+No worker runs while the workflow waits in `step.delay`, `step.poll` or `store.when`. When the time arrives or the store changes, a [dispatcher]{term} starts a new delivery.
 
-Follow the [Quickstart](./quickstart.md) to wire up a SQLite runtime, worker process, and dispatcher in an application that runs on Bun or Node.
+Follow the [Quickstart](./quickstart.md) to set up a runtime, worker and dispatcher on Bun or Node.
