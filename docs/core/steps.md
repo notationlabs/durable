@@ -39,7 +39,7 @@ export const deploySite = workflow<{ siteId: string }, void>(async function* (
 
 ## `step.run`
 
-`step.run` executes a synchronous or async function once and records its return value:
+`step.run` runs a synchronous or async function and saves its return value:
 
 ```ts [src/workflows/deploy-site.ts]
 const build = yield* step.run("start-build", async () => {
@@ -50,6 +50,10 @@ const build = yield* step.run("start-build", async () => {
 - The [key]{mark='"start-build"'} is the name of the step.
 - The function [starts the build]{mark="builds.start(siteId)"}.
 - Durable saves the [result]{mark="const build"} under the key.
+
+After the result is saved, a replay returns it and does not run the function again.
+
+If the process stops before the result is saved, the function runs again. For a payment, or anything else that must not happen twice, use [`step.effect`](./external-effects.md).
 
 On both the initial run and every subsequent replay, `step.run` returns the decoded copy of the recorded value so workflow code always observes the same representation.
 

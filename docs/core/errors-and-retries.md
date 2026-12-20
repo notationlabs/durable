@@ -2,66 +2,68 @@
 
 Workflows handle errors with standard `try` and `catch` blocks. When a step throws, Notation Durable records the error as that step's outcome so later [deliveries]{term} throw the same error at the same step without running the step function again. To retry transient failures before throwing to the workflow, throw `RetryableError` inside `step.run`.
 
-```ts [src/workflows/place-order.ts]
+```ts [src/workflows/sync-contact.ts]
 import { RetryableError, workflow } from "@notation/durable";
-import { CardDeclinedError } from "./errors";
+import { InvalidContactError } from "./errors";
 
-export const placeOrder = workflow<{ orderId: string }>(async function* (step, event) {
-  const { orderId } = event.params;
+export const syncContact = workflow<{ customerId: string }>(async function* (step, event) {
+  const { customerId } = event.params;
 
   try {
-    yield* step.run("charge-card", async () => {
-      const result = await payments.charge(orderId);
+    yield* step.run("push-to-crm", async () => {
+      const response = await crm.upsertContact(customerId);
 
-      if (result.status === 503) {
-        throw new RetryableError("Payment gateway unavailable", {
+      if (response.status === 503) {
+        throw new RetryableError("CRM unavailable", {
           maxAttempts: 5,
           retryInterval: 60_000,
         });
       }
 
-      if (result.status === 402) {
-        throw new CardDeclinedError(result.last4);
+      if (response.status === 422) {
+        throw new InvalidContactError(response.field);
       }
     });
   } catch (err) {
-    if (err instanceof CardDeclinedError) {
-      yield* step.run("email-declined", async () => {
-        await mailer.sendCardDeclined(orderId);
+    if (err instanceof InvalidContactError) {
+      yield* step.run("email-support", async () => {
+        await mailer.sendInvalidContact(customerId, err.field);
       });
-      return { status: "declined" };
+      return { status: "invalid" };
     }
     throw err;
   }
 
-  return { status: "paid" };
+  return { status: "synced" };
 });
 ```
 
+The function of a step can run more than once, so it must be safe to repeat. Here, `upsertContact` updates the same contact each time. For a payment, use [`step.effect`](./external-effects.md).
+
 ## Catching step errors across replays
 
-When `charge-card` throws `CardDeclinedError`, Durable saves the error as the step's recorded outcome and throws it into the `catch` block. If the workflow later suspends and [replays]{term}, `charge-card` reads its recorded error and throws it again without calling `payments.charge`.
+When `push-to-crm` throws `InvalidContactError`, Durable saves the error as the step's recorded outcome and throws it into the `catch` block. If the workflow later suspends and [replays]{term}, `push-to-crm` reads its recorded error and throws it again without calling `crm.upsertContact`.
 
-Code outside steps – including code inside a `catch` block – runs on every delivery that reaches it. Keep all side effects such as `mailer.sendCardDeclined` inside `step.run`.
+Code outside steps – including code inside a `catch` block – runs on every delivery that reaches it. Keep all side effects such as `mailer.sendInvalidContact` inside `step.run`.
 
 ## Uncaught failures
 
 An error that escapes the workflow ends the [execution]{term} with status `failed` and stores the error in the execution's `outcome`. This applies both to errors thrown by steps and to errors thrown outside steps.
 
-Callers using `sdk.triggerAndWait` or the HTTP SDK's `waitForResult` reject with the recorded error:
+Callers using `sdk.triggerAndWait` or the HTTP SDK's `waitForResult` reject with the recorded error. Here, the CRM is still unavailable after five attempts. `syncContact` does not handle that error, so the caller receives it:
 
-```ts [src/api/checkout.ts]
-import { CardDeclinedError } from "../workflows/errors";
-import { sdk } from "../durable/sdk";
+```ts [src/api/sync-contact.ts]
+import { RetryableError } from "@notation/durable";
+import { sdk } from "../durable/client";
 
 try {
   await sdk.triggerAndWait({
-    workflowId: "place-order",
-    params: { orderId: "order-42" },
+    workflowId: "sync-contact",
+    params: { customerId: "customer-42" },
   });
 } catch (err) {
-  if (err instanceof CardDeclinedError) {
-    console.log(`Declined card ending ${err.last4}`);
+  if (err instanceof RetryableError) {
+    console.log(`Could not sync the contact: ${err.message}`);
   }
 }
 ```
@@ -84,22 +86,15 @@ Properties whose values are not durable – such as functions or unserializable 
 Throw `RetryableError` from a `step.run` callback when a transient failure should re-run the step before failing:
 
 ```ts [src/workflows/sync-contact.ts]
-import { RetryableError, workflow } from "@notation/durable";
+yield* step.run("push-to-crm", async () => {
+  const response = await crm.upsertContact(customerId);
 
-export const syncContact = workflow<{ customerId: string }>(async function* (step, event) {
-  const customer = yield* step.run("load-customer", async () => {
-    return await db.customers.find(event.params.customerId);
-  });
-
-  yield* step.run("push-to-crm", async () => {
-    const response = await crm.upsertContact(customer);
-    if (response.status === 503) {
-      throw new RetryableError("CRM unavailable", {
-        maxAttempts: 4,
-        retryInterval: 30_000,
-      });
-    }
-  });
+  if (response.status === 503) {
+    throw new RetryableError("CRM unavailable", {
+      maxAttempts: 5,
+      retryInterval: 60_000,
+    });
+  }
 });
 ```
 
@@ -131,16 +126,18 @@ To preserve `instanceof` checks across replays and SDK boundaries for your own e
 ```ts [src/workflows/errors.ts]
 import { registerErrorClass } from "@notation/durable";
 
-export class CardDeclinedError extends Error {
-  code = "CARD_DECLINED";
+export class InvalidContactError extends Error {
+  code = "INVALID_CONTACT";
+  field: string;
 
-  constructor(public last4: string) {
-    super(`Card ending ${last4} was declined`);
-    this.name = "CardDeclinedError";
+  constructor(field: string) {
+    super(`The CRM rejected the field "${field}"`);
+    this.name = "InvalidContactError";
+    this.field = field;
   }
 }
 
-registerErrorClass("CardDeclinedError", CardDeclinedError);
+registerErrorClass("InvalidContactError", InvalidContactError);
 ```
 
 Registration applies per process. Registering the class at module top level ensures workers, HTTP servers, and SDK callers revive the class whenever they import the module.

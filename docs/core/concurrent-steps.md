@@ -53,52 +53,56 @@ A branch passed to `step.all` or `step.race` must be a step generator:
 
 Code inside an `async function*` branch outside `yield*` steps re-executes on every delivery, just like code outside steps in the workflow body. A branch can update local variables between steps so downstream `catch` blocks make identical decisions on [replay]{term}:
 
-```ts [src/workflows/pay-and-ship.ts]
+```ts [src/workflows/reserve-and-ship.ts]
 import { workflow } from "@notation/durable";
 
-export const payAndShip = workflow<{ orderId: string }>(async function* (step, event) {
-  let charged = false;
+export const reserveAndShip = workflow<{ orderId: string }>(async function* (step, event) {
+  let reserved = false;
 
   try {
-    yield* step.all("pay-and-ship", [
+    yield* step.all("reserve-and-ship", [
       (async function* () {
-        yield* step.run("charge", () => payments.charge(event.params.orderId));
-        charged = true;
+        yield* step.run("reserve", () => warehouse.reserve(event.params.orderId));
+        reserved = true;
       })(),
       step.run("ship", () => courier.ship(event.params.orderId)),
     ]);
   } catch {
-    if (charged) {
-      yield* step.run("refund", () => payments.refund(event.params.orderId));
+    if (reserved) {
+      yield* step.run("release", () => warehouse.release(event.params.orderId));
     }
   }
 });
 ```
 
+A step can run more than once, so each service uses the order ID to ignore a repeated request.
+
 ### Variables shared between branches
 
-The `charged` example is safe for these reasons:
+The `reserved` example is safe for these reasons:
 
-- Only one branch writes `charged`.
-- The write comes after a recorded step, so replay sets `charged` again when it replays that step.
-- The `catch` block reads `charged` only after `step.all` has finished, so every branch has stopped by then.
+- Only one branch writes `reserved`.
+- The write comes after a recorded step, so replay sets `reserved` again when it replays that step.
+- The `catch` block reads `reserved` only after `step.all` has finished, so every branch has stopped by then.
 
-Durable does not record a variable that branches share, and does not control the order in which branches reach it. If a branch reads the variable while another branch that writes it is still running, replay can take a different path from the first delivery. In this example, the second branch reads `charged` after its `pack` step, while the first branch may still be running `charge`:
+The example does not cover every failure. If `ship` fails while `reserve` is still running, `step.all` stops that branch after its step, so `reserved` stays false and the stock is not released. With [`mode: "settle"`](#stepall-modes-and-concurrency), `step.all` waits for every branch, so you can check what happened in each of them.
+
+Durable does not record a variable that branches share, and does not control the order in which branches reach it. If a branch reads the variable while another branch that writes it is still running, replay can take a different path from the first delivery. In this example, the second branch reads `reserved` after its `label` step, while the first branch may still be running `reserve`:
 
 ::dont[Don't read a variable that another branch can still change]
 
-```ts [src/workflows/pay-and-ship.ts]
-// Wrong: whether ship runs depends on which branch reaches charged first
-let charged = false;
+```ts [src/workflows/reserve-and-ship.ts]
+// Wrong: whether ship runs depends on which branch reaches reserved first
+let reserved = false;
 
-yield* step.all("pay-and-ship", [
+yield* step.all("reserve-and-ship", [
   (async function* () {
-    yield* step.run("charge", () => payments.charge(event.params.orderId));
-    charged = true;
+    yield* step.run("reserve", () => warehouse.reserve(event.params.orderId));
+    reserved = true;
   })(),
   (async function* () {
-    yield* step.run("pack", () => warehouse.pack(event.params.orderId));
-    if (charged) {                                              // <- read while charge may still run
+    yield* step.run("label", () => courier.createLabel(event.params.orderId));
+    if (reserved) {                                              // <- read while reserve may still run
       yield* step.run("ship", () => courier.ship(event.params.orderId));
     }
   })(),
@@ -107,11 +111,11 @@ yield* step.all("pay-and-ship", [
 
 ::
 
-On the first delivery, `pack` can finish before `charge`, so `charged` is still false and `ship` does not run. On a later delivery, both recorded steps return at once during replay, so `charge` can finish first, and `ship` then runs as a new step. The replay makes a different choice from the first delivery, and Durable does not raise a replay error. The same applies to `step.race` and `step.dag`.
+On the first delivery, `label` can finish before `reserve`, so `reserved` is still false and `ship` does not run. On a later delivery, both recorded steps return at once during replay, so `reserve` can finish first, and `ship` then runs as a new step. The replay makes a different choice from the first delivery, and Durable does not raise a replay error. The same applies to `step.race` and `step.dag`.
 
 To share data between branches safely, use one of these patterns:
 
-- **Read after the combinator** – Read the variable only after `step.all`, `step.race` or `step.dag` has returned or thrown, as the `catch` block does in the `charged` example.
+- **Read after the combinator** – Read the variable only after `step.all`, `step.race` or `step.dag` has returned or thrown, as the `catch` block does in the `reserved` example.
 - **Return values from branches** – Return the value from the branch and read it from the combinator's result, which Durable rebuilds from recorded steps.
 - **Order the branches** – If one branch must wait for another branch's result, use [`step.dag`](#stepdag) with an edge between them, or run the two steps one after the other.
 
@@ -343,57 +347,57 @@ Dependents of a node receive the same value, so a dependent must not mutate it. 
 
 **Rule 4: Nodes whose `run` functions capture the same variable must be chained.** A `run` function can capture variables from the code around it, such as a variable declared in the workflow body or in `build`, a module-level variable, or an object passed in from outside the workflow. `step.dag` only sees what you pass to `node`, which is the ID, the dependency handles and `run`. It cannot tell that two `run` functions capture the same variable, and it does not record the variable. A variable declared in the workflow body or in `build` starts empty again on every delivery, and a module-level variable keeps whatever earlier deliveries in the same process left in it.
 
-In this example, `charge` and `ship` both capture `charged`. There is no edge between them, so they run in parallel:
+In this example, `reserve` and `ship` both capture `reserved`. There is no edge between them, so they run in parallel:
 
 ::dont[Don't share a variable between nodes that run in parallel]
 
-```ts [src/workflows/pay-and-ship.ts]
-yield* step.dag("pay-and-ship", (node) => {
-  let charged = false;
+```ts [src/workflows/reserve-and-ship.ts]
+yield* step.dag("reserve-and-ship", (node) => {
+  let reserved = false;
 
-  const charge = node("charge", async function* () {
-    yield* step.run("charge", () => payments.charge(orderId));
-    charged = true;
+  const reserve = node("reserve", async function* () {
+    yield* step.run("reserve", () => warehouse.reserve(orderId));
+    reserved = true;
   });
   const ship = node("ship", async function* () {
-    yield* step.run("pack", () => warehouse.pack(orderId));
-    if (charged) {                               // <- charge may still run
+    yield* step.run("label", () => courier.createLabel(orderId));
+    if (reserved) {                               // <- reserve may still run
       yield* step.run("ship", () => courier.ship(orderId));
     }
   });
-  return { charge, ship };
+  return { reserve, ship };
 });
 ```
 
 ::
 
-If `charge` takes longer than `pack`, a replay takes a different path from the first run, and Durable does not raise a replay error:
+If `reserve` takes longer than `label`, a replay takes a different path from the first run, and Durable does not raise a replay error:
 
 | | First run | Replay |
 | :--- | :--- | :--- |
-| When `pack` finishes, `charge` is | still running | already saved |
-| `charged` is | `false` | `true` |
+| When `label` finishes, `reserve` is | still running | already saved |
+| `reserved` is | `false` | `true` |
 | The `ship` step | is skipped | [runs]{wrong} |
 
 Give each node that captures the variable an edge to the node declared before it. Each node then starts only after the previous one has returned, so the nodes use the variable one at a time and in the same order on every delivery:
 
-::do[Add an edge, so that `ship` waits for `charge`]
+::do[Add an edge, so that `ship` waits for `reserve`]
 
-```ts [src/workflows/pay-and-ship.ts]
-yield* step.dag("pay-and-ship", (node) => {
-  let charged = false;
+```ts [src/workflows/reserve-and-ship.ts]
+yield* step.dag("reserve-and-ship", (node) => {
+  let reserved = false;
 
-  const charge = node("charge", async function* () {
-    yield* step.run("charge", () => payments.charge(orderId));
-    charged = true;
+  const reserve = node("reserve", async function* () {
+    yield* step.run("reserve", () => warehouse.reserve(orderId));
+    reserved = true;
   });
-  const ship = node("ship", [charge], async function* () {  // <- the edge
-    yield* step.run("pack", () => warehouse.pack(orderId));
-    if (charged) {                               // <- true on every delivery
+  const ship = node("ship", [reserve], async function* () {  // <- the edge
+    yield* step.run("label", () => courier.createLabel(orderId));
+    if (reserved) {                               // <- true on every delivery
       yield* step.run("ship", () => courier.ship(orderId));
     }
   });
-  return { charge, ship };
+  return { reserve, ship };
 });
 ```
 
