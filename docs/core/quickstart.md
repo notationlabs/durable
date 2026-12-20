@@ -17,7 +17,7 @@ Notation Durable logs through a `pino` logger created and passed by your applica
 | Bun | 1.3 |
 | Node | 22.13 |
 
-Durable uses each runtime's built-in SQLite module – `bun:sqlite` on Bun and `node:sqlite` on Node – so no separate SQLite driver package is needed. Node 22.13 through 22.17 require `--experimental-strip-types` to execute TypeScript files directly, while Bun 1.3 and Node 22.18+ run them without flags. See [Bun/Node](../environments/bun-and-node.md) for Node import and TypeScript configuration differences.
+Durable uses each runtime's built-in SQLite module – `bun:sqlite` on Bun and `node:sqlite` on Node – so no separate SQLite driver package is needed. Bun runs TypeScript files directly. Node 22.18 and later 22 versions do too, and so do Node 23.6 and newer. Node 22.13 to 22.17 need the `--experimental-strip-types` flag. See [Bun/Node](../environments/bun-and-node.md) for Node import and TypeScript configuration differences.
 
 ## Project setup
 
@@ -95,7 +95,7 @@ import { runtime } from "./runtime";
 
 const logger = pino({ level: "warn" });
 
-const invoker = createWorkflowInvoker({
+export const invoker = createWorkflowInvoker({
   workerPath: new URL("./worker.ts", import.meta.url).href,
   logger,
 });
@@ -152,7 +152,7 @@ Notice that `sdk.triggerAndWait` does not run workflow code inside `src/main.ts`
 `createWorkflowInvoker` runs every delivery in a dedicated child process instead of executing workflow generators inside your main application process:
 
 - **Fault isolation** – An uncaught crash, memory spike, or CPU-heavy step inside a workflow cannot take down your server or corrupt other in-flight deliveries.
-- **Clean interruption** – If a delivery stalls or the parent process shuts down, the invoker terminates the worker process directly so step code stops immediately and cannot write stale results.
+- **Clean interruption** – If the parent process crashes, its workers exit and save no more steps. In a normal shutdown, `dispatcher.stop()` waits for running deliveries to finish.
 - **Zero idle processes** – Once a delivery reaches `step.delay` or another wait point, it reports `suspended` and the worker exits. During the three-second delay in `onboarding`, no worker process exists in memory; when the delay elapses, the dispatcher starts a new worker that replays `send-welcome` from its saved record and runs `send-tips`.
 
 ## Run the workflow

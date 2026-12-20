@@ -92,7 +92,11 @@ When a step returns a non-durable value at runtime, Durable records `WorkflowVal
 import { WorkflowValueError, workflow } from "@notation/durable";
 
 class StockHold {
-  constructor(public id: string) {}
+  id: string;
+
+  constructor(id: string) {
+    this.id = id;
+  }
 }
 
 export const reserveStock = workflow(async function* (step) {
@@ -139,10 +143,13 @@ import { WorkflowValueError, workflow } from "@notation/durable";
 import * as v from "valibot";
 
 class Money {
-  constructor(
-    public readonly amount: string,
-    public readonly currency: string
-  ) {}
+  readonly amount: string;
+  readonly currency: string;
+
+  constructor(amount: string, currency: string) {
+    this.amount = amount;
+    this.currency = currency;
+  }
 }
 
 const MoneySchema = v.pipe(

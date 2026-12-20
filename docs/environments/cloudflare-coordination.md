@@ -2,7 +2,7 @@
 
 Cloudflare Durable Objects coordinate Notation Durable's execution records, step records, [stores]{term}, [effects]{term="external effect"}, and joins using transactional SQLite storage. When workflows execute on [Cloudflare](./cloudflare-execution.md), `DispatcherObject` provides this coordination automatically. When workflows execute on [Bun/Node](./bun-and-node.md) across multiple machines, laptops, or CI runners, deploy `RuntimeObject` as a remote store and connect each process over WebSocket with `connectRemoteRuntime`.
 
-Swapping a Bun/Node process from [Local SQLite](./local-sqlite.md) to Cloudflare coordination changes only how the [runtime]{term} is created:
+To move a Bun/Node process from [Local SQLite](./local-sqlite.md) to Cloudflare coordination, create the [runtime]{term} with `connectRemoteRuntime`. Also set a slower [`pollInterval`](#waiting-for-a-result) on the SDK. Your workflows stay the same.
 
 ::code-group
 

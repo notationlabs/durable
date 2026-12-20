@@ -40,7 +40,7 @@ export const holdSeats = workflow<{ bookingId: string; seats: string[] }>(
 Call `sdk.cancel(executionId, options?)` on either the [Local SDK](./local-sdk.md) or [HTTP SDK](./http-sdk.md). `cancel` records the request, makes the execution due when graceful, and returns without waiting for the workflow to stop:
 
 ```ts [src/api/cancel-booking.ts]
-import { sdk } from "../durable/sdk";
+import { sdk } from "../durable/client";
 
 const result = await sdk.cancel("booking-42", { reason: "abandoned" });
 
@@ -147,7 +147,7 @@ A combinator whose decision was already recorded before cancellation replays nor
 When cleanup steps are stuck or immediate termination is required, pass `{ force: true }`:
 
 ```ts [src/api/force-cancel.ts]
-import { sdk } from "../durable/sdk";
+import { sdk } from "../durable/client";
 
 const view = await sdk.cancel("booking-42", {
   reason: "operator-abort",

@@ -99,7 +99,8 @@ Each check follows the predicate's return value or thrown error:
 | :--- | :--- |
 | Returns true | Completes with `void` and advances the workflow |
 | Returns false | Retries every `retryInterval` ms until `maxAttempts` checks fail with `RetryableError` |
-| Throws an error | Records the error and throws without further attempts |
+| Throws `RetryableError` | Retries with the `maxAttempts` and `retryInterval` of that error |
+| Throws any other error | Records the error and throws without further attempts |
 
 Both `RetryableError` and errors thrown by the predicate can be caught with `try` / `catch`.
 
@@ -186,7 +187,7 @@ for (const invoice of overdue) {
 }
 ```
 
-Every step other than `step.run`, `step.delay`, `step.poll`, and untimed `store.when` requires an explicit key.
+Every step other than `step.run`, `step.delay`, `step.poll`, `store.get`, and untimed `store.when` requires an explicit key.
 
 ### Keyless steps
 

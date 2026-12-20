@@ -150,7 +150,7 @@ import { runtime } from "./runtime";
 
 const logger = pino({ level: "warn" });
 
-const invoker = createWorkflowInvoker({
+export const invoker = createWorkflowInvoker({
   workerPath: process.env.DURABLE_WORKER_PATH ?? new URL("./worker.ts", import.meta.url).href,
   logger,
 });
@@ -172,11 +172,13 @@ DURABLE_WORKER_PATH=dist/durable/worker.js bun dist/server.js
 
 | Node version | Command |
 | :--- | :--- |
-| Node 24 and newer | `node src/server.ts` |
-| Node 22.18 to 23 | `node src/server.ts` |
 | Node 22.13 to 22.17 | `node --experimental-strip-types src/server.ts` |
+| Node 22.18 and later 22 versions | `node src/server.ts` |
+| Node 23.6 and newer | `node src/server.ts` |
 
-On Node 22, `node:sqlite` prints an `ExperimentalWarning` from both the server and every forked worker. Because `createWorkflowInvoker` forwards parent Node flags to child workers, pass `--disable-warning=ExperimentalWarning` once to silence it everywhere:
+Node 23.0 to 23.5 also need experimental flags. Node 23 is no longer supported, so use a newer version.
+
+On Node 22 and some later versions, `node:sqlite` prints an `ExperimentalWarning` from both the server and every forked worker. Because `createWorkflowInvoker` forwards parent Node flags to child workers, pass `--disable-warning=ExperimentalWarning` once to silence it everywhere:
 
 ```sh [Terminal]
 node --disable-warning=ExperimentalWarning src/server.ts
