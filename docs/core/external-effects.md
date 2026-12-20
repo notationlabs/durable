@@ -1,6 +1,6 @@
 # External Effects
 
-`step.run` executes step callbacks at least once, which creates a double-execution hazard for irreversible side effects such as charging a payment card. `step.effect` closes that gap by recording intent before calling the external API and checking the external system before ever running the operation a second time.
+Some operations must not happen twice, such as charging a payment card. `step.run` can run its function again after a crash, so it is not safe for these operations. Use `step.effect` instead. It checks whether the operation already happened before it tries again. The external system must [support this check](#idempotency-requirements-on-the-external-api).
 
 ## The double-execution hazard
 
@@ -25,15 +25,17 @@ export const unsafeCheckout = workflow<{ orderId: string; amount: number }>(
 
 ::
 
-If the worker crashes or loses its [lease]{term} after `payments.charge` succeeds at the payment provider – but before Notation Durable writes the step record – the step has no recorded outcome. On the next [delivery]{term}, `step.run` runs the callback again and charges the card twice.
+The worker can crash or lose its [lease]{term} after the customer is charged, but before Durable saves the result. In the next [delivery]{term}, the step has no saved result, so `step.run` runs the function again and charges the card twice.
 
-`step.effect` prevents the duplicate charge by separating **checking what happened** (`lookup`) from **executing the operation** (`perform`).
+`step.effect` takes two functions instead of one. `perform` makes the charge, and `lookup` checks whether the charge was made.
 
 ## Defining an effect with `step.effect`
 
-Pass a non-empty `stepKey` and an effect descriptor to `step.effect`:
+Give `step.effect` a [step key]{term} and an object that describes the operation:
 
 ::do[`step.effect` looks for an earlier charge before it charges again]
+
+::code-notes
 
 ```ts [src/workflows/charge-order.ts]
 import { workflow } from "@notation/durable";
@@ -69,50 +71,38 @@ export const chargeOrder = workflow<{ orderId: string; amount: number }>(
 );
 ```
 
+- `effectId:`: Identifies this charge in every execution, and in the payment system.
+- `operation:` to `input:`: Describe the request. Durable saves them, and throws an error if they change for the same `effectId`.
+- `retryIn:`: The time in milliseconds to wait before the next attempt, when the result is not known.
+- `lookup:` to `},`: Asks the payment system whether an earlier attempt made the charge.
+- `perform:` to `},`: Makes the charge. The `effectId` is the idempotency key, so the payment system can recognise a repeated request.
+
 ::
 
-| Field | Description |
-| :--- | :--- |
-| `effectId` | Non-empty string naming the operation in the external system |
-| `operation` | Non-empty string naming the version of `input`, `lookup`, and `perform` |
-| `input` | Plain durable object describing the request arguments |
-| `retryIn` | Finite non-negative milliseconds to wait before re-checking an uncertain attempt |
-| `lookup` | Async function taking `effectId` and reporting the external state |
-| `perform` | Async function taking `effectId` and executing the external operation |
-| `failsOn` | Predicate identifying definite failure errors thrown by `perform` |
-| `maxAttempts` | Positive integer limit on uncertain attempts before throwing `EFFECT_OUTCOME_UNKNOWN` |
+::
 
-`failsOn` and `maxAttempts` are optional. When `maxAttempts` is omitted, the step keeps polling at the configured retry interval until lookup or perform settles or definitely fails.
-
-Input objects and the results returned by `perform` and `lookup` must be [durable values](./step-values.md). A `perform` callback that returns nothing settles the effect with `undefined`.
+The `input`, and the results of `perform` and `lookup`, must be [durable values](./step-values.md). If `perform` returns nothing, the result of the step is `undefined`.
 
 ### `stepKey` vs `effectId`
 
-`stepKey` identifies a step inside one workflow execution, whereas `effectId` identifies the operation globally across executions, retries, and external tools. Construct `effectId` from the stable domain identifiers for that operation – such as account, action, and order ID – and never reuse an `effectId` for a different operation.
+The step key identifies a step in one execution. The `effectId` identifies the operation everywhere, in all executions and in the external system.
 
-Effect records outlive individual workflow executions. Cancelling an execution while an effect is pending does not abort the external operation or delete the effect record.
+Build the `effectId` from values that do not change, such as the account, the action and the order ID. Never use the same `effectId` for a different operation.
+
+Durable keeps the record of an effect after the execution ends. If you cancel an execution while the result is not known, the external operation does not stop, and the record stays.
 
 ## Decision flow
 
-Durable stores a persistent record for each `effectId`. On the first run, Durable marks the `effectId` pending before calling `perform`; on any later attempt where the record is still pending, Durable calls `lookup` first so it never blindly runs `perform` twice.
+Durable keeps a record for each `effectId`. When a workflow reaches `step.effect`:
 
-```mermaid [step.effect decision flow]
-flowchart TD
-  Start["Enter step.effect"] --> Cached{"Step recorded under stepKey?"}
-  Cached -- "Yes" --> Replay["Return or throw recorded step outcome"]
-  Cached -- "No" --> EffectState{"Record state for effectId"}
-  EffectState -- "settled or failed" --> RecordStep["Record step and return or throw"]
-  EffectState -- "new" --> Perform["Call perform(effectId)"]
-  EffectState -- "pending" --> Lookup["Call lookup(effectId)"]
-  Lookup -- "settled or failed" --> Settle["Settle effect and record step"]
-  Lookup -- "not-found" --> Perform
-  Lookup -- "unknown or throws" --> Suspend["Wait retryIn ms or fail if maxAttempts reached"]
-  Perform -- "returns result" --> Settle
-  Perform -- "failsOn(err) is true" --> Settle
-  Perform -- "other error" --> Suspend
-```
+1. If the `effectId` is new, Durable saves it as pending, and then calls `perform`.
+2. If it is still pending from an earlier attempt, for example after a crash, Durable calls `lookup` first. It calls `perform` again only when `lookup` returns `not-found`.
+3. If the result is still not known, the workflow waits for `retryIn`, and then continues from step 2.
+4. When the result is known, Durable saves it, and the step returns the result or throws the error.
 
-`lookup(effectId)` must resolve to one of four `EffectLookup` outcomes:
+A saved result or failure is permanent. Every step or execution with the same `effectId` gets it, and Durable does not call `lookup` or `perform` again.
+
+`lookup` must return one of these `EffectLookup` values:
 
 | Status | Meaning |
 | :--- | :--- |
@@ -121,64 +111,53 @@ flowchart TD
 | `{ status: "not-found" }` | No operation was accepted, none is running, and none can still complete |
 | `{ status: "unknown" }` | External state is not yet determinable |
 
-Once an effect settles with a result or definite failure, its record is permanent. Any step or execution sharing that `effectId` receives the stored outcome without calling `lookup` or `perform` again.
+If `lookup` throws an error, Durable treats the result as not known.
 
 ## Definite failures and uncertain retries
 
-By default, any error thrown by `perform` – such as a network timeout, socket hang-up, or 5xx response – leaves the outcome **uncertain**. Durable suspends the step for `retryIn` milliseconds and calls `lookup` on the next delivery.
+An error from `perform` does not prove that the operation failed. After a timeout, for example, the customer may or may not have been charged. Durable therefore waits for `retryIn` after any error, and then calls `lookup`.
 
-Use `failsOn` to mark errors that prove the external operation did not happen and never will, such as a declined card or invalid payment token:
+The optional fields `failsOn` and `maxAttempts` change this.
 
-```ts [src/workflows/charge-with-fails-on.ts]
-import { WorkflowEffectError, workflow } from "@notation/durable";
+### Failures that are certain
 
-class CardDeclinedError extends Error {
-  code = "CARD_DECLINED";
-}
+Some errors prove that the operation did not happen and never will, such as a declined card. Return `true` from `failsOn` for these errors:
 
-export const chargeOrder = workflow<{ orderId: string; amount: number }>(
-  async function* (step, event) {
-    try {
-      return yield* step.effect("charge", {
-        effectId: `acme:charge:order-${event.params.orderId}`,
-        operation: "charge-v1",
-        input: { amount: event.params.amount },
-        retryIn: 60_000,
-        maxAttempts: 5,
-
-        lookup: async (effectId) => {
-          const found = await payments.findByIdempotencyKey(effectId);
-          return found
-            ? { status: "settled", result: found }
-            : { status: "not-found" };
-        },
-
-        perform: async (effectId) => {
-          return await payments.charge({
-            orderId: event.params.orderId,
-            amount: event.params.amount,
-            idempotencyKey: effectId,
-          });
-        },
-
-        failsOn: (err) => err instanceof CardDeclinedError,
-      });
-    } catch (err) {
-      if (err instanceof WorkflowEffectError && err.code === "EFFECT_OUTCOME_UNKNOWN") {
-        // Outcome remained unknown after 5 attempts; escalate for manual reconciliation.
-        return { status: "needs-review" as const };
-      }
-      throw err;
-    }
-  }
-);
+```ts [src/workflows/charge-order.ts]
+const charge = yield* step.effect("charge", {
+  // ...the fields from the first example
+  failsOn: (err) => err instanceof CardDeclinedError, // [!code highlight]
+});
 ```
 
-When `perform` throws an error and `failsOn(err)` returns `true`, Durable settles the effect as failed, records the error on the step, and throws it into workflow code. Retrying a definitely failed operation requires a new `effectId`.
+Durable saves the failure, and the step throws the error. To try the operation again, use a new `effectId`.
 
-Return `false` from `failsOn` for timeouts, connection resets, and ambiguous server errors; Durable never invokes `failsOn` for errors thrown by `lookup`.
+Return `false` for timeouts, lost connections and unclear server errors. Durable calls `failsOn` only for errors from `perform`, not for errors from `lookup`.
 
-When `maxAttempts` uncertain attempts finish without settling, `step.effect` stops waiting and throws `WorkflowEffectError` with code `EFFECT_OUTCOME_UNKNOWN` while leaving the effect record pending. Setting `maxAttempts` to 1 throws `EFFECT_OUTCOME_UNKNOWN` immediately on the first uncertain attempt without suspending.
+### A limit on attempts
+
+Without a limit, the step tries again until the result is known. Set `maxAttempts` to stop earlier, and handle the error:
+
+```ts [src/workflows/charge-order.ts]
+try {
+  return yield* step.effect("charge", {
+    // ...the fields from the first example
+    maxAttempts: 5, // [!code highlight]
+  });
+} catch (err) {
+  if (
+    err instanceof WorkflowEffectError &&
+    err.code === "EFFECT_OUTCOME_UNKNOWN"
+  ) {
+    return { status: "needs-review" as const };
+  }
+  throw err;
+}
+```
+
+After five attempts without a known result, the step throws a `WorkflowEffectError`. The customer may have been charged, so a person has to check. The record of the effect stays pending.
+
+With `maxAttempts: 1`, the step throws this error after the first attempt, without waiting.
 
 ## Idempotency requirements on the external API
 
@@ -196,8 +175,15 @@ Durable validates effect descriptors and tracks request consistency across deliv
 
 | [Code]{copy} | Cause |
 | :--- | :--- |
-| `INVALID_EFFECT_REQUEST` | Descriptor fields or `input` failed validation |
+| `INVALID_EFFECT_REQUEST` | A field is missing or has an invalid value |
 | `EFFECT_REQUEST_MISMATCH` | `operation` or `input` changed for an existing `effectId` |
+
+These values are valid:
+
+- `effectId` and `operation` are strings that are not empty.
+- `input` is a plain object of durable values.
+- `retryIn` is a finite number that is not negative.
+- `maxAttempts` is a positive integer.
 
 If a deploy changes the operation name or input payload for an already-recorded effect ID – such as changing the charge amount without changing the ID – `step.effect` throws `WorkflowEffectError` with `EFFECT_REQUEST_MISMATCH` before calling `lookup` or `perform`.
 
