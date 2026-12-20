@@ -29,7 +29,7 @@ export const onboarding = workflow<{ email: string }, void>(async function* (
   yield* step.delay("wait-three-days", THREE_DAYS_MS);
 
   yield* step.run("send-tips", async () => {
-    await sendEmail(email, "Three tips for your first week");
+    await sendEmail(email, "Tips for your first week");
   });
 });
 ```

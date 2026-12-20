@@ -22,7 +22,7 @@ export const onboarding = workflow<{ email: string }>(async function* (step, eve
   yield* step.delay("wait", 3 * 24 * 60 * 60 * 1000);
 
   yield* step.run("send-tips", async () => {
-    await sendEmail(email, "Three tips for your first week");
+    await sendEmail(email, "Tips for your first week");
   });
 });
 ```
