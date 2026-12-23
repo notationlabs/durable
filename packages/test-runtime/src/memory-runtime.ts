@@ -1,4 +1,4 @@
-import { Runtime, type RuntimeOptions } from "@yieldstar/core";
+import { Runtime, type RuntimeOptions } from "@durable/core";
 import { MemoryEffectClient } from "./memory-effect";
 import { MemoryExecutionClient } from "./memory-execution";
 import { MemoryHeapClient } from "./memory-heap";
@@ -22,7 +22,7 @@ export class MemoryRuntime extends Runtime {
     this.executions = new MemoryExecutionClient({
       clock: this.clock,
       onTerminal: (executionId) => this.joins.wakeWaiters(executionId),
-      onForceCancelled: (executionId) => {
+      onEndedOutsideDelivery: (executionId) => {
         this.stores.deleteWaitersForExecution(executionId);
         this.effects.deleteWaitersForExecution(executionId);
         this.joins.deleteWaitersForExecution(executionId);
@@ -46,6 +46,7 @@ export class MemoryRuntime extends Runtime {
       readWorkflowVersion: (executionId) => this.executions.readWorkflowVersion(executionId),
       recordWorkflowVersion: (executionId, workflowVersion) =>
         this.executions.recordWorkflowVersion(executionId, workflowVersion),
+      onProgress: (executionId) => this.executions.recordProgress(executionId),
     });
   }
 }

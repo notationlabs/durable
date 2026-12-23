@@ -3,10 +3,10 @@ import type {
   ExecutionState,
   PreparedExecutionListRequest,
   SequencedExecutionState,
-} from "@yieldstar/core";
-import { nextClaimAt } from "@yieldstar/core";
+} from "@durable/core";
+import { nextClaimAt } from "@durable/core";
 import type { SqliteDriver, SqliteParameters } from "../sqlite-driver";
-import { addMissingColumns } from "../sqlite-transaction";
+import { runTransaction } from "../sqlite-transaction";
 
 class ExecutionRow {
   execution_id!: string;
@@ -22,6 +22,7 @@ class ExecutionRow {
   lease_token!: number;
   lease_expires_at!: number | null;
   unacknowledged_delivery_count!: number;
+  expired_delivery_count!: number;
   redeliver_at!: number | null;
   next_claim_at!: number | null;
   parent_execution_id!: string | null;
@@ -93,47 +94,61 @@ export class ExecutionsDao {
       CREATE INDEX IF NOT EXISTS idx_executions_status
       ON executions(status);
     `);
-    this.setupCancellation();
-    this.setupReplayStability();
+    this.setupAddedColumns();
   }
 
   /**
-   * Adds the workflow version and divergence columns if missing. Every
-   * process sharing the file must support divergence before a diverged
-   * execution is parked, or it delivers that execution again.
+   * Adds the columns added since the table was first created, and the child
+   * and diverged indexes, if missing, under the write lock so processes
+   * opening the file together add them once. Every process sharing the file
+   * must support cancellation before anything calls `cancel`, must count
+   * expired deliveries before any dispatcher sets a delivery limit, and must
+   * support divergence before a diverged execution is parked, or it delivers
+   * that execution again.
    */
-  private setupReplayStability() {
-    addMissingColumns(this.db, "executions", [
-      "workflow_version INTEGER",
-      "divergence_code TEXT",
-      "divergence_step_key TEXT",
-      "divergence_message TEXT",
-      "divergence_detected_at INTEGER",
-    ]);
-    // Operators list diverged executions after each deploy, and few rows
-    // have a divergence.
-    this.db.run(`
-      CREATE INDEX IF NOT EXISTS idx_executions_diverged
-      ON executions(divergence_code) WHERE divergence_code IS NOT NULL;
-    `);
-  }
-
-  /**
-   * Adds the cancellation columns and child index if missing. Every process
-   * sharing the file must support cancellation before anything calls `cancel`.
-   */
-  private setupCancellation() {
-    addMissingColumns(this.db, "executions", [
+  private setupAddedColumns() {
+    const columns = [
+      "expired_delivery_count INTEGER NOT NULL DEFAULT 0",
       "parent_detached INTEGER NOT NULL DEFAULT 0",
       "cancellation_reason TEXT",
       "cancellation_source TEXT",
       "cancellation_forced INTEGER",
       "cancellation_requested_at INTEGER",
       "cancellation_delivered_at INTEGER",
-    ]);
+      "begun_lease_token INTEGER",
+      "lease_slot INTEGER",
+      "lease_duration INTEGER",
+      "workflow_version INTEGER",
+      "divergence_code TEXT",
+      "divergence_step_key TEXT",
+      "divergence_message TEXT",
+      "divergence_detected_at INTEGER",
+    ];
+    const missing = () => {
+      const existing = new Set(
+        this.db
+          .query<{ name: string }>(`PRAGMA table_info(executions)`)
+          .all()
+          .map((column) => column.name)
+      );
+      return columns.filter((column) => !existing.has(column.split(" ")[0]));
+    };
+    if (missing().length > 0) {
+      runTransaction(this.db, () => {
+        for (const column of missing()) {
+          this.db.run(`ALTER TABLE executions ADD COLUMN ${column}`);
+        }
+      });
+    }
     this.db.run(`
       CREATE INDEX IF NOT EXISTS idx_executions_parent
       ON executions(parent_execution_id) WHERE parent_execution_id IS NOT NULL;
+    `);
+    // Operators list diverged executions after each deploy, and few rows
+    // have a divergence.
+    this.db.run(`
+      CREATE INDEX IF NOT EXISTS idx_executions_diverged
+      ON executions(divergence_code) WHERE divergence_code IS NOT NULL;
     `);
   }
 
@@ -168,30 +183,132 @@ export class ExecutionsDao {
   }
 
   /**
-   * Up to `limit` claimable execution IDs, earliest due first. `now` is a
-   * millisecond Unix timestamp from the runtime clock. When `executionIds` is
-   * given, only those executions are considered.
+   * Returns up to `limit` claimable execution IDs, earliest due first, or
+   * latest due first when `order` is `"latest"`. `now` is a millisecond Unix
+   * timestamp from the runtime clock. When `executionIds` or `workflowIds` is
+   * given, only the executions that match are considered.
    */
   getClaimableIds(
     now: number,
     limit: number,
-    executionIds?: readonly string[]
+    filter: { executionIds?: readonly string[]; workflowIds?: readonly string[] } = {},
+    order: "earliest" | "latest" = "earliest"
   ) {
+    const direction = order === "latest" ? "DESC" : "ASC";
+    const { executionIds, workflowIds } = filter;
     return this.db
       .query<ExecutionIdRow>(
         `SELECT execution_id FROM executions
          WHERE next_claim_at IS NOT NULL AND next_claim_at <= $now
            AND ($executionIds IS NULL
              OR execution_id IN (SELECT value FROM json_each($executionIds)))
-         ORDER BY next_claim_at, execution_id
+           AND ($workflowIds IS NULL
+             OR +workflow_id IN (SELECT value FROM json_each($workflowIds)))
+         ORDER BY next_claim_at ${direction}, execution_id ${direction}
          LIMIT $limit`
       )
       .all({
         $now: now,
         $limit: limit,
         $executionIds: executionIds ? JSON.stringify(executionIds) : null,
+        $workflowIds: workflowIds ? JSON.stringify(workflowIds) : null,
       })
       .map((row) => row.execution_id);
+  }
+
+  /**
+   * Returns the leases that have not expired at `now`.
+   *
+   * An execution with a lease has a `next_claim_at` until it is terminal, so
+   * the query walks the `next_claim_at` index. No index covers
+   * `lease_expires_at`, so the query visits every execution that is not
+   * terminal. This cost is acceptable because a dispatcher runs the query
+   * only once, when it starts. An index on `lease_expires_at` would add a
+   * row written to every claim and every renewal.
+   */
+  getLiveLeases(now: number) {
+    return this.db
+      .query<
+        Pick<ExecutionRow, "execution_id" | "workflow_id" | "lease_token"> & {
+          lease_expires_at: number;
+          lease_slot: number | null;
+          lease_duration: number | null;
+        }
+      >(
+        `SELECT execution_id, workflow_id, lease_token, lease_expires_at, lease_slot,
+           lease_duration
+         FROM executions
+         WHERE next_claim_at IS NOT NULL AND lease_expires_at > $now`
+      )
+      .all({ $now: now })
+      .map((row) => ({
+        executionId: row.execution_id,
+        workflowId: row.workflow_id,
+        token: Number(row.lease_token),
+        expiresAt: Number(row.lease_expires_at),
+        slot: toNumberOrNull(row.lease_slot),
+        duration: toNumberOrNull(row.lease_duration),
+      }));
+  }
+
+  /**
+   * Returns the row's `lease_duration` if `token` is the row's current lease.
+   * Otherwise returns null.
+   */
+  getLeaseDuration(executionId: string, token: number): number | null {
+    const row = this.db
+      .query<{ lease_duration: number | null }>(
+        `SELECT lease_duration FROM executions
+         WHERE execution_id = $executionId AND lease_token = $token`
+      )
+      .get({ $executionId: executionId, $token: token });
+    return toNumberOrNull(row?.lease_duration ?? null);
+  }
+
+  /**
+   * Records that the delivery under lease `token` has begun. Returns false
+   * if `token` is not the current lease. Also returns false if a delivery
+   * under this lease or a later lease has already begun.
+   */
+  markBegun(executionId: string, token: number): boolean {
+    const { changes } = this.db
+      .query(
+        `UPDATE executions SET begun_lease_token = $token
+         WHERE execution_id = $executionId AND lease_token = $token
+           AND (begun_lease_token IS NULL OR begun_lease_token < $token)`
+      )
+      .run({ $executionId: executionId, $token: token });
+    return Number(changes) > 0;
+  }
+
+  /**
+   * Returns the earliest `next_claim_at` of all executions, or only of the
+   * executions of `workflowIds`. Returns null if no execution is waiting to
+   * be claimed.
+   *
+   * With `workflowIds`, the query walks the `next_claim_at` index and skips
+   * the executions of other workflows. The `+` before `workflow_id` stops
+   * SQLite from using the `workflow_id` index instead. That index also holds
+   * finished executions, so it would be slower.
+   */
+  getEarliestClaimAt(workflowIds?: readonly string[]): number | null {
+    const row = workflowIds
+      ? this.db
+          .query<{ next_claim_at: number | null }>(
+            `SELECT next_claim_at FROM executions
+             WHERE next_claim_at IS NOT NULL
+               AND +workflow_id IN (SELECT value FROM json_each($workflowIds))
+             ORDER BY next_claim_at
+             LIMIT 1`
+          )
+          .get({ $workflowIds: JSON.stringify(workflowIds) })
+      : this.db
+          .query<{ next_claim_at: number | null }>(
+            `SELECT MIN(next_claim_at) AS next_claim_at FROM executions
+             WHERE next_claim_at IS NOT NULL`
+          )
+          .get();
+    return row?.next_claim_at == null ? null : Number(row.next_claim_at);
   }
 
   /**
@@ -255,7 +372,7 @@ export class ExecutionsDao {
         `INSERT INTO executions (
            execution_id, workflow_id, params, context, status, outcome,
            admitted_at, updated_at, due_at, claimed_due_at, lease_token,
-           lease_expires_at, unacknowledged_delivery_count, redeliver_at,
+           lease_expires_at, unacknowledged_delivery_count, expired_delivery_count, redeliver_at,
            next_claim_at, parent_execution_id, parent_step_key,
            parent_detached, cancellation_reason, cancellation_source,
            cancellation_forced, cancellation_requested_at,
@@ -264,7 +381,7 @@ export class ExecutionsDao {
          ) VALUES (
            $executionId, $workflowId, $params, $context, $status, $outcome,
            $admittedAt, $updatedAt, $dueAt, $claimedDueAt, $leaseToken,
-           $leaseExpiresAt, $unacknowledgedDeliveryCount, $redeliverAt,
+           $leaseExpiresAt, $unacknowledgedDeliveryCount, $expiredDeliveryCount, $redeliverAt,
            $nextClaimAt, $parentExecutionId, $parentStepKey,
            $parentDetached, $cancellationReason, $cancellationSource,
            $cancellationForced, $cancellationRequestedAt,
@@ -282,38 +399,45 @@ export class ExecutionsDao {
     return Number(result.changes) === 1;
   }
 
-  /** Leaves the parent link as inserted: it is immutable. */
-  updateState(state: ExecutionState) {
+  /**
+   * Writes only the columns whose values differ between `before` and
+   * `after`. `before` is the state that was read from the row.
+   *
+   * An UPDATE writes every index on each column that it sets, even if the
+   * value does not change. Durable Object storage bills each index entry as
+   * a row written. So the update leaves out the columns that keep their
+   * value, and runs no statement if no column changes. The parent link is
+   * immutable, so it is never written.
+   *
+   * The same statement writes `claim` to `lease_slot` and `lease_duration`.
+   * A null slot clears `lease_slot`. These columns have no index, so writing
+   * them adds no row written.
+   */
+  updateState(
+    before: ExecutionState,
+    after: ExecutionState,
+    claim?: { slot: number | null; duration: number }
+  ) {
+    const previous = toBindings(before);
+    const next = toBindings(after);
+    const changed = UPDATED_COLUMNS.filter(
+      ([parameter]) => previous[parameter] !== next[parameter]
+    );
+    const bindings: SqliteParameters = { $executionId: after.executionId };
+    for (const [parameter] of changed) bindings[parameter] = next[parameter];
+    const columns = changed.map(([parameter, column]) => `${column} = ${parameter}`);
+    if (claim) {
+      bindings.$leaseSlot = claim.slot;
+      bindings.$leaseDuration = claim.duration;
+      columns.push("lease_slot = $leaseSlot", "lease_duration = $leaseDuration");
+    }
+    if (columns.length === 0) return;
     this.db
       .query(
-        `UPDATE executions SET
-           workflow_id = $workflowId,
-           params = $params,
-           context = $context,
-           status = $status,
-           outcome = $outcome,
-           admitted_at = $admittedAt,
-           updated_at = $updatedAt,
-           due_at = $dueAt,
-           claimed_due_at = $claimedDueAt,
-           lease_token = $leaseToken,
-           lease_expires_at = $leaseExpiresAt,
-           unacknowledged_delivery_count = $unacknowledgedDeliveryCount,
-           redeliver_at = $redeliverAt,
-           next_claim_at = $nextClaimAt,
-           cancellation_reason = $cancellationReason,
-           cancellation_source = $cancellationSource,
-           cancellation_forced = $cancellationForced,
-           cancellation_requested_at = $cancellationRequestedAt,
-           cancellation_delivered_at = $cancellationDeliveredAt,
-           workflow_version = $workflowVersion,
-           divergence_code = $divergenceCode,
-           divergence_step_key = $divergenceStepKey,
-           divergence_message = $divergenceMessage,
-           divergence_detected_at = $divergenceDetectedAt
+        `UPDATE executions SET ${columns.join(", ")}
          WHERE execution_id = $executionId`
       )
-      .run(toBindings(state));
+      .run(bindings);
   }
 }
 
@@ -332,6 +456,7 @@ function toState(row: ExecutionRow): ExecutionState {
     leaseToken: Number(row.lease_token),
     leaseExpiresAt: toNumberOrNull(row.lease_expires_at),
     unacknowledgedDeliveryCount: Number(row.unacknowledged_delivery_count),
+    expiredDeliveryCount: Number(row.expired_delivery_count),
     redeliverAt: toNumberOrNull(row.redeliver_at),
     parent:
       row.parent_execution_id !== null && row.parent_step_key !== null
@@ -379,6 +504,7 @@ function toBindings(state: ExecutionState) {
     $leaseToken: state.leaseToken,
     $leaseExpiresAt: state.leaseExpiresAt,
     $unacknowledgedDeliveryCount: state.unacknowledgedDeliveryCount,
+    $expiredDeliveryCount: state.expiredDeliveryCount,
     $redeliverAt: state.redeliverAt,
     $nextClaimAt: nextClaimAt(state),
     $cancellationReason: state.cancellation?.reason ?? null,
@@ -394,6 +520,38 @@ function toBindings(state: ExecutionState) {
     $divergenceDetectedAt: state.divergence?.detectedAt ?? null,
   };
 }
+
+type Bindings = ReturnType<typeof toBindings>;
+
+// The columns that `updateState` can write, each with the parameter that
+// binds it. The ID and the parent link never change, so they are not listed.
+const UPDATED_COLUMNS: readonly (readonly [keyof Bindings, string])[] = [
+  ["$workflowId", "workflow_id"],
+  ["$params", "params"],
+  ["$context", "context"],
+  ["$status", "status"],
+  ["$outcome", "outcome"],
+  ["$admittedAt", "admitted_at"],
+  ["$updatedAt", "updated_at"],
+  ["$dueAt", "due_at"],
+  ["$claimedDueAt", "claimed_due_at"],
+  ["$leaseToken", "lease_token"],
+  ["$leaseExpiresAt", "lease_expires_at"],
+  ["$unacknowledgedDeliveryCount", "unacknowledged_delivery_count"],
+  ["$expiredDeliveryCount", "expired_delivery_count"],
+  ["$redeliverAt", "redeliver_at"],
+  ["$nextClaimAt", "next_claim_at"],
+  ["$cancellationReason", "cancellation_reason"],
+  ["$cancellationSource", "cancellation_source"],
+  ["$cancellationForced", "cancellation_forced"],
+  ["$cancellationRequestedAt", "cancellation_requested_at"],
+  ["$cancellationDeliveredAt", "cancellation_delivered_at"],
+  ["$workflowVersion", "workflow_version"],
+  ["$divergenceCode", "divergence_code"],
+  ["$divergenceStepKey", "divergence_step_key"],
+  ["$divergenceMessage", "divergence_message"],
+  ["$divergenceDetectedAt", "divergence_detected_at"],
+];
 
 function toNumberOrNull(value: number | null) {
   return value === null ? null : Number(value);

@@ -1,17 +1,14 @@
 {
   "extends": "./tsconfig.base.json",
-  "files": [],
-  "references": [
-    { "path": "./packages/core" },
-    { "path": "./packages/yieldstar" },
-    { "path": "./packages/test-invoker" },
-    { "path": "./packages/test-runtime" },
-    { "path": "./packages/test-utils" },
-    { "path": "./packages/http-server" },
-    { "path": "./packages/sqlite-runtime" },
-    { "path": "./packages/runtime-conformance" },
-    { "path": "./packages/worker-invoker" },
-    { "path": "./test" },
-    { "path": "./examples" }
+  "compilerOptions": {
+    // Only bun.ts and the tests get Bun types (test/tsconfig.json), so Bun-only
+    // APIs in the Node-facing packages fail here.
+    "types": ["node"]
+  },
+  "include": ["packages/*/src/**/*.ts"],
+  "exclude": [
+    "packages/sqlite-runtime/src/bun.ts",
+    // Its source imports the built @notation/durable, so tsup checks it during the build.
+    "packages/durable-conformance"
   ]
 }

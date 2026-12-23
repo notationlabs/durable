@@ -6,7 +6,7 @@ import {
   type ExecutionListRequest,
   type Runtime,
   type WorkflowRunOutcome,
-} from "@yieldstar/core";
+} from "@durable/core";
 import { describe, expect, test } from "vitest";
 
 export type ReplayStabilityConformanceHarnessOptions = {

@@ -1,0 +1,42 @@
+{
+  "name": "durable-bench",
+  "main": "worker.ts",
+  "compatibility_date": "2026-10-15",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": true },
+  "workers_dev": true,
+  "durable_objects": {
+    "bindings": [
+      { "name": "INLINE", "class_name": "InlineDispatcher" },
+      { "name": "OBJECT", "class_name": "ObjectDispatcher" },
+      { "name": "WORKFLOW_DO", "class_name": "Workflows" },
+      { "name": "SERVICE", "class_name": "ServiceDispatcher" },
+      { "name": "QUEUE", "class_name": "QueueDispatcher" },
+      { "name": "LEDGER", "class_name": "Ledger" },
+      { "name": "BENCH", "class_name": "Bench" }
+    ]
+  },
+  "services": [
+    { "binding": "WORKFLOW_SERVICE", "service": "durable-bench-service", "entrypoint": "Workflows" }
+  ],
+  "queues": {
+    "producers": [{ "binding": "WORKFLOW_QUEUE", "queue": "durable-bench-deliveries" }]
+  },
+  "workflows": [
+    { "name": "durable-bench-native", "binding": "NATIVE", "class_name": "NativeWorkflow" }
+  ],
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "InlineDispatcher",
+        "ObjectDispatcher",
+        "Workflows",
+        "ServiceDispatcher",
+        "QueueDispatcher",
+        "Ledger",
+        "Bench"
+      ]
+    }
+  ]
+}

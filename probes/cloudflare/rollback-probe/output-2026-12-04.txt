@@ -1,0 +1,453 @@
+
+ RUN  v4.1.12 probes/cloudflare/rollback-probe
+
+ ✓ rollback.probe.mts > the cases cover every served method that writes 1ms
+stdout | rollback.probe.mts > when the reply row write throws > 'executions.admit' leaves none of its writes
+[the reply row write throws] executions.admit: UNIQUE constraint failed: runtime_replies.call_id: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_PRIMARYKEY)
+
+ ✓ rollback.probe.mts > when the reply row write throws > 'executions.admit' leaves none of its writes 1198ms
+stdout | rollback.probe.mts > when the reply row write throws > 'executions.start' leaves none of its writes
+[the reply row write throws] executions.start: UNIQUE constraint failed: runtime_replies.call_id: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_PRIMARYKEY)
+
+ ✓ rollback.probe.mts > when the reply row write throws > 'executions.start' leaves none of its writes 1082ms
+stdout | rollback.probe.mts > when the reply row write throws > 'executions.cancel' leaves none of its writes
+[the reply row write throws] executions.cancel: UNIQUE constraint failed: runtime_replies.call_id: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_PRIMARYKEY)
+
+ ✓ rollback.probe.mts > when the reply row write throws > 'executions.cancel' leaves none of its writes 878ms
+stdout | rollback.probe.mts > when the reply row write throws > 'executions.requestWake' leaves none of its writes
+[the reply row write throws] executions.requestWake: UNIQUE constraint failed: runtime_replies.call_id: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_PRIMARYKEY)
+
+ ✓ rollback.probe.mts > when the reply row write throws > 'executions.requestWake' leaves none of its writes 1228ms
+stdout | rollback.probe.mts > when the reply row write throws > 'executions.claimDue' leaves none of its writes
+[the reply row write throws] executions.claimDue: UNIQUE constraint failed: runtime_replies.call_id: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_PRIMARYKEY)
+
+ ✓ rollback.probe.mts > when the reply row write throws > 'executions.claimDue' leaves none of its writes 936ms
+stdout | rollback.probe.mts > when the reply row write throws > 'executions.renew' leaves none of its writes
+[the reply row write throws] executions.renew: UNIQUE constraint failed: runtime_replies.call_id: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_PRIMARYKEY)
+
+ ✓ rollback.probe.mts > when the reply row write throws > 'executions.renew' leaves none of its writes 863ms
+stdout | rollback.probe.mts > when the reply row write throws > 'executions.release' leaves none of its writes
+[the reply row write throws] executions.release: UNIQUE constraint failed: runtime_replies.call_id: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_PRIMARYKEY)
+
+ ✓ rollback.probe.mts > when the reply row write throws > 'executions.release' leaves none of its writes 868ms
+stdout | rollback.probe.mts > when the reply row write throws > 'executions.acknowledge' leaves none of its writes
+[the reply row write throws] executions.acknowledge: UNIQUE constraint failed: runtime_replies.call_id: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_PRIMARYKEY)
+
+ ✓ rollback.probe.mts > when the reply row write throws > 'executions.acknowledge' leaves none of its writes 1161ms
+stdout | rollback.probe.mts > when the reply row write throws > 'effects.begin' leaves none of its writes
+[the reply row write throws] effects.begin: UNIQUE constraint failed: runtime_replies.call_id: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_PRIMARYKEY)
+
+ ✓ rollback.probe.mts > when the reply row write throws > 'effects.begin' leaves none of its writes 901ms
+stdout | rollback.probe.mts > when the reply row write throws > 'effects.settle' leaves none of its writes
+[the reply row write throws] effects.settle: UNIQUE constraint failed: runtime_replies.call_id: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_PRIMARYKEY)
+
+ ✓ rollback.probe.mts > when the reply row write throws > 'effects.settle' leaves none of its writes 872ms
+stdout | rollback.probe.mts > when the reply row write throws > 'effects.watch' leaves none of its writes
+[the reply row write throws] effects.watch: UNIQUE constraint failed: runtime_replies.call_id: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_PRIMARYKEY)
+
+ ✓ rollback.probe.mts > when the reply row write throws > 'effects.watch' leaves none of its writes 1085ms
+stdout | rollback.probe.mts > when the reply row write throws > 'heap.writeStep' leaves none of its writes
+[the reply row write throws] heap.writeStep: UNIQUE constraint failed: runtime_replies.call_id: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_PRIMARYKEY)
+
+ ✓ rollback.probe.mts > when the reply row write throws > 'heap.writeStep' leaves none of its writes 899ms
+stdout | rollback.probe.mts > when the reply row write throws > 'heap.recordCancellation' leaves none of its writes
+[the reply row write throws] heap.recordCancellation: UNIQUE constraint failed: runtime_replies.call_id: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_PRIMARYKEY)
+
+ ✓ rollback.probe.mts > when the reply row write throws > 'heap.recordCancellation' leaves none of its writes 1260ms
+stdout | rollback.probe.mts > when the reply row write throws > 'joins.join' leaves none of its writes
+[the reply row write throws] joins.join: UNIQUE constraint failed: runtime_replies.call_id: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_PRIMARYKEY)
+
+ ✓ rollback.probe.mts > when the reply row write throws > 'joins.join' leaves none of its writes 906ms
+stdout | rollback.probe.mts > when the reply row write throws > 'stores.insertStore' leaves none of its writes
+[the reply row write throws] stores.insertStore: UNIQUE constraint failed: runtime_replies.call_id: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_PRIMARYKEY)
+
+ ✓ rollback.probe.mts > when the reply row write throws > 'stores.insertStore' leaves none of its writes 944ms
+stdout | rollback.probe.mts > when the reply row write throws > 'stores.commitStoreMutation' leaves none of its writes
+[the reply row write throws] stores.commitStoreMutation: UNIQUE constraint failed: runtime_replies.call_id: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_PRIMARYKEY)
+
+ ✓ rollback.probe.mts > when the reply row write throws > 'stores.commitStoreMutation' leaves none of its writes 995ms
+stdout | rollback.probe.mts > when the reply row write throws > 'stores.commitStoreDeletion' leaves none of its writes
+[the reply row write throws] stores.commitStoreDeletion: UNIQUE constraint failed: runtime_replies.call_id: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_PRIMARYKEY)
+
+ ✓ rollback.probe.mts > when the reply row write throws > 'stores.commitStoreDeletion' leaves none of its writes 1244ms
+stdout | rollback.probe.mts > when the reply row write throws > 'stores.registerWaiter' leaves none of its writes
+[the reply row write throws] stores.registerWaiter: UNIQUE constraint failed: runtime_replies.call_id: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_PRIMARYKEY)
+
+ ✓ rollback.probe.mts > when the reply row write throws > 'stores.registerWaiter' leaves none of its writes 1013ms
+stdout | rollback.probe.mts > when the reply row write throws > 'stores.deleteStore' leaves none of its writes
+[the reply row write throws] stores.deleteStore: UNIQUE constraint failed: runtime_replies.call_id: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_PRIMARYKEY)
+
+ ✓ rollback.probe.mts > when the reply row write throws > 'stores.deleteStore' leaves none of its writes 906ms
+stdout | rollback.probe.mts > when the commit fails > 'executions.admit' leaves none of its writes
+[the commit fails] executions.admit: The probe call failed with 500: {"thrown":"Error: internal error; reference = vnfh1tvopg8j96t3ohhtg2lh"}
+
+ ✓ rollback.probe.mts > when the commit fails > 'executions.admit' leaves none of its writes 807ms
+stdout | rollback.probe.mts > when the commit fails > 'executions.start' leaves none of its writes
+[the commit fails] executions.start: The probe call failed with 500: {"thrown":"Error: internal error; reference = 0499u8a9sf8v7rnoqlha6p47"}
+
+ ✓ rollback.probe.mts > when the commit fails > 'executions.start' leaves none of its writes 1067ms
+stdout | rollback.probe.mts > when the commit fails > 'executions.cancel' leaves none of its writes
+[the commit fails] executions.cancel: The probe call failed with 500: {"thrown":"Error: internal error; reference = 7obl8t6r7ervd7n6pbfrodp5"}
+
+ ✓ rollback.probe.mts > when the commit fails > 'executions.cancel' leaves none of its writes 1053ms
+stdout | rollback.probe.mts > when the commit fails > 'executions.requestWake' leaves none of its writes
+[the commit fails] executions.requestWake: The probe call failed with 500: {"thrown":"Error: internal error; reference = ehoc1fcehdlpa3tsqp812dai"}
+
+ ✓ rollback.probe.mts > when the commit fails > 'executions.requestWake' leaves none of its writes 999ms
+stdout | rollback.probe.mts > when the commit fails > 'executions.claimDue' leaves none of its writes
+[the commit fails] executions.claimDue: The probe call failed with 500: {"thrown":"Error: internal error; reference = 5vjrd0si6lk6kchvmc2vttue"}
+
+ ✓ rollback.probe.mts > when the commit fails > 'executions.claimDue' leaves none of its writes 867ms
+stdout | rollback.probe.mts > when the commit fails > 'executions.renew' leaves none of its writes
+[the commit fails] executions.renew: The probe call failed with 500: {"thrown":"Error: internal error; reference = v4hc0gg58mn592u2kvr67296"}
+
+ ✓ rollback.probe.mts > when the commit fails > 'executions.renew' leaves none of its writes 1105ms
+stdout | rollback.probe.mts > when the commit fails > 'executions.release' leaves none of its writes
+[the commit fails] executions.release: The probe call failed with 500: {"thrown":"Error: internal error; reference = 8i111l02f0dokomnu9s4vtks"}
+
+ ✓ rollback.probe.mts > when the commit fails > 'executions.release' leaves none of its writes 840ms
+stdout | rollback.probe.mts > when the commit fails > 'executions.acknowledge' leaves none of its writes
+[the commit fails] executions.acknowledge: The probe call failed with 500: {"thrown":"Error: internal error; reference = c9ufujd3oamrcm7dh1ko2v51"}
+
+ ✓ rollback.probe.mts > when the commit fails > 'executions.acknowledge' leaves none of its writes 864ms
+stdout | rollback.probe.mts > when the commit fails > 'effects.begin' leaves none of its writes
+[the commit fails] effects.begin: The probe call failed with 500: {"thrown":"Error: internal error; reference = 5p04dc85m4c8nvus5op1kgt4"}
+
+ ✓ rollback.probe.mts > when the commit fails > 'effects.begin' leaves none of its writes 1083ms
+stdout | rollback.probe.mts > when the commit fails > 'effects.settle' leaves none of its writes
+[the commit fails] effects.settle: The probe call failed with 500: {"thrown":"Error: internal error; reference = 215mt05u7gpks07gaufldupe"}
+
+ ✓ rollback.probe.mts > when the commit fails > 'effects.settle' leaves none of its writes 915ms
+stdout | rollback.probe.mts > when the commit fails > 'effects.watch' leaves none of its writes
+[the commit fails] effects.watch: The probe call failed with 500: {"thrown":"Error: internal error; reference = mm918qjcaakcopomp9k3dg9g"}
+
+ ✓ rollback.probe.mts > when the commit fails > 'effects.watch' leaves none of its writes 987ms
+stdout | rollback.probe.mts > when the commit fails > 'heap.writeStep' leaves none of its writes
+[the commit fails] heap.writeStep: The probe call failed with 500: {"thrown":"Error: internal error; reference = deqpqtdj0i0mqsb4h76ara1v"}
+
+ ✓ rollback.probe.mts > when the commit fails > 'heap.writeStep' leaves none of its writes 833ms
+stdout | rollback.probe.mts > when the commit fails > 'heap.recordCancellation' leaves none of its writes
+[the commit fails] heap.recordCancellation: The probe call failed with 500: {"thrown":"Error: internal error; reference = 3qr4negfcesdlu4kl90f35lh"}
+
+ ✓ rollback.probe.mts > when the commit fails > 'heap.recordCancellation' leaves none of its writes 984ms
+stdout | rollback.probe.mts > when the commit fails > 'joins.join' leaves none of its writes
+[the commit fails] joins.join: The probe call failed with 500: {"thrown":"Error: internal error; reference = niqk2ui88ph4tshrkd8hfv24"}
+
+ ✓ rollback.probe.mts > when the commit fails > 'joins.join' leaves none of its writes 872ms
+stdout | rollback.probe.mts > when the commit fails > 'stores.insertStore' leaves none of its writes
+[the commit fails] stores.insertStore: The probe call failed with 500: {"thrown":"Error: internal error; reference = agdoam72i5o6p4tscgkk6l7e"}
+
+ ✓ rollback.probe.mts > when the commit fails > 'stores.insertStore' leaves none of its writes 961ms
+stdout | rollback.probe.mts > when the commit fails > 'stores.commitStoreMutation' leaves none of its writes
+[the commit fails] stores.commitStoreMutation: The probe call failed with 500: {"thrown":"Error: internal error; reference = eh7c8oqra9tat1osa35opmha"}
+
+ ✓ rollback.probe.mts > when the commit fails > 'stores.commitStoreMutation' leaves none of its writes 949ms
+stdout | rollback.probe.mts > when the commit fails > 'stores.commitStoreDeletion' leaves none of its writes
+[the commit fails] stores.commitStoreDeletion: The probe call failed with 500: {"thrown":"Error: internal error; reference = qgkue7ldrdfc8a4l5h0kpnqp"}
+
+ ✓ rollback.probe.mts > when the commit fails > 'stores.commitStoreDeletion' leaves none of its writes 1017ms
+stdout | rollback.probe.mts > when the commit fails > 'stores.registerWaiter' leaves none of its writes
+[the commit fails] stores.registerWaiter: The probe call failed with 500: {"thrown":"Error: internal error; reference = q4hjmfamoted0tamg3q2112b"}
+
+ ✓ rollback.probe.mts > when the commit fails > 'stores.registerWaiter' leaves none of its writes 944ms
+stdout | rollback.probe.mts > when the commit fails > 'stores.deleteStore' leaves none of its writes
+[the commit fails] stores.deleteStore: The probe call failed with 500: {"thrown":"Error: internal error; reference = umdfbdkgjguhs56u6112oacb"}
+
+ ✓ rollback.probe.mts > when the commit fails > 'stores.deleteStore' leaves none of its writes 985ms
+ ✓ remote.probe.mts > the Worker refuses a request without the token before it reaches an object 767ms
+ ✓ remote.probe.mts > the Worker refuses a path with a slash after the leading one 515ms
+ ✓ remote.probe.mts > the object refuses a process with another protocol version, and closes the socket 10373ms
+ ✓ remote.probe.mts > each deployment ID has its own object 1008ms
+ ✓ remote.probe.mts > a process hears a wake over its socket when another process admits an execution 787ms
+ ✓ remote.probe.mts > a process hears a wake after the object hibernated 21014ms
+ ✓ remote.probe.mts > a call that writes stores its reply until the process confirms it 959ms
+ ✓ remote.probe.mts > the clock of the process follows the object's clock 881ms
+ ✓ remote.probe.mts > a writeStep with a large result, sent again after a lost reply, gets the full record 21699ms
+stdout | remote.probe.mts > a store conflict whose reply is too large to store fails with an ordinary error, and its writes are undone
+[too large] The reply of stores.commitStoreMutation is too large to store in the runtime object: it needs 2100125 bytes, and a reply can have at most 2000000 bytes. The call was undone.
+
+ ✓ remote.probe.mts > a store conflict whose reply is too large to store fails with an ordinary error, and its writes are undone 32184ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > admission > reserves and returns an unused caller-supplied ID 554ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > admission > rejects an ID in use and leaves the existing record unchanged 731ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > admission > keeps the ID reserved after a delivery fails 787ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > admission > chooses a new ID when none is supplied 2228ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > admission > stores the event once and get returns it exactly as admitted 820ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > admission > hands out leases that name the execution, not a copy of its event 652ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > admission > rejects an invalid Date with INVALID_EXECUTION_EVENT and stores nothing 744ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > admission > rejects a class instance with INVALID_EXECUTION_EVENT and stores nothing 604ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > admission > rejects NaN with INVALID_EXECUTION_EVENT and stores nothing 552ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > admission > rejects Infinity with INVALID_EXECUTION_EVENT and stores nothing 660ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > admission > rejects a function with INVALID_EXECUTION_EVENT and stores nothing 472ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > admission > rejects a function in a Map with INVALID_EXECUTION_EVENT and stores nothing 521ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > admission > rejects a sparse array with INVALID_EXECUTION_EVENT and stores nothing 518ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > admission > rejects a cycle with INVALID_EXECUTION_EVENT and stores nothing 571ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > admission > rejects a class instance in context with INVALID_EXECUTION_EVENT and stores nothing 647ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > admission > rejects an object context key with INVALID_EXECUTION_EVENT and stores nothing 554ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > admission > rejects a number context key with INVALID_EXECUTION_EVENT and stores nothing 633ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > admission > creates an admitted record that claimDue returns 633ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > wakes > returns an execution once when two wakes are requested before a delivery 891ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > wakes > merges wakes into the earliest requested time 854ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > wakes > keeps a wake requested during a delivery after it acknowledges 769ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > wakes > makes a suspended delivery due at its wakeAt 701ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > wakes > prefers an earlier wake requested during a delivery over its wakeAt 565ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > wakes > does not make a suspended delivery due without wakeAt or a new wake 682ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > wakes > redelivers an unacknowledged delivery whose paused step reached wakeAt 640ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > wakes > does not let a future wake requested during a past-due delivery inherit its due time 802ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > wakes > rejects a wake for an unknown execution without creating a record 749ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > wakes > does not return a leased execution again before its lease expires 784ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > wakes > keeps the wakes of a never-acknowledged delivery pending and redelivers it 742ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > wakes > ignores a wake for a terminal execution 879ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > wakes > clears pending wakes when an execution reaches a terminal status 692ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > wakes > returns each due execution at most once per claim 809ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > store waiters > wakes a waiting execution when a store commit satisfies its waiter 1084ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > store waiters > deletes a waiter with the write that records its step's result 1161ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > store waiters > wakes a timed wait for a store commit before its wakeAt, and the result's write leaves neither wake 1656ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > store waiters > makes a timed wait due at its wakeAt and not before, and the result's write deletes its waiter 980ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > store waiters > keeps a timed wait's wakeAt when the next suspended acknowledgement carries it 1042ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > store waiters > drops a timed wait's wakeAt when the next suspended acknowledgement omits it 996ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > clock > reads time from the runtime clock, not the wall clock 1129ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > outcomes > records a suspended acknowledgement without an outcome 617ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > outcomes > records a completed acknowledgement and its result 756ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > outcomes > records a failed acknowledgement with the error name and message 685ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > outcomes > records a failed outcome's registered error class, code, cause and fields 733ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > outcomes > records a completed result's undefined values, errors and tag-shaped objects 679ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > outcomes > records a non-durable completed result as failed with INVALID_STEP_VALUE 578ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > outcomes > keeps the first terminal outcome: a later acknowledgement under the ended lease is lost 886ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > outcomes > keeps a terminal outcome when a stale lease acknowledges after a reclaim 805ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > outcomes > leaves the status unchanged after an infrastructure error and redelivers 946ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > leases > grants exactly one lease when two clients claim one due execution concurrently 823ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > leases > never grants a second live lease to concurrent claimers of many executions 1582ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > leases > returns at most `limit` leases, earliest due first 1052ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > leases > claims only the requested executions and leaves the others due and unclaimed 862ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > leases > claims only the executions of the requested workflows 1279ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > leases > marks a claimed execution running 929ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > leases > makes an execution claimable with a higher token once its lease expires 1473ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > leases > returns an expired lease's execution to admitted before any acknowledgement 856ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > leases > returns an expired lease's execution to suspended after an earlier suspended delivery 784ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > leases > keeps a renewed lease past its original expiry with one claim 1415ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > leases > returns lost when renewing with a stale token 711ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > leases > keeps an expired lease current until another claim issues a higher token 743ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > leases > makes a released execution claimable after the redelivery delay with a higher token 1068ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > leases > ends the lease on a suspended acknowledgement and makes the execution due at a wake requested during it 936ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > leases > ends the lease on a suspended acknowledgement and makes the execution due at wakeAt 936ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > leases > ends the lease on a suspended acknowledgement and leaves the execution not due without a wake 720ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > leases > returns lost for a lease on an unknown execution 630ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > leases > keeps leases and tokens across a restart 883ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > redelivery delay > delays each redelivery after a release by a non-zero delay no shorter than the last 31357ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > redelivery delay > counts both a release and a later expiry 607ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > redelivery delay > resets the count on acknowledgement, so the next wake is not delayed 1111ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > redelivery delay > holds wakes requested during the delay until it passes 717ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > delivery limit > fails the execution with DeliveryLimitError when a claim reaches the limit 928ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > delivery limit > calls onDeliveryLimit once for each execution it fails, after the record is failed 652ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > delivery limit > shows the expired delivery count on the record, counting a held lease that has expired 717ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > delivery limit > wakes the executions joined to one that reaches the limit 904ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > delivery limit > does not count released leases 1034ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > delivery limit > resets the count when the holder records a new step 913ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > delivery limit > does not reset the count when a step write finds the record already written 895ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > delivery limit > does not reset the count when a step write records a step that is not done 889ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > delivery limit > resets the count on acknowledgement 881ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > fencing > rejects a stale holder's heap write after a reclaim and keeps the current records 829ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > fencing > rejects a stale holder's acknowledgement after a reclaim and leaves the record unchanged 787ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > fencing > rejects every fenced write from a holder that pauses past expiry after another claims 1032ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > fencing > accepts the current holder's rewrite of an existing step record without changing it 612ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > fencing > stores scalar step values as the exact JSON written, so rewrites match and falsy values replay 1293ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > fencing > keeps an existing step record when the current holder writes a different value, and returns the recorded one 663ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > fencing > keeps a waiter when a stale holder's step result would delete it 1149ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > fencing > applies a stale holder's idempotent store update once and returns the recorded result to the current holder 1002ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > fencing > lets a stale holder's wake cause at most one extra delivery and leaves the outcome unchanged 1012ms
+ ↓ suites.probe.mts > deployed-remote-store execution client conformance > start > leaves no trace when a new start fails before it commits 522ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > start > returns the committed target when a start is repeated after a lost response 865ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > start > admits one target for two concurrent calls with one request ID 719ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > start > gives different request IDs different execution IDs 747ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > start > admits the target due, with the caller as its parent 847ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > start > admits the target with the caller's context 727ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > start > returns the original target when a repeat differs only in context 621ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > start > rejects an invalid Date with INVALID_START_PARAMETERS and admits nothing 639ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > start > rejects a class instance with INVALID_START_PARAMETERS and admits nothing 720ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > start > rejects NaN with INVALID_START_PARAMETERS and admits nothing 576ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > start > rejects Infinity with INVALID_START_PARAMETERS and admits nothing 621ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > start > rejects a function with INVALID_START_PARAMETERS and admits nothing 679ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > start > rejects a symbol with INVALID_START_PARAMETERS and admits nothing 597ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > start > rejects a symbol key with INVALID_START_PARAMETERS and admits nothing 930ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > start > rejects an accessor with INVALID_START_PARAMETERS and admits nothing 745ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > start > rejects a non-enumerable property with INVALID_START_PARAMETERS and admits nothing 679ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > start > rejects a function in a Map with INVALID_START_PARAMETERS and admits nothing 705ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > start > rejects a sparse array with INVALID_START_PARAMETERS and admits nothing 691ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > start > rejects a cycle with INVALID_START_PARAMETERS and admits nothing 697ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > start > rejects an array as params with INVALID_START_PARAMETERS and admits nothing 671ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > start > rejects null as params with INVALID_START_PARAMETERS and admits nothing 788ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > start > rejects a string as params with INVALID_START_PARAMETERS and admits nothing 683ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > start > rejects a class instance as params with INVALID_START_PARAMETERS and admits nothing 714ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > start > rejects an empty workflow ID with INVALID_START_PARAMETERS and admits nothing 663ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > start > matches parameters whose keys are in a different order 716ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > start > rejects a repeat that changes the workflow ID or parameters, leaving the original unchanged 1153ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > start > returns the original target after it is terminal, and still rejects a mismatch 828ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > start > keeps start requests and parent links across a restart 928ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > idempotent admission > accepts a first idempotent admission like any other 579ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > idempotent admission > returns existing for a repeat with the same request and admits nothing 865ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > idempotent admission > returns existing for a repeat that differs only in context 529ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > idempotent admission > returns existing for a repeat whose params keys are in a different order 492ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > idempotent admission > rejects a repeat that changes the workflow ID or params with EXECUTION_REQUEST_MISMATCH, leaving the record unchanged 1210ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > idempotent admission > returns existing for a repeat of an execution admitted without idempotent mode 538ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > idempotent admission > returns existing for a repeat of a terminal execution, and still rejects a mismatch 923ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > idempotent admission > accepts one and returns existing for the other of two concurrent repeats 782ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > idempotent admission > rejects an idempotent admission without an ID with IDEMPOTENT_TRIGGER_REQUIRES_ID and admits nothing 432ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > idempotent admission > rejects an idempotent flag that is not a boolean with INVALID_EXECUTION_EVENT 424ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > idempotent admission > still rejects a used ID with EXECUTION_ID_CONFLICT without idempotent mode 509ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > idempotent admission > returns existing for a repeat after a restart 843ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > list > returns an empty page without a cursor when there are no executions 764ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > list > returns records newest first, each as get returns it 1205ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > list > includes executions admitted by start 717ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > list > orders by admission, not by admittedAt, when clocks disagree 968ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > list > returns 50 executions per page by default and pages with cursors 5324ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > list > returns at most `limit` executions, and no cursor when a full page is the last 634ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > list > returns at most 1000 executions per page 54086ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > list > never repeats an execution, and lists every earlier one, while new executions are admitted 1212ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > list > filters by workflow ID 881ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > list > filters by status at the runtime clock, including running 1889ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > list > throws ExecutionListRequestError for a zero limit 556ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > list > throws ExecutionListRequestError for a negative limit 526ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > list > throws ExecutionListRequestError for a fractional limit 592ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > list > throws ExecutionListRequestError for a string limit 371ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > list > throws ExecutionListRequestError for an unknown status 560ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > list > throws ExecutionListRequestError for a non-string workflow ID 590ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > list > throws ExecutionListRequestError for a malformed cursor 455ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > list > throws ExecutionListRequestError for a cursor that is not one this runtime issued 548ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > list > throws ExecutionListRequestError for a non-string cursor 540ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > list > throws ExecutionListRequestError for a request that is not an object 484ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > list > resumes a cursor after a restart 880ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > durability > preserves admitted and suspended records and their pending wakes across a restart 2069ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > durability > makes a store commit and the wakes it requires durable together 1125ms
+ ✓ suites.probe.mts > deployed-remote-store execution client conformance > durability > keeps a registered waiter across a restart 1057ms
+ ✓ suites.probe.mts > deployed-remote-store store connector conformance > creates, reads, lists, deletes, and recreates logical stores 1047ms
+ ✓ suites.probe.mts > deployed-remote-store store connector conformance > rejects non-durable state with INVALID_STEP_VALUE and leaves the store unchanged 1197ms
+ ✓ suites.probe.mts > deployed-remote-store store connector conformance > stores state and receipts with the durable value codec 948ms
+ ✓ suites.probe.mts > deployed-remote-store store connector conformance > rejects asynchronous updaters and claims without committing 643ms
+ ✓ suites.probe.mts > deployed-remote-store store connector conformance > retries an updater after an interleaved CAS conflict 670ms
+ ✓ suites.probe.mts > deployed-remote-store store connector conformance > makes a step receipt and mutation exactly-once under concurrent replay 906ms
+ ✓ suites.probe.mts > deployed-remote-store store connector conformance > scopes receipts by execution and step key 894ms
+ ✓ suites.probe.mts > deployed-remote-store store connector conformance > applies calls without step ids independently and returns detached state 836ms
+ ✓ suites.probe.mts > deployed-remote-store store connector conformance > committed state contains no tracking proxies 709ms
+ ✓ suites.probe.mts > deployed-remote-store store connector conformance > mutating updates do not deep-diff the full state 984ms
+ ✓ suites.probe.mts > deployed-remote-store store connector conformance > conditional updates conflict and replay ledger-first 901ms
+ ✓ suites.probe.mts > deployed-remote-store store connector conformance > claims distinct values and records only matched takes 912ms
+ ✓ suites.probe.mts > deployed-remote-store store connector conformance > protects recreated stores during conditional deletion and replays the receipt 1144ms
+ ✓ suites.probe.mts > deployed-remote-store store connector conformance > missing stores > every operation on a missing store creates it from initial in the same write 1131ms
+ ✓ suites.probe.mts > deployed-remote-store store connector conformance > missing stores > evaluates initial only when the store is missing 766ms
+ ✓ suites.probe.mts > deployed-remote-store store connector conformance > missing stores > a falsy initial state is a stored state, not a missing store 813ms
+ ✓ suites.probe.mts > deployed-remote-store store connector conformance > missing stores > creates nothing when initial or the operation fails 585ms
+ ✓ suites.probe.mts > deployed-remote-store store connector conformance > missing stores > records exactly one initial state when executions update a missing store at once 877ms
+ ✓ suites.probe.mts > deployed-remote-store store connector conformance > missing stores > replays a committed operation from its receipt without creating the store again 980ms
+ ✓ suites.probe.mts > deployed-remote-store store connector conformance > missing stores > creates a store deleted between operations again from initial 1145ms
+ ✓ suites.probe.mts > deployed-remote-store store connector conformance > missing stores > an unmatched take on a missing store lets its waiter wait 1039ms
+ ✓ suites.probe.mts > deployed-remote-store store connector conformance > wakes an intersecting waiter's execution and keeps the waiter until its step is recorded 1758ms
+ ✓ suites.probe.mts > deployed-remote-store store connector conformance > a done record deletes the waiters of the steps in deleteWaitersOf 916ms
+ ✓ suites.probe.mts > deployed-remote-store store connector conformance > collapses the wakes of many commits and waiters into one due execution 1510ms
+ ✓ suites.probe.mts > deployed-remote-store store connector conformance > ignores wakes for executions without a record or with a terminal outcome 1223ms
+ ✓ suites.probe.mts > deployed-remote-store store connector conformance > deleteStore purges the store's waiters 1262ms
+ ✓ suites.probe.mts > deployed-remote-store store connector conformance > conditional deletion purges the store's waiters 1131ms
+ ✓ suites.probe.mts > deployed-remote-store store connector conformance > wakes for replacement, take-claim, and shifted-array paths 2199ms
+ ✓ suites.probe.mts > deployed-remote-store store connector conformance > immediately wakes a stale registration 2077ms
+ ✓ suites.probe.mts > deployed-remote-store store connector conformance > does not lose a waiter registration racing a commit 5790ms
+ ✓ suites.probe.mts > deployed-remote-store store connector conformance > qualifies declared shared-client capabilities 5503ms
+ ✓ suites.probe.mts > deployed-remote-store store connector conformance > qualifies declared durable-wake capabilities 1675ms
+ ✓ suites.probe.mts > deployed-remote-store effect client conformance > begin > creates one pending effect and returns its current state to repeated matching calls 1226ms
+ ✓ suites.probe.mts > deployed-remote-store effect client conformance > begin > creates one effect for concurrent begins with one effect ID 957ms
+ ✓ suites.probe.mts > deployed-remote-store effect client conformance > begin > matches input whose keys are in a different order 625ms
+ ✓ suites.probe.mts > deployed-remote-store effect client conformance > begin > rejects a changed operation or input without changing the effect 908ms
+ ✓ suites.probe.mts > deployed-remote-store effect client conformance > begin > throws EffectClientInvariantError for an empty effect ID and creates nothing 710ms
+ ✓ suites.probe.mts > deployed-remote-store effect client conformance > begin > throws EffectClientInvariantError for an empty operation and creates nothing 683ms
+ ✓ suites.probe.mts > deployed-remote-store effect client conformance > begin > throws EffectClientInvariantError for array input and creates nothing 925ms
+ ✓ suites.probe.mts > deployed-remote-store effect client conformance > begin > throws EffectClientInvariantError for an invalid Date in the input and creates nothing 621ms
+ ✓ suites.probe.mts > deployed-remote-store effect client conformance > begin > throws EffectClientInvariantError for a non-finite number in the input and creates nothing 863ms
+ ✓ suites.probe.mts > deployed-remote-store effect client conformance > begin > throws EffectClientInvariantError for an empty execution ID and creates nothing 634ms
+ ✓ suites.probe.mts > deployed-remote-store effect client conformance > begin > throws EffectClientInvariantError for an empty step key and creates nothing 520ms
+ ✓ suites.probe.mts > deployed-remote-store effect client conformance > settle > settles a pending effect and returns its result 913ms
+ ✓ suites.probe.mts > deployed-remote-store effect client conformance > settle > keeps one settled result when equal results settle concurrently 735ms
+ ✓ suites.probe.mts > deployed-remote-store effect client conformance > settle > keeps the first result and one conflict report when a different result settles 833ms
+ ✓ suites.probe.mts > deployed-remote-store effect client conformance > settle > settles once when different results settle concurrently 872ms
+ ✓ suites.probe.mts > deployed-remote-store effect client conformance > settle > stores undefined, errors and error-shaped objects without changing their type 1006ms
+ ✓ suites.probe.mts > deployed-remote-store effect client conformance > settle > fails a pending effect with an error and returns the failure to later begins 1121ms
+ ✓ suites.probe.mts > deployed-remote-store effect client conformance > settle > keeps the first error without a report when a failed effect fails again 753ms
+ ✓ suites.probe.mts > deployed-remote-store effect client conformance > settle > keeps the first outcome and reports a conflict between a result and a failure 1572ms
+ ✓ suites.probe.mts > deployed-remote-store effect client conformance > settle > throws EffectClientInvariantError for an unknown effect, a changed operation or an invalid result 797ms
+ ✓ suites.probe.mts > deployed-remote-store effect client conformance > watch and wakes > wakes every watching execution when the settlement commits 1072ms
+ ↓ suites.probe.mts > deployed-remote-store effect client conformance > watch and wakes > registers nothing when a watch fails before it commits, and a repeat succeeds as a first call 571ms
+ ✓ suites.probe.mts > deployed-remote-store effect client conformance > watch and wakes > keeps one registration when a watch is repeated after a lost response 1268ms
+ ✓ suites.probe.mts > deployed-remote-store effect client conformance > watch and wakes > wakes the execution at once when the effect is already settled, on every watch 1095ms
+ ✓ suites.probe.mts > deployed-remote-store effect client conformance > watch and wakes > wakes watching executions when an effect fails, and at once on a watch of a failed effect 953ms
+ ✓ suites.probe.mts > deployed-remote-store effect client conformance > watch and wakes > wakes the watching execution when settlement races with watch 2853ms
+ ✓ suites.probe.mts > deployed-remote-store effect client conformance > watch and wakes > deletes a waiter in the write that records its step's result, so a later settlement does not wake 1187ms
+ ✓ suites.probe.mts > deployed-remote-store effect client conformance > watch and wakes > deletes the waiters of the steps in deleteWaitersOf 1147ms
+ ✓ suites.probe.mts > deployed-remote-store effect client conformance > watch and wakes > keeps the waiter when a stale holder's step result is rejected 1058ms
+ ✓ suites.probe.mts > deployed-remote-store effect client conformance > watch and wakes > settles without waking a terminal execution 1041ms
+ ✓ suites.probe.mts > deployed-remote-store effect client conformance > watch and wakes > throws EffectClientInvariantError when watching an unknown effect 1011ms
+ ✓ suites.probe.mts > deployed-remote-store effect client conformance > getEffect > returns the first result and the conflict report after a conflicting settlement 1532ms
+ ✓ suites.probe.mts > deployed-remote-store effect client conformance > getEffect > returns a copy that callers cannot use to change the record 666ms
+ ✓ suites.probe.mts > deployed-remote-store effect client conformance > durability > resumes delivery of stored wakes after a restart 1039ms
+ ✓ suites.probe.mts > deployed-remote-store effect client conformance > durability > keeps effects, conflict reports and waiters across a restart 1550ms
+ ✓ suites.probe.mts > deployed-remote-store join client conformance > join > returns a completed target's outcome and registers nothing 987ms
+ ✓ suites.probe.mts > deployed-remote-store join client conformance > join > returns a failed target's recorded error and registers nothing 2205ms
+ ✓ suites.probe.mts > deployed-remote-store join client conformance > join > returns not-found for an unknown target and registers nothing 1405ms
+ ✓ suites.probe.mts > deployed-remote-store join client conformance > join > registers a waiter on an admitted, running or suspended target, and requests no wake 1757ms
+ ✓ suites.probe.mts > deployed-remote-store join client conformance > join > wakes the joiner once when a join is repeated 1092ms
+ ✓ suites.probe.mts > deployed-remote-store join client conformance > terminal acknowledgement > wakes every join waiter on the target 1313ms
+ ✓ suites.probe.mts > deployed-remote-store join client conformance > terminal acknowledgement > wakes join waiters when the target fails 1006ms
+ ✓ suites.probe.mts > deployed-remote-store join client conformance > terminal acknowledgement > does not wake join waiters when the target suspends 1213ms
+ ✓ suites.probe.mts > deployed-remote-store join client conformance > terminal acknowledgement > wakes a joiner that registered during its own delivery, after it suspends 1340ms
+ ✓ suites.probe.mts > deployed-remote-store join client conformance > terminal acknowledgement > wakes the joiner, or returns the outcome, when a join races with the terminal acknowledgement 4641ms
+ ✓ suites.probe.mts > deployed-remote-store join client conformance > terminal acknowledgement > ignores a join waiter whose joiner is already terminal 1356ms
+ ↓ suites.probe.mts > deployed-remote-store join client conformance > terminal acknowledgement > records the outcome and every joiner's wake together, or neither 478ms
+ ✓ suites.probe.mts > deployed-remote-store join client conformance > waiter deletion > keeps a waiter when its step is recorded unfinished 1138ms
+ ✓ suites.probe.mts > deployed-remote-store join client conformance > waiter deletion > deletes only the waiters of the step whose result is recorded 2148ms
+ ✓ suites.probe.mts > deployed-remote-store join client conformance > waiter deletion > deletes the waiters of the steps in deleteWaitersOf 1225ms
+ ✓ suites.probe.mts > deployed-remote-store join client conformance > waiter deletion > keeps the waiter when a stale holder's step result is rejected 1342ms
+ ✓ suites.probe.mts > deployed-remote-store join client conformance > waiter deletion > causes at most one extra delivery when a stale holder registers after the result is recorded 1405ms
+ ✓ suites.probe.mts > deployed-remote-store join client conformance > parent link > shows the parent on a started child's record and view, and none on an admitted execution 1290ms
+ ✓ suites.probe.mts > deployed-remote-store join client conformance > durability > delivers a joiner's wake after a crash between the terminal acknowledgement and the delivery 1965ms
+ ✓ suites.probe.mts > deployed-remote-store join client conformance > durability > keeps join waiters across a restart 1567ms
+ ✓ suites.probe.mts > deployed-remote-store cancellation client conformance > requests > records a graceful request and makes a suspended execution due 1006ms
+ ✓ suites.probe.mts > deployed-remote-store cancellation client conformance > requests > records a request without a reason on an admitted execution that never ran 798ms
+ ✓ suites.probe.mts > deployed-remote-store cancellation client conformance > requests > records a graceful request during a live lease without ending it 977ms
+ ✓ suites.probe.mts > deployed-remote-store cancellation client conformance > requests > keeps the first reason and requestedAt when a request is repeated 849ms
+ ✓ suites.probe.mts > deployed-remote-store cancellation client conformance > requests > leaves a terminal execution unchanged and returns its outcome 1372ms
+ ✓ suites.probe.mts > deployed-remote-store cancellation client conformance > requests > returns the cancelled outcome when a cancelled execution is cancelled again 984ms
+ ✓ suites.probe.mts > deployed-remote-store cancellation client conformance > requests > returns EXECUTION_NOT_FOUND for an unknown execution 1165ms
+ ✓ suites.probe.mts > deployed-remote-store cancellation client conformance > requests > throws a TypeError and changes nothing for an empty execution ID 698ms
+ ✓ suites.probe.mts > deployed-remote-store cancellation client conformance > requests > throws a TypeError and changes nothing for a non-string execution ID 945ms
+ ✓ suites.probe.mts > deployed-remote-store cancellation client conformance > requests > throws a TypeError and changes nothing for a non-string reason 1148ms
+ ✓ suites.probe.mts > deployed-remote-store cancellation client conformance > requests > throws a TypeError and changes nothing for a non-boolean force 878ms
+ ✓ suites.probe.mts > deployed-remote-store cancellation client conformance > forced cancellation > records cancelled at once and fences out a live lease's holder 1248ms
+ ✓ suites.probe.mts > deployed-remote-store cancellation client conformance > forced cancellation > clears the pending wake and ignores later wakes 836ms
+ ✓ suites.probe.mts > deployed-remote-store cancellation client conformance > forced cancellation > accepts a forced request after a graceful one and keeps the first reason 723ms
+ ✓ suites.probe.mts > deployed-remote-store cancellation client conformance > forced cancellation > wakes the join waiters on the cancelled execution, and a join returns the cancelled outcome 1174ms
+ ✓ suites.probe.mts > deployed-remote-store cancellation client conformance > forced cancellation > deletes the store, effect and join waiters the cancelled execution holds 1320ms
+ ↓ suites.probe.mts > deployed-remote-store cancellation client conformance > forced cancellation > records the forced outcome and its join wakes together, or neither 527ms
+ ✓ suites.probe.mts > deployed-remote-store cancellation client conformance > propagation > records a request on every non-terminal child and grandchild, with the root as source 1218ms
+ ✓ suites.probe.mts > deployed-remote-store cancellation client conformance > propagation > force-cancels every non-terminal, non-detached descendant 1172ms
+ ✓ suites.probe.mts > deployed-remote-store cancellation client conformance > propagation > makes descendants forced when a graceful request becomes forced 924ms
+ ✓ suites.probe.mts > deployed-remote-store cancellation client conformance > propagation > records a detached child's parent as detached and sends it nothing 1235ms
+ ✓ suites.probe.mts > deployed-remote-store cancellation client conformance > propagation > keeps a descendant's first reason and source, and still makes it forced 1222ms
+ ✓ suites.probe.mts > deployed-remote-store cancellation client conformance > propagation > leaves terminal descendants unchanged and does not propagate through them 3554ms
+ ✓ suites.probe.mts > deployed-remote-store cancellation client conformance > propagation > records a request on a child started after the parent's request but before delivery 1083ms
+ ✓ suites.probe.mts > deployed-remote-store cancellation client conformance > propagation > admits a child of a force-cancelled caller as cancelled 865ms
+ ✓ suites.probe.mts > deployed-remote-store cancellation client conformance > propagation > records no request on a child started after the cancellation is delivered 1053ms
+ ↓ suites.probe.mts > deployed-remote-store cancellation client conformance > propagation > records the request on every descendant, or on none 665ms
+ ✓ suites.probe.mts > deployed-remote-store cancellation client conformance > detached start requests > compares detached on a repeated start request 1204ms
+ ✓ suites.probe.mts > deployed-remote-store cancellation client conformance > detached start requests > rejects a non-boolean detached option 691ms
+ ✓ suites.probe.mts > deployed-remote-store cancellation client conformance > recordCancellation > writes each step's done record, returns them as stored, and sets deliveredAt 1051ms
+ ✓ suites.probe.mts > deployed-remote-store cancellation client conformance > recordCancellation > writes nothing and returns the stored records when a step has a different record 1232ms
+ ↓ suites.probe.mts > deployed-remote-store cancellation client conformance > recordCancellation > writes the step records, deletes the waiters and sets deliveredAt together, or none of them 463ms
+ ✓ suites.probe.mts > deployed-remote-store cancellation client conformance > recordCancellation > returns lost for a stale lease and writes nothing 1057ms
+ ✓ suites.probe.mts > deployed-remote-store cancellation client conformance > recordCancellation > returns lost after a forced cancel ends the delivery's lease 835ms
+ ✓ suites.probe.mts > deployed-remote-store cancellation client conformance > recordCancellation > rejects and writes nothing when no request is recorded 1213ms
+ ✓ suites.probe.mts > deployed-remote-store cancellation client conformance > recordCancellation > deletes the steps' store, effect and join waiters, so they no longer wake the execution 1584ms
+ ✓ suites.probe.mts > deployed-remote-store cancellation client conformance > recordCancellation > keeps the waiters of steps it does not record 1140ms
+ ✓ suites.probe.mts > deployed-remote-store cancellation client conformance > recordCancellation > wakes the execution for a cleanup step's waiter registered after delivery 1654ms
+ ✓ suites.probe.mts > deployed-remote-store cancellation client conformance > durability > keeps requests, delivery, detached parent links and start requests across a restart 1464ms
+
+ Test Files  3 passed (3)
+      Tests  321 passed | 6 skipped (327)
+   Start at  16:24:52
+   Duration  494.40s (transform 172ms, setup 0ms, import 282ms, tests 493.77s, environment 0ms)
+

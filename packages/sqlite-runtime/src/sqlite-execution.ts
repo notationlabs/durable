@@ -5,7 +5,9 @@ import {
   createExecutionState,
   createStartedExecution,
   executionNotFound,
+  expiredDeliveryCountAt,
   isExecutionClaimable,
+  isLeaseCurrent,
   isTerminalExecutionStatus,
   matchExecutionAdmission,
   matchStartRequest,
@@ -40,7 +42,7 @@ import {
   type ExecutionState,
   type ExecutionWakeResult,
   type WorkflowRunOutcome,
-} from "@yieldstar/core";
+} from "@durable/core";
 import { EffectWaitersDao } from "./dao/effect-waiters-dao";
 import { ExecutionsDao } from "./dao/executions-dao";
 import { JoinWaitersDao } from "./dao/join-waiters-dao";
@@ -55,8 +57,16 @@ export type SqliteExecutionClientOptions = {
 };
 
 /**
+ * Whether a delivery's lease is still the execution's current lease. `lost`
+ * means that another claim holds the execution, or that the lease has ended.
+ * `cancelled` means that the execution is cancelled. A forced cancel ends
+ * the lease.
+ */
+export type LeaseStatus = "current" | "lost" | "cancelled";
+
+/**
  * Execution records in the `executions` table. Every operation loads a row,
- * applies a pure transition from @yieldstar/core and writes it back inside one
+ * applies a pure transition from the core package and writes it back inside one
  * IMMEDIATE transaction, so processes sharing the database file see the same
  * semantics as the memory runtime.
  */
@@ -172,7 +182,7 @@ export class SqliteExecutionClient implements ExecutionClient {
       const next = requestExecutionWake(state, request.wakeAt, this.clock());
       if (!next) return { status: "ignored" };
 
-      this.executionsDao.updateState(next);
+      this.executionsDao.updateState(state, next);
       return { status: "requested" };
     });
   }
@@ -196,8 +206,8 @@ export class SqliteExecutionClient implements ExecutionClient {
         const { state, request } = pending.shift()!;
         const applied = requestExecutionCancellation(state, request, now);
         result ??= applied.result;
-        if (applied.state !== state) this.executionsDao.updateState(applied.state);
-        if (applied.terminal) this.onForceCancelled(state.executionId);
+        if (applied.state !== state) this.executionsDao.updateState(state, applied.state);
+        if (applied.terminal) this.onEndedOutsideDelivery(state.executionId);
         if (!applied.propagate) continue;
         const propagated = propagatedCancellation(applied.state);
         for (const child of this.executionsDao.getAttachedChildStates(state.executionId)) {
@@ -214,17 +224,18 @@ export class SqliteExecutionClient implements ExecutionClient {
       const state = this.executionsDao.getState(executionId);
       if (!state) return executionNotFound(executionId);
       const cleared = clearExecutionDivergence(state, this.clock());
-      if (cleared.state !== state) this.executionsDao.updateState(cleared.state);
+      if (cleared.state !== state) this.executionsDao.updateState(state, cleared.state);
       return cleared.result;
     });
   }
 
   /**
-   * Deletes the waiters a force-cancelled execution holds and wakes its join
-   * waiters, inside the cancel's transaction. The join waiters stay
-   * registered until each joiner records its step.
+   * Deletes the waiters held by an execution that became terminal without a
+   * delivery (a forced cancel, or a claim that reached the delivery limit),
+   * and wakes its join waiters, inside the caller's transaction. The join
+   * waiters stay registered until each joiner records its step.
    */
-  private onForceCancelled(executionId: string) {
+  private onEndedOutsideDelivery(executionId: string) {
     this.storeWaitersDao.deleteExecutionWaiters(executionId);
     this.effectWaitersDao.deleteExecutionWaiters(executionId);
     this.joinWaitersDao.deleteExecutionWaiters(executionId);
@@ -237,23 +248,38 @@ export class SqliteExecutionClient implements ExecutionClient {
     }
   }
 
+  /**
+   * Claims up to `limit` executions that are due. The claim stores
+   * `duration` on the row of each lease.
+   *
+   * If `slots` is given, it must hold `limit` numbers. The claim stores
+   * `slots[i]` on the row of the lease at index `i` of the result. If
+   * `slots` is not given, the claim clears the slot on each row.
+   * `liveLeases` and `leaseDuration` read these values back.
+   */
   async claimDue(request: {
     limit: number;
     duration: number;
     filter?: ExecutionClaimFilter;
+    maxExpiredDeliveries?: number;
+    onDeliveryLimit?: (event: { executionId: string; deliveries: number }) => void;
+    deliveryLimitHint?: string;
+    slots?: readonly number[];
   }): Promise<ExecutionLease[]> {
-    const executionIds = request.filter?.executionIds;
-    if (request.limit <= 0 || executionIds?.length === 0) return [];
+    const { executionIds, workflowIds } = request.filter ?? {};
+    const { limit, slots } = request;
+    if (limit <= 0 || executionIds?.length === 0 || workflowIds?.length === 0) return [];
+    const failed: { executionId: string; deliveries: number }[] = [];
     // The IMMEDIATE transaction holds the write lock, so concurrent claims from
     // any process sharing the file see each other's leases.
-    return runTransaction(this.db, () => {
+    const leases = runTransaction(this.db, () => {
       const now = this.clock();
       const leases: ExecutionLease[] = [];
 
       for (const executionId of this.executionsDao.getClaimableIds(
         now,
-        request.limit,
-        executionIds
+        limit,
+        request.filter
       )) {
         const state = this.executionsDao.getState(executionId);
         if (!state || !isExecutionClaimable(state, now)) continue;
@@ -261,13 +287,28 @@ export class SqliteExecutionClient implements ExecutionClient {
         const claimed = claimExecution(state, {
           now,
           duration: request.duration,
+          maxExpiredDeliveries: request.maxExpiredDeliveries,
+          deliveryLimitHint: request.deliveryLimitHint,
         });
-        this.executionsDao.updateState(claimed.state);
+        this.executionsDao.updateState(
+          state,
+          claimed.state,
+          claimed.lease
+            ? { slot: slots?.[leases.length] ?? null, duration: request.duration }
+            : undefined
+        );
+        if (claimed.lease === null) {
+          this.onEndedOutsideDelivery(executionId);
+          failed.push({ executionId, deliveries: expiredDeliveryCountAt(state, now) });
+          continue;
+        }
         leases.push(claimed.lease);
       }
 
       return leases;
     });
+    for (const event of failed) request.onDeliveryLimit?.(event);
+    return leases;
   }
 
   async renew(request: {
@@ -305,6 +346,81 @@ export class SqliteExecutionClient implements ExecutionClient {
   }
 
   /**
+   * Returns the earliest time at which `claimDue` could return an
+   * execution, as a millisecond Unix timestamp. Returns null if no execution
+   * is waiting. The time may be in the past. For an execution with a live
+   * lease, the time is when the lease expires plus the redelivery delay.
+   *
+   * A host that claims on a timer instead of polling, such as a Durable
+   * Object alarm, sets the timer to this time. With `workflowIds`, only the
+   * executions of those workflows count. An empty list returns null.
+   */
+  nextClaimAt(filter?: { workflowIds?: readonly string[] }): number | null {
+    if (filter?.workflowIds?.length === 0) return null;
+    return this.executionsDao.getEarliestClaimAt(filter?.workflowIds);
+  }
+
+  /**
+   * Returns up to `limit` IDs of executions that `claimDue` could claim now,
+   * latest due first. A host that tells other processes when an execution
+   * becomes due reads these IDs after each write. Executions that nobody
+   * claims stay due at the end with the earliest times, so they do not hide
+   * the executions that became due last.
+   */
+  claimableIds(limit: number): string[] {
+    return this.executionsDao.getClaimableIds(this.clock(), limit, {}, "latest");
+  }
+
+  /**
+   * Returns the leases that have not expired. Each lease has the workflow
+   * of its execution, and the slot and duration that the claim stored.
+   *
+   * A host that counts its deliveries in flight reads these leases when it
+   * starts. The leases tell the host how many leases an earlier instance
+   * handed out, and which slots those leases hold. The duration is null for
+   * a lease that was claimed before the runtime stored durations.
+   */
+  liveLeases(): (ExecutionLease & {
+    workflowId: string;
+    slot: number | null;
+    duration: number | null;
+  })[] {
+    return this.executionsDao.getLiveLeases(this.clock());
+  }
+
+  /**
+   * Returns the duration that the claim of `lease` stored on the execution's
+   * row. Returns null if `lease` is not the execution's current lease, or if
+   * the lease was claimed before the runtime stored durations. A host can
+   * change its lease duration while old leases are still held. Such a host
+   * renews each lease by the duration that this method returns.
+   */
+  leaseDuration(lease: ExecutionLease): number | null {
+    return this.executionsDao.getLeaseDuration(lease.executionId, lease.token);
+  }
+
+  /**
+   * Records that the delivery under `lease` has begun, and returns whether it
+   * is the first to begin. A host whose deliveries can be started more than
+   * once under one lease, such as through a queue that delivers a message at
+   * least once, runs only the delivery for which this returns true.
+   */
+  beginDelivery(lease: ExecutionLease): boolean {
+    return this.executionsDao.markBegun(lease.executionId, lease.token);
+  }
+
+  /**
+   * Whether `lease` is still the execution's current lease. A host whose
+   * deliveries run in another place sends this status with each reply to a
+   * delivery. The delivery then stops once its lease is no longer current.
+   */
+  leaseStatus(lease: ExecutionLease): LeaseStatus {
+    const state = this.executionsDao.getState(lease.executionId);
+    if (state && isLeaseCurrent(state, lease)) return "current";
+    return state?.status === "cancelled" ? "cancelled" : "lost";
+  }
+
+  /**
    * Applies a fenced transition in one transaction. The transition checks the
    * lease against the stored token, so the check and the write are atomic.
    */
@@ -322,7 +438,7 @@ export class SqliteExecutionClient implements ExecutionClient {
         // acknowledgement that made it terminal. Its join waiters stay
         // registered until each joiner records its step.
         if (next.state !== state) {
-          this.executionsDao.updateState(next.state);
+          this.executionsDao.updateState(state, next.state);
           if (isTerminalExecutionStatus(next.state.status)) {
             this.wakeJoinWaiters(state.executionId);
           }
@@ -343,6 +459,6 @@ export class SqliteExecutionClient implements ExecutionClient {
     if (!state) return;
 
     const next = requestExecutionWake(state, wakeAt, this.clock());
-    if (next) this.executionsDao.updateState(next);
+    if (next) this.executionsDao.updateState(state, next);
   }
 }

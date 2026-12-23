@@ -1,9 +1,9 @@
 import { afterEach, expect, test, vi } from "vitest";
 import type { Logger } from "pino";
-import { ExecutionDispatcher, WorkflowRunner, type WorkflowRouter } from "@yieldstar/core";
-import { createWorkflowInvoker } from "@yieldstar/test-invoker";
-import { MemoryRuntime } from "@yieldstar/test-runtime";
-import { createLocalSdk, createWorkflow } from "yieldstar";
+import { ExecutionDispatcher, WorkflowRunner, type WorkflowRouter } from "@durable/core";
+import { createWorkflowInvoker } from "@durable/test-invoker";
+import { MemoryRuntime } from "@durable/test-runtime";
+import { createLocalSdk, createWorkflow } from "@durable/sdk";
 
 const logger = { info() {}, error() {}, warn() {} } as unknown as Logger;
 const dispatchers: ExecutionDispatcher[] = [];

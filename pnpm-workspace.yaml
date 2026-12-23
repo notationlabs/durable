@@ -1,7 +1,10 @@
 packages:
   - packages/*
   - examples
+  - examples/cloudflare-worker
   - test
+  - test/cloudflare-e2e
+  - bench/cloudflare
   - docs
 
 allowBuilds:
@@ -18,5 +21,14 @@ minimumReleaseAgeExclude:
   - '@pokit/*'
 
 overrides:
-  shell-quote@<1.8.4: "^1.8.4"
+  shell-quote@<1.11.0: "^1.11.0"
   tmp@<0.2.6: "^0.2.6"
+  esbuild@>=0.27.3 <0.28.1: "0.28.1"
+  js-yaml@>=4 <4.3.2: "^4.3.2"
+  postcss-selector-parser@<6.1.5: "^6.1.5"
+  ws@>=8.0.0 <8.23.0: "^8.23.0"
+  seroval@<1.6.11: "^1.6.11"
+  undici@>=7 <7.30.1: "^7.30.1"
+
+patchedDependencies:
+  '@changesets/assemble-release-plan@6.0.10': patches/@changesets__assemble-release-plan@6.0.10.patch

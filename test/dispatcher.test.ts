@@ -6,7 +6,9 @@ import { afterEach, expect, test, vi } from "vitest";
 import type { Logger } from "pino";
 import {
   DEFAULT_LEASE_DURATION,
+  DeliveryLimitError,
   ExecutionDispatcher,
+  REDELIVERY_DELAY_MAX,
   InfrastructureError,
   WorkerExitedError,
   WorkflowRunner,
@@ -18,17 +20,17 @@ import {
   type DeliveryEvent,
   type WorkflowInvoker,
   type WorkflowRunOutcome,
-} from "@yieldstar/core";
-import { createWorkflowInvoker as createTestInvoker } from "@yieldstar/test-invoker";
-import { createWorkflowInvoker as createWorkerInvoker } from "@yieldstar/worker-invoker";
-import { MemoryRuntime } from "@yieldstar/test-runtime";
-import { SqliteRuntime } from "@yieldstar/sqlite-runtime";
-import { workflow } from "yieldstar";
+} from "@durable/core";
+import { createWorkflowInvoker as createTestInvoker } from "@durable/test-invoker";
+import { createWorkflowInvoker as createWorkerInvoker } from "@durable/worker-invoker";
+import { MemoryRuntime } from "@durable/test-runtime";
+import { SqliteRuntime } from "@durable/sqlite-runtime";
+import { workflow } from "@durable/sdk";
 
 const isBun = "Bun" in globalThis;
 const { createSqliteDb } = isBun
-  ? await import("@yieldstar/sqlite-runtime/bun")
-  : await import("@yieldstar/sqlite-runtime/node");
+  ? await import("@durable/sqlite-runtime/bun")
+  : await import("@durable/sqlite-runtime/node");
 
 const logger = { info() {}, error() {}, warn() {} } as unknown as Logger;
 const fixtures = new URL("./fixtures/worker-invoker/", import.meta.url);
@@ -229,7 +231,7 @@ function sharedBackends(): { name: string; open(): Runtime[] }[] {
     {
       name: "separate SQLite connections to one file",
       open() {
-        const dir = mkdtempSync(join(tmpdir(), "yieldstar-dispatchers-"));
+        const dir = mkdtempSync(join(tmpdir(), "durable-dispatchers-"));
         const path = join(dir, "dispatchers.db");
         const dbs = [0, 1, 2].map(() => createSqliteDb({ path, wal: true }));
         cleanups.push(() => {
@@ -470,6 +472,105 @@ test("leaves the lease to expire when the worker exits without replying, then de
   expect((await runtime.executions.get("exits"))?.unacknowledgedDeliveryCount).toBe(1);
 });
 
+// Delivery limit
+
+test.each([0, -1, 1.5, Number.NaN])("rejects maxExpiredDeliveries %s", (maxExpiredDeliveries) => {
+  const { runtime } = clocked();
+  const { invoker } = stubInvoker(async () => ({ status: "suspended" }));
+  expect(
+    () => new ExecutionDispatcher(runtime, { invoker, logger, maxExpiredDeliveries })
+  ).toThrow(RangeError);
+});
+
+test("fails an execution whose deliveries keep ending with an expired lease once it reaches maxExpiredDeliveries", async () => {
+  const { runtime, clock } = clocked();
+  const { invoker, stats } = stubInvoker(async () => {
+    throw new WorkerExitedError("Worker process exited before replying (code 1)");
+  });
+  const error = vi.fn();
+  const dispatcher = dispatcherFor(runtime, invoker, {
+    maxExpiredDeliveries: 2,
+    logger: { ...logger, error } as unknown as Logger,
+  });
+  const ended = vi.fn();
+  invoker.workflowEndEmitter.on("exits", ended);
+  await admit(runtime, "exits");
+
+  for (let delivery = 1; delivery <= 3; delivery++) {
+    await dispatcher.tick();
+    await dispatcher.drain();
+    clock.now += DEFAULT_LEASE_DURATION + REDELIVERY_DELAY_MAX;
+  }
+  expect(stats.delivered).toEqual(["exits", "exits"]);
+  const record = await runtime.executions.get("exits");
+  expect(record?.status).toBe("failed");
+  expect(record?.outcome).toMatchObject({
+    status: "failed",
+    error: expect.any(DeliveryLimitError),
+  });
+  expect(record?.outcome).toMatchObject({ error: { deliveries: 2 } });
+  const limitLogs = error.mock.calls.filter(([fields]) => "deliveries" in fields);
+  expect(limitLogs).toEqual([[{ executionId: "exits", deliveries: 2 }, expect.any(String)]]);
+  expect(ended).toHaveBeenCalledTimes(1);
+  expect(ended.mock.calls[0][0]).toBeInstanceOf(DeliveryLimitError);
+  expect(ended.mock.calls[0][0]).toMatchObject({ deliveries: 2 });
+});
+
+test("delivers the other executions of a claim when a listener throws on the delivery-limit emit", async () => {
+  const { runtime, clock } = clocked();
+  const { invoker, stats } = stubInvoker(async (event) => {
+    if (event.executionId === "exits") {
+      throw new WorkerExitedError("Worker process exited before replying (code 1)");
+    }
+    return { status: "completed", result: "ok" };
+  });
+  const error = vi.fn();
+  const dispatcher = dispatcherFor(runtime, invoker, {
+    maxExpiredDeliveries: 1,
+    logger: { ...logger, error } as unknown as Logger,
+  });
+  invoker.workflowEndEmitter.on("exits", () => {
+    throw new Error("listener failed");
+  });
+  await admit(runtime, "exits");
+  await dispatcher.tick();
+  await dispatcher.drain();
+  clock.now += DEFAULT_LEASE_DURATION + REDELIVERY_DELAY_MAX;
+
+  // One claim fails "exits" and takes a lease for "healthy".
+  await admit(runtime, "healthy");
+  await dispatcher.tick();
+  await dispatcher.drain();
+
+  expect(stats.delivered).toEqual(["exits", "healthy"]);
+  expect(await runtime.executions.get("exits")).toMatchObject({ status: "failed" });
+  expect(await runtime.executions.get("healthy")).toMatchObject({ status: "completed" });
+  expect(error).toHaveBeenCalledWith(
+    { err: expect.objectContaining({ message: "listener failed" }), executionId: "exits" },
+    "A workflowEndEmitter listener threw"
+  );
+});
+
+test("does not count deliveries whose lease the dispatcher releases", async () => {
+  const { runtime, clock } = clocked();
+  const { invoker, stats } = stubInvoker(async () => {
+    throw new InfrastructureError(new Error("database is locked"));
+  });
+  const dispatcher = dispatcherFor(runtime, invoker, { maxExpiredDeliveries: 1 });
+  await admit(runtime, "released");
+
+  for (let delivery = 1; delivery <= 3; delivery++) {
+    await dispatcher.tick();
+    await dispatcher.drain();
+    clock.now += REDELIVERY_DELAY_MAX;
+  }
+  expect(stats.delivered).toEqual(["released", "released", "released"]);
+  expect(await runtime.executions.get("released")).toMatchObject({
+    status: "admitted",
+    unacknowledgedDeliveryCount: 3,
+  });
+});
+
 // Driver
 
 test("ends a delivery as a retry when a step is already recorded with a different value, and replays the recorded value", async () => {
@@ -577,7 +678,7 @@ test("a renewal that returns lost stops the delivery before its next step functi
 });
 
 test("a renewal that returns lost stops a worker's delivery before its next step function, with no further fenced writes", { timeout: 10_000 }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), "yieldstar-lease-lost-"));
+  const dir = mkdtempSync(join(tmpdir(), "durable-lease-lost-"));
   const db = createSqliteDb({ path: join(dir, "shared.db"), wal: true });
   cleanups.push(() => {
     db.close();
@@ -757,7 +858,7 @@ for (const late of ["resolves", "rejects"] as const) {
 }
 
 test("kills a worker whose step function hangs after the lease is lost, frees its slot at once, and the hung step makes no write", { timeout: 10_000 }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), "yieldstar-hung-worker-"));
+  const dir = mkdtempSync(join(tmpdir(), "durable-hung-worker-"));
   const db = createSqliteDb({ path: join(dir, "shared.db"), wal: true });
   let workerPid: number | undefined;
   cleanups.push(() => {

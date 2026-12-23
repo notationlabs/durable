@@ -8,16 +8,16 @@ import {
   type Runtime,
   type StandardSchemaV1,
   type WorkflowRouter,
-} from "@yieldstar/core";
-import { MemoryRuntime } from "@yieldstar/test-runtime";
-import { SqliteRuntime } from "@yieldstar/sqlite-runtime";
-import { testSchema } from "@yieldstar/test-utils";
-import { WorkflowReplayError, defineStore, workflow } from "yieldstar";
+} from "@durable/core";
+import { MemoryRuntime } from "@durable/test-runtime";
+import { SqliteRuntime } from "@durable/sqlite-runtime";
+import { testSchema } from "@durable/test-utils";
+import { WorkflowReplayError, defineStore, workflow } from "@durable/sdk";
 
 const isBun = "Bun" in globalThis;
 const { createSqliteDb } = isBun
-  ? await import("@yieldstar/sqlite-runtime/bun")
-  : await import("@yieldstar/sqlite-runtime/node");
+  ? await import("@durable/sqlite-runtime/bun")
+  : await import("@durable/sqlite-runtime/node");
 
 const START = 1_000_000_000;
 const MINUTE = 60_000;

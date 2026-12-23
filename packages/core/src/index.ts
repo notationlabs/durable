@@ -1,7 +1,12 @@
 export type { HeapClient, HeapRecord } from "./base/heap";
 export type { DeliveryOptions, WorkflowInvoker } from "./base/invoker";
 export { WorkerExitedError } from "./base/invoker";
-export type { RuntimeOptions } from "./base/runtime";
+export type {
+  ExecutionWakeListener,
+  RuntimeOptions,
+  RuntimeWakes,
+  StepRecordCopy,
+} from "./base/runtime";
 export { Runtime } from "./base/runtime";
 export type {
   JoinClient,
@@ -40,6 +45,7 @@ export type {
   WorkflowStartErrorCode,
 } from "./base/execution";
 export {
+  DeliveryLimitError,
   ExecutionAdmissionError,
   ExecutionListRequestError,
   InfrastructureError,
@@ -136,6 +142,7 @@ export {
   executionIdConflict,
   executionNotFound,
   executionStatusAt,
+  expiredDeliveryCountAt,
   matchExecutionAdmission,
   isExecutionClaimable,
   isLeaseCurrent,
@@ -146,6 +153,7 @@ export {
   prepareExecutionCancel,
   prepareExecutionStart,
   propagatedCancellation,
+  recordExecutionProgress,
   recordWorkflowVersion,
   redeliveryDelay,
   releaseExecutionLease,
@@ -160,10 +168,20 @@ export {
 export {
   readJoinTarget,
 } from "./lib/join-state";
+export type { DeliveryReport } from "./lib/delivery-lease";
+export {
+  ABANDONED,
+  abandonAfterAbort,
+  emitExecutionEnd,
+  renewWhileRunning,
+  settleDelivery,
+  warnLeaseLost,
+} from "./lib/delivery-lease";
 export type { DispatcherOptions } from "./lib/execution-dispatcher";
 export {
   DEFAULT_ABORT_GRACE_PERIOD,
   DEFAULT_DISPATCHER_CONCURRENCY,
+  DEFAULT_WAKE_POLL_INTERVAL,
   ExecutionDispatcher,
 } from "./lib/execution-dispatcher";
 export {
@@ -282,6 +300,12 @@ export {
 export type { StepSchemaVerdict } from "./base/step";
 
 export { WorkflowRunner } from "./lib/workflow-runner";
+export type { EncodedWorkflowRunOutcome } from "./lib/outcome-codec";
+export {
+  decodeThrownValue,
+  decodeWorkflowRunOutcome,
+  encodeWorkflowRunOutcome,
+} from "./lib/outcome-codec";
 
 export { ReadOnlyMap, FreezableMap } from "./utils/map";
 export { errorWithOriginalStack } from "./utils/error";

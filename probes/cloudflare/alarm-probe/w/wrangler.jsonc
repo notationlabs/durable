@@ -1,0 +1,258 @@
+{
+ "name": "alarmprobe",
+ "main": "worker.js",
+ "compatibility_date": "2026-10-15",
+ "compatibility_flags": [
+  "nodejs_compat"
+ ],
+ "workers_dev": true,
+ "observability": {
+  "enabled": true
+ },
+ "vars": {
+  "KEY": "<key>"
+ },
+ "durable_objects": {
+  "bindings": [
+   {
+    "name": "D_P_base",
+    "class_name": "D_P_base"
+   },
+   {
+    "name": "W_P_base",
+    "class_name": "W_P_base"
+   },
+   {
+    "name": "D_P1_base",
+    "class_name": "D_P1_base"
+   },
+   {
+    "name": "W_P1_base",
+    "class_name": "W_P1_base"
+   },
+   {
+    "name": "D_P_alarm",
+    "class_name": "D_P_alarm"
+   },
+   {
+    "name": "W_P_alarm",
+    "class_name": "W_P_alarm"
+   },
+   {
+    "name": "D_P1_alarm",
+    "class_name": "D_P1_alarm"
+   },
+   {
+    "name": "W_P1_alarm",
+    "class_name": "W_P1_alarm"
+   },
+   {
+    "name": "D_P_alarmfetch",
+    "class_name": "D_P_alarmfetch"
+   },
+   {
+    "name": "W_P_alarmfetch",
+    "class_name": "W_P_alarmfetch"
+   },
+   {
+    "name": "D_P1_alarmfetch",
+    "class_name": "D_P1_alarmfetch"
+   },
+   {
+    "name": "W_P1_alarmfetch",
+    "class_name": "W_P1_alarmfetch"
+   },
+   {
+    "name": "D_P_once",
+    "class_name": "D_P_once"
+   },
+   {
+    "name": "W_P_once",
+    "class_name": "W_P_once"
+   },
+   {
+    "name": "D_P1_once",
+    "class_name": "D_P1_once"
+   },
+   {
+    "name": "W_P1_once",
+    "class_name": "W_P1_once"
+   },
+   {
+    "name": "D_S_base",
+    "class_name": "D_S_base"
+   },
+   {
+    "name": "D_S1_base",
+    "class_name": "D_S1_base"
+   },
+   {
+    "name": "D_S_alarm",
+    "class_name": "D_S_alarm"
+   },
+   {
+    "name": "D_S1_alarm",
+    "class_name": "D_S1_alarm"
+   },
+   {
+    "name": "D_S_alarmfetch",
+    "class_name": "D_S_alarmfetch"
+   },
+   {
+    "name": "D_S1_alarmfetch",
+    "class_name": "D_S1_alarmfetch"
+   },
+   {
+    "name": "D_S_once",
+    "class_name": "D_S_once"
+   },
+   {
+    "name": "D_S1_once",
+    "class_name": "D_S1_once"
+   },
+   {
+    "name": "D_Q_base",
+    "class_name": "D_Q_base"
+   },
+   {
+    "name": "D_Q1_base",
+    "class_name": "D_Q1_base"
+   },
+   {
+    "name": "D_Q_alarm",
+    "class_name": "D_Q_alarm"
+   },
+   {
+    "name": "D_Q1_alarm",
+    "class_name": "D_Q1_alarm"
+   },
+   {
+    "name": "D_Q_alarmfetch",
+    "class_name": "D_Q_alarmfetch"
+   },
+   {
+    "name": "D_Q1_alarmfetch",
+    "class_name": "D_Q1_alarmfetch"
+   },
+   {
+    "name": "D_Q_once",
+    "class_name": "D_Q_once"
+   },
+   {
+    "name": "D_Q1_once",
+    "class_name": "D_Q1_once"
+   },
+   {
+    "name": "MARKS",
+    "class_name": "Marks"
+   },
+   {
+    "name": "RELAY",
+    "class_name": "Relay"
+   }
+  ]
+ },
+ "services": [
+  {
+   "binding": "E_S_base",
+   "service": "alarmprobe",
+   "entrypoint": "E_S_base"
+  },
+  {
+   "binding": "E_S1_base",
+   "service": "alarmprobe",
+   "entrypoint": "E_S1_base"
+  },
+  {
+   "binding": "E_S_alarm",
+   "service": "alarmprobe",
+   "entrypoint": "E_S_alarm"
+  },
+  {
+   "binding": "E_S1_alarm",
+   "service": "alarmprobe",
+   "entrypoint": "E_S1_alarm"
+  },
+  {
+   "binding": "E_S_alarmfetch",
+   "service": "alarmprobe",
+   "entrypoint": "E_S_alarmfetch"
+  },
+  {
+   "binding": "E_S1_alarmfetch",
+   "service": "alarmprobe",
+   "entrypoint": "E_S1_alarmfetch"
+  },
+  {
+   "binding": "E_S_once",
+   "service": "alarmprobe",
+   "entrypoint": "E_S_once"
+  },
+  {
+   "binding": "E_S1_once",
+   "service": "alarmprobe",
+   "entrypoint": "E_S1_once"
+  }
+ ],
+ "queues": {
+  "producers": [
+   {
+    "binding": "QUEUE",
+    "queue": "alarmprobe-deliveries"
+   }
+  ],
+  "consumers": [
+   {
+    "queue": "alarmprobe-deliveries",
+    "max_batch_size": 10,
+    "max_batch_timeout": 0
+   }
+  ]
+ },
+ "migrations": [
+  {
+   "tag": "v1",
+   "new_sqlite_classes": [
+    "D_P_base",
+    "W_P_base",
+    "D_P1_base",
+    "W_P1_base",
+    "D_P_alarm",
+    "W_P_alarm",
+    "D_P1_alarm",
+    "W_P1_alarm",
+    "D_P_alarmfetch",
+    "W_P_alarmfetch",
+    "D_P1_alarmfetch",
+    "W_P1_alarmfetch",
+    "D_S_base",
+    "D_S1_base",
+    "D_S_alarm",
+    "D_S1_alarm",
+    "D_S_alarmfetch",
+    "D_S1_alarmfetch",
+    "D_Q_base",
+    "D_Q1_base",
+    "D_Q_alarm",
+    "D_Q1_alarm",
+    "D_Q_alarmfetch",
+    "D_Q1_alarmfetch",
+    "Marks",
+    "Relay"
+   ]
+  },
+  {
+   "tag": "v2",
+   "new_sqlite_classes": [
+    "D_P_once",
+    "W_P_once",
+    "D_P1_once",
+    "W_P1_once",
+    "D_S_once",
+    "D_S1_once",
+    "D_Q_once",
+    "D_Q1_once"
+   ]
+  }
+ ]
+}

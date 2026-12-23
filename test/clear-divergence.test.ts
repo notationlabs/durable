@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { durableValueCodec, type Runtime } from "@yieldstar/core";
-import type { ObservationMiddlewareFunction, ObservationRequest } from "@yieldstar/http-server";
+import { durableValueCodec, type Runtime } from "@durable/core";
+import type { ObservationMiddlewareFunction, ObservationRequest } from "@durable/http-server";
 import {
   admit,
   backendKinds,

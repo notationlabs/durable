@@ -1,12 +1,8 @@
 {
   "extends": "../tsconfig.base.json",
   "compilerOptions": {
-    "composite": false,
-    "declaration": false,
-    "declarationMap": false,
-    "emitDeclarationOnly": false,
-    "noEmit": true
+    "types": ["node", "bun"]
   },
-  "include": ["**/*.ts"],
-  "exclude": ["node_modules"]
+  // The declaration of `cloudflare:workers` that the Cloudflare package compiles against.
+  "include": ["**/*.ts", "../packages/cloudflare/src/cloudflare-workers.d.ts"]
 }

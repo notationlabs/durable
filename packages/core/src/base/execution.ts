@@ -104,6 +104,11 @@ export interface ExecutionRecord {
   updatedAt: number;
   /** Consecutive deliveries that ended without an acknowledgement. */
   unacknowledgedDeliveryCount: number;
+  /**
+   * Deliveries that ended with an expired lease since the execution last made
+   * progress. A dispatcher's `maxExpiredDeliveries` limits it.
+   */
+  expiredDeliveryCount: number;
   parent?: ExecutionParent;
   cancellation?: ExecutionCancellation;
   workflowVersion?: number;
@@ -138,6 +143,8 @@ export type ExecutionLease = {
 export type ExecutionClaimFilter = {
   /** Claims only executions whose ID is in this list. An empty list claims nothing. */
   executionIds?: readonly string[];
+  /** Claims only executions of the workflows in this list. An empty list claims nothing. */
+  workflowIds?: readonly string[];
 };
 
 /**
@@ -362,6 +369,22 @@ export interface ExecutionClient {
     duration: number;
     /** When absent, any execution whose due time has passed may be claimed. */
     filter?: ExecutionClaimFilter;
+    /**
+     * The delivery limit, applied in the same atomic write as the claim. When
+     * absent, there is no limit. The caller checks that it is a positive
+     * integer: 0 would fail every execution on its first expired lease. See
+     * `DispatcherOptions.maxExpiredDeliveries`.
+     */
+    maxExpiredDeliveries?: number;
+    /**
+     * Called once for each execution the claim recorded `failed` at the
+     * delivery limit, after the write commits. `deliveries` is the error's
+     * count of deliveries that ended with an expired lease. It must not
+     * throw: the claim has committed, and a throw would lose its leases.
+     */
+    onDeliveryLimit?: (event: { executionId: string; deliveries: number }) => void;
+    /** Added to the message of the `DeliveryLimitError` that the claim records. */
+    deliveryLimitHint?: string;
   }): Promise<ExecutionLease[]>;
 
   /**
@@ -462,7 +485,7 @@ export class WorkflowStartError extends Error {
   }
 }
 
-const INFRASTRUCTURE_ERROR = Symbol.for("yieldstar.infrastructureError");
+const INFRASTRUCTURE_ERROR = Symbol.for("@notation/durable.infrastructureError");
 
 /**
  * Wraps a failure of the runtime rather than of workflow code, such as a heap
@@ -471,10 +494,16 @@ const INFRASTRUCTURE_ERROR = Symbol.for("yieldstar.infrastructureError");
  */
 export class InfrastructureError extends Error {
   readonly [INFRASTRUCTURE_ERROR] = true;
+  /** The cause's `code`, when it is a string. */
+  readonly code?: string;
 
   constructor(cause: unknown) {
     super(cause instanceof Error ? cause.message : String(cause), { cause });
     this.name = "InfrastructureError";
+    // pino's error serializer writes the cause's message and stack, but not
+    // its fields, so the code is copied here for the logs.
+    const code = (cause as { code?: unknown } | null)?.code;
+    if (typeof code === "string") this.code = code;
   }
 
   static is(value: unknown): value is InfrastructureError {
@@ -486,7 +515,7 @@ export class InfrastructureError extends Error {
   }
 }
 
-const REPLAY_DIVERGENCE = Symbol.for("yieldstar.replayDivergence");
+const REPLAY_DIVERGENCE = Symbol.for("durable.replayDivergence");
 
 /**
  * Raised by the driver when replay no longer matches the recorded history.
@@ -519,6 +548,32 @@ export function isTerminalExecutionStatus(
   status: ExecutionStatus
 ): status is "completed" | "failed" | "cancelled" {
   return status === "completed" || status === "failed" || status === "cancelled";
+}
+
+/**
+ * The error of an execution that the runtime failed at claim time, because
+ * `deliveries` consecutive deliveries ended with an expired lease. No
+ * workflow code runs when it is recorded.
+ */
+export class DeliveryLimitError extends Error {
+  readonly code: "DELIVERY_LIMIT_REACHED";
+  /** The number of deliveries that ended with an expired lease. */
+  readonly deliveries: number;
+
+  constructor(
+    deliveries: number,
+    // Text appended to the message. For example, why the destination's
+    // deliveries end, and what the user should change.
+    hint?: string
+  ) {
+    super(
+      `Execution failed after ${deliveries} consecutive deliveries ended with an expired lease` +
+        (hint ? `. ${hint}` : "")
+    );
+    this.name = "DeliveryLimitError";
+    this.code = "DELIVERY_LIMIT_REACHED";
+    this.deliveries = deliveries;
+  }
 }
 
 /**

@@ -1,13 +1,13 @@
 import {
   isLeaseCurrent,
   markCancellationDelivered,
+  recordExecutionProgress,
   recordWorkflowVersion,
   type ExecutionLease,
-  type ExecutionState,
   type HeapClient,
   type HeapRecord,
   type LeaseLost,
-} from "@yieldstar/core";
+} from "@durable/core";
 import { EffectWaitersDao } from "./dao/effect-waiters-dao";
 import { ExecutionsDao } from "./dao/executions-dao";
 import { JoinWaitersDao } from "./dao/join-waiters-dao";
@@ -64,8 +64,31 @@ export class SqliteHeapClient implements HeapClient {
   }
 
   /**
+   * Returns the latest record of each step of an execution, by step key.
+   * These are the records that `readStep` returns. A host that runs a
+   * delivery away from the database sends these records with the delivery.
+   * The delivery can then read its steps without a call to the host.
+   */
+  readSteps(executionId: string): Map<string, HeapRecord> {
+    return new Map(
+      this.stepResponsesDao.getLatestStepResponses(executionId).map((row) => [
+        row.step_key,
+        {
+          stepResponseJson: row.step_response,
+          meta: {
+            attempt: row.step_attempt,
+            done: Boolean(row.step_done),
+            ...(row.step_kind !== null ? { kind: row.step_kind } : {}),
+          },
+        },
+      ])
+    );
+  }
+
+  /**
    * Checks the lease against the `executions` row and writes the step record
-   * in one IMMEDIATE transaction, so no claim can interleave between them.
+   * in one IMMEDIATE transaction, so no claim can interleave between them. A
+   * new record resets the execution's delivery counts in the same transaction.
    */
   async writeStep(params: {
     lease: ExecutionLease;
@@ -93,15 +116,21 @@ export class SqliteHeapClient implements HeapClient {
         stepResponseJson,
         params.stepKind
       );
-      this.recordWorkflowVersion(state, params.workflowVersion);
-      // A waiter is deleted with the write that records its step's result.
-      // Unfinished attempts (e.g. a store wait, a suspended effect or a join)
-      // keep the waiter they registered.
+      const withVersion = recordWorkflowVersion(state, params.workflowVersion);
+      // Only a done record counts as progress, because every delivery that
+      // reaches an unfinished wait writes a new not-done record. A waiter is
+      // deleted with the write that records its step's result. Unfinished
+      // attempts (e.g. a store wait, a suspended effect or a join) keep the
+      // waiter they registered.
       if (inserted && done) {
+        const next = recordExecutionProgress(withVersion);
+        if (next !== state) this.executionsDao.updateState(state, next);
         this.deleteStepWaiters(executionId, stepKey);
         for (const other of params.deleteWaitersOf ?? []) {
           this.deleteStepWaiters(executionId, other);
         }
+      } else if (withVersion !== state) {
+        this.executionsDao.updateState(state, withVersion);
       }
       return record;
     });
@@ -152,6 +181,7 @@ export class SqliteHeapClient implements HeapClient {
       });
       // Throws, and so rolls back, when no request is recorded.
       this.executionsDao.updateState(
+        state,
         recordWorkflowVersion(markCancellationDelivered(state, this.clock()), params.workflowVersion)
       );
       return records;
@@ -161,11 +191,6 @@ export class SqliteHeapClient implements HeapClient {
   private read(executionId: string, stepKey: string, stepAttempt: number): HeapRecord | null {
     const existing = this.stepResponsesDao.getStepResponse(executionId, stepKey, stepAttempt);
     return existing ? toHeapRecord(existing) : null;
-  }
-
-  private recordWorkflowVersion(state: ExecutionState, workflowVersion: number | undefined) {
-    const next = recordWorkflowVersion(state, workflowVersion);
-    if (next !== state) this.executionsDao.updateState(next);
   }
 
   /** A record never changes once written: an existing one is returned as stored. */

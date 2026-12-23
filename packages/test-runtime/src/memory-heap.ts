@@ -3,7 +3,7 @@ import type {
   HeapClient,
   HeapRecord,
   LeaseLost,
-} from "@yieldstar/core";
+} from "@durable/core";
 
 export class MemoryHeapClient implements HeapClient {
   /** Each step's records, latest attempt first. */
@@ -13,6 +13,7 @@ export class MemoryHeapClient implements HeapClient {
   private markCancellationDelivered?: (executionId: string) => void;
   private readWorkflowVersion?: (executionId: string) => number | undefined;
   private recordWorkflowVersion?: (executionId: string, workflowVersion: number | undefined) => void;
+  private onProgress?: (executionId: string) => void;
 
   constructor(params: {
     /**
@@ -38,12 +39,18 @@ export class MemoryHeapClient implements HeapClient {
      * synchronously, in the same critical section as a step record.
      */
     recordWorkflowVersion?: (executionId: string, workflowVersion: number | undefined) => void;
+    /**
+     * Called synchronously when a new done step record is written, so the
+     * runtime resets the execution's delivery counts in the same write.
+     */
+    onProgress?: (executionId: string) => void;
   }) {
     this.isLeaseCurrent = params.isLeaseCurrent;
     this.onStepDone = params.onStepDone;
     this.markCancellationDelivered = params.markCancellationDelivered;
     this.readWorkflowVersion = params.readWorkflowVersion;
     this.recordWorkflowVersion = params.recordWorkflowVersion;
+    this.onProgress = params.onProgress;
   }
 
   /** Each execution's step keys, so listing does not parse the cache keys. */
@@ -82,6 +89,7 @@ export class MemoryHeapClient implements HeapClient {
     const { record, inserted } = this.insert(step, stepAttempt, done, stepResponseJson, params.stepKind);
     this.recordWorkflowVersion?.(lease.executionId, params.workflowVersion);
     if (inserted && done) {
+      this.onProgress?.(lease.executionId);
       this.onStepDone?.(step);
       for (const other of params.deleteWaitersOf ?? []) {
         this.onStepDone?.({ executionId: lease.executionId, stepKey: other });
