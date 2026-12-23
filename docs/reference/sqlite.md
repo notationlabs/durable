@@ -70,7 +70,7 @@ export class SqliteRuntime extends Runtime {
 | `joins` | `SqliteJoinClient` |
 | `stores` | `SqliteStoreClient` |
 
-`options.clock` defaults to `() => Date.now()`, evaluated lazily on each call so fake timers installed after construction still apply. `options.requireStepKeys` parks an execution that reaches a keyless step with no record (see [Replay Stability](../core/replay-stability.md#requirestepkeys)). Always construct clients through `SqliteRuntime` rather than instantiating them separately so all clients share one `SqliteDriver`, one clock, and one `SqliteExecutionClient`.
+`options.clock` defaults to `() => Date.now()`, evaluated lazily on each call so fake timers installed after construction still apply. `options.requireStepKeys` parks an execution that reaches a keyless step with no record (see [Replay Stability](../core/replay-stability.md#requirestepkeys)). `options.retain` prunes terminal executions after the configured periods (see [Execution Retention](../core/retention.md)). Always construct clients through `SqliteRuntime` rather than instantiating them separately so all clients share one `SqliteDriver`, one clock, and one `SqliteExecutionClient`.
 
 ## Client classes
 

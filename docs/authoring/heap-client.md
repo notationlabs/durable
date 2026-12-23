@@ -21,6 +21,7 @@ type HeapRecord = {
 | :--- | :--- |
 | `readStep` | Returns the `HeapRecord` with the highest `attempt` for `executionId` and `stepKey`, or `null` |
 | `readHistory` | Returns every recorded step key once, and the recorded `workflowVersion` if any |
+| `deleteSteps` | Deletes every attempt of every step record of a pruned execution |
 | `writeStep` | Atomically verifies `lease` and inserts an immutable step attempt record |
 | `recordCancellation` | Atomically verifies `lease`, inserts step records, deletes waiters, and sets `deliveredAt` |
 

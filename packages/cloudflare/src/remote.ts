@@ -3,6 +3,7 @@ import {
   type Runtime,
   type ExecutionWakeListener,
   type RuntimeWakes,
+  type RetentionOptions,
   type StepRecordCopy,
 } from "@durable/core";
 import {
@@ -75,6 +76,12 @@ export type ConnectRemoteRuntimeOptions = {
    * @default the object's clock, estimated when the socket opens
    */
   clock?: () => number;
+  /**
+   * How long to keep terminal executions before pruning them. `Runtime.prune`
+   * on the connected runtime uses this policy. Without it, a pass only
+   * finishes cleanups that are already pending.
+   */
+  retain?: RetentionOptions;
 };
 
 const DEFAULT_HEARTBEAT = 10_000;
@@ -463,10 +470,15 @@ class ConnectedRuntime extends RemoteRuntime implements RemoteStoreRuntime {
   readonly closed: Promise<Error | undefined>;
   readonly #connection: Connection;
 
-  constructor(connection: Connection, clock: (() => number) | undefined) {
+  constructor(
+    connection: Connection,
+    clock: (() => number) | undefined,
+    retain: ConnectRemoteRuntimeOptions["retain"]
+  ) {
     super(connection.call, {
       methods: RUNTIME_METHODS,
       clock: clock ?? (() => Date.now() + connection.offset),
+      retain,
     });
     this.#connection = connection;
     this.closed = connection.closed;
@@ -505,5 +517,5 @@ export async function connectRemoteRuntime(
 ): Promise<RemoteStoreRuntime> {
   const connection = new Connection(options);
   await connection.open();
-  return new ConnectedRuntime(connection, options.clock);
+  return new ConnectedRuntime(connection, options.clock, options.retain);
 }

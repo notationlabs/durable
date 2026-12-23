@@ -82,6 +82,32 @@ const cases: {
     act: (runtime) => runtime.executions.clearDivergence("order"),
   },
   {
+    method: "executions.prune",
+    async setup(runtime) {
+      const { lease } = await claimed(runtime);
+      await runtime.executions.acknowledge({
+        lease: lease!,
+        outcome: { status: "completed", result: 1 },
+      });
+      return {};
+    },
+    act: (runtime) =>
+      runtime.executions.prune({ retain: { default: { completed: 0 } }, limit: 1 }),
+  },
+  {
+    method: "executions.finishPrune",
+    async setup(runtime) {
+      const { lease } = await claimed(runtime);
+      await runtime.executions.acknowledge({
+        lease: lease!,
+        outcome: { status: "completed", result: 1 },
+      });
+      await runtime.executions.prune({ retain: { default: { completed: 0 } }, limit: 1 });
+      return {};
+    },
+    act: (runtime) => runtime.executions.finishPrune("order"),
+  },
+  {
     method: "executions.requestWake",
     async setup(runtime) {
       const { lease } = await claimed(runtime);
@@ -159,6 +185,22 @@ const cases: {
       runtime.effects.watch({ effectId: "charge", executionId: "order", stepKey: "wait" }),
   },
   {
+    method: "effects.deleteWaitersForExecution",
+    async setup(runtime) {
+      await admit(runtime, "order");
+      await runtime.effects.begin({
+        effectId: "charge",
+        operation: "charge-card",
+        input: { amount: 1 },
+        executionId: "other",
+        stepKey: "charge",
+      });
+      await runtime.effects.watch({ effectId: "charge", executionId: "order", stepKey: "wait" });
+      return {};
+    },
+    act: (runtime) => runtime.effects.deleteWaitersForExecution("order"),
+  },
+  {
     method: "heap.writeStep",
     setup: claimed,
     act: (runtime, { lease }) =>
@@ -184,6 +226,21 @@ const cases: {
       }),
   },
   {
+    method: "heap.deleteSteps",
+    async setup(runtime) {
+      const { lease } = await claimed(runtime);
+      await runtime.heap.writeStep({
+        lease: lease!,
+        stepKey: "step",
+        stepAttempt: 1,
+        done: true,
+        stepResponseJson: "1",
+      });
+      return {};
+    },
+    act: (runtime) => runtime.heap.deleteSteps({ executionId: "order" }),
+  },
+  {
     method: "joins.join",
     async setup(runtime) {
       await admit(runtime, "target");
@@ -192,6 +249,20 @@ const cases: {
     },
     act: (runtime) =>
       runtime.joins.join({ targetExecutionId: "target", executionId: "order", stepKey: "join" }),
+  },
+  {
+    method: "joins.deleteWaitersForExecution",
+    async setup(runtime) {
+      await admit(runtime, "target");
+      await admit(runtime, "order");
+      await runtime.joins.join({
+        targetExecutionId: "target",
+        executionId: "order",
+        stepKey: "join",
+      });
+      return {};
+    },
+    act: (runtime) => runtime.joins.deleteWaitersForExecution("order"),
   },
   {
     method: "stores.insertStore",
@@ -239,6 +310,26 @@ const cases: {
     method: "stores.deleteStore",
     setup: async (runtime) => (await runtime.stores.getStore({ definition: Counter, id: "a" }), {}),
     act: (runtime) => runtime.stores.deleteStore({ definition: Counter, id: "a" }),
+  },
+  {
+    method: "stores.deleteExecutionData",
+    async setup(runtime) {
+      await admit(runtime, "order");
+      const snapshot = await runtime.stores.getStore({ definition: Counter, id: "order" });
+      await runtime.stores.registerWaiter({
+        workflowId: "workflow",
+        executionId: "order",
+        stepKey: "wait",
+        storeName: Counter.name,
+        storeId: "order",
+        instanceId: snapshot.instanceId,
+        sinceVersion: snapshot.version,
+        readPaths: [["count"]],
+      });
+      return {};
+    },
+    act: (runtime) =>
+      runtime.stores.deleteExecutionData({ executionId: "order", deleteExecutionStore: true }),
   },
 ];
 

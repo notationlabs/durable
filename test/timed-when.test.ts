@@ -14,6 +14,7 @@ import { MemoryRuntime } from "@durable/test-runtime";
 import { SqliteRuntime } from "@durable/sqlite-runtime";
 import { testSchema } from "@durable/test-utils";
 import { defineStore, workflow, type TimedWhenResult } from "@durable/sdk";
+import { findLiveRecord } from "@durable/runtime-conformance";
 
 const isBun = "Bun" in globalThis;
 const { createSqliteDb } = isBun
@@ -171,7 +172,7 @@ describe.each(runtimes)("timed store.when on $name", ({ create }) => {
 
   /** Runs one delivery under `lease` without acknowledging it. */
   async function run(lease: ExecutionLease) {
-    const record = await runtime.executions.get(lease.executionId);
+    const record = await findLiveRecord(runtime.executions, lease.executionId);
     return await runner.run(
         {
           workflowId: record!.workflowId,

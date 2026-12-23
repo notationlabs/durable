@@ -1,6 +1,6 @@
 # Conformance
 
-`@notation/durable-conformance` provides six [Vitest](https://vitest.dev) qualification suites that verify any [runtime]{term} adapter against Notation Durable's execution, heap, store, effect, join, cancellation, and replay-stability contracts.
+`@notation/durable-conformance` provides seven [Vitest](https://vitest.dev) qualification suites that verify any [runtime]{term} adapter against Notation Durable's execution, heap, store, effect, join, cancellation, replay-stability, and retention contracts.
 
 ## Installation
 
@@ -22,6 +22,7 @@ Each registration function registers its test cases directly with Vitest inside 
 | `registerJoinClientConformance` | `join`, terminal wakes, parent links, waiter deletion, and durability |
 | `registerCancellationClientConformance` | `cancel`, descendant propagation, `detached` children, and `recordCancellation` |
 | `registerReplayStabilityClientConformance` | Step kinds, `readHistory`, recorded workflow version, `diverged` acknowledgements, `clearDivergence`, and `list({ diverged })` |
+| `registerRetentionClientConformance` | `prune`, tombstones, cleanup of a pruned execution's data, and join waiters that hold a target |
 
 ## Registering the suites
 
@@ -39,6 +40,7 @@ import {
   registerExecutionClientConformance,
   registerJoinClientConformance,
   registerReplayStabilityClientConformance,
+  registerRetentionClientConformance,
   registerStoreClientConformance,
 } from "@notation/durable-conformance";
 import { SqliteRuntime, createSqliteDb } from "@notation/durable/sqlite/node";
@@ -89,6 +91,10 @@ registerReplayStabilityClientConformance({
   name: "sqlite",
   create: createSqliteHarness,
 });
+registerRetentionClientConformance({
+  name: "sqlite",
+  create: createSqliteHarness,
+});
 ```
 
 Run the suite with Vitest:
@@ -110,7 +116,7 @@ npx vitest run test/conformance.test.ts
 
 When `createPeer` is omitted, race tests fall back to calling `runtime` concurrently, which skips true multi-connection lock contention. When `restart` is omitted, persistence-across-restart tests are skipped.
 
-Every suite except store conformance passes a deterministic `clock` into `create`. Forward that clock to the primary runtime and every peer or restarted instance so suites can test lease expiry and retry delays cleanly.
+Every suite except store conformance passes a deterministic `clock` into `create`. The retention suite also passes `retain`. Forward those options to the primary runtime and every peer or restarted instance so suites can test lease expiry, retry delays, and pruning cleanly.
 
 ## Failure hooks
 

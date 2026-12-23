@@ -1,6 +1,6 @@
 # @notation/durable-conformance
 
-`@notation/durable-conformance` provides six Vitest suites that verify a custom [`Runtime`]{term} implementation against Notation Durable's execution, store, effect, join, cancellation, and replay-stability guarantees.
+`@notation/durable-conformance` provides seven Vitest suites that verify a custom [`Runtime`]{term} implementation against Notation Durable's execution, store, effect, join, cancellation, replay-stability, and retention guarantees.
 
 ```sh [Terminal]
 @pm.dev("@notation/durable-conformance vitest")
@@ -18,6 +18,7 @@ import {
   registerExecutionClientConformance,
   registerJoinClientConformance,
   registerReplayStabilityClientConformance,
+  registerRetentionClientConformance,
   registerStoreClientConformance,
 } from "@notation/durable-conformance";
 import { SqliteRuntime, createSqliteDb } from "@notation/durable/sqlite/node";
@@ -50,6 +51,7 @@ registerEffectClientConformance({ name: "sqlite", create: sqlite });
 registerJoinClientConformance({ name: "sqlite", create: sqlite });
 registerCancellationClientConformance({ name: "sqlite", create: sqlite });
 registerReplayStabilityClientConformance({ name: "sqlite", create: sqlite });
+registerRetentionClientConformance({ name: "sqlite", create: sqlite });
 ```
 
 ## Suite registration
@@ -80,6 +82,10 @@ export function registerCancellationClientConformance(
 export function registerReplayStabilityClientConformance(
   options: ReplayStabilityConformanceOptions
 ): void;
+
+export function registerRetentionClientConformance(
+  options: RetentionConformanceOptions
+): void;
 ```
 
 | Function | Verifies |
@@ -90,6 +96,7 @@ export function registerReplayStabilityClientConformance(
 | `registerJoinClientConformance` | Target reads, join waiter registration, terminal wakes, and waiter cleanup |
 | `registerCancellationClientConformance` | Graceful and forced `cancel`, descendant propagation, `detached`, and `recordCancellation` |
 | `registerReplayStabilityClientConformance` | Step kinds, `readHistory`, recorded workflow version, `diverged` acknowledgements, `clearDivergence`, and `list({ diverged })` |
+| `registerRetentionClientConformance` | `prune`, `listPendingPrunes`, `finishPrune`, tombstones, and cleanup of a pruned execution's data |
 
 ## Harness contracts
 
@@ -197,7 +204,7 @@ export type CancellationConformanceOptions = {
 };
 ```
 
-`registerStoreClientConformance` invokes `create()` with no arguments. The other four suites pass `{ clock }`, which the runtime under test must pass into its `RuntimeOptions` so lease expiry, due times, and redelivery backoff are deterministic.
+`registerStoreClientConformance` invokes `create()` with no arguments. The other suites pass `{ clock }`, and the retention suite also passes `{ retain }`. The runtime under test must pass those options into its `RuntimeOptions` so lease expiry, due times, redelivery backoff, and pruning are deterministic.
 
 | Hook | Purpose |
 | :--- | :--- |

@@ -185,7 +185,8 @@ A subclass of `CasStoreClient` implements five protected storage primitives and 
 | `commitStoreDeletion` | Check receipts, compare `expected`, delete the store and waiters, and record receipt |
 | `registerWaiter` | Upsert a waiter and wake immediately if the store changed or vanished since `sinceVersion` |
 | `listStores` | Return all existing store IDs for a definition sorted in ascending lexicographical order |
-| `deleteStore` | Delete the store instance and its waiters without creating the store if missing |
+| `deleteStore` | Delete the store instance and its waiters without creating the store if missing, and wake each waiter |
+| `deleteExecutionData` | Delete a pruned execution's receipts and waiters, and optionally every store whose `id` is the execution ID |
 
 Subclasses can also override `createInstanceId()` to customize instance identifiers. By default `CasStoreClient` uses `crypto.randomUUID()`.
 

@@ -100,3 +100,5 @@ The local SDK implements `ExecutionObserver & ExecutionControl` along with `trig
 | `list` | Pages through `ExecutionView` records newest first |
 | `cancel` | Records a graceful or forced cancellation request |
 | `clearDivergence` | Removes a parked execution's divergence and makes it due now |
+
+`poll`, `wait`, `list`, and `cancel` can return a pruned view. `triggerAndWait` throws `ExecutionPrunedError` for a pruned execution. See [Execution Retention](./retention.md#observing-a-pruned-execution).

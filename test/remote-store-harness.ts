@@ -6,6 +6,7 @@ import {
 } from "../packages/cloudflare/src/remote";
 import { RuntimeHost, type RuntimeObjectStorage } from "../packages/cloudflare/src/runtime-object";
 import { PING, PONG } from "../packages/cloudflare/src/runtime-protocol";
+import type { RetentionOptions } from "@durable/core";
 import { createFakeStorage } from "./durable-object-storage";
 
 type Listener = (event: any) => void;
@@ -15,7 +16,9 @@ type Listener = (event: any) => void;
  * network between it and the clients. Each message crosses the network in a
  * later task, as on a real socket.
  */
-export function createRemoteStore(options: { clock?: () => number } = {}) {
+export function createRemoteStore(
+  options: { clock?: () => number; retain?: RetentionOptions } = {}
+) {
   const fake = createFakeStorage();
   const storage = fake.storage as RuntimeObjectStorage;
   const sockets = new Set<FakeSocket>();
@@ -99,6 +102,7 @@ export function createRemoteStore(options: { clock?: () => number } = {}) {
         token: "secret",
         connect,
         ...(options.clock ? { clock: options.clock } : {}),
+        ...(options.retain ? { retain: options.retain } : {}),
         ...extra,
       }),
     /** Closes every socket, as a dropped network does. */

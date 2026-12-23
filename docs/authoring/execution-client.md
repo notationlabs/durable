@@ -27,8 +27,9 @@
 | `cancellation` | First recorded cancellation request, including `forced` and `deliveredAt` |
 | `workflowVersion` | Recorded workflow version, or absent until the first step or cancellation write |
 | `divergence` | Parked replay divergence, or absent when the execution is not diverged |
+| `pruned` | Tombstone fields once the execution is pruned, or `null` while the record is live |
 
-`ExecutionState` never stores `"running"` as its persisted status. `executionStatusAt` computes `"running"` dynamically while a lease is held and unexpired, falling back to `state.status` otherwise. `toExecutionRecord` decodes parameters, context, and outcome strings alongside live status and retry count.
+`ExecutionState` never stores `"running"` as its persisted status. `executionStatusAt` computes `"running"` dynamically while a lease is held and unexpired, falling back to `state.status` otherwise. `toExecutionRecord` decodes parameters, context, and outcome strings alongside live status and retry count. `toExecutionRecordOrTombstone` returns a `PrunedExecutionRecord` when `pruned` is set.
 
 Persist `nextClaimAt(state)` alongside the row on every insert and update so `claimDue` can query due work through an index. It returns `null` for terminal or unscheduled executions, or the earliest timestamp at which `isExecutionClaimable` turns true.
 
@@ -42,7 +43,7 @@ Implement each `ExecutionClient` method by validating the input, running a read-
 | :--- | :--- |
 | `admit` | `prepareExecutionAdmission`, `createExecutionState`, `matchExecutionAdmission` |
 | `start` | `prepareExecutionStart`, `matchStartRequest`, `createStartedExecution` |
-| `get` | `toExecutionRecord` |
+| `get` | `toExecutionRecordOrTombstone` |
 | `list` | `prepareExecutionListRequest`, `matchesExecutionListRequest`, `toExecutionListPage` |
 | `requestWake` | `requestExecutionWake`, `executionNotFound` |
 | `claimDue` | `nextClaimAt`, `isExecutionClaimable`, `claimExecution` |
@@ -51,6 +52,9 @@ Implement each `ExecutionClient` method by validating the input, running a read-
 | `acknowledge` | `acknowledgeExecution` |
 | `cancel` | `prepareExecutionCancel`, `requestExecutionCancellation`, `propagatedCancellation`, `executionNotFound` |
 | `clearDivergence` | `clearExecutionDivergence`, `executionNotFound` |
+| `prune` | `isExecutionExpired`, `pruneExecution`, `toPrunedExecutionRecord` |
+| `listPendingPrunes` | Tombstones whose cleanup is still pending |
+| `finishPrune` | `finishExecutionPrune` |
 
 ## Admitting executions
 
@@ -204,6 +208,8 @@ Sort claimable rows by `nextClaimAt ASC, executionId ASC` and lock selected rows
 When `acknowledge` transitions an execution into a terminal status, wake every waiting caller registered on that target in the same transaction. Leave join waiters in place so each joiner's finished step cleans up its own row.
 
 A `diverged` acknowledgement records `divergence` with `acknowledgeExecution`, leaves the status unchanged, and does not add to `unacknowledgedDeliveryCount`. While `divergence` is set, `isExecutionClaimable` is false, so wakes stay pending. `clearDivergence` applies `clearExecutionDivergence` and makes the execution due now. `list` honours `diverged` through `matchesExecutionListRequest`.
+
+`start` must call `assertStartCaller` before it looks up the start request, so a start from a pruned caller throws. `prune` writes each tombstone in one atomic write with the check that no join waiter whose joiner is not terminal is registered on the target. See [Execution Retention](../core/retention.md).
 
 ## Cancelling executions
 

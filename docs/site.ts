@@ -33,6 +33,7 @@ export default {
             { label: "Errors & Retries", slug: "core/errors-and-retries" },
             { label: "Cancellation", slug: "core/cancellation" },
             { label: "Replay Stability", slug: "core/replay-stability" },
+            { label: "Execution Retention", slug: "core/retention" },
           ],
         },
         {

@@ -170,7 +170,7 @@ waitForResult<K extends string & keyof W>(
 ): Promise<WorkflowGeneratorReturnType<W[K]>>;
 ```
 
-`waitForResult` calls `wait` without a timeout: returning the completed result, throwing `WorkflowCancelledError` on cancellation, rethrowing revived failures, or throwing `HttpRouteError` (`EXECUTION_NOT_FOUND`) when missing.
+`waitForResult` calls `wait` without a timeout: returning the completed result, throwing `WorkflowCancelledError` on cancellation, throwing `ExecutionPrunedError` when the execution was pruned, rethrowing revived failures, or throwing `HttpRouteError` (`EXECUTION_NOT_FOUND`) when missing.
 
 ## Execution views and types
 

@@ -79,6 +79,7 @@ Every error response returns a JSON object `{ code, message }`:
 ```ts [@notation/durable/http]
 export type ObservationErrorCode =
   | "EXECUTION_NOT_FOUND"
+  | "EXECUTION_PRUNED"
   | "INVALID_OBSERVATION_REQUEST"
   | "INVALID_LIST_REQUEST"
   | "INVALID_CANCEL_REQUEST"
@@ -240,6 +241,7 @@ type EventsBody = {
 | `401` | `UNAUTHORIZED` when observation middleware denies with `401` |
 | `403` | `FORBIDDEN` when observation middleware denies with `403` |
 | `404` | `EXECUTION_NOT_FOUND` when no execution has `executionId` |
+| `410` | `EXECUTION_PRUNED` when the execution was pruned |
 | `500` | Codec-encoded workflow error, codec-encoded `WorkflowCancelledError`, or `INTERNAL_ERROR` |
 
 ## Trigger middleware

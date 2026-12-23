@@ -11,7 +11,7 @@ Workflow errors are thrown inside workflow code during step execution, store ope
 | `RetryableError` | Signals `step.run` to retry a failed step with fixed backoff |
 | `WorkflowValueError` | Raised when a step value, store state, or workflow result is invalid |
 | `WorkflowStartError` | Raised by `step.start` or `step.call` when the runtime rejects [admission]{term} |
-| `WorkflowJoinError` | Raised by `step.join` or `step.call` when the target fails, cancels, or is invalid |
+| `WorkflowJoinError` | Raised by `step.join` or `step.call` when the target fails, cancels, is pruned, or is invalid |
 | `WorkflowRaceError` | Raised by `step.race` when every branch fails or the branch list is empty |
 | `WorkflowEffectError` | Raised by `step.effect` on invalid descriptors, mismatches, or exhausted attempts |
 | `WorkflowCancelledError` | Thrown into workflow code on cancellation delivery and by wait helpers on cancellation |
@@ -92,13 +92,14 @@ export class WorkflowStartError extends Error {
 
 ### `WorkflowJoinError`
 
-Raised by `step.join` or `step.call` when the joined execution fails, cancels, is missing, or targets itself:
+Raised by `step.join` or `step.call` when the joined execution fails, cancels, is missing, was pruned, or targets itself:
 
 ```ts [@notation/durable]
 export type WorkflowJoinErrorCode =
   | "JOINED_EXECUTION_FAILED"
   | "JOINED_EXECUTION_CANCELLED"
   | "JOIN_TARGET_NOT_FOUND"
+  | "JOIN_TARGET_PRUNED"
   | "JOIN_SELF";
 
 export class WorkflowJoinError extends Error {
@@ -122,6 +123,7 @@ export class WorkflowJoinError extends Error {
 | `"JOINED_EXECUTION_FAILED"` | Target execution ended `"failed"` with its recorded error attached as `cause` |
 | `"JOINED_EXECUTION_CANCELLED"` | Target execution ended `"cancelled"` with `reason` and `source` copied when present |
 | `"JOIN_TARGET_NOT_FOUND"` | No execution record exists for `executionId` |
+| `"JOIN_TARGET_PRUNED"` | The target was pruned, so its outcome is no longer kept |
 | `"JOIN_SELF"` | Workflow attempted to join its own `executionId` |
 
 `executionId` holds the target execution ID. Both `step.join` and `step.call` record `WorkflowJoinError` under their step key so replay throws the same error without re-reading the target.
@@ -234,6 +236,7 @@ SDK errors are thrown by local and HTTP SDK methods and exported from both `@not
 | `ExecutionAdmissionError` | Thrown by `trigger` and `triggerAndWait` when admission is rejected |
 | `ExecutionListRequestError` | Thrown by `list` on an invalid filter, limit, or cursor |
 | `ExecutionCancelRequestError` | Thrown by `cancel` before recording or sending invalid arguments |
+| `ExecutionPrunedError` | Thrown by `triggerAndWait` and `waitForResult` when the execution was pruned |
 | `HttpRouteError` | Thrown by the HTTP SDK for unhandled HTTP error responses |
 
 ### `ExecutionAdmissionError`
@@ -245,7 +248,8 @@ export type ExecutionAdmissionErrorCode =
   | "EXECUTION_ID_CONFLICT"
   | "INVALID_EXECUTION_EVENT"
   | "EXECUTION_REQUEST_MISMATCH"
-  | "IDEMPOTENT_TRIGGER_REQUIRES_ID";
+  | "IDEMPOTENT_TRIGGER_REQUIRES_ID"
+  | "EXECUTION_PRUNED";
 
 export class ExecutionAdmissionError extends Error {
   readonly code: ExecutionAdmissionErrorCode;
@@ -260,8 +264,25 @@ export class ExecutionAdmissionError extends Error {
 | `"INVALID_EXECUTION_EVENT"` | `workflowId` or `executionId` is invalid, or `params` or `context` failed encoding |
 | `"EXECUTION_REQUEST_MISMATCH"` | Idempotent trigger reused `executionId` with a different `workflowId` or `params` |
 | `"IDEMPOTENT_TRIGGER_REQUIRES_ID"` | `idempotent: true` was passed without an `executionId` |
+| `"EXECUTION_PRUNED"` | Idempotent trigger reused a pruned `executionId` |
 
 The HTTP SDK also throws `ExecutionAdmissionError` locally before sending if parameters or context fail durable value encoding.
+
+### `ExecutionPrunedError`
+
+Thrown by `triggerAndWait` and the HTTP SDK's `waitForResult` when the execution was pruned:
+
+```ts [@notation/durable]
+export class ExecutionPrunedError extends Error {
+  readonly code: "EXECUTION_PRUNED";
+  readonly executionId: string;
+  readonly workflowId: string;
+  readonly terminalStatus: "completed" | "failed" | "cancelled";
+  readonly prunedAt: number;
+}
+```
+
+The error carries the tombstone's `executionId`, `workflowId`, `terminalStatus` and `prunedAt`. See [Execution Retention](../core/retention.md#observing-a-pruned-execution).
 
 ### `ExecutionListRequestError`
 
@@ -341,7 +362,8 @@ HTTP status codes and routes for each response code:
 | `401 Unauthorized` | `UNAUTHORIZED` on `/poll`, `/wait`, `/list`, `/events`, and `/cancel` |
 | `403 Forbidden` | `FORBIDDEN` on `/poll`, `/wait`, `/list`, `/events`, and `/cancel` |
 | `404 Not Found` | `EXECUTION_NOT_FOUND` on `/poll`, `/wait`, `/events`, and `/cancel` |
-| `409 Conflict` | `EXECUTION_ID_CONFLICT` and `EXECUTION_REQUEST_MISMATCH` on `/trigger` |
+| `409 Conflict` | `EXECUTION_ID_CONFLICT`, `EXECUTION_REQUEST_MISMATCH`, and `EXECUTION_PRUNED` on `/trigger` |
+| `410 Gone` | `EXECUTION_PRUNED` on deprecated `/events` |
 | `500 Internal Server Error` | `INTERNAL_ERROR` with `"Internal error"` on unhandled server errors |
 
 Trigger middleware may also return custom HTTP responses before admission. On deprecated `/events`, terminal failures return HTTP 500 with a durable-encoded error body rather than `{ code, message }` (see [HTTP Server](../core/http-server.md)).

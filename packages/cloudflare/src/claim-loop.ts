@@ -4,6 +4,7 @@ import {
   DEFAULT_DISPATCHER_CONCURRENCY,
   DeliveryLimitError,
   emitExecutionEnd,
+  isPrunedExecution,
   isTerminalExecutionStatus,
   settleDelivery,
   warnLeaseLost,
@@ -373,6 +374,11 @@ export function createClaimLoop(params: {
       logger.error({ executionId }, "Claimed execution has no record");
       return;
     }
+    // A tombstone is never due; a pruned record has no outcome to return.
+    if (isPrunedExecution(record)) {
+      drop(lease);
+      return;
+    }
     // A finished execution never runs again: emit its recorded outcome.
     // Reaching a terminal status ends the lease.
     if (isTerminalExecutionStatus(record.status)) {
@@ -516,8 +522,14 @@ export function createClaimLoop(params: {
       const record = await executions.get(lease.executionId);
       const route = record && routeFor(record.workflowId);
       // A finished execution's lease has ended, such as by a forced
-      // cancellation, so its slot is freed now.
-      if (!record || !route || isTerminalExecutionStatus(record.status)) {
+      // cancellation, so its slot is freed now. A pruned execution has no
+      // delivery to begin.
+      if (
+        !record ||
+        isPrunedExecution(record) ||
+        !route ||
+        isTerminalExecutionStatus(record.status)
+      ) {
         if (forget(lease, "lost")) onSlotFreed();
         return undefined;
       }

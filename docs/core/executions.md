@@ -92,7 +92,7 @@ Canonical comparison follows four rules:
 - **Key order ignored** – Object keys in `params` are sorted canonically before comparison.
 - **Shape preserved** – Omitted `params` differs from `{}`, and `{ a: undefined }` differs from `{}`.
 - **Context excluded** – `context` is not compared because it holds per-request metadata such as caller identity or request traces.
-- **Status ignored** – A matching repeat returns `status: "existing"` whether the execution is still active or already terminal.
+- **Status ignored** – A matching repeat returns `status: "existing"` whether the execution is still active or already terminal. A pruned ID throws `ExecutionAdmissionError` with `EXECUTION_PRUNED`, because the params it would compare are gone.
 
 Setting `idempotent: true` without `executionId` fails typechecking and throws `ExecutionAdmissionError` with code `IDEMPOTENT_TRIGGER_REQUIRES_ID` at runtime.
 
@@ -123,8 +123,9 @@ Active executions have `status` `"admitted"`, `"running"`, or `"suspended"` and 
 | `"completed"` | `result` holding the workflow return value |
 | `"failed"` | `error` holding the recorded `Error` |
 | `"cancelled"` | Optional `reason` and `source` execution ID |
+| `"pruned"` | `terminalStatus` and `prunedAt` of the tombstone |
 
-`result` on an `ExecutionView` is typed as `unknown` because `poll` is not tied to a single workflow signature.
+`result` on an `ExecutionView` is typed as `unknown` because `poll` is not tied to a single workflow signature. A pruned execution returns the pruned view; see [Execution Retention](./retention.md#observing-a-pruned-execution).
 
 ## Waiting for outcomes
 

@@ -14,6 +14,8 @@ import {
   decodeWorkflowRunOutcome,
   encodeWorkflowRunOutcome,
   ReadOnlyMap,
+  isPrunedExecution,
+  validateRetentionOptions,
   type EffectClient,
   type ExecutionClient,
   type ExecutionLease,
@@ -22,6 +24,8 @@ import {
   type HeapClient,
   type HeapRecord,
   type JoinClient,
+  type PrunedExecutionRecord,
+  type RetentionOptions,
   type RuntimeOptions,
   type StoreDefinition,
   type StoreDeletion,
@@ -71,7 +75,14 @@ export const RUNTIME_METHODS = {
     "renew",
     "release",
     "acknowledge",
+    "prune",
+    "listPendingPrunes",
+    "finishPrune",
   ],
+  effects: [...DELIVERY_METHODS.effects, "deleteWaitersForExecution"],
+  heap: [...DELIVERY_METHODS.heap, "deleteSteps"],
+  joins: [...DELIVERY_METHODS.joins, "getWaiters", "deleteWaitersForExecution"],
+  stores: [...DELIVERY_METHODS.stores, "deleteExecutionData"],
 } as const;
 
 /**
@@ -211,9 +222,11 @@ export function collectSteps(records: Iterable<[string, HeapRecord]>): StepRecor
 // An execution record holds its context as a `ReadOnlyMap`, which the codec
 // does not encode. Only `executions.get` and `executions.list` return
 // execution records. The context is sent as a `Map`, and `withContext` wraps
-// it again.
+// it again. A tombstone has no context.
 function toWire(name: string, value: unknown): unknown {
-  if (name === "executions.get") return recordToWire(value as ExecutionRecord | undefined);
+  if (name === "executions.get") {
+    return recordToWire(value as ExecutionRecord | PrunedExecutionRecord | undefined);
+  }
   if (name === "executions.list") {
     const page = value as ExecutionListPage;
     return { ...page, executions: page.executions.map(recordToWire) };
@@ -221,13 +234,16 @@ function toWire(name: string, value: unknown): unknown {
   return value;
 }
 
-function recordToWire(record: ExecutionRecord | undefined) {
-  return record && { ...record, context: new Map(record.context.entries()) };
+function recordToWire(record: ExecutionRecord | PrunedExecutionRecord | undefined) {
+  if (!record || isPrunedExecution(record)) return record;
+  return { ...record, context: new Map(record.context.entries()) };
 }
 
-function withContext<Record extends { context: unknown } | undefined>(record: Record): Record {
-  return record && record.context instanceof Map
-    ? { ...record, context: new ReadOnlyMap(record.context) }
+function withContext<Record extends ExecutionRecord | PrunedExecutionRecord | undefined>(
+  record: Record
+): Record {
+  return record && !isPrunedExecution(record) && record.context instanceof Map
+    ? ({ ...record, context: new ReadOnlyMap(record.context) } as Record)
     : record;
 }
 
@@ -353,6 +369,10 @@ class RemoteStoreClient extends CasStoreClient {
       definition: named(params.definition),
     });
   }
+
+  deleteExecutionData(params: { executionId: string; deleteExecutionStore: boolean }) {
+    return this.send<void>("deleteExecutionData", params);
+  }
 }
 
 /**
@@ -366,6 +386,7 @@ class RemoteStoreClient extends CasStoreClient {
 export class RemoteRuntime extends Runtime {
   readonly clock: () => number;
   readonly requireStepKeys: boolean;
+  readonly retain?: RetentionOptions;
   readonly executions: ExecutionClient;
   readonly effects: EffectClient;
   readonly heap: HeapClient;
@@ -385,6 +406,7 @@ export class RemoteRuntime extends Runtime {
     super();
     this.clock = options.clock ?? (() => Date.now());
     this.requireStepKeys = options.requireStepKeys ?? false;
+    this.retain = validateRetentionOptions(options.retain);
     const methods = options.methods ?? DELIVERY_METHODS;
     const send = <Result>(client: ClientName, method: string, request: unknown) =>
       invoke(call, client, method, [request]) as Promise<Result>;
@@ -401,7 +423,10 @@ export class RemoteRuntime extends Runtime {
       },
       async get(executionId) {
         return withContext(
-          (await invoke(call, "executions", "get", [executionId])) as ExecutionRecord | undefined
+          (await invoke(call, "executions", "get", [executionId])) as
+            | ExecutionRecord
+            | PrunedExecutionRecord
+            | undefined
         );
       },
       async list(request) {

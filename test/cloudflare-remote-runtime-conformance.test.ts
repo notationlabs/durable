@@ -34,6 +34,8 @@ function create(options?: SqliteRuntimeOptions) {
     return {
       clock: local.clock,
       requireStepKeys: local.requireStepKeys,
+      retain: local.retain,
+      prune: local.prune.bind(local),
       executions,
       effects: remote.effects,
       heap: remote.heap,

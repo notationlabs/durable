@@ -1,4 +1,5 @@
 import {
+  isTerminalExecutionStatus,
   readJoinTarget,
   type JoinClient,
   type JoinResult,
@@ -28,6 +29,13 @@ export class MemoryJoinClient implements JoinClient {
     return result;
   }
 
+  /** The waiters registered on the target, for operators and tests. */
+  async getWaiters(targetExecutionId: string): Promise<JoinWaiter[]> {
+    return [...this.waiters.values()].filter(
+      (waiter) => waiter.targetExecutionId === targetExecutionId
+    );
+  }
+
   /**
    * Requests a wake for every waiter on the target and keeps the waiters.
    * Called synchronously by a terminal acknowledgement of the target.
@@ -54,11 +62,32 @@ export class MemoryJoinClient implements JoinClient {
 
   /**
    * Deletes every waiter an execution registered. Called synchronously by a
-   * forced cancel, so the waiters go with that write.
+   * forced cancel, so the waiters go with that write, and by the cleanup of
+   * a pruned execution. The deletion runs before the promise is returned.
    */
-  deleteWaitersForExecution(executionId: string) {
+  async deleteWaitersForExecution(executionId: string): Promise<void> {
     for (const [key, waiter] of this.waiters) {
       if (waiter.executionId === executionId) this.waiters.delete(key);
+    }
+  }
+
+  /**
+   * Whether a waiter whose joiner exists and is not terminal is registered on
+   * the target. Read synchronously by the tombstone write.
+   */
+  isTargetHeld(targetExecutionId: string): boolean {
+    for (const waiter of this.waiters.values()) {
+      if (waiter.targetExecutionId !== targetExecutionId) continue;
+      const joiner = this.executions.getState(waiter.executionId);
+      if (joiner && !isTerminalExecutionStatus(joiner.status)) return true;
+    }
+    return false;
+  }
+
+  /** Called synchronously by the target's tombstone write. */
+  deleteTargetWaiters(targetExecutionId: string) {
+    for (const [key, waiter] of this.waiters) {
+      if (waiter.targetExecutionId === targetExecutionId) this.waiters.delete(key);
     }
   }
 }

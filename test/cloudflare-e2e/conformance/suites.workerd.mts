@@ -6,6 +6,7 @@ import {
   registerExecutionClientConformance,
   registerJoinClientConformance,
   registerReplayStabilityClientConformance,
+  registerRetentionClientConformance,
   registerStoreClientConformance,
 } from "@durable/runtime-conformance";
 import { createSqliteDb, type DurableObjectStorageLike } from "@durable/cloudflare";
@@ -99,3 +100,4 @@ registerEffectClientConformance({ name, create });
 registerJoinClientConformance({ name, create });
 registerCancellationClientConformance({ name, create });
 registerReplayStabilityClientConformance({ name, create });
+registerRetentionClientConformance({ name, create });

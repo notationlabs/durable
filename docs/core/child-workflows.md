@@ -161,6 +161,7 @@ When a joined target fails, cancels, or cannot be joined, the step records and t
 | `JOINED_EXECUTION_FAILED` | Target execution failed, with the child's recorded error in `cause` |
 | `JOINED_EXECUTION_CANCELLED` | Target execution was cancelled, with optional `reason` and `source` |
 | `JOIN_TARGET_NOT_FOUND` | No execution exists with the given `executionId` |
+| `JOIN_TARGET_PRUNED` | The target was pruned, so its outcome is no longer kept |
 | `JOIN_SELF` | Execution passed its own `executionId` to `step.join` |
 
 ```ts [src/workflows/place-order-fallback.ts]

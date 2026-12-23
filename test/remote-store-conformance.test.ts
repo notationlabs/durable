@@ -4,6 +4,7 @@ import {
   registerExecutionClientConformance,
   registerJoinClientConformance,
   registerReplayStabilityClientConformance,
+  registerRetentionClientConformance,
   registerStoreClientConformance,
 } from "@durable/runtime-conformance";
 import type { SqliteRuntimeOptions } from "@durable/sqlite-runtime";
@@ -43,3 +44,4 @@ registerEffectClientConformance({ name, create });
 registerJoinClientConformance({ name, create });
 registerCancellationClientConformance({ name, create });
 registerReplayStabilityClientConformance({ name, create });
+registerRetentionClientConformance({ name, create });
