@@ -214,10 +214,10 @@ const overdue = yield* step.run(async () => {
 
 When you omit the key, Durable hashes the call site's file path, line, and column to generate a key automatically. Relying on source positions introduces two risks:
 
-- **Code edits shift keys** – Adding or removing lines above the step, reformatting, moving the file, or changing bundler output produces a different call-site hash. If a suspended execution replays after that deploy, Durable finds no record under the new hash and executes the step again.
+- **Code edits shift keys** – Adding or removing lines above the step, reformatting, moving the file, or changing bundler output produces a different call-site hash. If a suspended execution replays after that deploy, Durable finds no record under the new hash. The delivery [diverges](./replay-stability.md#divergence) and the step does not run again.
 - **Loops fail immediately** – Every pass through a loop calls the same source line and column, so the second iteration hits the duplicate key error.
 
-Always provide explicit string keys in production workflows so records stay stable across edits and deploys.
+Always provide explicit string keys in production workflows so records stay stable across edits and deploys. Keyless steps are deprecated; see [Replay Stability](./replay-stability.md).
 
 ## Changing workflows across deploys
 
@@ -225,10 +225,10 @@ Durable matches step records solely by step key rather than by step order or ind
 
 | Code change | Next delivery behavior |
 | :--- | :--- |
-| Remove a finished step | Stored record for that key is ignored |
-| Add a new step before the suspended point | New step executes and records its result |
-| Rename a finished step key | Step executes again under the new key |
+| Remove a finished step | The delivery diverges, because the recorded key is never requested |
+| Add a new step before the suspended point | The delivery diverges, because a recorded step after it has not been requested |
+| Rename a finished step key | The delivery diverges under the new key |
 | Change code inside a finished step | Stored result is returned without running the new code |
 | Reorder finished steps | Each step receives its own stored result by key |
 
-Keep a step's key unchanged when updating its code unless suspended executions must re-run that step with the new implementation.
+Keep a step's key unchanged when updating its code. To change which steps an in-flight execution runs, gate the edit on a [workflow version or a patch](./replay-stability.md).

@@ -32,6 +32,7 @@ export default {
             { label: "External Effects", slug: "core/external-effects" },
             { label: "Errors & Retries", slug: "core/errors-and-retries" },
             { label: "Cancellation", slug: "core/cancellation" },
+            { label: "Replay Stability", slug: "core/replay-stability" },
           ],
         },
         {

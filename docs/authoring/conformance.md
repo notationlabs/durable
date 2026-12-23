@@ -1,6 +1,6 @@
 # Conformance
 
-`@notation/durable-conformance` provides five [Vitest](https://vitest.dev) qualification suites that verify any [runtime]{term} adapter against Notation Durable's execution, heap, store, effect, join, and cancellation contracts.
+`@notation/durable-conformance` provides six [Vitest](https://vitest.dev) qualification suites that verify any [runtime]{term} adapter against Notation Durable's execution, heap, store, effect, join, cancellation, and replay-stability contracts.
 
 ## Installation
 
@@ -21,12 +21,13 @@ Each registration function registers its test cases directly with Vitest inside 
 | `registerEffectClientConformance` | `begin`, `settle` conflicts, `watch` wakes, invariants, and durability |
 | `registerJoinClientConformance` | `join`, terminal wakes, parent links, waiter deletion, and durability |
 | `registerCancellationClientConformance` | `cancel`, descendant propagation, `detached` children, and `recordCancellation` |
+| `registerReplayStabilityClientConformance` | Step kinds, `readHistory`, recorded workflow version, `diverged` acknowledgements, `clearDivergence`, and `list({ diverged })` |
 
 ## Registering the suites
 
 Pass `{ name, create }` to each suite. Vitest calls `create` once per test case, so `create` must initialize a clean runtime over an empty database.
 
-This file registers all five suites against `SqliteRuntime` using temporary per-test SQLite files:
+This file registers the suites against `SqliteRuntime` using temporary per-test SQLite files:
 
 ```ts [test/conformance.test.ts]
 import { mkdtempSync, rmSync } from "node:fs";
@@ -37,6 +38,7 @@ import {
   registerEffectClientConformance,
   registerExecutionClientConformance,
   registerJoinClientConformance,
+  registerReplayStabilityClientConformance,
   registerStoreClientConformance,
 } from "@notation/durable-conformance";
 import { SqliteRuntime, createSqliteDb } from "@notation/durable/sqlite/node";
@@ -80,6 +82,10 @@ registerJoinClientConformance({
   create: createSqliteHarness,
 });
 registerCancellationClientConformance({
+  name: "sqlite",
+  create: createSqliteHarness,
+});
+registerReplayStabilityClientConformance({
   name: "sqlite",
   create: createSqliteHarness,
 });

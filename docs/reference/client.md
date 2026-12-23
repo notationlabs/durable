@@ -30,6 +30,7 @@ export function createHttpSdkFactory<W extends WorkflowRouter>(): (params: {
     executionId: string,
     options?: CancelOptions
   ): Promise<CancelResult | undefined>;
+  clearDivergence(executionId: string): Promise<ClearDivergenceResult | undefined>;
   waitForResult<K extends string & keyof W>(
     ack: Pick<TriggerAck, "executionId">
   ): Promise<WorkflowGeneratorReturnType<W[K]>>;
@@ -55,6 +56,7 @@ The returned client satisfies `ExecutionObserver & ExecutionControl` and encodes
 | `wait` | Waits for a [terminal]{term="terminal status"} outcome or timeout through `POST /wait` |
 | `list` | Pages through execution views newest first through `POST /list` |
 | `cancel` | Requests graceful or forced cancellation through `POST /cancel` |
+| `clearDivergence` | Clears a parked divergence through `POST /clear-divergence` |
 | `waitForResult` | Waits without a timeout and resolves the result or throws the recorded error |
 
 ### `trigger`
@@ -203,6 +205,8 @@ export type ActiveExecutionView = {
   updatedAt: number;
   parent?: ExecutionParent;
   cancellation?: ExecutionCancellation;
+  workflowVersion?: number;
+  divergence?: ExecutionDivergence;
   status: "admitted" | "running" | "suspended";
 };
 
@@ -268,6 +272,7 @@ export interface ExecutionControl {
     executionId: string,
     options?: CancelOptions
   ): Promise<CancelResult | undefined>;
+  clearDivergence(executionId: string): Promise<ClearDivergenceResult | undefined>;
 }
 ```
 

@@ -177,4 +177,4 @@ export const quoteOrder = workflow(async function* (step) {
 
 Any Standard Schema v1 library such as Zod or Valibot works with `{ schema }`. The step function must return the schema's durable input type, while the step returns the schema's output type.
 
-If validation returns issues on the first run, Durable records the raw result with a rejected verdict and throws `WorkflowValueError` with `code: "STEP_SCHEMA_INVALID"` on the first run and every replay, even if a later deployment relaxes the schema. If a value fails both durability encoding and schema validation, `INVALID_STEP_VALUE` takes precedence.
+If validation returns issues on the first run, Durable records the raw result with a rejected verdict and throws `WorkflowValueError` with `code: "STEP_SCHEMA_INVALID"` on the first run and every replay, even if a later deployment relaxes the schema. If a later schema rejects a value that the first run accepted, the delivery [diverges](./replay-stability.md#schema-changes) with `STEP_SCHEMA_CHANGED`. If a value fails both durability encoding and schema validation, `INVALID_STEP_VALUE` takes precedence.

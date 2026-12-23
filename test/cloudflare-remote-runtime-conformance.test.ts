@@ -3,6 +3,7 @@ import {
   registerEffectClientConformance,
   registerExecutionClientConformance,
   registerJoinClientConformance,
+  registerReplayStabilityClientConformance,
   registerStoreClientConformance,
 } from "@durable/runtime-conformance";
 import { createSqliteDb } from "@durable/cloudflare";
@@ -32,6 +33,7 @@ function create(options?: SqliteRuntimeOptions) {
     });
     return {
       clock: local.clock,
+      requireStepKeys: local.requireStepKeys,
       executions,
       effects: remote.effects,
       heap: remote.heap,
@@ -52,3 +54,4 @@ registerStoreClientConformance({ name, create: () => create() });
 registerEffectClientConformance({ name, create });
 registerJoinClientConformance({ name, create });
 registerCancellationClientConformance({ name, create });
+registerReplayStabilityClientConformance({ name, create });

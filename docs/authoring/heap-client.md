@@ -9,19 +9,24 @@ A step record is keyed by `executionId`, `stepKey`, and `stepAttempt`, and confo
 ```ts [src/heap-types.ts]
 type HeapRecord = {
   stepResponseJson: string;
-  meta: { attempt: number; done: boolean };
+  meta: { attempt: number; done: boolean; kind?: string };
 };
 ```
 
 `stepResponseJson` is an opaque JSON string produced and decoded by `@notation/durable`. Store and return it verbatim without re-serializing or reordering keys.
 
-`attempt` is a zero-based counter identifying each attempt of a step. Unfinished steps such as retryable errors, delays, or waits set `done` to false, whereas settled steps mark `done` true.
+`attempt` is a zero-based counter identifying each attempt of a step. Unfinished steps such as retryable errors, delays, or waits set `done` to false, whereas settled steps mark `done` true. `kind` is the step kind stored with the record, such as `run` or `delay`. Older records have no kind.
 
 | Method | Behavior |
 | :--- | :--- |
 | `readStep` | Returns the `HeapRecord` with the highest `attempt` for `executionId` and `stepKey`, or `null` |
+| `readHistory` | Returns every recorded step key once, and the recorded `workflowVersion` if any |
 | `writeStep` | Atomically verifies `lease` and inserts an immutable step attempt record |
 | `recordCancellation` | Atomically verifies `lease`, inserts step records, deletes waiters, and sets `deliveredAt` |
+
+## Reading history
+
+`readHistory({ executionId })` is read-only and unfenced. A delivery reads it once at the start, before replay. Return each recorded `stepKey` once, in any order. Include `workflowVersion` only when the execution has one recorded.
 
 ## Reading the latest attempt
 
@@ -49,10 +54,12 @@ export async function writeStepRecord(
     stepAttempt: number;
     done: boolean;
     stepResponseJson: string;
+    stepKind?: string;
+    workflowVersion?: number;
     deleteWaitersOf?: readonly string[];
   }
 ): Promise<HeapRecord | LeaseLost> {
-  const { lease, stepKey, stepAttempt, done, stepResponseJson } = params;
+  const { lease, stepKey, stepAttempt, done, stepResponseJson, stepKind, workflowVersion } = params;
 
   return withTransaction(pool, async (tx) => {
     const state = await tx.getExecutionStateForUpdate(lease.executionId);
@@ -66,13 +73,19 @@ export async function writeStepRecord(
       stepAttempt,
       done,
       stepResponseJson,
+      stepKind,
     });
 
+    const withVersion = recordWorkflowVersion(state, workflowVersion);
     if (inserted && done) {
+      const next = recordExecutionProgress(withVersion);
+      if (next !== state) await tx.updateExecutionState(next);
       await tx.deleteStepWaiters(lease.executionId, stepKey);
       for (const abandoned of params.deleteWaitersOf ?? []) {
         await tx.deleteStepWaiters(lease.executionId, abandoned);
       }
+    } else if (withVersion !== state) {
+      await tx.updateExecutionState(withVersion);
     }
 
     return record;
@@ -87,7 +100,9 @@ Follow four invariants in every `writeStep` implementation:
 3. **Waiter cleanup on finished writes** – When a write inserts a new finished record (`done` true), delete all store, effect, and join waiters for that step and any keys in `deleteWaitersOf` in the same transaction; keep waiters when unfinished or already present.
 4. **Cross-database fencing** – Because `isLeaseCurrent` reads `ExecutionState.leaseToken`, backends that separate step records and execution records across databases cannot share one local transaction. Enforce the fencing token directly on the step store, for example via a replicated conditional token check or a coordinator.
 
-`deleteWaitersOf` is passed when concurrent combinators such as `step.all` or `step.race` settle and abandon waiting branches whose waiters would otherwise linger.
+`deleteWaitersOf` is passed when concurrent combinators such as `step.all`, `step.race` or `step.dag` settle and abandon waiting branches whose waiters would otherwise linger.
+
+Store `stepKind` with the record and return it as `meta.kind`. When `workflowVersion` is given and the execution has no version, the same fenced write records it with `recordWorkflowVersion`. A new done record also applies `recordExecutionProgress` in that write. `recordCancellation` takes `workflowVersion` and `stepKind` on each step in the same way.
 
 ## Recording cancellation delivery
 

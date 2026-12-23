@@ -4,7 +4,7 @@ This reference catalogs all workflow-facing errors, SDK client errors, HTTP serv
 
 ## Workflow errors
 
-Workflow errors are thrown inside workflow code during step execution, store operations, or cancellation, or thrown by `triggerAndWait` and `waitForResult` when an [execution]{term} finishes in a failed or cancelled state. All nine classes are exported from `@notation/durable` and registered by default for durable error revival.
+Workflow errors are thrown inside workflow code during step execution, store operations, cancellation, or a patch inside a combinator, or thrown by `triggerAndWait` and `waitForResult` when an [execution]{term} finishes in a failed or cancelled state. These classes are exported from `@notation/durable` and registered by default for durable error revival.
 
 | Error | Description |
 | :--- | :--- |
@@ -15,6 +15,7 @@ Workflow errors are thrown inside workflow code during step execution, store ope
 | `WorkflowRaceError` | Raised by `step.race` when every branch fails or the branch list is empty |
 | `WorkflowEffectError` | Raised by `step.effect` on invalid descriptors, mismatches, or exhausted attempts |
 | `WorkflowCancelledError` | Thrown into workflow code on cancellation delivery and by wait helpers on cancellation |
+| `WorkflowReplayError` | Thrown by `step.patched` inside a combinator branch; not recorded |
 | `DeliveryLimitError` | Recorded by the runtime when an execution's [deliveries]{term} reach `maxExpiredDeliveries` |
 | `StoreValidationError` | Raised when initial or updated store state fails the store schema |
 
@@ -181,6 +182,21 @@ export class WorkflowCancelledError extends Error {
 `WorkflowCancelledError` throws inside workflow code at the first unfinished step upon cancellation delivery, and throws from `triggerAndWait` or `waitForResult` when an execution ends cancelled. Optional `reason` and propagated ancestor `source` attach when present.
 
 If workflow code catches the error and returns normally, the execution completes; otherwise it ends cancelled. `@notation/durable`, `@notation/durable/client`, and `@notation/durable/runtime` all export `WorkflowCancelledError` (see [Cancellation](../core/cancellation.md)).
+
+### `WorkflowReplayError`
+
+Thrown by `step.patched` inside a `step.all`, `step.race` or `step.dag` branch:
+
+```ts [@notation/durable]
+export class WorkflowReplayError extends Error {
+  readonly code: "PATCH_IN_COMBINATOR";
+  readonly stepKey: string;
+
+  constructor(code: "PATCH_IN_COMBINATOR", message: string, stepKey: string);
+}
+```
+
+The error is not recorded. Replay reaches the same call inside a branch and throws it again. A delivery that diverges does not throw this error into workflow code (see [Replay Stability](../core/replay-stability.md)).
 
 ### `DeliveryLimitError`
 
@@ -466,7 +482,7 @@ Default registered classes:
 | Category | Registered classes |
 | :--- | :--- |
 | Built-in JavaScript | `TypeError`, `RangeError`, `SyntaxError`, `ReferenceError`, `EvalError`, `URIError`, `AggregateError` |
-| Workflow errors | `RetryableError`, `StoreValidationError`, `WorkflowStartError`, `WorkflowJoinError`, `WorkflowCancelledError`, `WorkflowValueError`, `WorkflowRaceError`, `WorkflowEffectError`, `DeliveryLimitError` |
+| Workflow errors | `RetryableError`, `StoreValidationError`, `WorkflowStartError`, `WorkflowJoinError`, `WorkflowCancelledError`, `WorkflowValueError`, `WorkflowRaceError`, `WorkflowEffectError`, `WorkflowReplayError`, `DeliveryLimitError` |
 | Runtime errors | `EffectClientInvariantError`, `EffectDeliveryError` |
 
 `RetryableError` registers whenever `@notation/durable` or `@notation/durable/client` loads, while the remaining 17 default classes register in `@notation/durable/runtime` as well.

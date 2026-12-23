@@ -46,7 +46,7 @@ The exclusive right to run a delivery for a limited time. When the lease expires
 
 ## Replay
 
-Running workflow code again from the first line. Durable [reuses saved results](./core/steps.md#deliveries-and-replay) instead of rerunning completed steps.
+Running workflow code again from the first line. Durable [reuses saved results](./core/steps.md#deliveries-and-replay) instead of rerunning completed steps. When the code no longer matches the recorded history, the delivery [diverges](./core/replay-stability.md).
 
 ## Runtime
 

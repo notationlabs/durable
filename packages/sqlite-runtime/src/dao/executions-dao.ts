@@ -1,4 +1,5 @@
 import type {
+  ExecutionDivergenceState,
   ExecutionState,
   PreparedExecutionListRequest,
   SequencedExecutionState,
@@ -32,6 +33,11 @@ class ExecutionRow {
   cancellation_forced!: number | null;
   cancellation_requested_at!: number | null;
   cancellation_delivered_at!: number | null;
+  workflow_version!: number | null;
+  divergence_code!: string | null;
+  divergence_step_key!: string | null;
+  divergence_message!: string | null;
+  divergence_detected_at!: number | null;
 }
 
 class SequencedExecutionRow extends ExecutionRow {
@@ -48,8 +54,9 @@ class ExecutionIdRow {
  * table's `rowid` is the admission sequence that orders `list`: SQLite
  * assigns it under the write lock, one more than the largest rowid in the
  * table. A cancellation request is stored in the `cancellation_*` columns;
- * `cancellation_requested_at` is NULL when there is none. Callers own the
- * surrounding transaction.
+ * `cancellation_requested_at` is NULL when there is none. A divergence is
+ * stored in the `divergence_*` columns; `divergence_code` is NULL when there
+ * is none. Callers own the surrounding transaction.
  */
 export class ExecutionsDao {
   private db: SqliteDriver;
@@ -92,10 +99,12 @@ export class ExecutionsDao {
 
   /**
    * Adds the columns added since the table was first created, and the child
-   * index, if missing, under the write lock so processes opening the file
-   * together add them once. Every process sharing the file must support
-   * cancellation before anything calls `cancel`, and must count expired
-   * deliveries before any dispatcher sets a delivery limit.
+   * and diverged indexes, if missing, under the write lock so processes
+   * opening the file together add them once. Every process sharing the file
+   * must support cancellation before anything calls `cancel`, must count
+   * expired deliveries before any dispatcher sets a delivery limit, and must
+   * support divergence before a diverged execution is parked, or it delivers
+   * that execution again.
    */
   private setupAddedColumns() {
     const columns = [
@@ -109,6 +118,11 @@ export class ExecutionsDao {
       "begun_lease_token INTEGER",
       "lease_slot INTEGER",
       "lease_duration INTEGER",
+      "workflow_version INTEGER",
+      "divergence_code TEXT",
+      "divergence_step_key TEXT",
+      "divergence_message TEXT",
+      "divergence_detected_at INTEGER",
     ];
     const missing = () => {
       const existing = new Set(
@@ -130,6 +144,21 @@ export class ExecutionsDao {
       CREATE INDEX IF NOT EXISTS idx_executions_parent
       ON executions(parent_execution_id) WHERE parent_execution_id IS NOT NULL;
     `);
+    // Operators list diverged executions after each deploy, and few rows
+    // have a divergence.
+    this.db.run(`
+      CREATE INDEX IF NOT EXISTS idx_executions_diverged
+      ON executions(divergence_code) WHERE divergence_code IS NOT NULL;
+    `);
+  }
+
+  getWorkflowVersion(executionId: string): number | undefined {
+    const row = this.db
+      .query<{ workflow_version: number | null }>(
+        `SELECT workflow_version FROM executions WHERE execution_id = $executionId`
+      )
+      .get({ $executionId: executionId });
+    return toNumberOrNull(row?.workflow_version ?? null) ?? undefined;
   }
 
   getState(executionId: string): ExecutionState | undefined {
@@ -314,9 +343,17 @@ export class ExecutionsDao {
       bindings.$status = request.status;
       bindings.$now = now;
     }
+    if (request.diverged !== undefined) {
+      conditions.push(
+        request.diverged ? "divergence_code IS NOT NULL" : "divergence_code IS NULL"
+      );
+    }
     return this.db
       .query<SequencedExecutionRow>(
+        // Without table statistics, the planner scans in rowid order for
+        // the ORDER BY and LIMIT instead of using the divergence index.
         `SELECT *, rowid AS sequence FROM executions
+         ${request.diverged === true ? "INDEXED BY idx_executions_diverged" : ""}
          ${conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : ""}
          ORDER BY rowid DESC
          LIMIT $limit`
@@ -339,7 +376,8 @@ export class ExecutionsDao {
            next_claim_at, parent_execution_id, parent_step_key,
            parent_detached, cancellation_reason, cancellation_source,
            cancellation_forced, cancellation_requested_at,
-           cancellation_delivered_at
+           cancellation_delivered_at, workflow_version, divergence_code,
+           divergence_step_key, divergence_message, divergence_detected_at
          ) VALUES (
            $executionId, $workflowId, $params, $context, $status, $outcome,
            $admittedAt, $updatedAt, $dueAt, $claimedDueAt, $leaseToken,
@@ -347,7 +385,8 @@ export class ExecutionsDao {
            $nextClaimAt, $parentExecutionId, $parentStepKey,
            $parentDetached, $cancellationReason, $cancellationSource,
            $cancellationForced, $cancellationRequestedAt,
-           $cancellationDeliveredAt
+           $cancellationDeliveredAt, $workflowVersion, $divergenceCode,
+           $divergenceStepKey, $divergenceMessage, $divergenceDetectedAt
          )
          ON CONFLICT(execution_id) DO NOTHING`
       )
@@ -437,6 +476,16 @@ function toState(row: ExecutionRow): ExecutionState {
             deliveredAt: toNumberOrNull(row.cancellation_delivered_at),
           }
         : null,
+    workflowVersion: toNumberOrNull(row.workflow_version),
+    divergence:
+      row.divergence_code !== null
+        ? {
+            code: row.divergence_code as ExecutionDivergenceState["code"],
+            stepKey: row.divergence_step_key,
+            message: row.divergence_message ?? "",
+            detectedAt: Number(row.divergence_detected_at ?? 0),
+          }
+        : null,
   };
 }
 
@@ -464,6 +513,11 @@ function toBindings(state: ExecutionState) {
       state.cancellation === null ? null : state.cancellation.forced ? 1 : 0,
     $cancellationRequestedAt: state.cancellation?.requestedAt ?? null,
     $cancellationDeliveredAt: state.cancellation?.deliveredAt ?? null,
+    $workflowVersion: state.workflowVersion,
+    $divergenceCode: state.divergence?.code ?? null,
+    $divergenceStepKey: state.divergence?.stepKey ?? null,
+    $divergenceMessage: state.divergence?.message ?? null,
+    $divergenceDetectedAt: state.divergence?.detectedAt ?? null,
   };
 }
 
@@ -492,6 +546,11 @@ const UPDATED_COLUMNS: readonly (readonly [keyof Bindings, string])[] = [
   ["$cancellationForced", "cancellation_forced"],
   ["$cancellationRequestedAt", "cancellation_requested_at"],
   ["$cancellationDeliveredAt", "cancellation_delivered_at"],
+  ["$workflowVersion", "workflow_version"],
+  ["$divergenceCode", "divergence_code"],
+  ["$divergenceStepKey", "divergence_step_key"],
+  ["$divergenceMessage", "divergence_message"],
+  ["$divergenceDetectedAt", "divergence_detected_at"],
 ];
 
 function toNumberOrNull(value: number | null) {

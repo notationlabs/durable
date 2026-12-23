@@ -46,8 +46,8 @@ Each DAO and `SqliteStoreClient` creates its tables and indexes idempotently at 
 
 | Table | Primary key and role |
 | :--- | :--- |
-| `executions` | Keyed by `execution_id`; execution state, lease fencing, claim schedule, parent link, and cancellation |
-| `step_responses` | Keyed by `execution_id`, `step_key`, `step_attempt`; immutable step attempt JSON and done flag |
+| `executions` | Keyed by `execution_id`; execution state, lease fencing, claim schedule, parent link, cancellation, workflow version, and divergence |
+| `step_responses` | Keyed by `execution_id`, `step_key`, `step_attempt`; immutable step attempt JSON, done flag, and step kind |
 | `stores` | Keyed by `instance_id` with unique `store_name`, `store_id`; store JSON state and CAS version |
 | `store_applied_steps` | Keyed by `store_name`, `store_id`, `execution_id`, `step_key`; store mutation idempotency receipts |
 | `store_waiters` | Keyed by `store_name`, `store_id`, `execution_id`, `step_key`; suspended `store.when` and `store.take` watchers |
@@ -73,7 +73,8 @@ Three tables apply additive `ALTER TABLE` upgrades automatically when opening an
 
 | Table | Startup column upgrade |
 | :--- | :--- |
-| `executions` | Adds `parent_detached` and cancellation columns plus `idx_executions_parent` if missing |
+| `executions` | Adds `parent_detached`, cancellation, `expired_delivery_count`, lease, `workflow_version` and `divergence_*` columns, plus parent and diverged indexes, if missing |
+| `step_responses` | Adds `step_kind` if missing |
 | `start_requests` | Adds `detached` column with default `0` if missing |
 | `effect_conflicts` | Adds `status` and `conflicting_status` columns with default `'settled'` if missing |
 

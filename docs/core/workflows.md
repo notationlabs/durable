@@ -43,8 +43,8 @@ The wrapped generator function receives three arguments:
 
 | Argument | Description |
 | :--- | :--- |
-| `step` | Step runner providing `run`, `delay`, `poll`, `store`, `start`, `join`, `call`, `effect`, `all`, `race`, and `dag` |
-| `event` | `WorkflowEvent` containing the [execution]{term}'s ID, workflow ID, input `params`, and `context` map |
+| `step` | Step runner providing `run`, `delay`, `poll`, `store`, `start`, `join`, `call`, `effect`, `all`, `race`, `dag`, and `patched` |
+| `event` | `WorkflowEvent` containing the [execution]{term}'s ID, workflow ID, input `params`, `context` map, and recorded `workflowVersion` |
 | `logger` | Configured `pino` logger instance |
 
 Call every step with `yield*`:
@@ -67,6 +67,8 @@ const pdf = yield* step.run("render-pdf", () => invoices.renderPdf(invoiceId));
 ::
 
 `createWorkflow` is an alias for `workflow` – both functions share the exact same implementation and type signature.
+
+`workflow({ version }, fn)` declares a non-negative integer version. The first step write of each execution records it, and later deliveries expose the recorded version as `event.workflowVersion`. See [Replay Stability](./replay-stability.md#workflow-versions).
 
 ## Type parameters
 

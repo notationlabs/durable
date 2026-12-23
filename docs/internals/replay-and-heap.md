@@ -63,4 +63,8 @@ Three guards keep heap state consistent when workflow code changes, loops repeat
 
 `HeapClient.writeStep` never overwrites an existing attempt record and always resolves with the stored row. If another delivery committed a different response or completion flag first, raising `StepConflictError` aborts the losing delivery without acknowledging so the next delivery replays the winning record.
 
-When `step.run` supplies a schema, the first delivery encodes the output, decodes it, validates the decoded value, and records whether the schema accepted or rejected it. If replay later checks a loosened schema against a rejected record, the step throws `WorkflowValueError` with code `STEP_SCHEMA_INVALID`.
+When `step.run` supplies a schema, the first delivery encodes the output, decodes it, validates the decoded value, and records whether the schema accepted or rejected it. If replay later checks a loosened schema against a rejected record, the step throws `WorkflowValueError` with code `STEP_SCHEMA_INVALID`. If a later schema rejects a value the first run accepted, the step yields `StepSchemaChanged` and the delivery diverges with `STEP_SCHEMA_CHANGED`.
+
+## Divergence
+
+At the start of each delivery the driver reads `HeapClient.readHistory`. A recorded step is consumed once workflow code requests its key. Outside a combinator, a step that is about to do new work must find every recorded key consumed. The same check runs before acknowledgement. A recorded key requested as another kind diverges with `NONDETERMINISTIC_REPLAY`. See [Replay Stability](../core/replay-stability.md).

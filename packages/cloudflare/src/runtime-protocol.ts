@@ -54,6 +54,7 @@ const READS: ReadonlySet<string> = new Set([
   "executions.list",
   "effects.getEffect",
   "heap.readStep",
+  "heap.readHistory",
   "heap.readSteps",
   "stores.readStore",
   "stores.getAppliedStoreStep",

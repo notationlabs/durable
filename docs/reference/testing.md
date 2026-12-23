@@ -100,7 +100,7 @@ export class MemoryRuntime extends Runtime {
 }
 ```
 
-`RuntimeOptions` accepts `{ clock?: () => number }`, defaulting to `() => Date.now()`.
+`RuntimeOptions` accepts `{ clock?: () => number, requireStepKeys?: boolean }`. `clock` defaults to `() => Date.now()`.
 
 | Property | Description |
 | :--- | :--- |

@@ -111,8 +111,10 @@ For all the codes of `ExecutionAdmissionError`, see [Errors](../reference/errors
 | `updatedAt` | Timestamp of the most recent record update |
 | `parent` | Caller `executionId`, `stepKey`, and `detached` flag |
 | `cancellation` | Recorded cancellation request metadata |
+| `workflowVersion` | Recorded workflow version, once a delivery has written a step or cancellation record |
+| `divergence` | Present while the execution is parked after a divergent replay |
 
-The `parent` field appears only on child executions started by `step.start` or `step.call`, and `cancellation` appears once a cancellation request is recorded. `ExecutionView` omits parameters, request context, and internal delivery metadata.
+The `parent` field appears only on child executions started by `step.start` or `step.call`, `cancellation` appears once a cancellation request is recorded, and `divergence` appears while the execution is parked (see [Replay Stability](./replay-stability.md)). `ExecutionView` omits parameters, request context, and internal delivery metadata.
 
 Active executions have `status` `"admitted"`, `"running"`, or `"suspended"` and contain only those base fields. Terminal executions add outcome fields:
 
@@ -203,6 +205,7 @@ export async function listExports(accountId?: string) {
 | :--- | :--- |
 | `workflowId` | Filters to executions of one workflow |
 | `status` | Filters to executions matching that status |
+| `diverged` | `true` returns only parked diverged executions; `false` returns only the others |
 | `limit` | Sets maximum views returned per page |
 | `cursor` | Resumes after the last execution of the previous page |
 
@@ -233,6 +236,10 @@ export async function abortExport(executionId: string, force = false) {
 | Unknown execution ID | `undefined` |
 
 Invalid cancellation arguments fail locally with `ExecutionCancelRequestError` before contacting the backend. See [Cancellation](./cancellation.md) for how workflows catch `WorkflowCancelledError`, run cleanup steps, and propagate cancellation to child workflows.
+
+## Clearing a divergence
+
+`clearDivergence(executionId)` removes a parked execution's `divergence` and makes it due now. It resolves with `{ status: "cleared" }`, `{ status: "not-diverged" }`, or `undefined` for an unknown ID. See [Replay Stability](./replay-stability.md#clearing-a-divergence).
 
 ## Writing SDK-agnostic helpers
 

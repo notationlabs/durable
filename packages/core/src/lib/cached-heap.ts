@@ -16,6 +16,9 @@ export function cachedHeap(
 ): HeapClient {
   const known = new Map<string, HeapRecord | null>(records);
   return {
+    readHistory(params) {
+      return heap.readHistory(params);
+    },
     async readStep(params) {
       if (params.executionId !== executionId) return heap.readStep(params);
       const record = known.get(params.stepKey);

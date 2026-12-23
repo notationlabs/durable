@@ -3,6 +3,7 @@ import {
   registerEffectClientConformance,
   registerExecutionClientConformance,
   registerJoinClientConformance,
+  registerReplayStabilityClientConformance,
   registerStoreClientConformance,
 } from "@durable/runtime-conformance";
 import type { SqliteRuntimeOptions } from "@durable/sqlite-runtime";
@@ -41,3 +42,4 @@ registerStoreClientConformance({ name, create: () => create() });
 registerEffectClientConformance({ name, create });
 registerJoinClientConformance({ name, create });
 registerCancellationClientConformance({ name, create });
+registerReplayStabilityClientConformance({ name, create });

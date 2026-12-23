@@ -36,7 +36,7 @@ import {
 export const DELIVERY_METHODS = {
   executions: ["start"],
   effects: ["begin", "settle", "watch", "getEffect"],
-  heap: ["readStep", "writeStep", "recordCancellation"],
+  heap: ["readStep", "readHistory", "writeStep", "recordCancellation"],
   joins: ["join"],
   // These are the compare-and-swap methods of `CasStoreClient`. The SQLite
   // store client declares them protected, but `protected` exists only in
@@ -65,6 +65,7 @@ export const RUNTIME_METHODS = {
     "list",
     "start",
     "cancel",
+    "clearDivergence",
     "requestWake",
     "claimDue",
     "renew",
@@ -364,6 +365,7 @@ class RemoteStoreClient extends CasStoreClient {
  */
 export class RemoteRuntime extends Runtime {
   readonly clock: () => number;
+  readonly requireStepKeys: boolean;
   readonly executions: ExecutionClient;
   readonly effects: EffectClient;
   readonly heap: HeapClient;
@@ -382,6 +384,7 @@ export class RemoteRuntime extends Runtime {
   ) {
     super();
     this.clock = options.clock ?? (() => Date.now());
+    this.requireStepKeys = options.requireStepKeys ?? false;
     const methods = options.methods ?? DELIVERY_METHODS;
     const send = <Result>(client: ClientName, method: string, request: unknown) =>
       invoke(call, client, method, [request]) as Promise<Result>;

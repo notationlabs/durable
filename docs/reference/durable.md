@@ -48,6 +48,15 @@ export function workflow<
   workflowFn: WorkflowFn<Params, Result, Context> &
     DurableWorkflowFn<Params, Result>
 ): WorkflowGenerator<Params, Result, Context>;
+export function workflow<
+  Params extends EventParams,
+  Result,
+  Context extends EventContext,
+>(
+  options: { version: number },
+  workflowFn: WorkflowFn<Params, Result, Context> &
+    DurableWorkflowFn<Params, Result>
+): WorkflowGenerator<Params, Result, Context>;
 
 export const createWorkflow: typeof workflow;
 
@@ -70,6 +79,7 @@ export function createWorkflowRouter<W extends WorkflowRouter>(workflows: W): W;
 | `executionId` | Unique identifier for the execution |
 | `params` | Admitted parameters for this execution |
 | `context` | Read-only map of context entries from [admission]{term} or middleware |
+| `workflowVersion` | Version recorded on the execution, or the declared version on a first delivery |
 
 A child execution started via `step.start` or `step.call` inherits its caller's `context`. See [Workflows](../core/workflows.md) for authoring patterns.
 
@@ -188,6 +198,8 @@ export type StepRunner = {
     build: (node: DagNodeFn) => S,
     options?: DagOptions
   ): AsyncGenerator<StepResponse, DagResult<S>, any>;
+
+  patched(patchId: string): AsyncGenerator<StepResponse, boolean, any>;
 };
 ```
 

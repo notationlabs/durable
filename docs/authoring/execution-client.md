@@ -25,6 +25,8 @@
 | `redeliverAt` | Earliest retry timestamp after a release |
 | `parent` | Immutable caller `executionId`, `stepKey`, and `detached` flag |
 | `cancellation` | First recorded cancellation request, including `forced` and `deliveredAt` |
+| `workflowVersion` | Recorded workflow version, or absent until the first step or cancellation write |
+| `divergence` | Parked replay divergence, or absent when the execution is not diverged |
 
 `ExecutionState` never stores `"running"` as its persisted status. `executionStatusAt` computes `"running"` dynamically while a lease is held and unexpired, falling back to `state.status` otherwise. `toExecutionRecord` decodes parameters, context, and outcome strings alongside live status and retry count.
 
@@ -48,6 +50,7 @@ Implement each `ExecutionClient` method by validating the input, running a read-
 | `release` | `releaseExecutionLease` |
 | `acknowledge` | `acknowledgeExecution` |
 | `cancel` | `prepareExecutionCancel`, `requestExecutionCancellation`, `propagatedCancellation`, `executionNotFound` |
+| `clearDivergence` | `clearExecutionDivergence`, `executionNotFound` |
 
 ## Admitting executions
 
@@ -199,6 +202,8 @@ Sort claimable rows by `nextClaimAt ASC, executionId ASC` and lock selected rows
 `renew`, `release`, and `acknowledge` load the execution under lock, return `{ status: "lost" }` if absent, apply the matching transition helper, and write back only when state changed.
 
 When `acknowledge` transitions an execution into a terminal status, wake every waiting caller registered on that target in the same transaction. Leave join waiters in place so each joiner's finished step cleans up its own row.
+
+A `diverged` acknowledgement records `divergence` with `acknowledgeExecution`, leaves the status unchanged, and does not add to `unacknowledgedDeliveryCount`. While `divergence` is set, `isExecutionClaimable` is false, so wakes stay pending. `clearDivergence` applies `clearExecutionDivergence` and makes the execution due now. `list` honours `diverged` through `matchesExecutionListRequest`.
 
 ## Cancelling executions
 

@@ -111,7 +111,7 @@ yield* step.all("reserve-and-ship", [
 
 ::
 
-On the first delivery, `label` can finish before `reserve`, so `reserved` is still false and `ship` does not run. On a later delivery, both recorded steps return at once during replay, so `reserve` can finish first, and `ship` then runs as a new step. The replay makes a different choice from the first delivery, and Durable does not raise a replay error. The same applies to `step.race` and `step.dag`.
+On the first delivery, `label` can finish before `reserve`, so `reserved` is still false and `ship` does not run. On a later delivery, both recorded steps return at once during replay, so `reserve` can finish first, and `ship` then runs as a new step. The replay makes a different choice from the first delivery. Durable does not raise a replay error for this shared-variable case. A renamed or missing recorded step still [diverges](./replay-stability.md#inside-stepall-steprace-and-stepdag). The same applies to `step.race` and `step.dag`.
 
 To share data between branches safely, use one of these patterns:
 

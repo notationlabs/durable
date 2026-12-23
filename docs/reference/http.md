@@ -69,6 +69,7 @@ Every route accepts `POST` requests with a JSON body decoded through Notation Du
 | `/wait` | Waits up to `maxWait` for a [terminal]{term="terminal status"} outcome or returns `timed-out` |
 | `/list` | Returns a cursor-paginated `ExecutionViewPage` |
 | `/cancel` | Records a cancellation request and returns an active or terminal view |
+| `/clear-divergence` | Removes a parked execution's divergence and makes it due now |
 | `/events` | Deprecated terminal wait route kept for legacy callers |
 
 ### Error response shape
@@ -163,6 +164,7 @@ Request body:
 type ListBody = {
   workflowId?: string;
   status?: ExecutionStatus;
+  diverged?: boolean;
   cursor?: string;
   limit?: number;
 };
@@ -193,6 +195,25 @@ type CancelBody = {
 | `202` | `{ status: "requested", execution: ActiveExecutionView }` when cancellation is recorded on an active run |
 | `200` | `TerminalExecutionView` when forced or already terminal |
 | `400` | `INVALID_CANCEL_REQUEST` when the body, `executionId`, `reason`, or `force` is invalid |
+| `401` | `UNAUTHORIZED` when observation middleware denies with `401` |
+| `403` | `FORBIDDEN` when observation middleware denies with `403` |
+| `404` | `EXECUTION_NOT_FOUND` when no execution has `executionId` |
+| `500` | `INTERNAL_ERROR` |
+
+### /clear-divergence
+
+Request body:
+
+```ts [POST /clear-divergence]
+type ClearDivergenceBody = {
+  executionId: string;
+};
+```
+
+| Status | Response |
+| :--- | :--- |
+| `200` | `{ status: "cleared" }` or `{ status: "not-diverged" }` |
+| `400` | `INVALID_OBSERVATION_REQUEST` when the body or `executionId` is invalid |
 | `401` | `UNAUTHORIZED` when observation middleware denies with `401` |
 | `403` | `FORBIDDEN` when observation middleware denies with `403` |
 | `404` | `EXECUTION_NOT_FOUND` when no execution has `executionId` |

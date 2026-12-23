@@ -59,7 +59,9 @@ import type { WorkflowEvent } from "@durable/core";
 import {
   BranchesStepKey,
   DagNode,
+  PatchStepKey,
   StepBranches,
+  StepSchemaChanged,
   type AllOptions,
   type DagNodeFn,
   type DagOptions,
@@ -509,6 +511,22 @@ export function createStepRunner(params: {
     return madeSteps.add("step.dag", stepKey, combinator);
   }
 
+  /**
+   * Whether this execution reached this point after the patch `patchId` was
+   * deployed. Returns `true` when a marker for `patchId` is recorded. Returns
+   * `false`, and records nothing, when the history has recorded steps that
+   * replay has not reached yet, since the original run passed this point
+   * without the patch. Otherwise replay is at the edge of the history: it
+   * records a marker and returns `true`. A second call with the same ID in
+   * a delivery returns the same answer. Inside a `step.all`, `step.race` or
+   * `step.dag` branch it throws `WorkflowReplayError` (`PATCH_IN_COMBINATOR`)
+   * and records nothing.
+   */
+  function patched(patchId: string): AsyncGenerator<StepResponse, boolean, any> {
+    assertNonEmpty("step.patched", "patch ID", patchId);
+    return madeSteps.add("step.patched", patchId, patchedStep(patchId));
+  }
+
   return {
     run: createRun(madeSteps),
     delay: createDelay(clock, madeSteps),
@@ -521,7 +539,13 @@ export function createStepRunner(params: {
     all,
     race,
     dag,
+    patched,
   };
+}
+
+async function* patchedStep(patchId: string): AsyncGenerator<StepResponse, boolean, any> {
+  const recorded: StepResult = yield new PatchStepKey(patchId);
+  return recorded.result;
 }
 
 function isStepGenerator(value: unknown): value is Branch<unknown> {
@@ -627,7 +651,7 @@ async function* branchesStep(
   stepKey: string,
   request: StepBranches
 ): AsyncGenerator<StepResponse, any, any> {
-  yield new BranchesStepKey(stepKey);
+  yield new BranchesStepKey(stepKey, { kind: request.request.combinator });
   yield new StepCacheCheck();
   const outcome: StepResult = yield request;
   return outcome.result;
@@ -686,7 +710,7 @@ async function* joinStep(params: {
   const { stepKey, event, clock, target } = params;
   const timed = params.deadline !== undefined;
 
-  yield new StepKey(stepKey);
+  yield new StepKey(stepKey, { kind: "start" in target ? "call" : "join" });
 
   const cached = yield new UnfinishedCacheCheck();
 
@@ -828,7 +852,7 @@ async function* effectStep(
   key: string,
   descriptor: EffectDescriptor<unknown, unknown>
 ): AsyncGenerator<StepResponse, unknown, any> {
-  yield new StepKey(key);
+  yield new StepKey(key, { kind: "effect" });
 
   const cached = yield new StepCacheCheck();
 
@@ -933,7 +957,7 @@ async function* startStep(
   key: string,
   request: ExecutionStartRequest
 ): AsyncGenerator<StepResponse, { executionId: string }, any> {
-  yield new StepKey(key);
+  yield new StepKey(key, { kind: "start" });
 
   const cached = yield new StepCacheCheck();
 
@@ -1006,7 +1030,8 @@ function createWorkflowStore<T>(params: {
         runtimeStep(
           keyOf(key),
           async ({ stores }) =>
-            (await stores.getStore({ definition, id })) as StoreSnapshot<T>
+            (await stores.getStore({ definition, id })) as StoreSnapshot<T>,
+          { kind: "store.get", keyless: stepKey === undefined }
         )
       );
     },
@@ -1020,7 +1045,7 @@ function createWorkflowStore<T>(params: {
           // corrupt shared state (consistent with when, which throws via
           // its tracking proxy).
           return workflowCallback(selector)(cloneStoreState(snapshot.state as T));
-        })
+        }, { kind: "store.select" })
       );
     },
     update(stepKey, updater) {
@@ -1038,7 +1063,8 @@ function createWorkflowStore<T>(params: {
               // after a crash, the store's applied-steps ledger returns the
               // recorded result instead of re-running the updater.
               stepId: { executionId: event.executionId, stepKey },
-            })) as StoreUpdateResult<T>
+            })) as StoreUpdateResult<T>,
+          { kind: "store.update" }
         )
       );
     },
@@ -1055,7 +1081,8 @@ function createWorkflowStore<T>(params: {
               snapshot,
               updater: workflowCallback(updater, assertSynchronousUpdater) as any,
               stepId: { executionId: event.executionId, stepKey },
-            })) as StoreUpdateFromResult<T>
+            })) as StoreUpdateFromResult<T>,
+          { kind: "store.updateFrom" }
         )
       );
     },
@@ -1069,7 +1096,8 @@ function createWorkflowStore<T>(params: {
             id,
             snapshot,
             stepId: { executionId: event.executionId, stepKey },
-          })
+          }),
+          { kind: "store.deleteFrom" }
         )
       );
     },
@@ -1123,6 +1151,7 @@ function createWorkflowStore<T>(params: {
           event,
           stepKey: keyOf(key),
           selector,
+          keyless: typeof arg1 !== "string",
         })
       );
     },
@@ -1214,7 +1243,15 @@ function createRun(madeSteps: MadeSteps) {
 
     if (!key) key = getCallSite(run);
 
-    return madeSteps.add("step.run", key, durableStep(keyOf(key), fn, options?.schema));
+    return madeSteps.add(
+      "step.run",
+      key,
+      durableStep(
+        new StepKey(keyOf(key), { kind: "run", keyless: typeof key !== "string" }),
+        fn,
+        options?.schema
+      )
+    );
   }
 
   return run;
@@ -1244,18 +1281,26 @@ function createDelay(clock: () => number, madeSteps: MadeSteps) {
 
     if (!key) key = getCallSite(delay);
 
-    return madeSteps.add("step.delay", key, delayStep(keyOf(key), retryInterval, clock));
+    return madeSteps.add(
+      "step.delay",
+      key,
+      delayStep(
+        new StepKey(keyOf(key), { kind: "delay", keyless: typeof key !== "string" }),
+        retryInterval,
+        clock
+      )
+    );
   }
 
   return delay;
 }
 
 async function* delayStep(
-  key: string,
+  key: StepKey,
   retryInterval: number,
   clock: () => number
 ): AsyncGenerator<any, void, StepDelay> {
-  yield new StepKey(key);
+  yield key;
 
   const cached = yield new StepCacheCheck();
 
@@ -1306,18 +1351,27 @@ function createPoll(madeSteps: MadeSteps) {
       }
     };
 
-    return madeSteps.add("step.poll", key, durableStep(keyOf(key), task, undefined));
+    return madeSteps.add(
+      "step.poll",
+      key,
+      durableStep(
+        new StepKey(keyOf(key), { kind: "poll", keyless: typeof key !== "string" }),
+        task,
+        undefined
+      )
+    );
   }
 
   return poll;
 }
 
 async function* durableStep(
-  key: string,
+  stepKey: StepKey,
   fn: () => unknown,
   schema: StandardSchemaV1 | undefined
 ): AsyncGenerator<StepResponse, any, any> {
-  yield new StepKey(key);
+  const { key } = stepKey;
+  yield stepKey;
 
   const cached = yield new StepCacheCheck();
 
@@ -1325,6 +1379,12 @@ async function* durableStep(
     const value = yield* replay(cached);
     if (!schema) return value;
     const validated = await validateStepValue(key, schema, value);
+    if (cached.schema === "accepted" && !validated.ok) {
+      // The history says the value was valid and the new schema disagrees,
+      // so replay has diverged. The driver ends the delivery here.
+      yield new StepSchemaChanged(key, validated.error.message);
+      throw new Error("A diverged step was resumed");
+    }
     if (cached.schema === "rejected" && validated.ok) {
       throw new WorkflowValueError(
         "STEP_SCHEMA_INVALID",
@@ -1432,9 +1492,10 @@ async function* fail(key: string, error: unknown): AsyncGenerator<StepResponse, 
  */
 async function* runtimeStep<T>(
   key: string,
-  call: StepRuntimeCall<T>["call"]
+  call: StepRuntimeCall<T>["call"],
+  options: { kind: string; keyless?: boolean }
 ): AsyncGenerator<StepResponse, T, any> {
-  yield new StepKey(key);
+  yield new StepKey(key, options);
 
   const cached = yield new StepCacheCheck();
 
@@ -1453,10 +1514,11 @@ async function* whenStep<T, R>(params: {
   event: WorkflowEvent;
   stepKey: string;
   selector: StoreSelector<T, R | undefined | null | false>;
+  keyless: boolean;
 }): AsyncGenerator<StepResponse, NonNullable<R>, any> {
   const { stepKey } = params;
 
-  yield new StepKey(stepKey);
+  yield new StepKey(stepKey, { kind: "store.when", keyless: params.keyless });
 
   const cached = yield new StepCacheCheck();
 
@@ -1486,7 +1548,7 @@ async function* timedWhenStep<T, R>(params: {
 }): AsyncGenerator<StepResponse, TimedWhenResult<R>, any> {
   const { stepKey, clock } = params;
 
-  yield new StepKey(stepKey);
+  yield new StepKey(stepKey, { kind: "store.when" });
 
   const cached = yield new UnfinishedCacheCheck();
 
@@ -1584,7 +1646,7 @@ async function* takeStep<T, R>(params: {
 }): AsyncGenerator<StepResponse, NonNullable<R>, any> {
   const { definition, id, event, stepKey, selector, claim } = params;
 
-  yield new StepKey(stepKey);
+  yield new StepKey(stepKey, { kind: "store.take" });
 
   const cached = yield new StepCacheCheck();
 

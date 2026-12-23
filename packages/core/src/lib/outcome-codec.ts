@@ -9,13 +9,20 @@ import type { WorkflowRunOutcome } from "../base/execution";
 export type EncodedWorkflowRunOutcome =
   | Extract<WorkflowRunOutcome, { status: "suspended" }>
   | Extract<WorkflowRunOutcome, { status: "cancelled" }>
+  | Extract<WorkflowRunOutcome, { status: "diverged" }>
   | { status: "completed"; result: string }
   | { status: "failed"; error: string };
 
 export function encodeWorkflowRunOutcome(
   outcome: WorkflowRunOutcome
 ): EncodedWorkflowRunOutcome {
-  if (outcome.status === "suspended" || outcome.status === "cancelled") return outcome;
+  if (
+    outcome.status === "suspended" ||
+    outcome.status === "cancelled" ||
+    outcome.status === "diverged"
+  ) {
+    return outcome;
+  }
   if (outcome.status === "failed") {
     return { status: "failed", error: encodeThrownValue(outcome.error) };
   }
@@ -40,6 +47,7 @@ export function decodeWorkflowRunOutcome(
   switch (outcome.status) {
     case "suspended":
     case "cancelled":
+    case "diverged":
       return outcome;
     case "completed":
       return { status: "completed", result: decodeOrThrow(outcome.result) };

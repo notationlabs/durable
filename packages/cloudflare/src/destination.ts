@@ -9,14 +9,14 @@ import {
   type ExecutionCancellation,
   type ExecutionLease,
   type ExecutionRenewResult,
-  type WorkflowEvent,
+  type DeliveryEvent,
   type WorkflowRouter,
 } from "@durable/core";
 import type { SqliteRuntime } from "@durable/sqlite-runtime";
 import type { DurableObjectStateLike } from "./storage";
 
 export type Delivery = {
-  event: WorkflowEvent;
+  event: DeliveryEvent;
   lease: ExecutionLease;
   /** Set when the execution already had a cancellation request at the time of the claim. */
   cancellation?: ExecutionCancellation;

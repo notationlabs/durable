@@ -13,6 +13,7 @@ A custom runtime extends `Runtime` and accepts `RuntimeOptions`:
 ```ts [@notation/durable/runtime]
 export interface RuntimeOptions {
   clock?: () => number;
+  requireStepKeys?: boolean;
 }
 
 export abstract class Runtime {
@@ -95,6 +96,8 @@ export interface ExecutionRecord {
   expiredDeliveryCount: number;
   parent?: ExecutionParent;
   cancellation?: ExecutionCancellation;
+  workflowVersion?: number;
+  divergence?: ExecutionDivergence;
 }
 
 export type ExecutionLease = {
@@ -113,7 +116,8 @@ export type WorkflowRunOutcome =
   | { status: "completed"; result: unknown }
   | { status: "suspended"; wakeAt?: number }
   | { status: "failed"; error: Error }
-  | { status: "cancelled" };
+  | { status: "cancelled" }
+  | { status: "diverged"; code: ExecutionDivergenceCode; stepKey?: string; message: string };
 
 export type ExecutionAdmissionErrorCode =
   | "EXECUTION_ID_CONFLICT"
@@ -137,6 +141,7 @@ export type ExecutionAdmissionResult =
 export type ExecutionListRequest = {
   workflowId?: string;
   status?: ExecutionStatus;
+  diverged?: boolean;
   cursor?: string;
   limit?: number;
 };
@@ -179,6 +184,7 @@ export type ExecutionCancelResult =
 
 export type ExecutionAcknowledgeResult =
   | { status: "suspended" }
+  | { status: "diverged" }
   | ExecutionOutcome
   | LeaseLost;
 
@@ -214,6 +220,7 @@ export interface ExecutionClient {
     lease: ExecutionLease;
     outcome: WorkflowRunOutcome;
   }): Promise<ExecutionAcknowledgeResult>;
+  clearDivergence(executionId: string): Promise<ExecutionClearDivergenceResult>;
 }
 ```
 
@@ -236,7 +243,7 @@ export function isTerminalExecutionStatus(
 ```ts [@notation/durable/runtime]
 export type HeapRecord = {
   stepResponseJson: string;
-  meta: { attempt: number; done: boolean };
+  meta: { attempt: number; done: boolean; kind?: string };
 };
 
 export abstract class HeapClient {
@@ -245,12 +252,18 @@ export abstract class HeapClient {
     stepKey: string;
   }): Promise<HeapRecord | null>;
 
+  abstract readHistory(params: {
+    executionId: string;
+  }): Promise<{ stepKeys: string[]; workflowVersion?: number }>;
+
   abstract writeStep(params: {
     lease: ExecutionLease;
     stepKey: string;
     stepAttempt: number;
     done: boolean;
     stepResponseJson: string;
+    stepKind?: string;
+    workflowVersion?: number;
     deleteWaitersOf?: readonly string[];
   }): Promise<HeapRecord | LeaseLost>;
 
@@ -260,7 +273,9 @@ export abstract class HeapClient {
       stepKey: string;
       stepAttempt: number;
       stepResponseJson: string;
+      stepKind?: string;
     }[];
+    workflowVersion?: number;
   }): Promise<(HeapRecord | null)[] | LeaseLost>;
 }
 ```
@@ -600,7 +615,7 @@ export class WorkflowRunner<
   constructor(runtime: Runtime, options: { router: Router; logger: Logger });
 
   run: (
-    event: WorkflowEvent,
+    event: DeliveryEvent,
     options: DeliveryOptions & { logger?: Logger }
   ) => Promise<WorkflowRunOutcome>;
 }
@@ -1018,6 +1033,9 @@ export type SequencedExecutionState = {
 | `propagatedCancellation` | Derives child `CancellationRequest` from a cancelled parent |
 | `markCancellationDelivered` | Sets `cancellation.deliveredAt` during fenced cancellation delivery |
 | `recordExecutionProgress` | Resets both delivery counts in the fenced write of a new done step record |
+| `recordWorkflowVersion` | Records `workflowVersion` on an execution that has none |
+| `clearExecutionDivergence` | Removes `divergence` and makes the execution due now |
+| `toExecutionDivergence` | Converts stored divergence state to `ExecutionDivergence` |
 | `toExecutionCancellation` | Converts `ExecutionCancellationState` to `ExecutionCancellation` |
 | `prepareExecutionListRequest` | Validates list filters, cursor, and limit |
 | `matchesExecutionListRequest` | Checks whether an `ExecutionState` matches `PreparedExecutionListRequest` |
@@ -1150,7 +1168,8 @@ export type EncodedWorkflowRunOutcome =
   | { status: "suspended"; wakeAt?: number }
   | { status: "cancelled" }
   | { status: "completed"; result: string }
-  | { status: "failed"; error: string };
+  | { status: "failed"; error: string }
+  | { status: "diverged"; code: ExecutionDivergenceCode; stepKey?: string; message: string };
 
 export function encodeWorkflowRunOutcome(outcome: WorkflowRunOutcome): EncodedWorkflowRunOutcome;
 export function decodeWorkflowRunOutcome(outcome: EncodedWorkflowRunOutcome): WorkflowRunOutcome;

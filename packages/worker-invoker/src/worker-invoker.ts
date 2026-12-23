@@ -1,7 +1,7 @@
 import type { Logger } from "pino";
 import type {
   DeliveryOptions,
-  WorkflowEvent,
+  DeliveryEvent,
   WorkflowInvoker,
   WorkflowRunOutcome,
 } from "@durable/core";
@@ -43,7 +43,10 @@ export function createWorkflowInvoker(params: {
   const { logger, workerPath, execPath, handshakeTimeout = 5_000 } = params;
   return {
     workflowEndEmitter,
-    deliver(event: WorkflowEvent, { lease, signal, cancellation }: DeliveryOptions) {
+    deliver(
+      event: DeliveryEvent,
+      { lease, signal, cancellation }: DeliveryOptions
+    ) {
       const { executionId } = event;
 
       const filePath = workerPath.startsWith("file:")

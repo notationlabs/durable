@@ -66,6 +66,22 @@ const cases: {
     act: (runtime) => runtime.executions.cancel({ executionId: "order" }),
   },
   {
+    method: "executions.clearDivergence",
+    async setup(runtime) {
+      const { lease } = await claimed(runtime);
+      await runtime.executions.acknowledge({
+        lease: lease!,
+        outcome: {
+          status: "diverged",
+          code: "NONDETERMINISTIC_REPLAY",
+          message: "Replay diverged",
+        },
+      });
+      return {};
+    },
+    act: (runtime) => runtime.executions.clearDivergence("order"),
+  },
+  {
     method: "executions.requestWake",
     async setup(runtime) {
       const { lease } = await claimed(runtime);

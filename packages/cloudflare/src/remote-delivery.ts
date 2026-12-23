@@ -10,7 +10,7 @@ import {
   type EncodedWorkflowRunOutcome,
   type ExecutionCancellation,
   type ExecutionLease,
-  type WorkflowEvent,
+  type DeliveryEvent,
   type WorkflowRouter,
 } from "@durable/core";
 import type { LeaseStatus, SqliteRuntime } from "@durable/sqlite-runtime";
@@ -110,7 +110,7 @@ export type StartDeliveryRequest = {
   /** The dispatcher's `DELIVERY_PROTOCOL`. */
   protocol: number;
   /** `params` and `context` as encoded by `encodeExecutionEvent`. */
-  event: Omit<WorkflowEvent, "params" | "context"> & {
+  event: Omit<DeliveryEvent, "params" | "context"> & {
     params: string;
     context: string;
   };

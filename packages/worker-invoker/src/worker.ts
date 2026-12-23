@@ -4,7 +4,7 @@ import type {
   EventContext,
   ExecutionCancellation,
   ExecutionLease,
-  WorkflowEvent,
+  DeliveryEvent,
   WorkflowRunner,
 } from "@durable/core";
 import {
@@ -35,7 +35,7 @@ export type WorkerMessage =
 export type WorkerDelivery = {
   type: "deliver";
   /** `params` and `context` as encoded by `encodeExecutionEvent`. */
-  event: Omit<WorkflowEvent, "params" | "context"> & {
+  event: Omit<DeliveryEvent, "params" | "context"> & {
     params: string;
     context: string;
   };
@@ -74,7 +74,7 @@ export function createWorkflowWorker(
       process.on("message", async (message: WorkerRequest) => {
         const { event, lease, cancellation } = message;
         try {
-          const workflowEvent: WorkflowEvent = {
+          const workflowEvent: DeliveryEvent = {
             ...event,
             ...decodeExecutionEvent(event),
           };

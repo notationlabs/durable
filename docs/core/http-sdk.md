@@ -1,6 +1,6 @@
 # HTTP SDK
 
-The HTTP SDK calls a Notation Durable [HTTP server](./http-server.md) over `fetch` to start, inspect, list, wait on, and cancel [executions]{term} from processes or browsers that cannot access the [runtime]{term} directly.
+The HTTP SDK calls a Notation Durable [HTTP server](./http-server.md) over `fetch` to start, inspect, list, wait on, cancel, and clear the divergence of [executions]{term} from processes or browsers that cannot access the [runtime]{term} directly.
 
 ## Browser-safe client bundle
 

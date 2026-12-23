@@ -11,7 +11,7 @@ import {
   type HeapRecord,
   type RuntimeWakes,
   type StepRecordCopy,
-  type WorkflowEvent,
+  type DeliveryEvent,
   type WorkflowInvoker,
   type WorkflowRunOutcome,
 } from "@durable/core";
@@ -97,7 +97,7 @@ class CopyingRuntime extends WakingRuntime {
   }
 }
 
-function stubInvoker(handle: (event: WorkflowEvent) => Promise<WorkflowRunOutcome>) {
+function stubInvoker(handle: (event: DeliveryEvent) => Promise<WorkflowRunOutcome>) {
   const delivered: string[] = [];
   const invoker: WorkflowInvoker = {
     workflowEndEmitter: new EventEmitter(),

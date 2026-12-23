@@ -70,7 +70,7 @@ export const ownExecutionsOnly: ObservationMiddlewareFunction = async (req, requ
 > [!CAUTION]
 > **`middleware` only protects `/trigger`**
 >
-> Without `observationMiddleware`, anyone who can reach the server can read every execution and its result, and cancel any execution that has not finished.
+> Without `observationMiddleware`, anyone who can reach the server can read every execution and its result, cancel any execution that has not finished, and clear a parked divergence.
 
 ## Mounting routes
 
@@ -83,6 +83,7 @@ export const ownExecutionsOnly: ObservationMiddlewareFunction = async (req, requ
 | `/wait` | Holds open up to `maxWait` for a [terminal]{term="terminal status"} outcome or `timed-out` |
 | `/list` | Returns a cursor-paginated `ExecutionViewPage` |
 | `/cancel` | Records a cancellation request and returns active or terminal view |
+| `/clear-divergence` | Removes a parked execution's divergence and makes it due now |
 | `/events` | Deprecated wait endpoint kept for legacy callers |
 
 See [`@notation/durable/http`](../reference/http.md) for the complete `createRoutes` options, request schemas, and HTTP status code tables.
@@ -140,10 +141,11 @@ Each `ObservationMiddlewareFunction` receives the incoming `Request`, an `Observ
 | `"wait"` | `executionId` and `load()` |
 | `"events"` | `executionId` and `load()` |
 | `"cancel"` | `executionId`, `force`, and `load()` |
-| `"list"` | `filter` with optional `workflowId` and `status` |
+| `"clear-divergence"` | `executionId` and `load()` |
+| `"list"` | `filter` with optional `workflowId`, `status`, and `diverged` |
 
 `load()` reads the full `ExecutionRecord`, including params and context, or returns `undefined` if no execution has that ID. Follow three rules when writing observation policies:
 
 - **Hide ID existence on denial** – Deny both unauthorized owners and missing `load()` results with 403 rather than returning 404 for unknown IDs, so callers cannot probe which execution IDs exist.
-- **Separate read and cancel permissions** – The same `observationMiddleware` runs for `/cancel` as well as reads; check `request.operation === "cancel"` if a role may inspect executions without cancelling them.
+- **Separate read, cancel, and clear-divergence permissions** – The same `observationMiddleware` runs for `/cancel` and `/clear-divergence` as well as reads; check `request.operation` if a role may inspect executions without cancelling them or clearing a divergence.
 - **Protect caller-chosen IDs on `/trigger`** – Observation middleware does not guard admission, where an existing `executionId` triggers conflict or idempotent match responses. Protect `/trigger` with trigger middleware or let the runtime assign random UUIDs.

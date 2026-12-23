@@ -1,6 +1,6 @@
 # @notation/durable-conformance
 
-`@notation/durable-conformance` provides five Vitest suites that verify a custom [`Runtime`]{term} implementation against Notation Durable's execution, store, effect, join, and cancellation guarantees.
+`@notation/durable-conformance` provides six Vitest suites that verify a custom [`Runtime`]{term} implementation against Notation Durable's execution, store, effect, join, cancellation, and replay-stability guarantees.
 
 ```sh [Terminal]
 @pm.dev("@notation/durable-conformance vitest")
@@ -17,6 +17,7 @@ import {
   registerEffectClientConformance,
   registerExecutionClientConformance,
   registerJoinClientConformance,
+  registerReplayStabilityClientConformance,
   registerStoreClientConformance,
 } from "@notation/durable-conformance";
 import { SqliteRuntime, createSqliteDb } from "@notation/durable/sqlite/node";
@@ -48,6 +49,7 @@ registerExecutionClientConformance({ name: "sqlite", create: sqlite });
 registerEffectClientConformance({ name: "sqlite", create: sqlite });
 registerJoinClientConformance({ name: "sqlite", create: sqlite });
 registerCancellationClientConformance({ name: "sqlite", create: sqlite });
+registerReplayStabilityClientConformance({ name: "sqlite", create: sqlite });
 ```
 
 ## Suite registration
@@ -74,6 +76,10 @@ export function registerJoinClientConformance(
 export function registerCancellationClientConformance(
   options: CancellationConformanceOptions
 ): void;
+
+export function registerReplayStabilityClientConformance(
+  options: ReplayStabilityConformanceOptions
+): void;
 ```
 
 | Function | Verifies |
@@ -83,6 +89,7 @@ export function registerCancellationClientConformance(
 | `registerEffectClientConformance` | Effect `begin`, `settle`, conflicts, `watch`, wakes, and error invariants |
 | `registerJoinClientConformance` | Target reads, join waiter registration, terminal wakes, and waiter cleanup |
 | `registerCancellationClientConformance` | Graceful and forced `cancel`, descendant propagation, `detached`, and `recordCancellation` |
+| `registerReplayStabilityClientConformance` | Step kinds, `readHistory`, recorded workflow version, `diverged` acknowledgements, `clearDivergence`, and `list({ diverged })` |
 
 ## Harness contracts
 

@@ -99,3 +99,4 @@ The local SDK implements `ExecutionObserver & ExecutionControl` along with `trig
 | `wait` | Waits for a [terminal]{term="terminal status"} outcome, timeout, or `AbortSignal` |
 | `list` | Pages through `ExecutionView` records newest first |
 | `cancel` | Records a graceful or forced cancellation request |
+| `clearDivergence` | Removes a parked execution's divergence and makes it due now |
