@@ -35,8 +35,9 @@ function createSdk() {
 // that raises one of these counts makes an execution cost more.
 
 test("an execution with one step writes 12 rows and the alarm once", async () => {
-  // 6 for the execution and its five index entries, 2 for the claim, 1 for
-  // the step record, 1 for the workflow's result and 2 for the outcome.
+  // 5 for the execution and its four index entries, 2 for the claim, 1 for
+  // the recorded workflow version, 1 for the step record, 1 for the
+  // workflow's result and 2 for the outcome.
   expect(await rowsWritten({ workflowId: "steps", params: { steps: 1 } })).toEqual({
     rows: 12,
     alarmWrites: 1,
