@@ -8,17 +8,16 @@ import {
   type RetentionOptions,
   type Runtime,
   type WorkflowEvent,
-} from "@yieldstar/core";
-import { MemoryRuntime } from "@yieldstar/test-runtime";
-import { SqliteRuntime } from "@yieldstar/sqlite-runtime";
-import { WorkflowJoinError, workflow } from "yieldstar";
-import { withoutVersion } from "./outcome";
-import { liveRecord } from "@yieldstar/runtime-conformance";
+} from "@durable/core";
+import { MemoryRuntime } from "@durable/test-runtime";
+import { SqliteRuntime } from "@durable/sqlite-runtime";
+import { WorkflowJoinError, workflow } from "@durable/sdk";
+import { liveRecord } from "@durable/runtime-conformance";
 
 const { createSqliteDb } =
   "Bun" in globalThis
-    ? await import("@yieldstar/sqlite-runtime/bun")
-    : await import("@yieldstar/sqlite-runtime/node");
+    ? await import("@durable/sqlite-runtime/bun")
+    : await import("@durable/sqlite-runtime/node");
 
 const logger = { info() {}, error() {}, warn() {}, debug() {} } as unknown as Logger;
 
@@ -112,16 +111,14 @@ describe.each(runtimes)("joins of a pruned target on $name", ({ create }) => {
 
   async function run(lease: ExecutionLease) {
     const record = await liveRecord(runtime.executions, lease.executionId);
-    return withoutVersion(
-      await runner.run(
-        {
-          workflowId: record.workflowId as keyof typeof router,
-          executionId: lease.executionId,
-          params: record.params,
-          context: new Map(),
-        },
-        { lease, signal: new AbortController().signal }
-      )
+    return await runner.run(
+      {
+        workflowId: record.workflowId as keyof typeof router,
+        executionId: lease.executionId,
+        params: record.params,
+        context: new Map(),
+      },
+      { lease, signal: new AbortController().signal }
     );
   }
 

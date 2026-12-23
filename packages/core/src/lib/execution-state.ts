@@ -19,7 +19,6 @@ import type {
   LeaseLost,
   WorkflowRunOutcome,
 } from "../base/execution";
-import { isTerminalExecutionStatus } from "../base/execution";
 import type { PrunedExecutionRecord } from "../base/retention";
 import type { DurableValue } from "../base/durable-value";
 import {
@@ -28,6 +27,7 @@ import {
   encodeThrownValue,
   isPlainObject,
 } from "../base/durable-value";
+import { DeliveryLimitError, isTerminalExecutionStatus } from "../base/execution";
 import { WORKFLOW_RESULT_STEP_KEY, WorkflowValueError } from "../base/errors";
 import { ReadOnlyMap } from "../utils/map";
 
@@ -78,6 +78,13 @@ export type ExecutionState = {
    */
   unacknowledgedDeliveryCount: number;
   /**
+   * Leases that ended by expiry and a later claim since the execution last
+   * made progress: since its last acknowledgement or new done step record. A
+   * release does not change it. `claimExecution` compares it with the
+   * delivery limit.
+   */
+  expiredDeliveryCount: number;
+  /**
    * When a released execution may be claimed again. A held lease's delay is
    * measured from `leaseExpiresAt` instead.
    */
@@ -86,7 +93,7 @@ export type ExecutionState = {
   parent: ExecutionParent | null;
   /** Set by the first cancellation request, and kept whatever the outcome. */
   cancellation: ExecutionCancellationState | null;
-  /** Set by the first fenced write of any delivery, and never changed. */
+  /** Set by the first step record or cancellation record of any delivery, and never changed. */
   workflowVersion: number | null;
   /**
    * Set by a `diverged` acknowledgement. While set, `nextClaimAt` is null, so
@@ -115,7 +122,7 @@ export type ExecutionPruneState = {
 export type ExecutionDivergenceState = {
   code: ExecutionDivergenceCode;
   stepKey: string | null;
-  workflowVersion: number;
+  message: string;
   detectedAt: number;
 };
 
@@ -168,7 +175,7 @@ export function encodeExecutionEvent(event: {
 }): { params: string; context: string } {
   const params = durableValueCodec.encode(event.params);
   if (params.status === "invalid") {
-    throw new ExecutionEventEncodingError(`params${params.message.slice(1)}`);
+    throw new ExecutionEventEncodingError(`params: ${params.message}`);
   }
   const entries: unknown[] = [];
   for (const [key, value] of event.context?.entries() ?? []) {
@@ -181,7 +188,13 @@ export function encodeExecutionEvent(event: {
   }
   const context = durableValueCodec.encode(entries);
   if (context.status === "invalid") {
-    throw new ExecutionEventEncodingError(`context${context.message.slice(1)}`);
+    for (const [key, value] of event.context?.entries() ?? []) {
+      const entry = durableValueCodec.encode(value);
+      if (entry.status === "invalid") {
+        throw new ExecutionEventEncodingError(`context "${key}": ${entry.message}`);
+      }
+    }
+    throw new ExecutionEventEncodingError(`context: ${context.message}`);
   }
   return { params: params.canonical, context: context.canonical };
 }
@@ -300,6 +313,7 @@ export function createExecutionState(params: {
     leaseToken: 0,
     leaseExpiresAt: null,
     unacknowledgedDeliveryCount: 0,
+    expiredDeliveryCount: 0,
     redeliverAt: null,
     parent: params.parent ?? null,
     cancellation: params.cancellation ?? null,
@@ -341,6 +355,15 @@ export function toExecutionRecordOrTombstone(
   return state.pruned !== null ? toPrunedExecutionRecord(state) : toExecutionRecord(state, now);
 }
 
+/**
+ * Deliveries that ended with an expired lease at `now`, counting a held lease
+ * that has expired as ended. For a claim that reaches the delivery limit, it
+ * is the count the `DeliveryLimitError` reports.
+ */
+export function expiredDeliveryCountAt(state: ExecutionState, now: number) {
+  return state.expiredDeliveryCount + (hasExpiredLease(state, now) ? 1 : 0);
+}
+
 /** The record of an execution that is not pruned. Throws for a tombstone. */
 export function toExecutionRecord(
   state: ExecutionState,
@@ -362,6 +385,7 @@ export function toExecutionRecord(
     admittedAt: state.admittedAt,
     updatedAt: state.updatedAt,
     unacknowledgedDeliveryCount: unacknowledgedDeliveryCountAt(state, now),
+    expiredDeliveryCount: expiredDeliveryCountAt(state, now),
     ...(state.parent !== null ? { parent: { ...state.parent } } : {}),
     ...(state.cancellation !== null
       ? { cancellation: toExecutionCancellation(state.cancellation) }
@@ -415,6 +439,7 @@ export function pruneExecution(
     leaseToken: state.leaseToken,
     leaseExpiresAt: null,
     unacknowledgedDeliveryCount: 0,
+    expiredDeliveryCount: 0,
     redeliverAt: null,
     parent: null,
     cancellation: null,
@@ -438,7 +463,7 @@ export function toExecutionDivergence(state: ExecutionDivergenceState): Executio
   return {
     code: state.code,
     ...(state.stepKey !== null ? { stepKey: state.stepKey } : {}),
-    workflowVersion: state.workflowVersion,
+    message: state.message,
     detectedAt: state.detectedAt,
   };
 }
@@ -515,11 +540,50 @@ export function requestExecutionWake(
 /**
  * Leases a claimable execution with the next token. Adapters check
  * `isExecutionClaimable` first, in the same atomic write.
+ *
+ * When the claim is over an expired lease and takes `expiredDeliveryCount` to
+ * `maxExpiredDeliveries`, it fails the execution with a `DeliveryLimitError`
+ * instead, and `lease` is null. Adapters then treat the execution as made
+ * terminal outside a delivery, as after a forced cancel: they delete the
+ * waiters it holds and wake its join waiters in the same write.
  */
 export function claimExecution(
   state: ExecutionState,
-  params: { now: number; duration: number }
-): { state: ExecutionState; lease: ExecutionLease } {
+  params: {
+    now: number;
+    duration: number;
+    /** Absent for no limit. */
+    maxExpiredDeliveries?: number;
+    /** Added to the message of the `DeliveryLimitError`. */
+    deliveryLimitHint?: string;
+  }
+): { state: ExecutionState; lease: ExecutionLease | null } {
+  const expired = state.leaseExpiresAt !== null;
+  const expiredDeliveryCount = state.expiredDeliveryCount + (expired ? 1 : 0);
+  if (
+    expired &&
+    params.maxExpiredDeliveries !== undefined &&
+    expiredDeliveryCount >= params.maxExpiredDeliveries
+  ) {
+    return {
+      state: {
+        ...state,
+        status: "failed",
+        outcome: encodeExecutionOutcome({
+          status: "failed",
+          error: new DeliveryLimitError(expiredDeliveryCount, params.deliveryLimitHint),
+        }),
+        dueAt: null,
+        claimedDueAt: null,
+        leaseExpiresAt: null,
+        redeliverAt: null,
+        unacknowledgedDeliveryCount: 0,
+        expiredDeliveryCount: 0,
+        updatedAt: params.now,
+      },
+      lease: null,
+    };
+  }
   const lease: ExecutionLease = {
     executionId: state.executionId,
     token: state.leaseToken + 1,
@@ -529,8 +593,8 @@ export function claimExecution(
     state: {
       ...state,
       // Claiming over an expired lease ends it unacknowledged.
-      unacknowledgedDeliveryCount:
-        state.unacknowledgedDeliveryCount + (state.leaseExpiresAt !== null ? 1 : 0),
+      unacknowledgedDeliveryCount: state.unacknowledgedDeliveryCount + (expired ? 1 : 0),
+      expiredDeliveryCount,
       // The lease covers the wakes due now, plus any an expired lease covered.
       claimedDueAt: earliest(state.dueAt, state.claimedDueAt),
       dueAt: null,
@@ -594,8 +658,6 @@ export function acknowledgeExecution(
   }
 
   const { outcome, now } = params;
-  const workflowVersion = state.workflowVersion ?? outcome.workflowVersion ?? null;
-
   if (outcome.status === "diverged") {
     return {
       // Like a release, the wakes the lease covered stay pending, but the
@@ -603,7 +665,6 @@ export function acknowledgeExecution(
       // rather than redelivered.
       state: {
         ...state,
-        workflowVersion,
         dueAt: earliest(state.dueAt, state.claimedDueAt),
         claimedDueAt: null,
         leaseExpiresAt: null,
@@ -611,7 +672,7 @@ export function acknowledgeExecution(
         divergence: {
           code: outcome.code,
           stepKey: outcome.stepKey ?? null,
-          workflowVersion: workflowVersion ?? 1,
+          message: outcome.message,
           detectedAt: now,
         },
         updatedAt: now,
@@ -621,11 +682,11 @@ export function acknowledgeExecution(
   }
 
   const ended = {
-    workflowVersion,
     divergence: null,
     claimedDueAt: null,
     leaseExpiresAt: null,
     unacknowledgedDeliveryCount: 0,
+    expiredDeliveryCount: 0,
     redeliverAt: null,
     updatedAt: now,
   };
@@ -811,6 +872,7 @@ export function requestExecutionCancellation(
       leaseExpiresAt: null,
       redeliverAt: null,
       unacknowledgedDeliveryCount: 0,
+      expiredDeliveryCount: 0,
       divergence: null,
       updatedAt: now,
     },
@@ -838,10 +900,8 @@ export function propagatedCancellation(state: ExecutionState): CancellationReque
 }
 
 /**
- * Whether a child that `caller` starts now must receive a cancellation
- * request at admission: the caller has a request that is not yet delivered
- * and the child is not detached. Children started by cleanup steps, after
- * delivery, receive none.
+ * The request a child receives at admission. Only a non-detached child of a
+ * caller with an undelivered request receives one.
  */
 export function cancellationForStartedChild(
   caller: ExecutionState,
@@ -853,9 +913,25 @@ export function cancellationForStartedChild(
 }
 
 /**
- * Sets `deliveredAt` on the execution's request. Adapters apply it in the
- * same fenced write as the step records of the delivered cancellation, after
- * checking the lease. Throws if no request is recorded.
+ * Resets both delivery counts after the current holder records a new done
+ * step record. Adapters apply it in the same fenced write as the record, after
+ * checking the lease. A not-done record does not count as progress, because
+ * every delivery that reaches an unfinished wait writes a new one. A replayed
+ * step writes nothing, so it does not count either. Returns `state` itself
+ * when both counts are 0, so adapters can skip the write.
+ */
+export function recordExecutionProgress(state: ExecutionState): ExecutionState {
+  if (state.unacknowledgedDeliveryCount === 0 && state.expiredDeliveryCount === 0) {
+    return state;
+  }
+  return { ...state, unacknowledgedDeliveryCount: 0, expiredDeliveryCount: 0 };
+}
+
+/**
+ * Sets `deliveredAt` on the execution's request and resets the delivery
+ * counts, because a delivered cancellation is progress. Adapters apply it in
+ * the same fenced write as the step records of the delivered cancellation,
+ * after checking the lease. Throws if no request is recorded.
  */
 export function markCancellationDelivered(
   state: ExecutionState,
@@ -868,6 +944,8 @@ export function markCancellationDelivered(
   return {
     ...state,
     cancellation: { ...state.cancellation, deliveredAt: now },
+    unacknowledgedDeliveryCount: 0,
+    expiredDeliveryCount: 0,
     updatedAt: now,
   };
 }

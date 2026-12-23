@@ -7,7 +7,7 @@ import {
   type Runtime,
   type StandardSchemaV1,
   type StoreWaiter,
-} from "@yieldstar/core";
+} from "@durable/core";
 import { describe, expect, test } from "vitest";
 import { findLiveRecord, liveRecord } from "./records";
 
@@ -27,10 +27,8 @@ export type CancellationConformanceHarness = {
   /** Opens the same durable backend in a new runtime, as after a restart. */
   restart?(): Runtime | Promise<Runtime>;
   /**
-   * Makes every write to `executionId`'s record on `runtime` fail after the
-   * surrounding write begins but before it commits, until the returned
-   * function is called. Without it, the case for a failure while a request
-   * propagates is skipped.
+   * Makes writes to `executionId`'s record fail before they commit, until the
+   * returned function is called. Without it, the propagation-failure case is skipped.
    */
   failExecutionWrites?(
     executionId: string
@@ -66,7 +64,7 @@ function schema<T>(): StandardSchemaV1<unknown, T> {
   return {
     "~standard": {
       version: 1,
-      vendor: "yieldstar-cancellation-conformance",
+      vendor: "durable-cancellation-conformance",
       validate(value) {
         return { value: value as T };
       },
@@ -546,7 +544,6 @@ export function registerCancellationClientConformance({
 
         await cancel(peer, { executionId: "fulfil-42", reason: "courier", force: true });
         expect(await claimedIds(runtime)).toEqual(["audit-42", "order-42"]);
-        expect(await runtime.joins.getWaiters("fulfil-42")).toHaveLength(2);
         expect(await join(runtime, "order-42", "join:fulfil", "fulfil-42")).toEqual({
           status: "terminal",
           outcome: { status: "cancelled", reason: "courier" },
@@ -561,10 +558,8 @@ export function registerCancellationClientConformance({
         await waitOnPayment(runtime, "order-42", "wait-payment");
         await watchEffect(runtime, "charge:42", "order-42", "charge");
         await join(runtime, "order-42", "join:fulfil", "fulfil-42");
-        expect(await runtime.joins.getWaiters("fulfil-42")).toHaveLength(1);
 
         await cancel(runtime, { executionId: "order-42", force: true });
-        expect(await runtime.joins.getWaiters("fulfil-42")).toEqual([]);
 
         await markPaid(runtime, "order-42");
         await settleEffect(runtime, "charge:42");
@@ -1096,7 +1091,6 @@ export function registerCancellationClientConformance({
           ],
         });
         await suspend(runtime, holder);
-        expect(await runtime.joins.getWaiters("fulfil-42")).toEqual([]);
 
         await markPaid(peer, "order-42");
         expect(await claim(runtime)).toEqual([]);

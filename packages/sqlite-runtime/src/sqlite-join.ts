@@ -1,10 +1,9 @@
 import {
-  prepareJoinWaiter,
   readJoinTarget,
   type JoinClient,
   type JoinResult,
   type JoinWaiter,
-} from "@yieldstar/core";
+} from "@durable/core";
 import { ExecutionsDao } from "./dao/executions-dao";
 import { JoinWaitersDao } from "./dao/join-waiters-dao";
 import type { SqliteDriver } from "./sqlite-driver";
@@ -27,8 +26,7 @@ export class SqliteJoinClient implements JoinClient {
     this.joinWaitersDao = new JoinWaitersDao(db);
   }
 
-  async join(request: JoinWaiter): Promise<JoinResult> {
-    const waiter = prepareJoinWaiter(request);
+  async join(waiter: JoinWaiter): Promise<JoinResult> {
     return runTransaction(this.db, () => {
       const result = readJoinTarget(
         this.executionsDao.getState(waiter.targetExecutionId)

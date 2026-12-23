@@ -2,9 +2,8 @@ import type {
   ExecutionLease,
   HeapClient,
   HeapRecord,
-  HeapStep,
   LeaseLost,
-} from "@yieldstar/core";
+} from "@durable/core";
 
 export class MemoryHeapClient implements HeapClient {
   /** Each step's records, latest attempt first. */
@@ -12,7 +11,9 @@ export class MemoryHeapClient implements HeapClient {
   private isLeaseCurrent: (lease: ExecutionLease) => boolean;
   private onStepDone?: (step: { executionId: string; stepKey: string }) => void;
   private markCancellationDelivered?: (executionId: string) => void;
+  private readWorkflowVersion?: (executionId: string) => number | undefined;
   private recordWorkflowVersion?: (executionId: string, workflowVersion: number | undefined) => void;
+  private onProgress?: (executionId: string) => void;
 
   constructor(params: {
     /**
@@ -31,16 +32,25 @@ export class MemoryHeapClient implements HeapClient {
      * execution has no request.
      */
     markCancellationDelivered?: (executionId: string) => void;
+    /** Reads the workflow version recorded on an execution. */
+    readWorkflowVersion?: (executionId: string) => number | undefined;
     /**
      * Records the workflow version on an execution that has none,
      * synchronously, in the same critical section as a step record.
      */
     recordWorkflowVersion?: (executionId: string, workflowVersion: number | undefined) => void;
+    /**
+     * Called synchronously when a new done step record is written, so the
+     * runtime resets the execution's delivery counts in the same write.
+     */
+    onProgress?: (executionId: string) => void;
   }) {
     this.isLeaseCurrent = params.isLeaseCurrent;
     this.onStepDone = params.onStepDone;
     this.markCancellationDelivered = params.markCancellationDelivered;
+    this.readWorkflowVersion = params.readWorkflowVersion;
     this.recordWorkflowVersion = params.recordWorkflowVersion;
+    this.onProgress = params.onProgress;
   }
 
   /** Each execution's step keys, so listing does not parse the cache keys. */
@@ -56,13 +66,10 @@ export class MemoryHeapClient implements HeapClient {
     return clone(attempts[0]);
   }
 
-  async listSteps(params: { executionId: string }): Promise<HeapStep[]> {
-    const steps: HeapStep[] = [];
-    for (const stepKey of this.stepKeys.get(params.executionId) ?? []) {
-      const kind = this.cache[this.getKey({ executionId: params.executionId, stepKey })]?.[0]?.meta.kind;
-      steps.push({ stepKey, ...(kind !== undefined ? { kind } : {}) });
-    }
-    return steps;
+  async readHistory(params: { executionId: string }) {
+    const stepKeys = [...(this.stepKeys.get(params.executionId) ?? [])];
+    const workflowVersion = this.readWorkflowVersion?.(params.executionId);
+    return workflowVersion !== undefined ? { stepKeys, workflowVersion } : { stepKeys };
   }
 
   async deleteSteps(params: { executionId: string }): Promise<void> {
@@ -89,6 +96,7 @@ export class MemoryHeapClient implements HeapClient {
     const { record, inserted } = this.insert(step, stepAttempt, done, stepResponseJson, params.stepKind);
     this.recordWorkflowVersion?.(lease.executionId, params.workflowVersion);
     if (inserted && done) {
+      this.onProgress?.(lease.executionId);
       this.onStepDone?.(step);
       for (const other of params.deleteWaitersOf ?? []) {
         this.onStepDone?.({ executionId: lease.executionId, stepKey: other });

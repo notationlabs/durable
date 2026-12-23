@@ -22,8 +22,17 @@ export type DeliveryOptions = {
    * first unfinished step.
    */
   cancellation?: ExecutionCancellation;
-  /** The workflow version on the record, when one is recorded. */
-  workflowVersion?: number;
+  /**
+   * A time on the runtime clock. After this time, the delivery hands the
+   * execution over to a new delivery. The delivery stops before the next
+   * step that has no finished record. It ends as `suspended`, with `wakeAt`
+   * set to the current time, so the dispatcher can deliver the execution
+   * again at once. A delivery hands over only after it has started at least
+   * one step that had no finished record. This makes sure that every
+   * delivery makes progress.
+   * @default the delivery does not hand over
+   */
+  deadline?: number;
 };
 
 export type WorkflowInvoker = {
@@ -52,7 +61,7 @@ export type WorkflowInvoker = {
   deliver(event: DeliveryEvent, options: DeliveryOptions): Promise<WorkflowRunOutcome>;
 };
 
-const WORKER_EXITED = Symbol.for("yieldstar.workerExited");
+const WORKER_EXITED = Symbol.for("@notation/durable.workerExited");
 
 /**
  * Rejects a delivery whose worker exited, or was killed, before replying.

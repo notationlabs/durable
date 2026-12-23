@@ -4,22 +4,18 @@ import type {
   DeliveryEvent,
   WorkflowInvoker,
   WorkflowRunOutcome,
-} from "@yieldstar/core";
+} from "@durable/core";
 import {
   InfrastructureError,
   WorkerExitedError,
-  durableValueCodec,
+  decodeThrownValue,
+  decodeWorkflowRunOutcome,
   encodeExecutionEvent,
-} from "@yieldstar/core";
+} from "@durable/core";
 import { EventEmitter } from "node:events";
 import { fork } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import type {
-  SerializedOutcome,
-  WorkerDelivery,
-  WorkerMessage,
-  WorkerRequest,
-} from "./worker";
+import type { WorkerDelivery, WorkerMessage, WorkerRequest } from "./worker";
 
 /**
  * Runs each delivery in a forked worker process. `deliver` resolves with the
@@ -49,7 +45,7 @@ export function createWorkflowInvoker(params: {
     workflowEndEmitter,
     deliver(
       event: DeliveryEvent,
-      { lease, signal, cancellation, workflowVersion }: DeliveryOptions
+      { lease, signal, cancellation }: DeliveryOptions
     ) {
       const { executionId } = event;
 
@@ -145,63 +141,24 @@ export function createWorkflowInvoker(params: {
                 event: { ...event, ...encoded },
                 lease,
                 ...(cancellation ? { cancellation } : {}),
-                ...(workflowVersion !== undefined ? { workflowVersion } : {}),
               };
               request(delivery);
               return;
             case "outcome": {
               const { outcome } = message;
               try {
-                settle({ outcome: deserializeOutcome(outcome) });
+                settle({ outcome: decodeWorkflowRunOutcome(outcome) });
               } catch (error) {
                 settle({ error: error as Error });
               }
               return;
             }
             case "error":
-              settle({ error: decodeWorkerError(message.error) });
+              settle({ error: decodeThrownValue(message.error) });
               return;
           }
         });
       });
     },
   };
-}
-
-function deserializeOutcome(outcome: SerializedOutcome): WorkflowRunOutcome {
-  const version =
-    outcome.workflowVersion !== undefined ? { workflowVersion: outcome.workflowVersion } : {};
-  switch (outcome.status) {
-    case "suspended":
-    case "cancelled":
-    case "diverged":
-      return outcome;
-    case "completed":
-      return { status: "completed", result: decodeOrThrow(outcome.result), ...version };
-    case "failed": {
-      const error = decodeOrThrow(outcome.error);
-      return {
-        status: "failed",
-        error: error instanceof Error ? error : new Error(String(error)),
-        ...version,
-      };
-    }
-  }
-}
-
-function decodeWorkerError(encoded: string): Error {
-  const decoding = durableValueCodec.decode(encoded);
-  if (decoding.status === "invalid") {
-    return new Error(`Worker sent an invalid error: ${decoding.message}`);
-  }
-  const error = decoding.value;
-  return error instanceof Error ? error : new Error(String(error));
-}
-
-function decodeOrThrow(encoded: string) {
-  const decoding = durableValueCodec.decode(encoded);
-  if (decoding.status === "invalid") {
-    throw new Error(`Worker sent an invalid outcome: ${decoding.message}`);
-  }
-  return decoding.value;
 }

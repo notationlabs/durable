@@ -43,6 +43,7 @@ function admitted(workflowId = "place-order", now = 0): ExecutionState {
 
 function completed(workflowId = "place-order", at = 0): ExecutionState {
   const claimed = claimExecution(admitted(workflowId, 0), { now: 0, duration: 30_000 });
+  if (claimed.lease === null) throw new Error("expected a lease");
   return acknowledgeExecution(claimed.state, {
     lease: claimed.lease,
     outcome: { status: "completed", result: "shipped" },
@@ -122,9 +123,10 @@ describe("isExecutionExpired", () => {
 
   test("never expires a non-terminal or diverged execution", () => {
     const claimed = claimExecution(admitted(), { now: 0, duration: 30_000 });
+    if (claimed.lease === null) throw new Error("expected a lease");
     const diverged = acknowledgeExecution(claimed.state, {
       lease: claimed.lease,
-      outcome: { status: "diverged", code: "NONDETERMINISTIC_REPLAY" },
+      outcome: { status: "diverged", code: "NONDETERMINISTIC_REPLAY", message: "Replay diverged" },
       now: 0,
     }).state;
     for (const state of [admitted(), claimed.state, diverged]) {

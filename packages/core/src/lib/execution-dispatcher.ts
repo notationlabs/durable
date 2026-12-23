@@ -1,35 +1,42 @@
 import type { Logger } from "pino";
 import type { WorkflowInvoker } from "../base/invoker";
-import { WorkerExitedError } from "../base/invoker";
-import type { Runtime } from "../base/runtime";
-import type {
-  ExecutionAcknowledgeResult,
-  ExecutionClaimFilter,
-  ExecutionLease,
-  WorkflowRunOutcome,
-} from "../base/execution";
-import {
-  LeaseLostError,
-  WorkflowCancelledError,
-  isTerminalExecutionStatus,
-} from "../base/execution";
+import type { Runtime, RuntimeWakes } from "../base/runtime";
+import type { ExecutionClaimFilter, ExecutionLease } from "../base/execution";
+import { DeliveryLimitError, isTerminalExecutionStatus } from "../base/execution";
 import { isPrunedExecution } from "../base/retention";
-import { DEFAULT_LEASE_DURATION } from "./execution-state";
 import { DEFAULT_PRUNE_BATCH_SIZE } from "../base/retention";
+import {
+  ABANDONED,
+  abandonAfterAbort,
+  emitExecutionEnd,
+  renewWhileRunning,
+  settleDelivery,
+  warnLeaseLost,
+  type DeliveryReport,
+} from "./delivery-lease";
+import { DEFAULT_LEASE_DURATION, redeliveryDelay } from "./execution-state";
 import { DEFAULT_PRUNE_INTERVAL } from "./retention";
 
 export const DEFAULT_DISPATCHER_CONCURRENCY = 10;
 
 export const DEFAULT_ABORT_GRACE_PERIOD = 1_000;
 
-const ABANDONED = Symbol("abandoned");
+/** The default `pollInterval` of a dispatcher whose runtime has `wakes`. */
+export const DEFAULT_WAKE_POLL_INTERVAL = 5_000;
+
+// The longest delay that `setTimeout` accepts. A longer delay fires at once.
+const MAX_TIMER_DELAY = 2_147_483_647;
 
 export interface DispatcherOptions {
   invoker: WorkflowInvoker;
   logger: Logger;
   /** The maximum number of deliveries this dispatcher runs at once. @default 10 */
   concurrency?: number;
-  /** Milliseconds between claims when nothing is due. @default 10 */
+  /**
+   * Milliseconds between claims when nothing is due. When the runtime has
+   * `wakes`, this poll is only a fallback, for a lost wake or an expired lease.
+   * @default 10, or 5_000 when the runtime has `wakes`
+   */
   pollInterval?: number;
   /** Whether the dispatcher's timers keep the process alive. @default true */
   keepAlive?: boolean;
@@ -57,6 +64,17 @@ export interface DispatcherOptions {
    * @default every execution whose due time has passed
    */
   filter?: ExecutionClaimFilter;
+  /**
+   * The number of consecutive deliveries of one execution that may end with
+   * an expired lease. When a claim would reach it, the runtime records the
+   * execution `failed` with a `DeliveryLimitError` instead of delivering it
+   * again, and no workflow code runs. The dispatcher logs the failure at
+   * error level. Released leases do not count. A new
+   * done step record, an acknowledgement or a delivered cancellation resets
+   * the count. It must be a positive integer.
+   * @default no limit
+   */
+  maxExpiredDeliveries?: number;
   /**
    * Milliseconds between pruning runs when the runtime has a `retain`
    * policy. Each run repeats `Runtime.prune` while passes find a full batch.
@@ -87,6 +105,15 @@ export interface DispatcherOptions {
  *   execution is delivered again after the redelivery delay.
  * - If reading the record, acknowledging or releasing throws, the lease is
  *   left to expire rather than released.
+ * - When the runtime has `wakes`, the dispatcher claims on each wake, at the
+ *   `wakeAt` of each delivery that ends `suspended`, and at the end of the
+ *   redelivery delay of each lease it releases. Each execution has at most
+ *   one timer for these times. A new wake time replaces the timer, and a new
+ *   delivery of the execution removes it. A wake during a claim makes it
+ *   claim again when that claim ends, and so does a claim that ends an
+ *   execution at the delivery limit. After a claim that leaves slots free,
+ *   it waits for a wake, a wake time or the poll. Wakes for
+ *   executions outside `filter.executionIds` are ignored.
  * - When the runtime has a `retain` policy, it runs a pruning pass every
  *   `pruneInterval`. A pass that throws is logged, and the next one finishes
  *   its work.
@@ -102,6 +129,7 @@ export class ExecutionDispatcher {
   private renewInterval: number;
   private abortGracePeriod: number;
   private filter: ExecutionClaimFilter | undefined;
+  private maxExpiredDeliveries: number | undefined;
   private pruneInterval: number;
   private pruneTimer: ReturnType<typeof setTimeout> | undefined;
   private pruning: Promise<void> | undefined;
@@ -111,18 +139,27 @@ export class ExecutionDispatcher {
   private inFlight = new Set<Promise<void>>();
   /** Slots reserved by claims that have not returned yet. */
   private claiming = 0;
+  private claims = new Set<Promise<number>>();
+  private wakes: RuntimeWakes | undefined;
+  private unsubscribe: (() => void) | undefined;
+  /** Set by a wake that arrives while a claim is in flight. */
+  private wokenDuringClaim = false;
+  private wakeTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   constructor(runtime: Runtime, options: DispatcherOptions) {
     this.runtime = runtime;
     this.invoker = options.invoker;
     this.logger = options.logger;
-    this.pollInterval = options.pollInterval ?? 10;
+    this.wakes = runtime.wakes;
+    this.pollInterval =
+      options.pollInterval ?? (this.wakes ? DEFAULT_WAKE_POLL_INTERVAL : 10);
     this.keepAlive = options.keepAlive ?? true;
     this.concurrency = options.concurrency ?? DEFAULT_DISPATCHER_CONCURRENCY;
     this.leaseDuration = options.leaseDuration ?? DEFAULT_LEASE_DURATION;
     this.renewInterval = options.renewInterval ?? this.leaseDuration / 3;
     this.abortGracePeriod = options.abortGracePeriod ?? DEFAULT_ABORT_GRACE_PERIOD;
     this.filter = options.filter;
+    this.maxExpiredDeliveries = options.maxExpiredDeliveries;
     this.pruneInterval = options.pruneInterval ?? DEFAULT_PRUNE_INTERVAL;
     if (!(this.pruneInterval > 0 && Number.isFinite(this.pruneInterval))) {
       throw new RangeError("pruneInterval must be a positive finite number");
@@ -139,6 +176,12 @@ export class ExecutionDispatcher {
     if (!(this.abortGracePeriod >= 0)) {
       throw new RangeError("abortGracePeriod must not be negative");
     }
+    if (
+      this.maxExpiredDeliveries !== undefined &&
+      !(Number.isInteger(this.maxExpiredDeliveries) && this.maxExpiredDeliveries >= 1)
+    ) {
+      throw new RangeError("maxExpiredDeliveries must be a positive integer");
+    }
     if (this.filter?.executionIds?.length === 0) {
       throw new RangeError("filter.executionIds must not be empty");
     }
@@ -147,17 +190,31 @@ export class ExecutionDispatcher {
   start() {
     if (this.running) return;
     this.running = true;
+    this.unsubscribe = this.wakes?.subscribe((executionId) => this.onWake(executionId));
     void this.loop();
     if (this.runtime.retain && !this.pruneTimer && !this.pruning) this.schedulePrune(0);
   }
 
-  /** Stops claiming and pruning, and waits for in-flight work to settle. */
+  /**
+   * Stops claiming and pruning, and waits for the claims and deliveries in
+   * flight to settle. The executions that an in-flight claim leases are
+   * delivered.
+   */
   async stop() {
     this.running = false;
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
     if (this.pruneTimer) clearTimeout(this.pruneTimer);
     this.pruneTimer = undefined;
+    for (const timer of this.wakeTimers.values()) clearTimeout(timer);
+    this.wakeTimers.clear();
+    // A claim in flight may still lease executions and start deliveries, and
+    // the caller may close the runtime as soon as `stop` resolves.
+    while (this.claims.size > 0) {
+      await Promise.allSettled([...this.claims]);
+    }
     await this.pruning;
     await this.drain();
   }
@@ -199,25 +256,52 @@ export class ExecutionDispatcher {
    * delivering them. Resolves with the number of deliveries claimed; it does
    * not wait for them to finish.
    */
-  async tick(): Promise<number> {
+  tick(): Promise<number> {
+    const claim = this.claimAndDispatch();
+    this.claims.add(claim);
+    const remove = () => this.claims.delete(claim);
+    claim.then(remove, remove);
+    return claim;
+  }
+
+  private async claimAndDispatch(): Promise<number> {
     const slots = this.concurrency - this.inFlight.size - this.claiming;
     if (slots <= 0) return 0;
     this.claiming += slots;
     let leases: ExecutionLease[];
+    let limited = 0;
     try {
       leases = await this.runtime.executions.claimDue({
         limit: slots,
         duration: this.leaseDuration,
         filter: this.filter,
+        maxExpiredDeliveries: this.maxExpiredDeliveries,
+        onDeliveryLimit: (event) => {
+          limited++;
+          this.onDeliveryLimit(event);
+        },
       });
     } finally {
       this.claiming -= slots;
+      // `loop` handles this flag itself. A direct call to `tick` does not.
+      if (this.wokenDuringClaim && !this.looping && this.claiming === 0) {
+        this.wokenDuringClaim = false;
+        if (this.running) this.schedule(0);
+      }
     }
+    // An execution that reached the delivery limit used a slot of the claim
+    // without a lease, so other executions may still be due.
+    if (limited > 0 && this.running) this.wake();
     for (const lease of leases) {
       const task: Promise<void> = this.dispatch(lease).finally(() => {
         this.inFlight.delete(task);
-        // A slot is free: claim again now rather than at the next poll.
-        if (this.running && !this.looping) this.schedule(0);
+        if (!this.running) return;
+        // A slot is free: claim again now rather than at the next poll. With
+        // wakes this is needed: `loop` drops a wake that arrives while every
+        // slot is busy, so an execution that became due then has no other
+        // claim until the poll.
+        if (this.wakes) this.wake();
+        else if (!this.looping) this.schedule(0);
       });
       this.inFlight.add(task);
     }
@@ -231,6 +315,14 @@ export class ExecutionDispatcher {
     }
   }
 
+  /**
+   * Waits for one in-flight delivery to settle and for its outcome to be
+   * acknowledged. Resolves at once when no delivery is in flight.
+   */
+  async settled() {
+    if (this.inFlight.size > 0) await Promise.race([...this.inFlight]);
+  }
+
   private schedule(delay: number) {
     if (this.timer) clearTimeout(this.timer);
     this.timer = setTimeout(() => {
@@ -238,6 +330,65 @@ export class ExecutionDispatcher {
       void this.loop();
     }, delay);
     if (!this.keepAlive) this.timer.unref?.();
+  }
+
+  private onWake(executionId?: string) {
+    if (!this.running) return;
+    const ids = this.filter?.executionIds;
+    if (executionId !== undefined && ids && !ids.includes(executionId)) return;
+    this.wake();
+  }
+
+  private wake() {
+    if (this.looping || this.claiming > 0) this.wokenDuringClaim = true;
+    else this.schedule(0);
+  }
+
+  /**
+   * Claims at `time`, a time on the runtime's clock, for `executionId`. It
+   * replaces the execution's earlier timer, whose wake time is out of date.
+   */
+  private wakeAt(executionId: string, time: number) {
+    this.clearWakeTimer(executionId);
+    if (!this.running) return;
+    const delay = time - this.runtime.clock();
+    if (delay <= 0) return this.wake();
+    // The timer can fire before the runtime's clock reaches `time`, for
+    // example after a delay longer than `MAX_TIMER_DELAY`. It then sets a
+    // new timer for the rest of the delay.
+    const timer = setTimeout(() => {
+      this.wakeTimers.delete(executionId);
+      this.wakeAt(executionId, time);
+    }, Math.min(delay, MAX_TIMER_DELAY));
+    if (!this.keepAlive) timer.unref?.();
+    this.wakeTimers.set(executionId, timer);
+  }
+
+  private clearWakeTimer(executionId: string) {
+    clearTimeout(this.wakeTimers.get(executionId));
+    this.wakeTimers.delete(executionId);
+  }
+
+  /**
+   * Claims when the execution's redelivery delay after a released lease
+   * ends. The release sets that delay from the execution's count of
+   * unacknowledged deliveries. A done step record during the delivery may
+   * have reset the count, so the count is read again after the release.
+   */
+  private async wakeAfterRelease(executionId: string) {
+    // The release read the clock before this, so the timer does not fire
+    // before the execution is due.
+    const releasedAt = this.runtime.clock();
+    try {
+      const record = await this.runtime.executions.get(executionId);
+      if (!record || isPrunedExecution(record) || isTerminalExecutionStatus(record.status)) return;
+      this.wakeAt(executionId, releasedAt + redeliveryDelay(record.unacknowledgedDeliveryCount));
+    } catch (err) {
+      this.logger.warn(
+        { executionId, err },
+        "Failed to read the execution after its release; the poll will claim it"
+      );
+    }
   }
 
   private async loop() {
@@ -251,21 +402,38 @@ export class ExecutionDispatcher {
     } finally {
       this.looping = false;
     }
+    const woken = this.wokenDuringClaim;
+    this.wokenDuringClaim = false;
     if (!this.running) return;
     // When every slot is busy, the next delivery to finish schedules a claim.
     if (this.inFlight.size + this.claiming >= this.concurrency) return;
-    this.schedule(claimed > 0 ? 0 : this.pollInterval);
+    // With wakes, a claim that left slots free found nothing else due, and a
+    // later change brings a wake. Without wakes, only the poll finds it.
+    const again = woken || (!this.wakes && claimed > 0);
+    this.schedule(again ? 0 : this.pollInterval);
   }
 
   private async dispatch(lease: ExecutionLease) {
     const { executionId } = lease;
+    // This delivery covers the wake that the timer was for.
+    this.clearWakeTimer(executionId);
     const { executions } = this.runtime;
-    const renewal = this.renew(lease);
+    const { logger, keepAlive } = this;
+    const renewal = renewWhileRunning(lease, {
+      renew: async (current) => {
+        const result = await executions.renew({ lease: current, duration: this.leaseDuration });
+        if (result.status === "lost") warnLeaseLost(logger, lease);
+        return result;
+      },
+      interval: this.renewInterval,
+      logger,
+      keepAlive,
+    });
 
     try {
       const record = await executions.get(executionId);
       if (!record) {
-        this.logger.error({ executionId }, "Claimed execution has no record");
+        logger.error({ executionId }, "Claimed execution has no record");
         return;
       }
       // A tombstone is never due; a pruned record has no outcome to return.
@@ -275,13 +443,13 @@ export class ExecutionDispatcher {
       // Reaching a terminal status ends the lease, so no lease is current
       // here and there is nothing to acknowledge.
       if (isTerminalExecutionStatus(record.status)) {
-        this.emit(executionId, record.outcome!);
+        emitExecutionEnd(this.invoker.workflowEndEmitter, executionId, record.outcome!);
         return;
       }
 
-      let outcome: WorkflowRunOutcome | typeof ABANDONED;
+      let report: DeliveryReport;
       try {
-        outcome = await this.abandonAfterAbort(
+        const outcome = await abandonAfterAbort(
           this.invoker.deliver(
             {
               workflowId: record.workflowId,
@@ -293,52 +461,42 @@ export class ExecutionDispatcher {
               lease,
               signal: renewal.signal,
               ...(record.cancellation ? { cancellation: record.cancellation } : {}),
-              ...(record.workflowVersion !== undefined
-                ? { workflowVersion: record.workflowVersion }
-                : {}),
             }
           ),
           lease,
-          renewal.signal
+          renewal.signal,
+          { logger, gracePeriod: this.abortGracePeriod, keepAlive }
         );
-      } catch (err) {
-        const current = await renewal.stop();
-        if (!current) return;
-        if (WorkerExitedError.is(err)) {
-          // The worker may have died mid-write; let the lease expire rather
-          // than invite a new holder while its last writes may still land.
-          this.logger.error(
-            { executionId, err },
-            "Worker exited without replying; the lease will expire and the execution will be redelivered"
-          );
-          return;
-        }
-        this.logger.error(
-          { executionId, err },
-          "Delivery failed without an outcome; releasing its lease for redelivery"
-        );
-        const released = await executions.release({ lease: current });
-        if (released.status === "lost") this.warnLost(lease);
-        return;
+        // An abandoned delivery's lease was lost: there is nothing to end.
+        if (outcome === ABANDONED) return;
+        report = { status: "outcome", outcome };
+      } catch (error) {
+        report = { status: "error", error };
       }
-
-      // An abandoned delivery's lease was lost: there is nothing to end.
-      if (outcome === ABANDONED) return;
       const current = await renewal.stop();
       if (!current) return;
-      const result = await executions.acknowledge({ lease: current, outcome });
-      if (result.status === "lost") {
-        this.warnLost(lease);
-        return;
+      const released = await settleDelivery(current, report, {
+        executions,
+        logger,
+        emitter: this.invoker.workflowEndEmitter,
+      });
+      if (!this.wakes) return;
+      if (released) {
+        await this.wakeAfterRelease(executionId);
+      } else if (
+        report.status === "outcome" &&
+        report.outcome.status === "suspended" &&
+        report.outcome.wakeAt !== undefined
+      ) {
+        this.wakeAt(executionId, report.outcome.wakeAt);
       }
-      this.emit(executionId, result);
     } catch (err) {
       // Reading the record, acknowledging or releasing threw. Leave the lease
       // to expire rather than trying to release it: expiry is safe, it counts
       // as an unacknowledged delivery so the execution is delivered again
       // after the redelivery delay, and the backend that just threw may be
       // unreachable anyway.
-      this.logger.error(
+      logger.error(
         { executionId, err },
         "Failed to dispatch execution; the lease will expire and the execution will be redelivered"
       );
@@ -347,132 +505,22 @@ export class ExecutionDispatcher {
     }
   }
 
-  /**
-   * Settles with `delivery`, or with `ABANDONED` once `abortGracePeriod` has
-   * passed since `signal` aborted. An abandoned delivery's late outcome or
-   * rejection is logged and otherwise ignored, so it is never acknowledged or
-   * released and never surfaces as an unhandled rejection.
-   */
-  private abandonAfterAbort<T>(
-    delivery: Promise<T>,
-    lease: ExecutionLease,
-    signal: AbortSignal
-  ): Promise<T | typeof ABANDONED> {
-    return new Promise((resolve, reject) => {
-      let abandoned = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const onAbort = () => {
-        timer = setTimeout(() => {
-          abandoned = true;
-          this.logger.warn(
-            { executionId: lease.executionId, token: lease.token },
-            "Delivery did not stop within the abort grace period after its lease was lost; abandoning it"
-          );
-          resolve(ABANDONED);
-        }, this.abortGracePeriod);
-        if (!this.keepAlive) timer.unref?.();
-      };
-      const settle = () => {
-        clearTimeout(timer);
-        signal.removeEventListener("abort", onAbort);
-      };
-      if (signal.aborted) onAbort();
-      else signal.addEventListener("abort", onAbort, { once: true });
-
-      delivery.then(
-        (value) => {
-          settle();
-          if (abandoned) {
-            this.logger.warn(
-              { executionId: lease.executionId, token: lease.token },
-              "Abandoned delivery settled late; its outcome is ignored"
-            );
-          } else resolve(value);
-        },
-        (err) => {
-          settle();
-          if (abandoned) {
-            this.logger.warn(
-              { executionId: lease.executionId, token: lease.token, err },
-              "Abandoned delivery rejected late; ignored"
-            );
-          } else reject(err);
-        }
-      );
-    });
-  }
-
-  /**
-   * Renews `lease` every `renewInterval` until stopped. `signal` aborts, with
-   * a `LeaseLostError`, once a renewal returns `lost`. `stop` waits for any
-   * renewal in flight and resolves with the latest lease, or `undefined` once
-   * a renewal has returned `lost`.
-   */
-  private renew(lease: ExecutionLease) {
-    const controller = new AbortController();
-    let current: ExecutionLease | undefined = lease;
-    let pending: Promise<void> | undefined;
-    let stopped = false;
-    const { executions } = this.runtime;
-
-    const timer = setInterval(() => {
-      if (stopped || pending || !current) return;
-      const renewing = current;
-      pending = executions
-        .renew({ lease: renewing, duration: this.leaseDuration })
-        .then(
-          (result) => {
-            if (result.status === "lost") {
-              current = undefined;
-              clearInterval(timer);
-              this.warnLost(lease);
-              controller.abort(new LeaseLostError(lease.executionId));
-            } else if (current) {
-              current = result.lease;
-            }
-          },
-          (err) => {
-            // Keep trying: the lease stays current until another claim
-            // issues a higher token, even after it expires.
-            this.logger.error(
-              { executionId: lease.executionId, err },
-              "Failed to renew lease"
-            );
-          }
-        )
-        .finally(() => {
-          pending = undefined;
-        });
-    }, this.renewInterval);
-    if (!this.keepAlive) timer.unref?.();
-
-    return {
-      signal: controller.signal,
-      async stop() {
-        stopped = true;
-        clearInterval(timer);
-        await pending;
-        return current;
-      },
-    };
-  }
-
-  private warnLost(lease: ExecutionLease) {
-    this.logger.warn(
-      { executionId: lease.executionId, token: lease.token },
-      "Lease was lost to another claim; this delivery stops without an outcome"
+  private onDeliveryLimit(event: { executionId: string; deliveries: number }) {
+    this.logger.error(
+      event,
+      "Execution failed: its deliveries reached the limit of expired leases"
     );
-  }
-
-  private emit(executionId: string, result: ExecutionAcknowledgeResult) {
-    if (result.status === "completed") {
-      this.invoker.workflowEndEmitter.emit(executionId, result.result);
-    } else if (result.status === "failed") {
-      this.invoker.workflowEndEmitter.emit(executionId, result.error);
-    } else if (result.status === "cancelled") {
+    // The claim has committed, so a throw here would lose the other leases
+    // it took, and those executions would each count an expired delivery.
+    try {
       this.invoker.workflowEndEmitter.emit(
-        executionId,
-        new WorkflowCancelledError({ reason: result.reason, source: result.source })
+        event.executionId,
+        new DeliveryLimitError(event.deliveries)
+      );
+    } catch (err) {
+      this.logger.error(
+        { err, executionId: event.executionId },
+        "A workflowEndEmitter listener threw"
       );
     }
   }

@@ -2,14 +2,14 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
-import { registerReplayStabilityClientConformance } from "@yieldstar/runtime-conformance";
-import { MemoryRuntime } from "@yieldstar/test-runtime";
-import { SqliteRuntime } from "@yieldstar/sqlite-runtime";
+import { registerReplayStabilityClientConformance } from "@durable/runtime-conformance";
+import { MemoryRuntime } from "@durable/test-runtime";
+import { SqliteRuntime } from "@durable/sqlite-runtime";
 
 const isBun = "Bun" in globalThis;
 const { createSqliteDb } = isBun
-  ? await import("@yieldstar/sqlite-runtime/bun")
-  : await import("@yieldstar/sqlite-runtime/node");
+  ? await import("@durable/sqlite-runtime/bun")
+  : await import("@durable/sqlite-runtime/node");
 
 registerReplayStabilityClientConformance({
   name: "memory",
@@ -41,7 +41,7 @@ registerReplayStabilityClientConformance({
 registerReplayStabilityClientConformance({
   name: isBun ? "sqlite-bun-file" : "sqlite-node-file",
   create(options) {
-    const dir = mkdtempSync(join(tmpdir(), "yieldstar-replay-stability-"));
+    const dir = mkdtempSync(join(tmpdir(), "durable-replay-stability-"));
     const path = join(dir, "replay-stability.db");
     const dbs = [createSqliteDb({ path, wal: true })];
     const open = () => {
@@ -110,9 +110,7 @@ test("a database created before replay stability reads its rows with no version,
     const record = await peer.executions.get("order-42");
     expect(record).not.toHaveProperty("workflowVersion");
     expect(record).not.toHaveProperty("divergence");
-    expect(await peer.heap.listSteps({ executionId: "order-42" })).toEqual([
-      { stepKey: "reserve-stock" },
-    ]);
+    expect((await peer.heap.readHistory({ executionId: "order-42" })).stepKeys).toEqual(["reserve-stock"]);
     expect(
       (await peer.heap.readStep({ executionId: "order-42", stepKey: "reserve-stock" }))!.meta
     ).toEqual({ attempt: 1, done: true });
@@ -134,18 +132,29 @@ test("a database created before replay stability reads its rows with no version,
     expect(
       await runtime.executions.acknowledge({
         lease,
-        outcome: { status: "diverged", code: "NONDETERMINISTIC_REPLAY", stepKey: "ship" },
+        outcome: {
+          status: "diverged",
+          code: "NONDETERMINISTIC_REPLAY",
+          stepKey: "ship",
+          message: 'Step "ship" would run, but replay did not reach recorded step "charge"',
+        },
       })
     ).toEqual({ status: "diverged" });
     expect(await peer.executions.get("order-42")).toMatchObject({
       workflowVersion: 2,
-      divergence: { code: "NONDETERMINISTIC_REPLAY", stepKey: "ship", workflowVersion: 2 },
+      divergence: {
+        code: "NONDETERMINISTIC_REPLAY",
+        stepKey: "ship",
+        message: 'Step "ship" would run, but replay did not reach recorded step "charge"',
+      },
     });
+    expect(((await peer.heap.readHistory({ executionId: "order-42" })).stepKeys).sort()).toEqual([
+      "charge",
+      "reserve-stock",
+    ]);
     expect(
-      (await peer.heap.listSteps({ executionId: "order-42" })).sort((a, b) =>
-        a.stepKey.localeCompare(b.stepKey)
-      )
-    ).toEqual([{ stepKey: "charge", kind: "run" }, { stepKey: "reserve-stock" }]);
+      (await peer.heap.readStep({ executionId: "order-42", stepKey: "charge" }))!.meta.kind
+    ).toBe("run");
   } finally {
     db.close();
   }

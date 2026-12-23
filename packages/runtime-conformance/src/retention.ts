@@ -8,7 +8,7 @@ import {
   type Runtime,
   type StandardSchemaV1,
   type WorkflowRunOutcome,
-} from "@yieldstar/core";
+} from "@durable/core";
 import { describe, expect, test } from "vitest";
 import { liveRecord } from "./records";
 
@@ -64,7 +64,7 @@ function schema<T>(): StandardSchemaV1<unknown, T> {
   return {
     "~standard": {
       version: 1,
-      vendor: "yieldstar-conformance",
+      vendor: "durable-conformance",
       validate(value) {
         return { value: value as T };
       },
@@ -375,13 +375,16 @@ export function registerRetentionClientConformance({
         runtime,
       }) => {
         await runOrder(runtime);
-        const listed = await runtime.heap.listSteps({ executionId: ORDER });
-        expect([...listed].sort((a, b) => (a.stepKey < b.stepKey ? -1 : 1))).toEqual(
-          [...ORDER_STEPS].sort((a, b) => (a.stepKey < b.stepKey ? -1 : 1))
+        const listed = await runtime.heap.readHistory({ executionId: ORDER });
+        expect([...listed.stepKeys].sort()).toEqual(
+          [...ORDER_STEPS.map(({ stepKey }) => stepKey)].sort()
         );
+        for (const { stepKey, kind } of ORDER_STEPS) {
+          expect((await runtime.heap.readStep({ executionId: ORDER, stepKey }))!.meta.kind).toBe(kind);
+        }
 
         await runtime.prune();
-        expect(await runtime.heap.listSteps({ executionId: ORDER })).toEqual([]);
+        expect((await runtime.heap.readHistory({ executionId: ORDER })).stepKeys).toEqual([]);
         for (const { stepKey } of ORDER_STEPS) {
           expect(await runtime.heap.readStep({ executionId: ORDER, stepKey })).toBeNull();
         }
@@ -552,6 +555,7 @@ export function registerRetentionClientConformance({
         await acknowledge(runtime, await wake(runtime, "diverged-42"), {
           status: "diverged",
           code: "NONDETERMINISTIC_REPLAY",
+          message: "Replay diverged",
           stepKey: "reserve",
         });
         expect(
@@ -634,7 +638,7 @@ export function registerRetentionClientConformance({
           tombstone(ORDER, clock.now),
         ]);
         expect(await runtime.prune()).toEqual({ pruned: 0, cleaned: 1, failed: 0, errors: [] });
-        expect(await runtime.heap.listSteps({ executionId: ORDER })).toEqual([]);
+        expect((await runtime.heap.readHistory({ executionId: ORDER })).stepKeys).toEqual([]);
       });
 
       it("prunes at most `limit` executions in a pass, oldest outcome first", RETAIN_NONE, async ({
@@ -832,7 +836,7 @@ export function registerRetentionClientConformance({
         clock.now += DAY;
         expect(await peer.prune()).toEqual({ pruned: 0, cleaned: 1, failed: 0, errors: [] });
         expect(await peer.executions.listPendingPrunes({ limit: 10 })).toEqual([]);
-        expect(await runtime.heap.listSteps({ executionId: ORDER })).toEqual([]);
+        expect((await runtime.heap.readHistory({ executionId: ORDER })).stepKeys).toEqual([]);
         await expect(updateLedger(runtime, 2)).rejects.toThrow(/was pruned/);
         expect(await runtime.executions.get(ORDER)).toEqual(pruned);
       });
@@ -851,7 +855,7 @@ export function registerRetentionClientConformance({
           { executionId: ORDER, deleteExecutionStore: false },
         ]);
         expect(await restarted.prune()).toEqual({ pruned: 0, cleaned: 1, failed: 0, errors: [] });
-        expect(await restarted.heap.listSteps({ executionId: ORDER })).toEqual([]);
+        expect((await restarted.heap.readHistory({ executionId: ORDER })).stepKeys).toEqual([]);
         expect(await restarted.executions.listPendingPrunes({ limit: 10 })).toEqual([]);
       });
 
@@ -937,7 +941,7 @@ export function registerRetentionClientConformance({
             expect(await each.executions.get(executionId)).toEqual(
               tombstone(executionId, clock.now)
             );
-            expect(await each.heap.listSteps({ executionId })).toEqual([]);
+            expect((await each.heap.readHistory({ executionId })).stepKeys).toEqual([]);
           }
         }
       });
@@ -1040,6 +1044,7 @@ export function registerRetentionClientConformance({
         await acknowledge(runtime, await claim(runtime, "charge-42"), {
           status: "diverged",
           code: "NONDETERMINISTIC_REPLAY",
+          message: "Replay diverged",
           stepKey: "join:ship-42",
         });
 

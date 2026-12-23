@@ -1,0 +1,18 @@
+{
+  "name": "poolprobe-engine",
+  "main": "worker.js",
+  "compatibility_date": "2026-10-15",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "observability": { "enabled": true },
+  "vars": { "KEY": "<key>" },
+  "durable_objects": { "bindings": [
+    { "name": "LEASE", "class_name": "LeaseDispatcher" },
+    { "name": "POOL", "class_name": "PoolDispatcher" },
+    { "name": "WF", "class_name": "Workflows" },
+    { "name": "WF_POOL", "class_name": "PoolWorkflows" },
+    { "name": "MARKS", "class_name": "Marks" },
+    { "name": "RELAY", "class_name": "Relay" }
+  ]},
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["LeaseDispatcher", "PoolDispatcher", "Workflows", "PoolWorkflows", "Marks"] }, { "tag": "v2", "new_sqlite_classes": ["Relay"] }]
+}

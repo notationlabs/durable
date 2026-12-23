@@ -1,0 +1,39 @@
+{
+  "name": "@notation/durable-conformance",
+  "version": "0.11.0",
+  "license": "MIT",
+  "author": "Daniel Grant",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/notationlabs/durable.git",
+    "directory": "packages/durable-conformance"
+  },
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsup"
+  },
+  "peerDependencies": {
+    "@notation/durable": "workspace:^",
+    "vitest": "^4.1.12"
+  },
+  "devDependencies": {
+    "@notation/durable": "workspace:*",
+    "@types/node": "^22.20.5",
+    "tsup": "^8.5.1",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12"
+  }
+}

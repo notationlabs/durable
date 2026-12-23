@@ -103,18 +103,18 @@ describe("durableValueCodec.encode rejects", () => {
   });
 
   test("nested invalid values, naming their path", () => {
-    expect(invalidMessage({ a: { b: () => 1 } })).toMatch(/^\$\["a"\]\["b"\]: /);
-    expect(invalidMessage(new Map([["k", () => 1]]))).toMatch(/^\$\.entries\[0\]\[1\]: /);
+    expect(invalidMessage({ a: { b: () => 1 } })).toMatch(/^the value at "a\.b" is a function$/);
+    expect(invalidMessage(new Map([["k", () => 1]]))).toMatch(/^the value at "entries\[0\]\.value" is a function$/);
   });
 
   test("missing array items", () => {
-    expect(invalidMessage([1, , 3])).toMatch(/^\$\[1\]: missing array item/);
-    expect(invalidMessage(new Array(2))).toMatch(/missing array item/);
+    expect(invalidMessage([1, , 3])).toMatch(/^the value at "\[1\]" is missing$/);
+    expect(invalidMessage(new Array(2))).toMatch(/is missing/);
   });
 
   test("extra array properties", () => {
     const value = Object.assign([1], { extra: true });
-    expect(invalidMessage(value)).toMatch(/arrays must only have items/);
+    expect(invalidMessage(value)).toMatch(/^it is an array with the extra property "extra"$/);
   });
 
   test("accessors, without invoking them", () => {
@@ -125,7 +125,7 @@ describe("durableValueCodec.encode rejects", () => {
         return 1;
       },
     };
-    expect(invalidMessage(value)).toMatch(/accessor/);
+    expect(invalidMessage(value)).toMatch(/^the value at "a" is a getter or setter$/);
     expect(calls).toBe(0);
   });
 
@@ -140,6 +140,21 @@ describe("durableValueCodec.encode rejects", () => {
     const array = [1];
     Object.defineProperty(array, Symbol("s"), { value: 1 });
     expect(invalidMessage(array)).toMatch(/symbol/);
+  });
+
+  test("class instances and generators, naming them", () => {
+    expect(invalidMessage(new (class Point {})())).toBe(
+      "it is an instance of the class Point, not a plain object"
+    );
+    expect(invalidMessage(new (class {})())).toBe(
+      "it is an instance of a class without a name, not a plain object"
+    );
+    expect(invalidMessage((async function* () {})())).toBe(
+      "it is an object of the type AsyncGenerator, not a plain object"
+    );
+    expect(invalidMessage({ "due-at": [new Date(Number.NaN)] })).toBe(
+      'the value at "["due-at"][0]" is an invalid Date'
+    );
   });
 
   test("reference cycles", () => {

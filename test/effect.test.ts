@@ -9,17 +9,17 @@ import {
   WorkflowRunner,
   type ExecutionLease,
   type WorkflowRouter,
-} from "@yieldstar/core";
-import { createWorkflowInvoker } from "@yieldstar/test-invoker";
-import { MemoryRuntime } from "@yieldstar/test-runtime";
+} from "@durable/core";
+import { createWorkflowInvoker } from "@durable/test-invoker";
+import { MemoryRuntime } from "@durable/test-runtime";
 import {
   WorkflowEffectError,
   registerErrorClass,
   workflow,
   type EffectDescriptor,
   type EffectLookup,
-} from "yieldstar";
-import { withoutVersion } from "./outcome";
+} from "@durable/sdk";
+import { ISOLATED_DELIVERIES } from "./isolated-test-invoker";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -133,8 +133,7 @@ function setup(overrides: Partial<Descriptor> = {}) {
         duration: DEFAULT_LEASE_DURATION,
       });
     }
-    return withoutVersion(
-      await invoker.deliver(
+    return await invoker.deliver(
         {
           workflowId: "charge-order",
           executionId: "order-42",
@@ -142,8 +141,7 @@ function setup(overrides: Partial<Descriptor> = {}) {
           context: new Map(),
         },
         { lease: lease!, signal }
-      )
-    );
+      );
   }
 
   const readStep = async (stepKey: string) => {
@@ -318,7 +316,10 @@ describe("workflow driver", () => {
     expect(provider.perform).toHaveBeenCalledTimes(1);
   });
 
-  test("an interruption after lookup returns not-found looks up again before performing", async () => {
+  // In isolated mode, the delivery's signal never aborts. On Cloudflare, the
+  // object aborts the whole instance instead. This test cannot abort an
+  // instance, because the step runs in the test's own process.
+  test.skipIf(ISOLATED_DELIVERIES)("an interruption after lookup returns not-found looks up again before performing", async () => {
     const { deliver, log, provider, beginElsewhere } = setup();
     await beginElsewhere();
     const controller = new AbortController();
@@ -1066,6 +1067,21 @@ describe("types", () => {
         retryIn: 60_000,
       });
       expectTypeOf(charge).toEqualTypeOf<Charge>();
+
+      // The not-found branch must not add undefined to the inferred result.
+      const branched = yield* step.effect("branched", {
+        effectId: "e",
+        operation: "charge-v1",
+        input: config,
+        lookup: async (id) => {
+          const found = await cloud.charge(id);
+          if (found.amount === 0) return { status: "not-found" };
+          return { status: "settled", result: found };
+        },
+        perform: (id) => cloud.charge(id),
+        retryIn: 60_000,
+      });
+      expectTypeOf(branched).toEqualTypeOf<Charge>();
 
       const removed = yield* step.effect("remove", {
         effectId: "b",

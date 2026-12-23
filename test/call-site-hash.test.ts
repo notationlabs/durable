@@ -1,16 +1,16 @@
 import { expect, test } from "vitest";
-import { getCallSiteHash } from "../packages/yieldstar/src/internal/utils";
+import { getCallSite } from "../packages/sdk/src/internal/utils";
 
-// Mirrors how the step runner uses getCallSiteHash: a synchronous wrapper
+// Mirrors how the step runner uses getCallSite: a synchronous wrapper
 // passes itself as the frame to skip, so the first captured frame is the
 // caller's call site. The hash is assigned to an outer variable before
 // returning so the call cannot be turned into a tail call (JSC's proper tail
 // calls would otherwise drop the wrapper's stack frame before
-// getCallSiteHash runs). The real step runner is safe for the same reason:
+// getCallSite runs). The real step runner is safe for the same reason:
 // it uses the hash after computing it.
 let lastHash = "";
 function step(): string {
-  lastHash = getCallSiteHash(step);
+  lastHash = getCallSite(step).hash;
   return lastHash;
 }
 

@@ -8,11 +8,11 @@ import {
   redeliveryDelay,
   type ExecutionLease,
   type WorkflowRouter,
-} from "@yieldstar/core";
-import { createRoutes } from "@yieldstar/http-server";
-import { createWorkflowInvoker } from "@yieldstar/test-invoker";
-import { MemoryRuntime } from "@yieldstar/test-runtime";
-import { testSchema } from "@yieldstar/test-utils";
+} from "@durable/core";
+import { createRoutes } from "@durable/http-server";
+import { createWorkflowInvoker } from "@durable/test-invoker";
+import { MemoryRuntime } from "@durable/test-runtime";
+import { testSchema } from "@durable/test-utils";
 import {
   ExecutionAdmissionError,
   RetryableError,
@@ -21,9 +21,9 @@ import {
   createLocalSdk,
   defineStore,
   workflow,
-} from "yieldstar";
-import { withoutVersion } from "./outcome";
-import { findLiveRecord } from "@yieldstar/runtime-conformance";
+} from "@durable/sdk";
+import { ISOLATED_DELIVERIES } from "./isolated-test-invoker";
+import { findLiveRecord } from "@durable/runtime-conformance";
 
 const logger = { info() {}, error() {}, warn() {} } as unknown as Logger;
 
@@ -65,12 +65,10 @@ function setup<W extends WorkflowRouter>(
       if (!lease) throw new Error(`could not lease "${executionId}"`);
       leases.set(executionId, lease);
     }
-    return withoutVersion(
-      await invoker.deliver(event(workflowId, executionId), {
+    return await invoker.deliver(event(workflowId, executionId), {
         lease,
         signal: new AbortController().signal,
-      })
-    );
+      });
   }
 
   return { runtime, runner, invoker, dispatcher, sdk, deliver };
@@ -196,7 +194,10 @@ test("delay and retry wake times read the runtime clock", async () => {
 
 // Outcomes
 
-test("a runtime call failing inside try/catch does not run the catch and is not acknowledged", async () => {
+// This test makes `updateStore` fail. In isolated mode, a delivery calls the
+// store client's compare-and-swap methods instead, so `updateStore` is never
+// called.
+test.skipIf(ISOLATED_DELIVERIES)("a runtime call failing inside try/catch does not run the catch and is not acknowledged", async () => {
   const Counter = defineStore("delivery-counter", testSchema<{ n: number }>(), {
     initial: () => ({ n: 0 }),
   });
@@ -438,7 +439,7 @@ test("HTTP trigger returns the accepted ID, and 409 Conflict for an ID in use", 
     return routes[path]!.POST(new Request(url, init));
   });
   dispatcher.start();
-  const http = createHttpSdkFactory<typeof router>()({ url: "http://yieldstar.test" });
+  const http = createHttpSdkFactory<typeof router>()({ url: "http://durable.test" });
 
   const execution = await http.trigger({
     workflowId: "greet",
@@ -447,7 +448,7 @@ test("HTTP trigger returns the accepted ID, and 409 Conflict for an ID in use", 
   expect(await runtime.executions.get(execution.executionId)).toBeDefined();
   await expect(execution.waitForResult()).resolves.toBe("hello world");
 
-  const response = await fetch("http://yieldstar.test/trigger", {
+  const response = await fetch("http://durable.test/trigger", {
     method: "POST",
     body: JSON.stringify({
       workflowId: "greet",

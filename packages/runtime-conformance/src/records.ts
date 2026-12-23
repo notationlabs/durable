@@ -1,4 +1,4 @@
-import { isPrunedExecution, type ExecutionClient, type ExecutionRecord } from "@yieldstar/core";
+import { isPrunedExecution, type ExecutionClient, type ExecutionRecord } from "@durable/core";
 
 /**
  * Reads an execution's live record. Throws when the execution was never

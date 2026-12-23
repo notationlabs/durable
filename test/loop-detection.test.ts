@@ -1,5 +1,5 @@
 import { expect, test, vi } from "vitest";
-import { createWorkflow } from "yieldstar";
+import { createWorkflow } from "@durable/sdk";
 import { createSdk } from "./sdk";
 
 test("loop detection with implicit keys", async () => {
@@ -14,7 +14,7 @@ test("loop detection with implicit keys", async () => {
   const sdk = createSdk({ workflow });
   await expect(
     sdk.triggerAndWait({ workflowId: "workflow" })
-  ).rejects.toThrow("Each step in a loop must have a unique cache key.");
+  ).rejects.toThrow(/without a key, at .* ran more than once/);
 
   // The loop should be detected on the second attempt, so the function
   // backing step.run should only be executed once

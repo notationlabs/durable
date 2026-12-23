@@ -3,7 +3,7 @@ import {
   validateRetentionOptions,
   type RetentionOptions,
   type RuntimeOptions,
-} from "@yieldstar/core";
+} from "@durable/core";
 import { SqliteEffectClient } from "./sqlite-effect";
 import { SqliteExecutionClient } from "./sqlite-execution";
 import { SqliteHeapClient } from "./sqlite-heap";

@@ -9,18 +9,17 @@ import {
   type ExecutionLease,
   type Runtime,
   type StoreWaiter,
-} from "@yieldstar/core";
-import { MemoryRuntime } from "@yieldstar/test-runtime";
-import { SqliteRuntime } from "@yieldstar/sqlite-runtime";
-import { testSchema } from "@yieldstar/test-utils";
-import { defineStore, workflow, type TimedWhenResult } from "yieldstar";
-import { withoutVersion } from "./outcome";
-import { findLiveRecord } from "@yieldstar/runtime-conformance";
+} from "@durable/core";
+import { MemoryRuntime } from "@durable/test-runtime";
+import { SqliteRuntime } from "@durable/sqlite-runtime";
+import { testSchema } from "@durable/test-utils";
+import { defineStore, workflow, type TimedWhenResult } from "@durable/sdk";
+import { findLiveRecord } from "@durable/runtime-conformance";
 
 const isBun = "Bun" in globalThis;
 const { createSqliteDb } = isBun
-  ? await import("@yieldstar/sqlite-runtime/bun")
-  : await import("@yieldstar/sqlite-runtime/node");
+  ? await import("@durable/sqlite-runtime/bun")
+  : await import("@durable/sqlite-runtime/node");
 
 const logger = { info() {}, error() {}, warn() {}, debug() {} } as unknown as Logger;
 
@@ -174,8 +173,7 @@ describe.each(runtimes)("timed store.when on $name", ({ create }) => {
   /** Runs one delivery under `lease` without acknowledging it. */
   async function run(lease: ExecutionLease) {
     const record = await findLiveRecord(runtime.executions, lease.executionId);
-    return withoutVersion(
-      await runner.run(
+    return await runner.run(
         {
           workflowId: record!.workflowId,
           executionId: lease.executionId,
@@ -183,8 +181,7 @@ describe.each(runtimes)("timed store.when on $name", ({ create }) => {
           context: new Map(),
         },
         { lease, signal: new AbortController().signal }
-      )
-    );
+      );
   }
 
   /** Claims the execution if it is due, runs it and acknowledges the outcome. */
@@ -510,7 +507,7 @@ describe.each(runtimes)("timed store.when on $name", ({ create }) => {
       },
       { lease: lease!, signal: new AbortController().signal }
     );
-    expect(outcome).toEqual({ status: "suspended", workflowVersion: 1 });
+    expect(outcome).toEqual({ status: "suspended" });
     await runtime.executions.acknowledge({ lease: lease!, outcome });
     expect(await readStep()).toEqual({ type: "store-wait", done: false });
 
@@ -627,6 +624,5 @@ test("timed when requires an explicit key and a finite deadline", async () => {
   expect(outcome).toEqual({
     status: "completed",
     result: { untimed: "approved", timed: { status: "matched", value: "approved" } },
-    workflowVersion: 1,
   });
 });

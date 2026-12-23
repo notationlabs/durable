@@ -1,12 +1,12 @@
 import {
   acknowledgeExecution,
-  becameTerminal,
   claimExecution,
   clearExecutionDivergence,
   createExecutionState,
   assertStartCaller,
   createStartedExecution,
   executionNotFound,
+  expiredDeliveryCountAt,
   finishExecutionPrune,
   isExecutionClaimable,
   isExecutionExpired,
@@ -24,6 +24,7 @@ import {
   propagatedCancellation,
   pruneExecution,
   prunesExecutionStores,
+  recordExecutionProgress,
   recordWorkflowVersion,
   releaseExecutionLease,
   renewExecutionLease,
@@ -56,7 +57,7 @@ import {
   type SequencedExecutionState,
   type StartRequestState,
   type WorkflowRunOutcome,
-} from "@yieldstar/core";
+} from "@durable/core";
 
 /**
  * In-memory execution records. Every operation reads, transitions and writes
@@ -74,24 +75,24 @@ export class MemoryExecutionClient implements ExecutionClient {
   private startRequests = new Map<string, StartRequestState>();
   private clock: () => number;
   private onTerminal?: (executionId: string) => void;
-  private onForceCancelled?: (executionId: string) => void;
+  private onEndedOutsideDelivery?: (executionId: string) => void;
   private isJoinTargetHeld?: (executionId: string) => boolean;
   private onPruned?: (executionId: string) => void;
 
   constructor(options?: {
     clock?: () => number;
     /**
-     * Called synchronously when an acknowledgement or a forced cancel makes
-     * an execution terminal, so the runtime wakes its join waiters in the
-     * same write.
+     * Called synchronously when an acknowledgement, a forced cancel or a
+     * claim that reaches the delivery limit makes an execution terminal, so
+     * the runtime wakes its join waiters in the same write.
      */
     onTerminal?: (executionId: string) => void;
     /**
-     * Called synchronously when a forced cancel makes an execution terminal,
-     * so the runtime deletes the store, effect and join waiters it holds in
-     * the same write.
+     * Called synchronously when a forced cancel or a claim that reaches the
+     * delivery limit makes an execution terminal, so the runtime deletes the
+     * store, effect and join waiters it holds in the same write.
      */
-    onForceCancelled?: (executionId: string) => void;
+    onEndedOutsideDelivery?: (executionId: string) => void;
     /**
      * Whether a join waiter whose joiner is not terminal is registered on the
      * execution, read synchronously in the same step as its tombstone write.
@@ -107,7 +108,7 @@ export class MemoryExecutionClient implements ExecutionClient {
     // Read Date.now lazily so fake timers installed later still apply.
     this.clock = options?.clock ?? (() => Date.now());
     this.onTerminal = options?.onTerminal;
-    this.onForceCancelled = options?.onForceCancelled;
+    this.onEndedOutsideDelivery = options?.onEndedOutsideDelivery;
     this.isJoinTargetHeld = options?.isJoinTargetHeld;
     this.onPruned = options?.onPruned;
   }
@@ -259,7 +260,7 @@ export class MemoryExecutionClient implements ExecutionClient {
       result ??= applied.result;
       if (applied.state !== state) this.executions.set(state.executionId, applied.state);
       if (applied.terminal) {
-        this.onForceCancelled?.(state.executionId);
+        this.onEndedOutsideDelivery?.(state.executionId);
         this.onTerminal?.(state.executionId);
       }
       if (!applied.propagate) continue;
@@ -275,7 +276,7 @@ export class MemoryExecutionClient implements ExecutionClient {
     const state = this.executions.get(executionId);
     if (!state) return executionNotFound(executionId);
     const cleared = clearExecutionDivergence(state, this.clock());
-    this.executions.set(executionId, cleared.state);
+    if (cleared.state !== state) this.executions.set(executionId, cleared.state);
     return cleared.result;
   }
 
@@ -299,6 +300,11 @@ export class MemoryExecutionClient implements ExecutionClient {
     this.executions.set(executionId, markCancellationDelivered(state, this.clock()));
   }
 
+  /** @internal The workflow version recorded on an execution, for the heap's history read. */
+  readWorkflowVersion(executionId: string): number | undefined {
+    return this.executions.get(executionId)?.workflowVersion ?? undefined;
+  }
+
   /**
    * @internal Synchronously records the workflow version on an execution
    * that has none, for the heap's fenced writes. The caller checks the lease
@@ -308,6 +314,16 @@ export class MemoryExecutionClient implements ExecutionClient {
     const state = this.executions.get(executionId);
     if (!state) return;
     this.executions.set(executionId, recordWorkflowVersion(state, workflowVersion));
+  }
+
+  /**
+   * Resets an execution's delivery counts synchronously, in the same critical
+   * section as the step record whose write is the progress.
+   */
+  recordProgress(executionId: string) {
+    const state = this.executions.get(executionId);
+    if (!state) throw new Error(`Execution "${executionId}" does not exist`);
+    this.executions.set(executionId, recordExecutionProgress(state));
   }
 
   /**
@@ -346,13 +362,18 @@ export class MemoryExecutionClient implements ExecutionClient {
     limit: number;
     duration: number;
     filter?: ExecutionClaimFilter;
+    maxExpiredDeliveries?: number;
+    onDeliveryLimit?: (event: { executionId: string; deliveries: number }) => void;
+    deliveryLimitHint?: string;
   }): Promise<ExecutionLease[]> {
     const now = this.clock();
     const ids = request.filter?.executionIds && new Set(request.filter.executionIds);
+    const workflowIds = request.filter?.workflowIds && new Set(request.filter.workflowIds);
     const claimable = [...this.executions.values()]
       .filter(
         (state) =>
           (!ids || ids.has(state.executionId)) &&
+          (!workflowIds || workflowIds.has(state.workflowId)) &&
           isExecutionClaimable(state, now)
       )
       .map((state) => ({ state, at: nextClaimAt(state)! }))
@@ -363,11 +384,29 @@ export class MemoryExecutionClient implements ExecutionClient {
       )
       .slice(0, Math.max(0, request.limit));
 
-    return claimable.map(({ state }) => {
-      const claimed = claimExecution(state, { now, duration: request.duration });
+    const leases: ExecutionLease[] = [];
+    const failed: { executionId: string; deliveries: number }[] = [];
+    for (const { state } of claimable) {
+      const claimed = claimExecution(state, {
+        now,
+        duration: request.duration,
+        maxExpiredDeliveries: request.maxExpiredDeliveries,
+        deliveryLimitHint: request.deliveryLimitHint,
+      });
       this.executions.set(state.executionId, claimed.state);
-      return claimed.lease;
-    });
+      if (claimed.lease === null) {
+        this.onEndedOutsideDelivery?.(state.executionId);
+        this.onTerminal?.(state.executionId);
+        failed.push({
+          executionId: state.executionId,
+          deliveries: expiredDeliveryCountAt(state, now),
+        });
+      } else {
+        leases.push(claimed.lease);
+      }
+    }
+    for (const event of failed) request.onDeliveryLimit?.(event);
+    return leases;
   }
 
   async renew(request: {
@@ -410,7 +449,11 @@ export class MemoryExecutionClient implements ExecutionClient {
       now: this.clock(),
     });
     this.executions.set(state.executionId, next);
-    if (becameTerminal(state, next)) this.onTerminal?.(state.executionId);
+    // The same state comes back when the lease is lost or the record was
+    // already terminal.
+    if (next !== state && isTerminalExecutionStatus(next.status)) {
+      this.onTerminal?.(state.executionId);
+    }
     return result;
   }
 }

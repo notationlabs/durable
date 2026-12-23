@@ -10,15 +10,15 @@ import {
   type RetentionOptions,
   type Runtime,
   type WorkflowInvoker,
-} from "@yieldstar/core";
-import { MemoryRuntime } from "@yieldstar/test-runtime";
-import { SqliteRuntime, type SqliteDriver } from "@yieldstar/sqlite-runtime";
-import { testSchema } from "@yieldstar/test-utils";
+} from "@durable/core";
+import { MemoryRuntime } from "@durable/test-runtime";
+import { SqliteRuntime, type SqliteDriver } from "@durable/sqlite-runtime";
+import { testSchema } from "@durable/test-utils";
 
 const { createSqliteDb } =
   "Bun" in globalThis
-    ? await import("@yieldstar/sqlite-runtime/bun")
-    : await import("@yieldstar/sqlite-runtime/node");
+    ? await import("@durable/sqlite-runtime/bun")
+    : await import("@durable/sqlite-runtime/node");
 
 const DAY = 86_400_000;
 const START = 1_000 * DAY;
@@ -61,7 +61,7 @@ function memoryBackend(): Backend {
 
 function sqliteBackend(): Backend {
   const clock = { now: START };
-  const dir = mkdtempSync(join(tmpdir(), "yieldstar-retention-"));
+  const dir = mkdtempSync(join(tmpdir(), "durable-retention-"));
   const path = join(dir, "retention.db");
   const dbs: SqliteDriver[] = [];
   const connect = () => {
@@ -181,7 +181,7 @@ describe.each(backends)("retention on %s", (_name, create) => {
       prunedAt,
     };
     expect(await runtime.executions.get(ORDER)).toEqual(tombstone);
-    expect(await runtime.heap.listSteps({ executionId: ORDER })).toEqual([]);
+    expect((await runtime.heap.readHistory({ executionId: ORDER })).stepKeys).toEqual([]);
     expect(await runtime.heap.readStep({ executionId: ORDER, stepKey: "reserve" })).toBeNull();
     expect(await runtime.executions.listPendingPrunes({ limit: 10 })).toEqual([]);
 

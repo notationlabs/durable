@@ -1,19 +1,17 @@
 import type { Logger } from "pino";
 import type {
+  EncodedWorkflowRunOutcome,
   EventContext,
   ExecutionCancellation,
   ExecutionLease,
   DeliveryEvent,
-  WorkflowRunOutcome,
   WorkflowRunner,
-} from "@yieldstar/core";
+} from "@durable/core";
 import {
-  WORKFLOW_RESULT_STEP_KEY,
-  WorkflowValueError,
   decodeExecutionEvent,
-  durableValueCodec,
   encodeThrownValue,
-} from "@yieldstar/core";
+  encodeWorkflowRunOutcome,
+} from "@durable/core";
 
 let context: EventContext;
 
@@ -43,18 +41,11 @@ export type WorkerDelivery = {
   };
   lease: ExecutionLease;
   cancellation?: ExecutionCancellation;
-  /** The workflow version on the record, when one is recorded. */
-  workflowVersion?: number;
 };
 
 export type WorkerRequest = WorkerDelivery;
 
-export type SerializedOutcome =
-  | Extract<WorkflowRunOutcome, { status: "suspended" }>
-  | Extract<WorkflowRunOutcome, { status: "cancelled" }>
-  | Extract<WorkflowRunOutcome, { status: "diverged" }>
-  | { status: "completed"; result: string; workflowVersion?: number }
-  | { status: "failed"; error: string; workflowVersion?: number };
+export type SerializedOutcome = EncodedWorkflowRunOutcome;
 
 /** The exit code of a worker whose runtime process has gone. */
 export const WORKER_ORPHANED_EXIT_CODE = 75;
@@ -81,7 +72,7 @@ export function createWorkflowWorker(
       // delivery's signal never aborts inside the worker.
       const { signal } = new AbortController();
       process.on("message", async (message: WorkerRequest) => {
-        const { event, lease, cancellation, workflowVersion } = message;
+        const { event, lease, cancellation } = message;
         try {
           const workflowEvent: DeliveryEvent = {
             ...event,
@@ -92,10 +83,9 @@ export function createWorkflowWorker(
             lease,
             signal,
             ...(cancellation ? { cancellation } : {}),
-            ...(workflowVersion !== undefined ? { workflowVersion } : {}),
             logger,
           });
-          send({ status: "outcome", outcome: serializeOutcome(outcome) });
+          send({ status: "outcome", outcome: encodeWorkflowRunOutcome(outcome) });
         } catch (error: any) {
           send({ status: "error", error: encodeThrownValue(error) });
         }
@@ -103,30 +93,4 @@ export function createWorkflowWorker(
       send({ status: "ready" });
     },
   };
-}
-
-function serializeOutcome(outcome: WorkflowRunOutcome): SerializedOutcome {
-  if (
-    outcome.status === "suspended" ||
-    outcome.status === "cancelled" ||
-    outcome.status === "diverged"
-  ) {
-    return outcome;
-  }
-  const version =
-    outcome.workflowVersion !== undefined ? { workflowVersion: outcome.workflowVersion } : {};
-  if (outcome.status === "failed") {
-    return { status: "failed", error: encodeThrownValue(outcome.error), ...version };
-  }
-  const result = durableValueCodec.encode(outcome.result);
-  if (result.status === "encoded") {
-    return { status: "completed", result: result.canonical, ...version };
-  }
-  // As acknowledgement would record it.
-  const error = new WorkflowValueError(
-    "INVALID_STEP_VALUE",
-    WORKFLOW_RESULT_STEP_KEY,
-    `Workflow result is not a durable value: ${result.message}`
-  );
-  return { status: "failed", error: encodeThrownValue(error), ...version };
 }

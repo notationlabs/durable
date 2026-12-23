@@ -41,14 +41,21 @@ export type ExecutionCancellation = {
   source?: string;
   forced: boolean;
   requestedAt: number;
-  /**
-   * Set when the throw into workflow code is recorded. Until then the request
-   * is pending; after it, the workflow is in cleanup.
-   */
+  /** Set when the cancellation is delivered to workflow code. */
   deliveredAt?: number;
 };
 
-export type ExecutionDivergenceCode = "NONDETERMINISTIC_REPLAY" | "STEP_SCHEMA_CHANGED";
+/**
+ * - `NONDETERMINISTIC_REPLAY`: replay requested steps that do not match the
+ *   recorded ones;
+ * - `STEP_SCHEMA_CHANGED`: a recorded value no longer passes its step's schema;
+ * - `STEP_KEY_REQUIRED`: a keyless step has no record, and the runtime
+ *   requires step keys.
+ */
+export type ExecutionDivergenceCode =
+  | "NONDETERMINISTIC_REPLAY"
+  | "STEP_SCHEMA_CHANGED"
+  | "STEP_KEY_REQUIRED";
 
 /**
  * Set on an execution when a delivery found that the workflow code no longer
@@ -60,8 +67,11 @@ export type ExecutionDivergence = {
   code: ExecutionDivergenceCode;
   /** The step that would have run, when there was one. */
   stepKey?: string;
-  /** The workflow version recorded on the execution. */
-  workflowVersion: number;
+  /**
+   * What replay found, such as the recorded step it did not reach, or the
+   * error workflow code threw before reaching it.
+   */
+  message: string;
   detectedAt: number;
 };
 
@@ -80,8 +90,8 @@ export type ExecutionDivergence = {
  *
  * `parent` is present, and immutable, only on executions admitted by `start`.
  * `cancellation` is present once `cancel` has recorded a request.
- * `workflowVersion` is present once a delivery has made its first fenced
- * write. `divergence` is present while the execution is parked after a
+ * `workflowVersion` is present once a delivery has written its first step
+ * record or cancellation record. `divergence` is present while the execution is parked after a
  * divergent replay.
  */
 export interface ExecutionRecord {
@@ -95,6 +105,11 @@ export interface ExecutionRecord {
   updatedAt: number;
   /** Consecutive deliveries that ended without an acknowledgement. */
   unacknowledgedDeliveryCount: number;
+  /**
+   * Deliveries that ended with an expired lease since the execution last made
+   * progress. A dispatcher's `maxExpiredDeliveries` limits it.
+   */
+  expiredDeliveryCount: number;
   parent?: ExecutionParent;
   cancellation?: ExecutionCancellation;
   workflowVersion?: number;
@@ -131,6 +146,8 @@ export type ExecutionLease = {
 export type ExecutionClaimFilter = {
   /** Claims only executions whose ID is in this list. An empty list claims nothing. */
   executionIds?: readonly string[];
+  /** Claims only executions of the workflows in this list. An empty list claims nothing. */
+  workflowIds?: readonly string[];
 };
 
 /**
@@ -158,22 +175,19 @@ export function isLeaseLost(value: unknown): value is LeaseLost {
  *   code threw `WorkflowCancelledError`. The acknowledgement records the
  *   request's `reason` and `source` as the outcome.
  *
- * - `diverged`: replay no longer matches the recorded history. Nothing more
- *   was written. The acknowledgement records `divergence` and parks the
- *   execution instead of recording an outcome.
- *
- * `workflowVersion` is the version the delivery exposed. The acknowledgement
- * records it when the execution has none.
+ * - `diverged`: replay no longer matches the recorded history. No step
+ *   started after the divergence, but a step already in flight in another
+ *   branch was recorded. The acknowledgement records `divergence` and parks
+ *   the execution instead of recording an outcome.
  *
  * Infrastructure errors are never outcomes: the delivery rejects instead.
  */
-export type WorkflowRunOutcome = (
+export type WorkflowRunOutcome =
   | { status: "completed"; result: unknown }
   | { status: "suspended"; wakeAt?: number }
   | { status: "failed"; error: Error }
   | { status: "cancelled" }
-  | { status: "diverged"; code: ExecutionDivergenceCode; stepKey?: string }
-) & { workflowVersion?: number };
+  | { status: "diverged"; code: ExecutionDivergenceCode; stepKey?: string; message: string };
 
 export type ExecutionAdmissionRequest = {
   executionId?: string;
@@ -376,6 +390,22 @@ export interface ExecutionClient {
     duration: number;
     /** When absent, any execution whose due time has passed may be claimed. */
     filter?: ExecutionClaimFilter;
+    /**
+     * The delivery limit, applied in the same atomic write as the claim. When
+     * absent, there is no limit. The caller checks that it is a positive
+     * integer: 0 would fail every execution on its first expired lease. See
+     * `DispatcherOptions.maxExpiredDeliveries`.
+     */
+    maxExpiredDeliveries?: number;
+    /**
+     * Called once for each execution the claim recorded `failed` at the
+     * delivery limit, after the write commits. `deliveries` is the error's
+     * count of deliveries that ended with an expired lease. It must not
+     * throw: the claim has committed, and a throw would lose its leases.
+     */
+    onDeliveryLimit?: (event: { executionId: string; deliveries: number }) => void;
+    /** Added to the message of the `DeliveryLimitError` that the claim records. */
+    deliveryLimitHint?: string;
   }): Promise<ExecutionLease[]>;
 
   /**
@@ -509,7 +539,7 @@ export class WorkflowStartError extends Error {
   }
 }
 
-const INFRASTRUCTURE_ERROR = Symbol.for("yieldstar.infrastructureError");
+const INFRASTRUCTURE_ERROR = Symbol.for("@notation/durable.infrastructureError");
 
 /**
  * Wraps a failure of the runtime rather than of workflow code, such as a heap
@@ -518,10 +548,16 @@ const INFRASTRUCTURE_ERROR = Symbol.for("yieldstar.infrastructureError");
  */
 export class InfrastructureError extends Error {
   readonly [INFRASTRUCTURE_ERROR] = true;
+  /** The cause's `code`, when it is a string. */
+  readonly code?: string;
 
   constructor(cause: unknown) {
     super(cause instanceof Error ? cause.message : String(cause), { cause });
     this.name = "InfrastructureError";
+    // pino's error serializer writes the cause's message and stack, but not
+    // its fields, so the code is copied here for the logs.
+    const code = (cause as { code?: unknown } | null)?.code;
+    if (typeof code === "string") this.code = code;
   }
 
   static is(value: unknown): value is InfrastructureError {
@@ -533,7 +569,7 @@ export class InfrastructureError extends Error {
   }
 }
 
-const REPLAY_DIVERGENCE = Symbol.for("yieldstar.replayDivergence");
+const REPLAY_DIVERGENCE = Symbol.for("durable.replayDivergence");
 
 /**
  * Raised by the driver when replay no longer matches the recorded history.
@@ -545,8 +581,9 @@ export class ReplayDivergenceError extends Error {
   readonly code: ExecutionDivergenceCode;
   readonly stepKey?: string;
 
-  constructor(code: ExecutionDivergenceCode, message: string, stepKey?: string) {
-    super(message);
+  /** `cause` is the error workflow code threw, when it threw before replay reached its history. */
+  constructor(code: ExecutionDivergenceCode, message: string, stepKey?: string, cause?: unknown) {
+    super(message, cause !== undefined ? { cause } : undefined);
     this.name = "ReplayDivergenceError";
     this.code = code;
     if (stepKey !== undefined) this.stepKey = stepKey;
@@ -568,10 +605,34 @@ export function isTerminalExecutionStatus(
 }
 
 /**
- * Thrown into workflow code at the first unfinished step once a cancellation
- * request is delivered. The throw is recorded as that step's result, so
- * replay throws it again at the same step. A workflow that lets it escape
- * ends `cancelled`; one that catches it and returns ends `completed`.
+ * The error of an execution that the runtime failed at claim time, because
+ * `deliveries` consecutive deliveries ended with an expired lease. No
+ * workflow code runs when it is recorded.
+ */
+export class DeliveryLimitError extends Error {
+  readonly code: "DELIVERY_LIMIT_REACHED";
+  /** The number of deliveries that ended with an expired lease. */
+  readonly deliveries: number;
+
+  constructor(
+    deliveries: number,
+    // Text appended to the message. For example, why the destination's
+    // deliveries end, and what the user should change.
+    hint?: string
+  ) {
+    super(
+      `Execution failed after ${deliveries} consecutive deliveries ended with an expired lease` +
+        (hint ? `. ${hint}` : "")
+    );
+    this.name = "DeliveryLimitError";
+    this.code = "DELIVERY_LIMIT_REACHED";
+    this.deliveries = deliveries;
+  }
+}
+
+/**
+ * Thrown into workflow code at the first unfinished step when a cancellation
+ * is delivered. If it escapes, the execution ends `cancelled`.
  */
 export class WorkflowCancelledError extends Error {
   readonly reason?: string;

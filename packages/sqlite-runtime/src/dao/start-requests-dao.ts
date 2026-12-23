@@ -1,4 +1,4 @@
-import type { StartRequestState } from "@yieldstar/core";
+import type { StartRequestState } from "@durable/core";
 import type { SqliteDriver } from "../sqlite-driver";
 import { runTransaction } from "../sqlite-transaction";
 
@@ -33,7 +33,7 @@ export class StartRequestsDao {
         params TEXT,
         execution_id TEXT NOT NULL,
         PRIMARY KEY (caller_execution_id, step_key)
-      );
+      ) WITHOUT ROWID;
     `);
     this.setupDetached();
   }

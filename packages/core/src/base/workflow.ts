@@ -1,5 +1,5 @@
 import type { Logger } from "pino";
-import type { EventParams, WorkflowEvent, EventContext } from "./event";
+import type { DeliveryEvent, EventParams, EventContext } from "./event";
 import type { EffectClient } from "./effect";
 import type {
   ExecutionCancellation,
@@ -15,7 +15,8 @@ export type WorkflowGeneratorParams<
   Params extends EventParams,
   Context extends EventContext
 > = {
-  event: WorkflowEvent<Params, Context>;
+  /** The driver adds `workflowVersion` to it before workflow code sees it. */
+  event: DeliveryEvent<Params, Context>;
   /** Every heap step write is fenced by this lease. */
   lease: ExecutionLease;
   /**
@@ -27,6 +28,8 @@ export type WorkflowGeneratorParams<
   cancellation?: ExecutionCancellation;
   /** Whether a keyless step without a record is rejected. */
   requireStepKeys?: boolean;
+  /** The delivery's hand-over time, from `DeliveryOptions`. */
+  deadline?: number;
   heapClient: HeapClient;
   storeClient: StoreClient;
   /** `step.start` admits its target through this client. */
@@ -44,13 +47,9 @@ export type WorkflowGenerator<
   Params extends EventParams,
   Result,
   Context extends EventContext
-> = {
-  (
-    genParams: WorkflowGeneratorParams<Params, Context>
-  ): AsyncGenerator<StepResponse, WorkflowResult<Result>, StepResponse>;
-  /** The version the workflow declares. A delivery with none recorded exposes it. @default 1 */
-  readonly workflowVersion?: number;
-};
+> = (
+  genParams: WorkflowGeneratorParams<Params, Context>
+) => AsyncGenerator<StepResponse, WorkflowResult<Result>, StepResponse>;
 
 export type WorkflowGeneratorReturnType<CG> = CG extends WorkflowGenerator<
   infer Params,

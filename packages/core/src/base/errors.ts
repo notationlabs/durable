@@ -3,7 +3,7 @@ import {
   EffectDeliveryError,
   WorkflowEffectError,
 } from "./effect";
-import { WorkflowCancelledError, WorkflowStartError } from "./execution";
+import { DeliveryLimitError, WorkflowCancelledError, WorkflowStartError } from "./execution";
 import { WorkflowJoinError } from "./join";
 import { ExecutionPrunedError } from "./retention";
 
@@ -36,7 +36,7 @@ export class WorkflowValueError extends Error {
  */
 export class WorkflowRaceError extends Error {
   readonly code: "ALL_BRANCHES_FAILED";
-  declare readonly errors: Error[];
+  declare readonly errors: unknown[];
 
   constructor(stepKey: string, errors: unknown[]) {
     super(
@@ -55,14 +55,12 @@ export class WorkflowRaceError extends Error {
   }
 }
 
-export type ReplayErrorCode = "STEP_KEY_REQUIRED" | "PATCH_IN_COMBINATOR";
+export type ReplayErrorCode = "PATCH_IN_COMBINATOR";
 
 /**
- * Thrown to workflow code when a step cannot be recorded safely for replay:
- * a keyless step without a record under `requireStepKeys`
- * (`STEP_KEY_REQUIRED`), or `step.patched` inside a combinator branch
- * (`PATCH_IN_COMBINATOR`). It is recorded as the step's error, so replay
- * throws it again.
+ * Thrown to workflow code when `step.patched` is called inside a combinator
+ * branch (`PATCH_IN_COMBINATOR`). Nothing is recorded, so replay throws it
+ * again from the same call.
  */
 export class WorkflowReplayError extends Error {
   readonly code: ReplayErrorCode;
@@ -122,5 +120,6 @@ const defaults: [string, ErrorClass][] = [
   ["EffectClientInvariantError", EffectClientInvariantError],
   ["EffectDeliveryError", EffectDeliveryError],
   ["ExecutionPrunedError", ExecutionPrunedError],
+  ["DeliveryLimitError", DeliveryLimitError],
 ];
 for (const [name, errorClass] of defaults) registerErrorClass(name, errorClass);

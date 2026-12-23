@@ -1,0 +1,44 @@
+diff --git a/dist/changesets-assemble-release-plan.cjs.js b/dist/changesets-assemble-release-plan.cjs.js
+index a91112a7ddf4b6f242965e0bf99ba2f60f988ede..14bb3b6fa3e2315b33dab3cf8f9a4a6b05a2c4f7 100644
+--- a/dist/changesets-assemble-release-plan.cjs.js
++++ b/dist/changesets-assemble-release-plan.cjs.js
+@@ -215,7 +215,7 @@ function determineDependents({
+         } of dependencyVersionRanges) {
+           if (nextRelease.type === "none") {
+             continue;
+-          } else if (shouldBumpMajor({
++          } else if (!config.fixed.some(group => group.includes(dependent) && group.includes(nextRelease.name)) && shouldBumpMajor({
+             dependent,
+             depType,
+             versionRange,
+@@ -327,6 +327,8 @@ function getDependencyVersionRanges(rootDir, dependentPkgJSON, dependencyRelease
+   }
+   return dependencyVersionRanges;
+ }
++// Packages in the same fixed group are released together, so a peer dependency
++// between them never needs a major bump. The caller checks for that first.
+ function shouldBumpMajor({
+   dependent,
+   depType,
+diff --git a/dist/changesets-assemble-release-plan.esm.js b/dist/changesets-assemble-release-plan.esm.js
+index f169d0a18a4acfc6672d52337fc757a21050ae72..8a0ecc07b818ca08178ea26bf03b194222927155 100644
+--- a/dist/changesets-assemble-release-plan.esm.js
++++ b/dist/changesets-assemble-release-plan.esm.js
+@@ -202,7 +202,7 @@ function determineDependents({
+         } of dependencyVersionRanges) {
+           if (nextRelease.type === "none") {
+             continue;
+-          } else if (shouldBumpMajor({
++          } else if (!config.fixed.some(group => group.includes(dependent) && group.includes(nextRelease.name)) && shouldBumpMajor({
+             dependent,
+             depType,
+             versionRange,
+@@ -314,6 +314,8 @@ function getDependencyVersionRanges(rootDir, dependentPkgJSON, dependencyRelease
+   }
+   return dependencyVersionRanges;
+ }
++// Packages in the same fixed group are released together, so a peer dependency
++// between them never needs a major bump. The caller checks for that first.
+ function shouldBumpMajor({
+   dependent,
+   depType,

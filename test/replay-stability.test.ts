@@ -8,16 +8,17 @@ import {
   type Runtime,
   type StandardSchemaV1,
   type WorkflowRouter,
-} from "@yieldstar/core";
-import { MemoryRuntime } from "@yieldstar/test-runtime";
-import { SqliteRuntime } from "@yieldstar/sqlite-runtime";
-import { WorkflowReplayError, workflow } from "yieldstar";
-import { liveRecord } from "@yieldstar/runtime-conformance";
+} from "@durable/core";
+import { MemoryRuntime } from "@durable/test-runtime";
+import { SqliteRuntime } from "@durable/sqlite-runtime";
+import { testSchema } from "@durable/test-utils";
+import { WorkflowReplayError, defineStore, workflow } from "@durable/sdk";
+import { liveRecord } from "@durable/runtime-conformance";
 
 const isBun = "Bun" in globalThis;
 const { createSqliteDb } = isBun
-  ? await import("@yieldstar/sqlite-runtime/bun")
-  : await import("@yieldstar/sqlite-runtime/node");
+  ? await import("@durable/sqlite-runtime/bun")
+  : await import("@durable/sqlite-runtime/node");
 
 const START = 1_000_000_000;
 const MINUTE = 60_000;
@@ -156,7 +157,6 @@ describe.each(runtimes)("replay stability on $name", ({ create }) => {
         lease,
         signal,
         ...(record.cancellation ? { cancellation: record.cancellation } : {}),
-        ...(record.workflowVersion !== undefined ? { workflowVersion: record.workflowVersion } : {}),
       }
     );
   }
@@ -174,7 +174,7 @@ describe.each(runtimes)("replay stability on $name", ({ create }) => {
     await liveRecord(runtime.executions, executionId);
 
   const stepKeys = async (executionId = ORDER) =>
-    (await runtime.heap.listSteps({ executionId })).map(({ stepKey }) => stepKey).sort();
+    (await runtime.heap.readHistory({ executionId })).stepKeys.sort();
 
   async function readStep(stepKey: string, executionId = ORDER) {
     const stored = await runtime.heap.readStep({ executionId, stepKey });
@@ -196,6 +196,53 @@ describe.each(runtimes)("replay stability on $name", ({ create }) => {
     ran = [];
   }
 
+  describe("step kinds", () => {
+    // The kind strings are stored with each record, and replay compares
+    // them. Renaming one parks every execution that recorded the old string.
+    test("each step records its kind under the same string as before", async () => {
+      const Approval = defineStore("approval", testSchema<{ decision?: string }>(), {
+        initial: () => ({ decision: "approved" }),
+      });
+      deploy({
+        [WORKFLOW]: workflow(async function* (step) {
+          const approval = step.store(Approval, { id: ORDER });
+          yield* step.run("run", work("run", 1));
+          yield* step.poll("poll", { retryInterval: 1, maxAttempts: 1 }, () => true);
+          yield* step.patched("patch");
+          yield* step.all("all", [step.run("in-all", work("in-all", 1))]);
+          yield* step.race("race", [step.run("in-race", work("in-race", 1))]);
+          yield* approval.get("store-get");
+          yield* approval.select("store-select", (state) => state.decision);
+          yield* approval.update("store-update", () => {});
+          yield* approval.when("store-when", (state) => state.decision);
+          yield* approval.when("store-when-timed", (state) => state.decision, { deadline: START + DAY });
+          yield* step.delay("delay", MINUTE);
+        }),
+      });
+      await admit();
+      expect(await deliver()).toMatchObject({ status: "suspended" });
+      const kinds: Record<string, string | undefined> = {};
+      for (const key of await stepKeys()) {
+        kinds[key] = (await runtime.heap.readStep({ executionId: ORDER, stepKey: key }))?.meta.kind;
+      }
+      expect(kinds).toEqual({
+        run: "run",
+        poll: "poll",
+        "$$patch$$:patch": "patched",
+        all: "all",
+        "in-all": "run",
+        race: "race",
+        "in-race": "run",
+        "store-get": "store.get",
+        "store-select": "store.select",
+        "store-update": "store.update",
+        "store-when": "store.when",
+        "store-when-timed": "store.when",
+        delay: "delay",
+      });
+    });
+  });
+
   describe("keyless steps", () => {
     test("a keyless step that is first recorded logs a deprecation warning and runs", async () => {
       deploy({
@@ -204,16 +251,17 @@ describe.each(runtimes)("replay stability on $name", ({ create }) => {
         }),
       });
       await admit();
-      expect(await deliver()).toEqual({ status: "completed", result: 1, workflowVersion: 1 });
+      expect(await deliver()).toEqual({ status: "completed", result: 1 });
       expect(ran).toEqual(["keyless"]);
       expect(warnings).toHaveLength(1);
       expect(warnings[0]!.msg).toMatch(/^Deprecated: a step without a key/);
     });
 
-    test("a keyless step without a record under requireStepKeys is recorded and thrown as STEP_KEY_REQUIRED", async () => {
+    test("a keyless step without a record under requireStepKeys parks the execution as STEP_KEY_REQUIRED and records nothing", async () => {
       deploy(
         {
           [WORKFLOW]: workflow(async function* (step) {
+            yield* step.run("reserve-stock", work("reserve-stock", "reserved"));
             try {
               yield* step.run(work("keyless", 1));
             } catch (err) {
@@ -225,17 +273,70 @@ describe.each(runtimes)("replay stability on $name", ({ create }) => {
         requiringStepKeys(runtime)
       );
       await admit();
-      expect(await deliver()).toMatchObject({ status: "completed", result: "caught" });
-      expect(ran).toEqual([]);
-      expect(observed).toHaveLength(1);
-      expect(observed[0]).toBeInstanceOf(WorkflowReplayError);
-      expect(observed[0]).toMatchObject({ code: "STEP_KEY_REQUIRED" });
-      const [keyless] = (await stepKeys()).filter((key) => key !== "$$workflow-result$$");
-      expect(await readStep(keyless!)).toMatchObject({
-        type: "step-error",
-        err: { $type: "error", name: "WorkflowReplayError", code: "STEP_KEY_REQUIRED" },
-        done: true,
+      expect(await deliver()).toEqual({
+        status: "diverged",
+        code: "STEP_KEY_REQUIRED",
+        stepKey: expect.any(String),
+        message: expect.stringMatching(/^A step without a key has no record/),
       });
+      expect(ran).toEqual(["reserve-stock"]);
+      expect(observed).toEqual([]);
+      expect(await stepKeys()).toEqual(["reserve-stock"]);
+      expect((await record()).divergence).toMatchObject({ code: "STEP_KEY_REQUIRED" });
+    });
+
+    test("giving a keyless step a key and clearing STEP_KEY_REQUIRED runs the step under its key", async () => {
+      await suspendOnV1();
+      deploy(
+        {
+          [WORKFLOW]: workflow(async function* (step) {
+            yield* step.run("reserve-stock", work("reserve-stock", "reserved"));
+            yield* step.run("charge", work("charge", "charged"));
+            yield* step.delay("courier", DAY);
+            yield* step.run(work("notify", "notified"));
+            return "shipped";
+          }),
+        },
+        requiringStepKeys(runtime)
+      );
+      advance(DAY);
+      expect(await deliver()).toMatchObject({ status: "diverged", code: "STEP_KEY_REQUIRED" });
+
+      deploy(
+        {
+          [WORKFLOW]: workflow(async function* (step) {
+            yield* step.run("reserve-stock", work("reserve-stock", "reserved"));
+            yield* step.run("charge", work("charge", "charged"));
+            yield* step.delay("courier", DAY);
+            yield* step.run("notify", work("notify", "notified"));
+            return "shipped";
+          }),
+        },
+        requiringStepKeys(runtime)
+      );
+      expect(await runtime.executions.clearDivergence(ORDER)).toEqual({ status: "cleared" });
+      expect(await deliver()).toEqual({ status: "completed", result: "shipped" });
+      expect(ran).toEqual(["notify"]);
+    });
+
+    test("a keyless step in a branch of a combinator parks the execution as STEP_KEY_REQUIRED", async () => {
+      deploy(
+        {
+          [WORKFLOW]: workflow(async function* (step) {
+            try {
+              yield* step.all("lookups", [step.run(work("keyless", 1)), step.run("stock", work("stock", 1))]);
+            } catch (err) {
+              observed.push(err);
+            }
+            return "caught";
+          }),
+        },
+        requiringStepKeys(runtime)
+      );
+      await admit();
+      expect(await deliver()).toMatchObject({ status: "diverged", code: "STEP_KEY_REQUIRED" });
+      expect(ran).not.toContain("keyless");
+      expect(observed).toEqual([]);
     });
 
     test("a keyless step with an existing record under requireStepKeys replays normally", async () => {
@@ -266,12 +367,12 @@ describe.each(runtimes)("replay stability on $name", ({ create }) => {
     test("an execution first delivered under version 2 replays on version 3 code with version 2", async () => {
       deploy({ [WORKFLOW]: versioned(2) });
       await admit();
-      expect(await deliver()).toMatchObject({ status: "suspended", workflowVersion: 2 });
+      expect(await deliver()).toMatchObject({ status: "suspended" });
       expect((await record()).workflowVersion).toBe(2);
 
       deploy({ [WORKFLOW]: versioned(3) });
       advance(MINUTE);
-      expect(await deliver()).toEqual({ status: "completed", result: 2, workflowVersion: 2 });
+      expect(await deliver()).toEqual({ status: "completed", result: 2 });
       expect(observed).toEqual([2, 2]);
       expect((await record()).workflowVersion).toBe(2);
     });
@@ -322,15 +423,16 @@ describe.each(runtimes)("replay stability on $name", ({ create }) => {
       expect((await record()).workflowVersion).toBe(3);
     });
 
-    test("a workflow that fails before any step records its version with the acknowledgement", async () => {
+    test("a workflow that fails before any step records no version", async () => {
       deploy({
         [WORKFLOW]: workflow({ version: 4 }, async function* () {
           throw new Error("declined");
         }),
       });
       await admit();
-      expect(await deliver()).toMatchObject({ status: "failed", workflowVersion: 4 });
-      expect(await record()).toMatchObject({ status: "failed", workflowVersion: 4 });
+      expect(await deliver()).toMatchObject({ status: "failed" });
+      expect(await record()).toMatchObject({ status: "failed" });
+      expect((await record()).workflowVersion).toBeUndefined();
     });
 
     test("an execution with step records but no recorded version, from before versions, is version 1", async () => {
@@ -354,7 +456,7 @@ describe.each(runtimes)("replay stability on $name", ({ create }) => {
         }),
       });
       advance(MINUTE);
-      expect(await deliver()).toMatchObject({ status: "suspended", workflowVersion: 1 });
+      expect(await deliver()).toMatchObject({ status: "suspended" });
       expect(observed).toEqual([1]);
       expect((await record()).workflowVersion).toBe(1);
     });
@@ -379,11 +481,14 @@ describe.each(runtimes)("replay stability on $name", ({ create }) => {
         }),
       });
       advance(DAY);
+      const message = expect.stringMatching(
+        /^Step "charge-v3" would run, but replay did not reach recorded step "(charge|courier)"$/
+      );
       expect(await deliver()).toEqual({
         status: "diverged",
         code: "NONDETERMINISTIC_REPLAY",
         stepKey: "charge-v3",
-        workflowVersion: 1,
+        message,
       });
       expect(ran).toEqual([]);
       expect(await stepKeys()).toEqual(["charge", "courier", "reserve-stock"]);
@@ -393,7 +498,7 @@ describe.each(runtimes)("replay stability on $name", ({ create }) => {
         divergence: {
           code: "NONDETERMINISTIC_REPLAY",
           stepKey: "charge-v3",
-          workflowVersion: 1,
+          message,
           detectedAt: START + DAY,
         },
       });
@@ -471,6 +576,54 @@ describe.each(runtimes)("replay stability on $name", ({ create }) => {
       expect(ran).toEqual([]);
     });
 
+    test("a step in flight in one branch when another branch diverges is recorded, and does not run again after clearDivergence", async () => {
+      let chargeStarted!: () => void;
+      const started = new Promise<void>((resolve) => (chargeStarted = resolve));
+      const rejectAfterCharge: StandardSchemaV1<string, number> = {
+        "~standard": {
+          version: 1,
+          vendor: "test",
+          async validate(value) {
+            await started;
+            return rejectEverything["~standard"].validate(value);
+          },
+        },
+      };
+      const pair = (schema: StandardSchemaV1<string, number>) =>
+        workflow(async function* (step) {
+          yield* step.all("pair", [
+            step.run("total", () => "42", { schema }),
+            (async function* () {
+              yield* step.delay("wait", MINUTE);
+              return yield* step.run("charge", async () => {
+                ran.push("charge");
+                chargeStarted();
+                await new Promise((resolve) => setTimeout(resolve, 5));
+                return "charged";
+              });
+            })(),
+          ]);
+          yield* step.delay("courier", DAY);
+          return "shipped";
+        });
+      deploy({ [WORKFLOW]: pair(numberFromString) });
+      await admit();
+      expect(await deliver()).toMatchObject({ status: "suspended" });
+
+      deploy({ [WORKFLOW]: pair(rejectAfterCharge) });
+      advance(MINUTE);
+      expect(await deliver()).toMatchObject({ status: "diverged", code: "STEP_SCHEMA_CHANGED" });
+      expect(ran).toEqual(["charge"]);
+      expect(await readStep("charge")).toMatchObject({ result: "charged", done: true });
+
+      deploy({ [WORKFLOW]: pair(numberFromString) });
+      expect(await runtime.executions.clearDivergence(ORDER)).toEqual({ status: "cleared" });
+      expect(await deliver()).toMatchObject({ status: "suspended" });
+      advance(DAY);
+      expect(await deliver()).toMatchObject({ status: "completed", result: "shipped" });
+      expect(ran).toEqual(["charge"]);
+    });
+
     test("a wake for a diverged execution does not deliver it, and stays pending", async () => {
       await suspendOnV1();
       deploy({ [WORKFLOW]: workflow(async function* () {}) });
@@ -483,6 +636,24 @@ describe.each(runtimes)("replay stability on $name", ({ create }) => {
       advance(DAY);
       expect(await claim()).toBeUndefined();
       expect((await record()).divergence).toBeDefined();
+    });
+
+    test("an error thrown before replay reaches the history parks the execution and is named in the divergence record", async () => {
+      await suspendOnV1();
+      deploy({
+        [WORKFLOW]: workflow(async function* (step) {
+          yield* step.run("reserve-stock", work("reserve-stock", "reserved"));
+          throw new TypeError("order.items is undefined");
+        }),
+      });
+      advance(DAY);
+      const message = expect.stringMatching(
+        /^Replay did not reach recorded step "(charge|courier)", because the workflow threw: TypeError: order.items is undefined$/
+      );
+      expect(await deliver()).toEqual({ status: "diverged", code: "NONDETERMINISTIC_REPLAY", message });
+      expect((await record()).divergence).toMatchObject({ message });
+      const [warning] = warnings;
+      expect((warning!.obj as { err: Error }).err.cause).toBeInstanceOf(TypeError);
     });
 
     test("fixed code and clearDivergence make the execution due at once, and it continues", async () => {
@@ -498,6 +669,26 @@ describe.each(runtimes)("replay stability on $name", ({ create }) => {
       expect(ran).toEqual([]);
       expect(await record()).toMatchObject({ status: "completed" });
       expect(await runtime.executions.clearDivergence(ORDER)).toEqual({ status: "not-diverged" });
+    });
+
+    test("a divergent delivery before a pending delay is due does not record the delay as passed", async () => {
+      await suspendOnV1();
+      deploy({
+        [WORKFLOW]: workflow(async function* (step) {
+          yield* step.run("reserve-stock", work("reserve-stock", "reserved"));
+          yield* step.delay("courier", DAY);
+          return "shipped";
+        }),
+      });
+      advance(MINUTE);
+      await runtime.executions.requestWake({ executionId: ORDER, wakeAt: Date.now() });
+      expect(await deliver()).toMatchObject({ status: "diverged", stepKey: "courier" });
+
+      deploy({ [WORKFLOW]: placeOrderV1 });
+      expect(await runtime.executions.clearDivergence(ORDER)).toEqual({ status: "cleared" });
+      expect(await deliver()).toMatchObject({ status: "suspended" });
+      advance(DAY);
+      expect(await deliver()).toMatchObject({ status: "completed", result: "shipped" });
     });
 
     test("clearDivergence with code that still diverges sets divergence again on the next delivery", async () => {
@@ -689,7 +880,7 @@ describe.each(runtimes)("replay stability on $name", ({ create }) => {
       expect(await stepKeys("order:42")).toEqual(["charge", "courier", "reserve-stock"]);
     });
 
-    test("a diverged delivery makes no fenced write after the divergence", async () => {
+    test("a diverged delivery runs and records no step after the divergence", async () => {
       await suspendOnV1();
       deploy({
         [WORKFLOW]: workflow(async function* (step) {
@@ -776,7 +967,7 @@ describe.each(runtimes)("replay stability on $name", ({ create }) => {
       expect(ran).toEqual(["receipt", "charge"]);
     });
 
-    test("patched inside a combinator branch is recorded and thrown as PATCH_IN_COMBINATOR", async () => {
+    test("patched inside a combinator branch is thrown as PATCH_IN_COMBINATOR without a record", async () => {
       deploy({
         [WORKFLOW]: workflow(async function* (step) {
           try {
@@ -792,19 +983,96 @@ describe.each(runtimes)("replay stability on $name", ({ create }) => {
       expect(observed).toHaveLength(1);
       expect(observed[0]).toBeInstanceOf(WorkflowReplayError);
       expect(observed[0]).toMatchObject({ code: "PATCH_IN_COMBINATOR" });
-      expect(await readStep("$$patch$$:send-receipt")).toMatchObject({
-        type: "step-error",
-        err: { name: "WorkflowReplayError", code: "PATCH_IN_COMBINATOR" },
+      expect(await stepKeys()).not.toContain("$$patch$$:send-receipt");
+    });
+
+    test("a caught PATCH_IN_COMBINATOR in a settled combinator is thrown again on replay", async () => {
+      deploy({
+        [WORKFLOW]: workflow(async function* (step) {
+          try {
+            yield* step.all("lookups", [step.patched("send-receipt"), step.run("stock", work("stock", 1))]);
+          } catch (err) {
+            observed.push((err as WorkflowReplayError).code);
+          }
+          yield* step.delay("courier", DAY);
+          return "shipped";
+        }),
       });
+      await admit();
+      expect(await deliver()).toMatchObject({ status: "suspended" });
+      advance(DAY);
+      expect(await deliver()).toMatchObject({ status: "completed", result: "shipped" });
+      expect(observed).toEqual(["PATCH_IN_COMBINATOR", "PATCH_IN_COMBINATOR"]);
+    });
+
+    test("a caught PATCH_IN_COMBINATOR does not make a later patched with the same ID return true", async () => {
+      await suspendOnV1();
+      deploy({
+        [WORKFLOW]: workflow(async function* (step) {
+          try {
+            yield* step.all("lookups", [step.patched("send-receipt"), step.run("stock", work("stock", 1))]);
+          } catch {}
+          yield* step.run("reserve-stock", work("reserve-stock", "reserved"));
+          observed.push(yield* step.patched("send-receipt"));
+          yield* step.run("charge", work("charge", "charged"));
+          yield* step.delay("courier", DAY);
+        }),
+      });
+      advance(DAY);
+      expect(await deliver()).toMatchObject({ status: "completed" });
+      expect(observed).toEqual([false]);
+    });
+
+    test("patched called twice with the same ID returns the same answer both times", async () => {
+      const twice = workflow(async function* (step) {
+        yield* step.run("reserve-stock", work("reserve-stock", "reserved"));
+        observed.push(yield* step.patched("send-receipt"));
+        yield* step.run("charge", work("charge", "charged"));
+        observed.push(yield* step.patched("send-receipt"));
+        yield* step.delay("courier", DAY);
+        return "shipped";
+      });
+      deploy({ [WORKFLOW]: twice });
+      await admit();
+      expect(await deliver()).toMatchObject({ status: "suspended" });
+      expect(observed).toEqual([true, true]);
+
+      observed = [];
+      advance(DAY);
+      expect(await deliver()).toMatchObject({ status: "completed", result: "shipped" });
+      expect(observed).toEqual([true, true]);
+    });
+
+    test("patched called twice with the same ID returns false both times for an execution past the patch point", async () => {
+      await suspendOnV1();
+      deploy({
+        [WORKFLOW]: workflow(async function* (step) {
+          yield* step.run("reserve-stock", work("reserve-stock", "reserved"));
+          observed.push(yield* step.patched("send-receipt"));
+          yield* step.run("charge", work("charge", "charged"));
+          yield* step.delay("courier", DAY);
+          observed.push(yield* step.patched("send-receipt"));
+          return "shipped";
+        }),
+      });
+      advance(DAY);
+      expect(await deliver()).toMatchObject({ status: "completed", result: "shipped" });
+      expect(observed).toEqual([false, false]);
+      expect(await stepKeys()).not.toContain("$$patch$$:send-receipt");
     });
 
     test("two branches that call patched with the same ID both throw PATCH_IN_COMBINATOR, not a duplicate-key error", async () => {
       deploy({
         [WORKFLOW]: workflow(async function* (step) {
-          return yield* step.all(
+          const results = yield* step.all(
             "lookups",
             [step.patched("send-receipt"), step.patched("send-receipt")],
             { mode: "settle" }
+          );
+          return results.map((result) =>
+            result.status === "fulfilled"
+              ? result
+              : { status: result.status, error: { code: (result.error as WorkflowReplayError).code } }
           );
         }),
       });

@@ -1,0 +1,13 @@
+{
+  "name": "durable-service-dispatcher",
+  "main": "worker.ts",
+  "compatibility_date": "2026-10-15",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [{ "name": "DISPATCHER", "class_name": "Dispatcher" }]
+  },
+  "services": [
+    { "binding": "WORKFLOW_SERVICE", "service": "durable-service-deliveries", "entrypoint": "Workflows" }
+  ],
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Dispatcher"] }]
+}

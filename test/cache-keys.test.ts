@@ -1,10 +1,10 @@
 import { afterEach, expect, test, vi } from "vitest";
 import type { Logger } from "pino";
-import { ExecutionDispatcher, WorkflowRunner, type WorkflowRouter } from "@yieldstar/core";
-import { createWorkflowInvoker } from "@yieldstar/test-invoker";
-import { MemoryRuntime } from "@yieldstar/test-runtime";
-import { createLocalSdk, createWorkflow } from "yieldstar";
-import { findLiveRecord } from "@yieldstar/runtime-conformance";
+import { ExecutionDispatcher, WorkflowRunner, type WorkflowRouter } from "@durable/core";
+import { createWorkflowInvoker } from "@durable/test-invoker";
+import { MemoryRuntime } from "@durable/test-runtime";
+import { createLocalSdk, createWorkflow } from "@durable/sdk";
+import { findLiveRecord } from "@durable/runtime-conformance";
 
 const logger = { info() {}, error() {}, warn() {} } as unknown as Logger;
 const dispatchers: ExecutionDispatcher[] = [];
@@ -62,7 +62,6 @@ test("a keyless step.run at a different call site on the next delivery diverges 
 
   expect(await divergence(runtime, executionId)).toMatchObject({
     code: "NONDETERMINISTIC_REPLAY",
-    workflowVersion: 1,
   });
   expect(mock1).toBeCalledTimes(1);
   expect(mock2).not.toBeCalled();

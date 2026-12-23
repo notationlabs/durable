@@ -4,13 +4,13 @@ import {
   encodeThrownValue,
   type RetentionOptions,
   type Runtime,
-} from "@yieldstar/core";
-import type { ObservationMiddlewareFunction, ObservationRequest } from "@yieldstar/http-server";
+} from "@durable/core";
+import type { ObservationMiddlewareFunction, ObservationRequest } from "@durable/http-server";
 import {
   ExecutionAdmissionError,
   ExecutionPrunedError,
   createHttpSdkFactory,
-} from "yieldstar";
+} from "@durable/sdk";
 import {
   admit,
   backendKinds,

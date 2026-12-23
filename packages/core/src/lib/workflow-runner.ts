@@ -1,23 +1,22 @@
 import type { Logger } from "pino";
-import type {
-  WorkflowGenerator,
-  WorkflowEvent,
-  EventParams,
-  ExecutionLease,
-  WorkflowRunOutcome,
-} from "..";
-import type { DeliveryEvent } from "../base/event";
+import type { WorkflowGenerator } from "../base/workflow";
+import type { DeliveryEvent, EventParams } from "../base/event";
+import type { ExecutionLease, WorkflowRunOutcome } from "../base/execution";
 import {
   InfrastructureError,
   ReplayDivergenceError,
+  WorkflowCancelledError,
+} from "../base/execution";
+import {
   StepDelay,
   StepEffectWait,
   StepJoinWait,
   StepStoreWait,
-  WorkflowCancelledError,
   WorkflowResult,
-} from "..";
+} from "../base/step";
 import type { Runtime } from "../base/runtime";
+import type { HeapClient } from "../base/heap";
+import { cachedHeap } from "./cached-heap";
 import type { DeliveryOptions } from "../base/invoker";
 import { EventContext } from "../base/event";
 
@@ -43,54 +42,36 @@ export class WorkflowRunner<
    * the delivery carried a cancellation request; otherwise it ends `failed`.
    * A replay that diverges from the recorded history ends `diverged`.
    *
-   * The event's `workflowVersion` is `options.workflowVersion` when the
-   * record has one. Otherwise it is 1 when the execution already has step
-   * records, and the version the workflow declares when it has none. The
-   * outcome carries it, so the acknowledgement can record it.
+   * If the delivery is still running at `options.deadline`, it stops at the
+   * next step boundary and ends `suspended`, with `wakeAt` set to the current
+   * time. See `DeliveryOptions.deadline`.
+   *
+   * When the runtime has `readStepRecords`, the delivery reads its step
+   * records once at the start and answers later step reads from that copy.
    */
   run = async (
-    deliveryEvent: DeliveryEvent,
+    event: DeliveryEvent,
     options: DeliveryOptions & { logger?: Logger }
   ): Promise<WorkflowRunOutcome> => {
-    const { lease, signal, cancellation, logger = this.logger } = options;
-    const workflow = this.router[deliveryEvent.workflowId];
+    const { lease, signal, cancellation, deadline, logger = this.logger } = options;
+    const workflow = this.router[event.workflowId];
 
     if (!workflow) {
       return {
         status: "failed",
-        error: new Error(`No workflow registered for "${deliveryEvent.workflowId}"`),
+        error: new Error(`No workflow registered for "${event.workflowId}"`),
       };
     }
 
-    // An execution with history but no recorded version was first delivered
-    // before versions were recorded, by code that declared none.
-    const workflowVersion =
-      options.workflowVersion ??
-      ((await this.hasHistory(deliveryEvent.executionId)) ? 1 : (workflow.workflowVersion ?? 1));
-    const event: WorkflowEvent = { ...deliveryEvent, workflowVersion };
-    const outcome = await this.runEvent(workflow, event, {
-      lease,
-      signal,
-      cancellation,
-      logger,
-    });
-    return { ...outcome, workflowVersion };
-  };
-
-  private async hasHistory(executionId: string) {
-    try {
-      return (await this.runtime.heap.listSteps({ executionId })).length > 0;
-    } catch (err) {
-      throw new InfrastructureError(err);
+    let heap = this.runtime.heap;
+    if (this.runtime.readStepRecords) {
+      try {
+        const records = await this.runtime.readStepRecords(event.executionId);
+        heap = cachedHeap(heap, event.executionId, records);
+      } catch (err) {
+        throw InfrastructureError.is(err) ? err : new InfrastructureError(err);
+      }
     }
-  }
-
-  private async runEvent(
-    workflow: WorkflowGenerator<any, any, any>,
-    event: WorkflowEvent,
-    options: Pick<DeliveryOptions, "lease" | "signal" | "cancellation"> & { logger: Logger }
-  ): Promise<WorkflowRunOutcome> {
-    const { lease, signal, cancellation, logger } = options;
 
     let response:
       | WorkflowResult<unknown>
@@ -103,21 +84,24 @@ export class WorkflowRunner<
         workflow,
         logger,
         event,
+        heap,
         lease,
         signal,
         cancellation,
+        deadline,
       });
     } catch (err) {
       if (InfrastructureError.is(err)) throw err;
       if (ReplayDivergenceError.is(err)) {
         logger.warn(
-          { executionId: event.executionId, code: err.code, stepKey: err.stepKey },
+          { executionId: event.executionId, code: err.code, stepKey: err.stepKey, err },
           `Replay diverged from the recorded history; the execution is parked until its divergence is cleared: ${err.message}`
         );
         return {
           status: "diverged",
           code: err.code,
           ...(err.stepKey !== undefined ? { stepKey: err.stepKey } : {}),
+          message: err.message,
         };
       }
       if (cancellation && err instanceof WorkflowCancelledError) {
@@ -135,7 +119,7 @@ export class WorkflowRunner<
       case "join-wait":
         return { status: "suspended", wakeAt: response.wakeAt };
     }
-  }
+  };
 
   private async runWorkflows<
     Params extends EventParams,
@@ -143,15 +127,17 @@ export class WorkflowRunner<
     Context extends EventContext
   >(params: {
     workflow: WorkflowGenerator<Params, Result, Context>;
-    event: WorkflowEvent<Params, Context>;
+    event: DeliveryEvent<Params, Context>;
+    heap: HeapClient;
     lease: ExecutionLease;
     signal: AbortSignal;
     cancellation: DeliveryOptions["cancellation"];
+    deadline: DeliveryOptions["deadline"];
     logger: Logger;
   }): Promise<
     WorkflowResult<Result> | StepDelay | StepEffectWait | StepStoreWait | StepJoinWait
   > {
-    const { workflow, event, lease, signal, cancellation, logger } = params;
+    const { workflow, event, heap, lease, signal, cancellation, deadline, logger } = params;
 
     const workflowIterator = workflow({
       event,
@@ -159,7 +145,8 @@ export class WorkflowRunner<
       signal,
       ...(cancellation ? { cancellation } : {}),
       requireStepKeys: this.runtime.requireStepKeys,
-      heapClient: this.runtime.heap,
+      ...(deadline !== undefined ? { deadline } : {}),
+      heapClient: heap,
       storeClient: this.runtime.stores,
       executionClient: this.runtime.executions,
       effectClient: this.runtime.effects,
@@ -190,7 +177,7 @@ export class WorkflowRunner<
     }
 
     throw new Error(
-      "Workflow runner critical error. This is likely because your worklow and worker are referencing different versions of @yieldstar/core."
+      "Workflow runner critical error. This is likely because your workflow and worker are referencing different versions of @notation/durable."
     );
   }
 }

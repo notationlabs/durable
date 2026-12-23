@@ -8,16 +8,19 @@ export class StepKey extends StepResponse {
   key: string;
   /**
    * The kind of step, such as `run` or `delay`. It is stored with the step's
-   * records, and replay that requests the key as another kind diverges.
+   * records, and replay that requests the key as another kind diverges, so
+   * the strings are part of the durable format: renaming one parks every
+   * execution that recorded the old string. `test/replay-stability.test.ts`
+   * pins them.
    */
-  kind?: string;
+  kind: string;
   /** Whether the key was derived from the call site because the step has none. */
   keyless?: boolean;
-  constructor(key: string, options?: { kind?: string; keyless?: boolean }) {
+  constructor(key: string, options: { kind: string; keyless?: boolean }) {
     super();
     this.key = key;
-    if (options?.kind !== undefined) this.kind = options.kind;
-    if (options?.keyless) this.keyless = true;
+    this.kind = options.kind;
+    if (options.keyless) this.keyless = true;
   }
 }
 
@@ -132,8 +135,8 @@ export class StepError extends StepResponse {
   ) {
     super();
     this.err = err;
-    this.maxAttempts = opts?.maxAttempts ? opts.maxAttempts : 1;
-    this.retryInterval = opts?.retryInterval ? opts.retryInterval : 60000;
+    this.maxAttempts = opts?.maxAttempts ?? 1;
+    this.retryInterval = opts?.retryInterval ?? 60000;
     this.backOffStrategy = opts?.backoffStrategy
       ? opts.backoffStrategy
       : "decay";

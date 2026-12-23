@@ -7,22 +7,44 @@ on:
 
 jobs:
   test:
-    name: ${{ matrix.runtime }}
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        runtime: [bun, node]
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
         with:
-          node-version: 22.18.0
+          node-version: "^26.15.1"
           cache: pnpm
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.3.14
-      - run: pnpm install --frozen-lockfile --filter '!@yieldstar/docs-site'
+      - run: pnpm install --frozen-lockfile --filter '!@notation/durable-docs'
       - run: pnpm exec pok build
-      - run: pnpm exec pok test ${{ matrix.runtime }}
+      - run: pnpm exec pok typecheck
+      - run: pnpm exec pok test bun
+      # Run the same suites again. Each delivery runs as it does in a separate
+      # Cloudflare Worker: it reaches the runtime only through encoded calls.
+      - run: pnpm exec pok test isolated
+      # The private packages' source has imports without file extensions, which
+      # Node cannot resolve. tsx can. NODE_OPTIONS also loads tsx in the child
+      # processes that the suite starts.
+      - run: node ./node_modules/vitest/vitest.mjs run
+        env:
+          NODE_OPTIONS: --import tsx
+      - run: pnpm exec pok test conformance
+
+  workerd:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "^26.15.1"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --filter '!@notation/durable-docs'
+      - run: node ./node_modules/vitest/vitest.mjs run --root test/cloudflare-e2e/conformance
+      - run: node ./node_modules/vitest/vitest.mjs run --root test/cloudflare-e2e/host
+      - run: node ./node_modules/vitest/vitest.mjs run --root test/cloudflare-e2e/service
+      - run: node ./node_modules/vitest/vitest.mjs run --root test/cloudflare-e2e/destinations
+      - run: node ./node_modules/vitest/vitest.mjs run --root test/cloudflare-e2e/remote

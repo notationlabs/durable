@@ -95,7 +95,7 @@ export class DurableValueError extends Error {}
 export const durableValueCodec: DurableValueCodec = {
   encode(value) {
     try {
-      return { status: "encoded", canonical: encodeValue(value, "$", new Set()) };
+      return { status: "encoded", canonical: encodeValue(value, "", new Set()) };
     } catch (err) {
       if (!(err instanceof DurableValueError)) throw err;
       return { status: "invalid", message: err.message };
@@ -131,7 +131,7 @@ export function encodeThrownValue(value: unknown): string {
   } catch {
     message = "Thrown value is not a durable value";
   }
-  return encodeValue(new Error(message), "$", new Set());
+  return encodeValue(new Error(message), "", new Set());
 }
 
 /**
@@ -148,6 +148,26 @@ const UNDEFINED_TAG = '{"$type":"undefined"}';
 
 const ERROR_KEYS = new Set(["name", "message", "stack", "code", "cause"]);
 
+/** The error for the value at `path`, which is empty for the encoded value itself. */
+function invalidValue(path: string, problem: string) {
+  return new DurableValueError(
+    path === "" ? `it ${problem}` : `the value at "${path}" ${problem}`
+  );
+}
+
+function propertyPath(path: string, key: string) {
+  if (!/^[\p{ID_Start}$_][\p{ID_Continue}$]*$/u.test(key)) return `${path}[${JSON.stringify(key)}]`;
+  return path === "" ? key : `${path}.${key}`;
+}
+
+/** Generators and some other built-in objects have no class name, but have a tag. */
+function describeInstance(value: object): string {
+  const name: unknown = Object.getPrototypeOf(value)?.constructor?.name;
+  if (typeof name === "string" && name !== "") return `an instance of the class ${name}`;
+  const tag = Object.prototype.toString.call(value).slice("[object ".length, -1);
+  return tag === "Object" ? "an instance of a class without a name" : `an object of the type ${tag}`;
+}
+
 function encodeValue(value: unknown, path: string, ancestors: Set<object>): string {
   if (value === null) return "null";
   switch (typeof value) {
@@ -161,19 +181,19 @@ function encodeValue(value: unknown, path: string, ancestors: Set<object>): stri
       return `{"$type":"bigint","value":"${value}"}`;
     case "number":
       if (!Number.isFinite(value)) {
-        throw new DurableValueError(`${path}: ${value} is not a finite number`);
+        throw invalidValue(path, `is ${value}`);
       }
       // JSON.stringify(-0) is "0".
       return JSON.stringify(value);
     case "object":
       break;
     default:
-      throw new DurableValueError(`${path}: ${typeof value} is not a durable value`);
+      throw invalidValue(path, `is a ${typeof value}`);
   }
 
   // Only cycles are rejected: the same object may appear in sibling branches.
   if (ancestors.has(value)) {
-    throw new DurableValueError(`${path}: reference cycle`);
+    throw invalidValue(path, "contains itself (a reference cycle)");
   }
   ancestors.add(value);
   try {
@@ -192,23 +212,23 @@ function encodeValue(value: unknown, path: string, ancestors: Set<object>): stri
 
 function encodeArray(value: unknown[], path: string, ancestors: Set<object>) {
   if (Object.getPrototypeOf(value) !== Array.prototype) {
-    throw new DurableValueError(`${path}: arrays must not be subclassed`);
+    throw invalidValue(path, "is an instance of a subclass of Array");
   }
   const items: string[] = [];
   for (const key of Reflect.ownKeys(value)) {
     if (key === "length") continue;
     if (typeof key === "symbol") {
-      throw new DurableValueError(`${path}: symbol properties are not durable`);
+      throw invalidValue(path, "has a symbol as a property key");
     }
     if (!isArrayIndex(key, value.length)) {
-      throw new DurableValueError(`${path}.${key}: arrays must only have items`);
+      throw invalidValue(path, `is an array with the extra property "${key}"`);
     }
   }
   for (let i = 0; i < value.length; i++) {
     const itemPath = `${path}[${i}]`;
     const descriptor = Object.getOwnPropertyDescriptor(value, i);
     if (!descriptor) {
-      throw new DurableValueError(`${itemPath}: missing array item`);
+      throw invalidValue(itemPath, "is missing");
     }
     items.push(encodeValue(dataValue(descriptor, itemPath), itemPath, ancestors));
   }
@@ -216,9 +236,9 @@ function encodeArray(value: unknown[], path: string, ancestors: Set<object>) {
 }
 
 function encodeDate(value: Date, path: string) {
-  expectBuiltIn(value, Date.prototype, "dates", path);
+  expectBuiltIn(value, Date.prototype, "Date", path);
   if (Number.isNaN(value.getTime())) {
-    throw new DurableValueError(`${path}: invalid Date`);
+    throw invalidValue(path, "is an invalid Date");
   }
   return `{"$type":"date","value":${JSON.stringify(value.toISOString())}}`;
 }
@@ -228,23 +248,23 @@ function encodeMap(
   path: string,
   ancestors: Set<object>
 ) {
-  expectBuiltIn(value, Map.prototype, "maps", path);
+  expectBuiltIn(value, Map.prototype, "Map", path);
   const entries: string[] = [];
   let i = 0;
   for (const [key, item] of value) {
-    const entryPath = `${path}.entries[${i++}]`;
-    const encodedKey = encodeValue(key, `${entryPath}[0]`, ancestors);
-    entries.push(`[${encodedKey},${encodeValue(item, `${entryPath}[1]`, ancestors)}]`);
+    const entryPath = `${propertyPath(path, "entries")}[${i++}]`;
+    const encodedKey = encodeValue(key, `${entryPath}.key`, ancestors);
+    entries.push(`[${encodedKey},${encodeValue(item, `${entryPath}.value`, ancestors)}]`);
   }
   return `{"$type":"map","entries":[${entries.join(",")}]}`;
 }
 
 function encodeSet(value: Set<unknown>, path: string, ancestors: Set<object>) {
-  expectBuiltIn(value, Set.prototype, "sets", path);
+  expectBuiltIn(value, Set.prototype, "Set", path);
   const values: string[] = [];
   let i = 0;
   for (const item of value) {
-    values.push(encodeValue(item, `${path}.values[${i++}]`, ancestors));
+    values.push(encodeValue(item, `${propertyPath(path, "values")}[${i++}]`, ancestors));
   }
   return `{"$type":"set","values":[${values.join(",")}]}`;
 }
@@ -254,24 +274,23 @@ function encodeSet(value: Set<unknown>, path: string, ancestors: Set<object>) {
  */
 function expectBuiltIn(value: object, proto: object, kind: string, path: string) {
   if (Object.getPrototypeOf(value) !== proto) {
-    throw new DurableValueError(`${path}: ${kind} must not be subclassed`);
+    throw invalidValue(path, `is an instance of a subclass of ${kind}`);
   }
   if (Reflect.ownKeys(value).length > 0) {
-    throw new DurableValueError(`${path}: ${kind} must not have own properties`);
+    throw invalidValue(path, `is a ${kind} with extra properties`);
   }
 }
 
 function encodeObject(value: object, path: string, ancestors: Set<object>) {
   if (!isPlainObject(value)) {
-    const name = Object.getPrototypeOf(value)?.constructor?.name ?? "object";
-    throw new DurableValueError(`${path}: ${name} instances are not plain objects`);
+    throw invalidValue(path, `is ${describeInstance(value)}, not a plain object`);
   }
   const entries: [string, string][] = [];
   for (const key of Reflect.ownKeys(value)) {
     if (typeof key === "symbol") {
-      throw new DurableValueError(`${path}: symbol properties are not durable`);
+      throw invalidValue(path, "has a symbol as a property key");
     }
-    const keyPath = `${path}[${JSON.stringify(key)}]`;
+    const keyPath = propertyPath(path, key);
     const descriptor = Object.getOwnPropertyDescriptor(value, key)!;
     entries.push([key, encodeValue(dataValue(descriptor, keyPath), keyPath, ancestors)]);
   }
@@ -315,13 +334,13 @@ function encodeError(error: Error, path: string, ancestors: Set<object>) {
   if (typeof code === "string") tag.push(["code", JSON.stringify(code)]);
 
   if (Object.hasOwn(error, "cause")) {
-    const cause = encodeOptional(readProperty(error, "cause"), `${path}.cause`, ancestors);
+    const cause = encodeOptional(readProperty(error, "cause"), propertyPath(path, "cause"), ancestors);
     if (cause !== undefined) tag.push(["cause", cause]);
   }
 
   const errors = Object.getOwnPropertyDescriptor(error, "errors");
   if (errors && !errors.enumerable && Array.isArray(errors.value)) {
-    const encoded = encodeOptional(errors.value, `${path}.errors`, ancestors);
+    const encoded = encodeOptional(errors.value, propertyPath(path, "errors"), ancestors);
     if (encoded !== undefined) tag.push(["errors", encoded]);
   }
 
@@ -330,7 +349,7 @@ function encodeError(error: Error, path: string, ancestors: Set<object>) {
     if (ERROR_KEYS.has(key)) continue;
     const descriptor = Object.getOwnPropertyDescriptor(error, key)!;
     if (!("value" in descriptor)) continue;
-    const encoded = encodeOptional(descriptor.value, `${path}.${key}`, ancestors);
+    const encoded = encodeOptional(descriptor.value, propertyPath(path, key), ancestors);
     if (encoded !== undefined) fields.push([key, encoded]);
   }
   if (fields.length > 0) tag.push(["fields", objectLiteral(fields)]);
@@ -358,10 +377,10 @@ function readProperty(error: Error, key: string): unknown {
 /** Reads a property without invoking accessors. */
 function dataValue(descriptor: PropertyDescriptor, path: string) {
   if (!("value" in descriptor)) {
-    throw new DurableValueError(`${path}: accessor properties are not durable`);
+    throw invalidValue(path, "is a getter or setter");
   }
   if (!descriptor.enumerable) {
-    throw new DurableValueError(`${path}: non-enumerable properties are not durable`);
+    throw invalidValue(path, "is a non-enumerable property");
   }
   return descriptor.value;
 }

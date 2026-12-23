@@ -1,0 +1,18 @@
+{
+  "name": "durable-bench-queue",
+  "main": "queue.ts",
+  "compatibility_date": "2026-10-15",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": true },
+  "workers_dev": false,
+  "durable_objects": {
+    "bindings": [
+      { "name": "QUEUE", "class_name": "QueueDispatcher", "script_name": "durable-bench" },
+      { "name": "LEDGER", "class_name": "Ledger", "script_name": "durable-bench" },
+      { "name": "BENCH", "class_name": "Bench", "script_name": "durable-bench" }
+    ]
+  },
+  "queues": {
+    "consumers": [{ "queue": "durable-bench-deliveries", "max_batch_size": 10, "max_batch_timeout": 0 }]
+  }
+}

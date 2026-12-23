@@ -9,24 +9,23 @@ import {
   type ExecutionRecord,
   type Runtime,
   type StoreWaiter,
-} from "@yieldstar/core";
-import { MemoryRuntime } from "@yieldstar/test-runtime";
-import { SqliteRuntime } from "@yieldstar/sqlite-runtime";
-import { testSchema } from "@yieldstar/test-utils";
+} from "@durable/core";
+import { MemoryRuntime } from "@durable/test-runtime";
+import { SqliteRuntime } from "@durable/sqlite-runtime";
+import { testSchema } from "@durable/test-utils";
 import {
   RetryableError,
   WorkflowCancelledError,
   WorkflowJoinError,
   defineStore,
   workflow,
-} from "yieldstar";
-import { withoutVersion } from "./outcome";
-import { liveRecord } from "@yieldstar/runtime-conformance";
+} from "@durable/sdk";
+import { liveRecord } from "@durable/runtime-conformance";
 
 const isBun = "Bun" in globalThis;
 const { createSqliteDb } = isBun
-  ? await import("@yieldstar/sqlite-runtime/bun")
-  : await import("@yieldstar/sqlite-runtime/node");
+  ? await import("@durable/sqlite-runtime/bun")
+  : await import("@durable/sqlite-runtime/node");
 
 const logger = { info() {}, error() {}, warn() {}, debug() {} } as unknown as Logger;
 
@@ -359,8 +358,7 @@ describe.each(runtimes)("cancellation on $name", ({ create }) => {
   /** Runs one delivery under `lease` as the dispatcher would, without acknowledging it. */
   async function run(lease: ExecutionLease) {
     const record = await liveRecord(runtime.executions, lease.executionId);
-    return withoutVersion(
-      await runner.run(
+    return await runner.run(
         {
           workflowId: record.workflowId,
           executionId: lease.executionId,
@@ -372,8 +370,7 @@ describe.each(runtimes)("cancellation on $name", ({ create }) => {
           signal: new AbortController().signal,
           ...(record.cancellation ? { cancellation: record.cancellation } : {}),
         }
-      )
-    );
+      );
   }
 
   async function deliver(executionId = ORDER) {
@@ -703,8 +700,6 @@ describe.each(runtimes)("cancellation on $name", ({ create }) => {
         cancelled("deadlock"),
         expect.objectContaining({ code: "JOINED_EXECUTION_CANCELLED", reason: "deadlock" }),
       ]);
-      expect(await runtime.joins.getWaiters("a")).toEqual([]);
-      expect(await runtime.joins.getWaiters("b")).toEqual([]);
     });
   });
 
@@ -741,7 +736,6 @@ describe.each(runtimes)("cancellation on $name", ({ create }) => {
 
       await cancel(TARGET, { reason: "stuck", force: true });
       expect(await deliver()).toMatchObject({ status: "failed" });
-      expect(await runtime.joins.getWaiters(TARGET)).toEqual([]);
       expect(caught).toEqual([
         expect.objectContaining({ code: "JOINED_EXECUTION_CANCELLED", reason: "stuck" }),
       ]);

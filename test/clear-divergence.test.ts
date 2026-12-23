@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { durableValueCodec, type Runtime } from "@yieldstar/core";
-import type { ObservationMiddlewareFunction, ObservationRequest } from "@yieldstar/http-server";
+import { durableValueCodec, type Runtime } from "@durable/core";
+import type { ObservationMiddlewareFunction, ObservationRequest } from "@durable/http-server";
 import {
   admit,
   backendKinds,
@@ -11,7 +11,7 @@ import {
   sdkKinds,
   serveRoutes,
 } from "./observation-harness";
-import { findLiveRecord } from "@yieldstar/runtime-conformance";
+import { findLiveRecord } from "@durable/runtime-conformance";
 
 afterEach(cleanup);
 
@@ -41,8 +41,8 @@ async function diverge(runtime: Runtime, executionId: string) {
     outcome: {
       status: "diverged",
       code: "NONDETERMINISTIC_REPLAY",
+      message: "Replay diverged",
       stepKey: "charge-v3",
-      workflowVersion: 2,
     },
   });
 }
@@ -50,7 +50,7 @@ async function diverge(runtime: Runtime, executionId: string) {
 const divergence = {
   code: "NONDETERMINISTIC_REPLAY",
   stepKey: "charge-v3",
-  workflowVersion: 2,
+  message: "Replay diverged",
   detectedAt: expect.any(Number),
 };
 
@@ -161,7 +161,7 @@ for (const backendKind of backendKinds) {
       });
     });
 
-    test("poll and list show workflowVersion and divergence, and list filters by diverged", async () => {
+    test("poll and list show divergence, and list filters by diverged", async () => {
       const { runtime } = openBackend(backendKind);
       const { url } = serveRoutes(runtime);
       await admit(runtime, "order-42");
@@ -169,7 +169,7 @@ for (const backendKind of backendKinds) {
       await diverge(runtime, "order-42");
 
       const view = await decoded(await post(url, "poll", { executionId: "order-42" }));
-      expect(view).toMatchObject({ status: "admitted", workflowVersion: 2, divergence });
+      expect(view).toMatchObject({ status: "admitted", divergence });
       const listed = (await decoded(await post(url, "list", { diverged: true }))) as {
         executions: { executionId: string }[];
       };

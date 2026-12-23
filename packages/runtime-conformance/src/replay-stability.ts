@@ -4,10 +4,9 @@ import {
   redeliveryDelay,
   type ExecutionLease,
   type ExecutionListRequest,
-  type HeapStep,
   type Runtime,
   type WorkflowRunOutcome,
-} from "@yieldstar/core";
+} from "@durable/core";
 import { describe, expect, test } from "vitest";
 import { findLiveRecord } from "./records";
 
@@ -52,7 +51,7 @@ type TestContext = {
 };
 
 /**
- * Registers the runtime-adapter suite for replay stability: `HeapClient.listSteps`,
+ * Registers the runtime-adapter suite for replay stability: `HeapClient.readHistory`,
  * step kinds, the recorded workflow version, the `diverged` acknowledgement,
  * `ExecutionClient.clearDivergence` and `list({ diverged })`.
  */
@@ -154,6 +153,7 @@ export function registerReplayStabilityClientConformance({
       await acknowledge(runtime, holder, {
         status: "diverged",
         code: "NONDETERMINISTIC_REPLAY",
+        message: "Replay diverged",
         stepKey,
       })
     ).toEqual({ status: "diverged" });
@@ -179,13 +179,19 @@ export function registerReplayStabilityClientConformance({
     });
   }
 
-  async function steps(runtime: Runtime, executionId: string): Promise<HeapStep[]> {
-    const listed = await runtime.heap.listSteps({ executionId });
-    return [...listed].sort((a, b) => a.stepKey.localeCompare(b.stepKey));
+  async function steps(runtime: Runtime, executionId: string): Promise<string[]> {
+    return [...(await runtime.heap.readHistory({ executionId })).stepKeys].sort();
   }
 
+  async function kindOf(runtime: Runtime, executionId: string, stepKey: string) {
+    return (await runtime.heap.readStep({ executionId, stepKey }))?.meta.kind;
+  }
+
+  /** The version on the execution record, checked against the one `readHistory` returns. */
   async function versionOf(runtime: Runtime, executionId: string) {
-    return (await findLiveRecord(runtime.executions, executionId))?.workflowVersion;
+    const recorded = (await findLiveRecord(runtime.executions, executionId))?.workflowVersion;
+    expect((await runtime.heap.readHistory({ executionId })).workflowVersion).toBe(recorded);
+    return recorded;
   }
 
   async function divergenceOf(runtime: Runtime, executionId: string) {
@@ -200,7 +206,7 @@ export function registerReplayStabilityClientConformance({
 
   describe(`${name} replay stability client conformance`, () => {
     describe("step listing", () => {
-      it("lists every recorded step key with the kind of its latest attempt", async ({
+      it("lists every recorded step key once, and reads the kind of its latest attempt", async ({
         runtime,
         peer,
       }) => {
@@ -213,11 +219,13 @@ export function registerReplayStabilityClientConformance({
         await writeStep(runtime, holder, "legacy");
 
         expect(await steps(peer, "order-42")).toEqual([
-          { stepKey: "charge", kind: "effect" },
-          { stepKey: "legacy" },
-          { stepKey: "reserve-stock", kind: "run" },
-          { stepKey: "wait-courier", kind: "when" },
+          "charge",
+          "legacy",
+          "reserve-stock",
+          "wait-courier",
         ]);
+        expect(await kindOf(peer, "order-42", "charge")).toBe("effect");
+        expect(await kindOf(peer, "order-42", "wait-courier")).toBe("when");
       });
 
       it("stores the kind on the record as meta.kind, and omits it when none was given", async ({
@@ -247,8 +255,8 @@ export function registerReplayStabilityClientConformance({
       }) => {
         await admit(runtime, "order-4");
         await admit(runtime, "order-42");
-        expect(await runtime.heap.listSteps({ executionId: "order-4" })).toEqual([]);
-        expect(await runtime.heap.listSteps({ executionId: "order-unknown" })).toEqual([]);
+        expect((await runtime.heap.readHistory({ executionId: "order-4" })).stepKeys).toEqual([]);
+        expect((await runtime.heap.readHistory({ executionId: "order-unknown" })).stepKeys).toEqual([]);
 
         const [first] = await runtime.executions.claimDue({
           limit: 1,
@@ -256,10 +264,8 @@ export function registerReplayStabilityClientConformance({
           filter: { executionIds: ["order-42"] },
         });
         await writeStep(runtime, first, "reserve-stock", { kind: "run" });
-        expect(await runtime.heap.listSteps({ executionId: "order-4" })).toEqual([]);
-        expect(await steps(runtime, "order-42")).toEqual([
-          { stepKey: "reserve-stock", kind: "run" },
-        ]);
+        expect((await runtime.heap.readHistory({ executionId: "order-4" })).stepKeys).toEqual([]);
+        expect(await steps(runtime, "order-42")).toEqual(["reserve-stock"]);
       });
 
       it("lists nothing for a write a stale lease made", async ({ runtime }) => {
@@ -271,7 +277,7 @@ export function registerReplayStabilityClientConformance({
         expect(await writeStep(runtime, holder, "reserve-stock", { kind: "run" })).toEqual({
           status: "lost",
         });
-        expect(await runtime.heap.listSteps({ executionId: "order-42" })).toEqual([]);
+        expect((await runtime.heap.readHistory({ executionId: "order-42" })).stepKeys).toEqual([]);
       });
 
       it("records the kind of each step recordCancellation writes", async ({ runtime, peer }) => {
@@ -294,10 +300,9 @@ export function registerReplayStabilityClientConformance({
           { stepResponseJson: "{}", meta: { attempt: 1, done: true, kind: "when" } },
           { stepResponseJson: "{}", meta: { attempt: 1, done: true } },
         ]);
-        expect(await steps(peer, "order-42")).toEqual([
-          { stepKey: "charge" },
-          { stepKey: "wait-courier", kind: "when" },
-        ]);
+        expect(await steps(peer, "order-42")).toEqual(["charge", "wait-courier"]);
+        expect(await kindOf(peer, "order-42", "wait-courier")).toBe("when");
+        expect(await kindOf(peer, "order-42", "charge")).toBeUndefined();
       });
     });
 
@@ -307,8 +312,13 @@ export function registerReplayStabilityClientConformance({
         expect(await runtime.executions.get("order-42")).not.toHaveProperty("workflowVersion");
         const holder = await claimOne(runtime, "order-42");
         expect(await runtime.executions.get("order-42")).not.toHaveProperty("workflowVersion");
+        expect(await runtime.heap.readHistory({ executionId: "order-42" })).toEqual({ stepKeys: [] });
 
         await writeStep(runtime, holder, "reserve-stock", { kind: "run", workflowVersion: 2 });
+        expect(await peer.heap.readHistory({ executionId: "order-42" })).toEqual({
+          stepKeys: ["reserve-stock"],
+          workflowVersion: 2,
+        });
         expect(await versionOf(peer, "order-42")).toBe(2);
         const [listed] = (await peer.executions.list()).executions;
         expect(listed).toMatchObject({ executionId: "order-42", workflowVersion: 2 });
@@ -320,7 +330,7 @@ export function registerReplayStabilityClientConformance({
         await writeStep(runtime, first, "reserve-stock", { workflowVersion: 2 });
         await writeStep(runtime, first, "charge", { workflowVersion: 3 });
         expect(
-          await acknowledge(runtime, first, { status: "suspended", workflowVersion: 3 })
+          await acknowledge(runtime, first, { status: "suspended" })
         ).toEqual({ status: "suspended" });
         expect(await versionOf(runtime, "order-42")).toBe(2);
 
@@ -328,11 +338,7 @@ export function registerReplayStabilityClientConformance({
         const second = await lease(runtime, "order-42");
         await writeStep(runtime, second, "ship", { workflowVersion: 4 });
         expect(
-          await acknowledge(runtime, second, {
-            status: "completed",
-            result: null,
-            workflowVersion: 4,
-          })
+          await acknowledge(runtime, second, { status: "completed", result: null })
         ).toEqual({ status: "completed", result: null });
         expect(await versionOf(runtime, "order-42")).toBe(2);
       });
@@ -358,28 +364,13 @@ export function registerReplayStabilityClientConformance({
         expect(await runtime.executions.get("order-42")).not.toHaveProperty("workflowVersion");
       });
 
-      it("records the version with an acknowledgement when no write did", async ({ runtime }) => {
+      it("records no version with an acknowledgement", async ({ runtime }) => {
         await admit(runtime, "order-42");
-        expect(
-          await acknowledge(runtime, await claimOne(runtime, "order-42"), {
-            status: "suspended",
-            workflowVersion: 2,
-          })
-        ).toEqual({ status: "suspended" });
-        expect(await versionOf(runtime, "order-42")).toBe(2);
-
-        await admit(runtime, "order-43");
-        expect(
-          await acknowledge(runtime, await claimOne(runtime, "order-43"), {
-            status: "completed",
-            result: { shipped: true },
-            workflowVersion: 3,
-          })
-        ).toEqual({ status: "completed", result: { shipped: true } });
-        expect(await runtime.executions.get("order-43")).toMatchObject({
+        await acknowledge(runtime, await claimOne(runtime, "order-42"), {
           status: "completed",
-          workflowVersion: 3,
+          result: { shipped: true },
         });
+        expect(await runtime.executions.get("order-42")).not.toHaveProperty("workflowVersion");
       });
 
       it("records the version with recordCancellation", async ({ runtime }) => {
@@ -427,8 +418,8 @@ export function registerReplayStabilityClientConformance({
           await acknowledge(runtime, holder, {
             status: "diverged",
             code: "NONDETERMINISTIC_REPLAY",
+            message: "Replay diverged",
             stepKey: "charge-v3",
-            workflowVersion: 3,
           })
         ).toEqual({ status: "diverged" });
 
@@ -443,7 +434,7 @@ export function registerReplayStabilityClientConformance({
         expect(record!.divergence).toEqual({
           code: "NONDETERMINISTIC_REPLAY",
           stepKey: "charge-v3",
-          workflowVersion: 2,
+          message: "Replay diverged",
           detectedAt: clock.now,
         });
 
@@ -459,7 +450,7 @@ export function registerReplayStabilityClientConformance({
           .toBeNull();
       });
 
-      it("keeps an admitted execution admitted, and defaults the divergence's version to 1", async ({
+      it("keeps an admitted execution admitted", async ({
         runtime,
         clock,
       }) => {
@@ -468,6 +459,7 @@ export function registerReplayStabilityClientConformance({
           await acknowledge(runtime, await claimOne(runtime, "order-42"), {
             status: "diverged",
             code: "STEP_SCHEMA_CHANGED",
+            message: "Replay diverged",
           })
         ).toEqual({ status: "diverged" });
         const record = await findLiveRecord(runtime.executions, "order-42");
@@ -475,24 +467,8 @@ export function registerReplayStabilityClientConformance({
         expect(record).not.toHaveProperty("workflowVersion");
         expect(record!.divergence).toEqual({
           code: "STEP_SCHEMA_CHANGED",
-          workflowVersion: 1,
+          message: "Replay diverged",
           detectedAt: clock.now,
-        });
-      });
-
-      it("takes the version from the outcome when the record has none, and records it", async ({
-        runtime,
-      }) => {
-        await admit(runtime, "order-42");
-        await acknowledge(runtime, await claimOne(runtime, "order-42"), {
-          status: "diverged",
-          code: "NONDETERMINISTIC_REPLAY",
-          stepKey: "charge-v3",
-          workflowVersion: 3,
-        });
-        expect(await runtime.executions.get("order-42")).toMatchObject({
-          workflowVersion: 3,
-          divergence: { workflowVersion: 3 },
         });
       });
 
@@ -508,6 +484,7 @@ export function registerReplayStabilityClientConformance({
         await acknowledge(runtime, holder, {
           status: "diverged",
           code: "NONDETERMINISTIC_REPLAY",
+          message: "Replay diverged",
           stepKey: "charge-v3",
         });
         expect(await claim(runtime)).toEqual([]);
@@ -539,6 +516,7 @@ export function registerReplayStabilityClientConformance({
         await acknowledge(runtime, holder, {
           status: "diverged",
           code: "NONDETERMINISTIC_REPLAY",
+          message: "Replay diverged",
         });
         expect(await runtime.executions.get("order-42")).toMatchObject({
           unacknowledgedDeliveryCount: 1,
@@ -553,6 +531,7 @@ export function registerReplayStabilityClientConformance({
           await acknowledge(runtime, holder, {
             status: "diverged",
             code: "NONDETERMINISTIC_REPLAY",
+            message: "Replay diverged",
           })
         ).toEqual({ status: "lost" });
         expect(await runtime.executions.get("order-42")).not.toHaveProperty("divergence");
@@ -619,12 +598,13 @@ export function registerReplayStabilityClientConformance({
         await acknowledge(runtime, await claimOne(runtime, "order-42"), {
           status: "diverged",
           code: "NONDETERMINISTIC_REPLAY",
+          message: "Replay diverged",
           stepKey: "charge-v4",
         });
         expect(await divergenceOf(runtime, "order-42")).toEqual({
           code: "NONDETERMINISTIC_REPLAY",
           stepKey: "charge-v4",
-          workflowVersion: 1,
+          message: "Replay diverged",
           detectedAt: clock.now,
         });
         expect(await claim(runtime)).toEqual([]);
@@ -750,9 +730,8 @@ export function registerReplayStabilityClientConformance({
             workflowVersion: 2,
             divergence: { code: "NONDETERMINISTIC_REPLAY", stepKey: "charge-v3" },
           });
-          expect(await restarted.heap.listSteps({ executionId: "order-42" })).toEqual([
-            { stepKey: "charge", kind: "run" },
-          ]);
+          expect((await restarted.heap.readHistory({ executionId: "order-42" })).stepKeys).toEqual(["charge"]);
+          expect(await kindOf(restarted, "order-42", "charge")).toBe("run");
           await restarted.executions.requestWake({ executionId: "order-42", wakeAt: START });
           advance(LONG_AFTER);
           expect(await claim(restarted)).toEqual([]);

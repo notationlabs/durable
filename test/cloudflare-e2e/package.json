@@ -1,0 +1,10 @@
+{
+  "name": "durable-cloudflare-e2e",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "1.8.5",
+    "esbuild": "0.28.2",
+    "wrangler": "4.165.0"
+  }
+}

@@ -1,62 +1,45 @@
-# YieldStar 🤘
+# Notation Durable
 
-JavaScript-native distributed workflows.
-
-Write workflows as async generator functions that yield steps. First-class primitives for retries, delays, polling, and durable stores.
-
-## Install
+Notation Durable is a TypeScript workflow and state library that runs locally or anywhere with SQLite.
 
 ```sh
-bun add yieldstar
+npm install @notation/durable pino
 ```
 
-Runtime packages:
-
-- Local execution: `@yieldstar/worker-invoker`, `@yieldstar/sqlite-runtime`
-- HTTP server: `@yieldstar/http-server`, `@yieldstar/worker-invoker`
-
-Select `@yieldstar/sqlite-runtime/bun` for `bun:sqlite` or `@yieldstar/sqlite-runtime/node` for `node:sqlite`.
-
-## Quick Look
-
-Define a workflow that composes steps:
+A workflow is an async generator function made of steps. Durable records the result of each step as it finishes, so a workflow can wait for days and survive a restart without repeating the steps that already finished:
 
 ```ts
-import { workflow } from "yieldstar";
+import { workflow } from "@notation/durable";
+import { sendEmail } from "./email.ts";
 
-export const simple = workflow(async function* (step) {
-  const n = yield* step.run("first", () => 1);
-  yield* step.delay("pause", 1000);
-  return yield* step.run("double", () => n * 2);
+export const onboarding = workflow<{ email: string }>(async function* (step, event) {
+  const { email } = event.params;
+
+  yield* step.run("send-welcome", async () => {
+    await sendEmail(email, "Welcome to Acme");
+  });
+
+  yield* step.delay("wait", 3 * 24 * 60 * 60 * 1000);
+
+  yield* step.run("send-tips", async () => {
+    await sendEmail(email, "Tips for your first week");
+  });
 });
 ```
 
-Retries are explicit and structured:
+The [Quick start](https://notation.dev/durable/core/quickstart) sets up the runtime and the worker process, and starts this workflow. The [documentation](https://notation.dev/durable) covers workflows, stores, deployment and the API.
 
-```ts
-import { RetryableError } from "yieldstar";
+## Packages
 
-yield* step.run("fetch-data", async () => {
-  // e.g. flaky fetch
-  throw new RetryableError("temporary", { maxAttempts: 4, retryInterval: 1000 });
-});
-```
-
-## Learn More
-
-- Full usage, runtimes, APIs, and examples: [packages/yieldstar/README.md](packages/yieldstar/README.md)
-- Runtime families and connectors: [docs/runtimes/index.md](docs/runtimes/index.md)
-- Store connector specification and qualification: [docs/store-connector-spec.md](docs/store-connector-spec.md)
+| Package | Is |
+| --- | --- |
+| [`@notation/durable`](packages/durable) | The library |
+| [`@notation/durable-conformance`](packages/durable-conformance) | Test suites for authors of other runtimes |
 
 ## Contributing
 
-- Please open an issue to discuss significant changes before submitting a PR.
-- See CONTRIBUTING.md for repo layout, dev workflow, testing, and release details.
+Please open an issue to discuss a significant change before you submit a pull request. See [CONTRIBUTING.md](CONTRIBUTING.md) for the repository layout, the development commands and releases.
 
 ## License
 
 MIT
-
-## Author
-
-[Daniel Grant](https://danielgrant.co)

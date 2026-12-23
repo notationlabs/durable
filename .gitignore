@@ -178,3 +178,10 @@ dist
 .DS_Store
 
 .explainers
+
+# Wrangler local state and secrets
+.wrangler
+.dev.vars
+
+# Load suite reports
+test/load/reports
