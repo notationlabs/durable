@@ -19,6 +19,9 @@ export function cachedHeap(
     readHistory(params) {
       return heap.readHistory(params);
     },
+    deleteSteps(params) {
+      return heap.deleteSteps(params);
+    },
     async readStep(params) {
       if (params.executionId !== executionId) return heap.readStep(params);
       const record = known.get(params.stepKey);

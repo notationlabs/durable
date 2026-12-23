@@ -4,6 +4,7 @@ import {
   registerExecutionClientConformance,
   registerJoinClientConformance,
   registerReplayStabilityClientConformance,
+  registerRetentionClientConformance,
   registerStoreClientConformance,
 } from "@durable/runtime-conformance";
 import type { SqliteRuntimeOptions } from "@durable/sqlite-runtime";
@@ -26,7 +27,10 @@ async function create(options?: SqliteRuntimeOptions) {
   }
   const runtimes: RemoteStoreRuntime[] = [];
   const open = async () => {
-    const runtime = await connect(deploymentId, clock ? { clock } : {});
+    const runtime = await connect(deploymentId, {
+      ...(clock ? { clock } : {}),
+      ...(options?.retain ? { retain: options.retain } : {}),
+    });
     runtimes.push(runtime);
     return runtime;
   };
@@ -46,3 +50,4 @@ registerEffectClientConformance({ name, create });
 registerJoinClientConformance({ name, create });
 registerCancellationClientConformance({ name, create });
 registerReplayStabilityClientConformance({ name, create });
+registerRetentionClientConformance({ name, create });

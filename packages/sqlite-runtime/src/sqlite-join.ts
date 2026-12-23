@@ -35,4 +35,12 @@ export class SqliteJoinClient implements JoinClient {
       return result;
     });
   }
+
+  async getWaiters(targetExecutionId: string): Promise<JoinWaiter[]> {
+    return this.joinWaitersDao.getWaiters(targetExecutionId);
+  }
+
+  async deleteWaitersForExecution(executionId: string): Promise<void> {
+    this.joinWaitersDao.deleteExecutionWaiters(executionId);
+  }
 }

@@ -1,6 +1,7 @@
 import { beforeEach, expect, test } from "vitest";
 import type { Logger } from "pino";
 import { DEFAULT_LEASE_DURATION, WorkflowRunner, type WorkflowRouter } from "@durable/core";
+import { liveRecord } from "@durable/runtime-conformance";
 import { MemoryRuntime } from "@durable/test-runtime";
 import { workflow } from "@durable/sdk";
 
@@ -77,7 +78,7 @@ function setup() {
       filter: { executionIds: [executionId] },
     });
     if (!lease) throw new Error(`could not claim "${executionId}"`);
-    const record = (await runtime.executions.get(executionId))!;
+    const record = await liveRecord(runtime.executions, executionId);
     const outcome = await runner.run(
       { workflowId: record.workflowId, executionId, params: record.params, context: record.context },
       { lease, signal: new AbortController().signal, deadline: now + handOverAfter }

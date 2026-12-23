@@ -382,7 +382,7 @@ export async function runLoad(target: LoadTarget, options: LoadOptions): Promise
     const lags: { kind: LoadKind; lag: number }[] = [];
     for (const { view, kind } of views.values()) {
       ended[view.status] = (ended[view.status] ?? 0) + 1;
-      if (TERMINAL.has(view.status)) {
+      if (view.status === "completed" || view.status === "failed" || view.status === "cancelled") {
         lags.push({ kind, lag: view.updatedAt - view.admittedAt - loadKinds[kind].delayMs });
       }
     }
@@ -459,7 +459,7 @@ async function collect(sdk: LoadSdk, roots: Map<string, LoadKind>, limit: number
       if (kind) {
         found++;
         views.set(view.executionId, { view, kind });
-      } else if (view.parent && roots.has(view.parent.executionId)) {
+      } else if (view.status !== "pruned" && view.parent && roots.has(view.parent.executionId)) {
         views.set(view.executionId, { view, kind: "child" });
       }
     }

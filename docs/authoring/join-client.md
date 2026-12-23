@@ -4,13 +4,14 @@
 
 ## The JoinClient contract
 
-`JoinClient` defines one method, `join(waiter)`, which inspects the target execution and records a `JoinWaiter` when still active. Call `readJoinTarget` from `@notation/durable/runtime` to compute the `JoinResult`:
+`JoinClient` inspects the target execution and records a `JoinWaiter` when still active. Call `readJoinTarget` from `@notation/durable/runtime` to compute the `JoinResult`. `getWaiters` lists the waiters on a target, and `deleteWaitersForExecution` deletes the waiters a pruned joiner holds:
 
 | Target state | Result |
 | :--- | :--- |
 | Terminal | Returns `{ status: "terminal", outcome }` and registers no waiter |
 | Active or suspended | Returns `{ status: "waiting" }` and registers the waiter |
 | Missing | Returns `{ status: "not-found" }` and registers no waiter |
+| Pruned | Returns `{ status: "pruned" }` and registers no waiter |
 
 Completed, failed, and cancelled targets resolve as terminal, while admitted, running, and suspended targets keep waiting. Repeating `join` for the same target and caller step keeps a single waiter row and triggers no extra wake.
 

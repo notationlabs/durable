@@ -34,19 +34,20 @@ function createSdk() {
 // Cloudflare bills one millionth of a dollar for each row written. A change
 // that raises one of these counts makes an execution cost more.
 
-test("an execution with one step writes 12 rows and the alarm once", async () => {
+test("an execution with one step writes 13 rows and the alarm once", async () => {
   // 5 for the execution and its four index entries, 2 for the claim, 1 for
   // the recorded workflow version, 1 for the step record, 1 for the
-  // workflow's result and 2 for the outcome.
+  // workflow's result, 2 for the outcome and 1 for the unpruned-terminal
+  // index entry.
   expect(await rowsWritten({ workflowId: "steps", params: { steps: 1 } })).toEqual({
-    rows: 12,
+    rows: 13,
     alarmWrites: 1,
   });
 });
 
 test("each further step writes one row", async () => {
   expect(await rowsWritten({ workflowId: "steps", params: { steps: 21 } })).toEqual({
-    rows: 32,
+    rows: 33,
     alarmWrites: 1,
   });
 });
@@ -61,5 +62,5 @@ test("each delay writes 7 rows and the alarm twice", async () => {
   // first delay writes one more row, for the status index.
   expect((four.rows - one.rows) / 3).toBe(7);
   expect((four.alarmWrites - one.alarmWrites) / 3).toBe(2);
-  expect(one).toEqual({ rows: 19, alarmWrites: 3 });
+  expect(one).toEqual({ rows: 20, alarmWrites: 3 });
 });

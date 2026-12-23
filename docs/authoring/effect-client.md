@@ -29,6 +29,7 @@ Every method on `EffectClient` maps to pure validation and state-transition help
 | `settle` | `prepareEffectSettle`, `settleEffect`, `effectNotFound` |
 | `watch` | `prepareEffectWatch`, `effectNotFound` |
 | `getEffect` | `toEffectRecord` |
+| `deleteWaitersForExecution` | Deletes every waiter the execution holds, for a pruned execution |
 
 The adapter runs validation via the `prepare*` helpers, then performs the storage read and conditional write inside one atomic transaction:
 

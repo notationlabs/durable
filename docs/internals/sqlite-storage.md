@@ -73,7 +73,7 @@ Three tables apply additive `ALTER TABLE` upgrades automatically when opening an
 
 | Table | Startup column upgrade |
 | :--- | :--- |
-| `executions` | Adds `parent_detached`, cancellation, `expired_delivery_count`, lease, `workflow_version` and `divergence_*` columns, plus parent and diverged indexes, if missing |
+| `executions` | Adds `parent_detached`, cancellation, `expired_delivery_count`, lease, `workflow_version`, `divergence_*`, `pruned_at`, `prune_cleanup_pending` and `prune_execution_stores` columns, plus parent, diverged, expired and pending-cleanup indexes, if missing |
 | `step_responses` | Adds `step_kind` if missing |
 | `start_requests` | Adds `detached` column with default `0` if missing |
 | `effect_conflicts` | Adds `status` and `conflicting_status` columns with default `'settled'` if missing |

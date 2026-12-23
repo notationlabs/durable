@@ -14,6 +14,7 @@ A custom runtime extends `Runtime` and accepts `RuntimeOptions`:
 export interface RuntimeOptions {
   clock?: () => number;
   requireStepKeys?: boolean;
+  retain?: RetentionOptions;
 }
 
 export abstract class Runtime {
@@ -25,6 +26,7 @@ export abstract class Runtime {
   abstract readonly stores: StoreClient;
   declare readonly wakes?: RuntimeWakes;
   readStepRecords?(executionId: string): Promise<StepRecordCopy>;
+  prune(options?: { limit?: number }): Promise<PruneResult>;
 }
 
 export type ExecutionWakeListener = (executionId?: string) => void;
@@ -46,8 +48,10 @@ export type StepRecordCopy = ReadonlyMap<string, HeapRecord | null>;
 | `stores` | Versioned durable state stores and store waiters |
 | `wakes` | Optional. Calls each listener when an execution may have become due, with the execution's ID when it is known. `subscribe` returns a function that removes the listener |
 | `readStepRecords` | Optional. Returns the latest record of each step of an execution, by step key. A `null` record was left out, and a read of that step goes to `heap` |
+| `retain` | Optional. Validated retention policy. Without it, `prune` only finishes cleanups that are already pending |
+| `prune` | Runs one pruning pass: tombstones expired executions under `retain`, then cleans pending tombstones |
 
-`SqliteRuntime` and `MemoryRuntime` default `options.clock` to `Date.now`.
+`SqliteRuntime` and `MemoryRuntime` default `options.clock` to `Date.now`. See [Execution Retention](../core/retention.md).
 
 ## Client contracts
 
@@ -196,7 +200,7 @@ export type ExecutionReleaseResult = { status: "released" } | LeaseLost;
 
 export interface ExecutionClient {
   admit(request: ExecutionAdmissionRequest): Promise<ExecutionAdmissionResult>;
-  get(executionId: string): Promise<ExecutionRecord | undefined>;
+  get(executionId: string): Promise<ExecutionRecord | PrunedExecutionRecord | undefined>;
   list(request?: ExecutionListRequest): Promise<ExecutionListPage>;
   start(request: ExecutionStartRequest): Promise<ExecutionStartResult>;
   cancel(request: ExecutionCancelRequest): Promise<ExecutionCancelResult>;
@@ -221,6 +225,11 @@ export interface ExecutionClient {
     outcome: WorkflowRunOutcome;
   }): Promise<ExecutionAcknowledgeResult>;
   clearDivergence(executionId: string): Promise<ExecutionClearDivergenceResult>;
+  prune(request: { retain: RetentionOptions; limit: number }): Promise<PrunedExecutionRecord[]>;
+  listPendingPrunes(request: {
+    limit: number;
+  }): Promise<{ executionId: string; deleteExecutionStore: boolean }[]>;
+  finishPrune(executionId: string): Promise<void>;
 }
 ```
 
@@ -255,6 +264,8 @@ export abstract class HeapClient {
   abstract readHistory(params: {
     executionId: string;
   }): Promise<{ stepKeys: string[]; workflowVersion?: number }>;
+
+  abstract deleteSteps(params: { executionId: string }): Promise<void>;
 
   abstract writeStep(params: {
     lease: ExecutionLease;
@@ -587,16 +598,20 @@ export type JoinWaiter = {
 export type JoinResult =
   | { status: "terminal"; outcome: ExecutionOutcome }
   | { status: "waiting" }
-  | { status: "not-found" };
+  | { status: "not-found" }
+  | { status: "pruned" };
 
 export type WorkflowJoinErrorCode =
   | "JOINED_EXECUTION_FAILED"
   | "JOINED_EXECUTION_CANCELLED"
   | "JOIN_TARGET_NOT_FOUND"
+  | "JOIN_TARGET_PRUNED"
   | "JOIN_SELF";
 
 export interface JoinClient {
   join(waiter: JoinWaiter): Promise<JoinResult>;
+  getWaiters(targetExecutionId: string): Promise<JoinWaiter[]>;
+  deleteWaitersForExecution(executionId: string): Promise<void>;
 }
 ```
 

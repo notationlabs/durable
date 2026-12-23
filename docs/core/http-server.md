@@ -84,7 +84,7 @@ export const ownExecutionsOnly: ObservationMiddlewareFunction = async (req, requ
 | `/list` | Returns a cursor-paginated `ExecutionViewPage` |
 | `/cancel` | Records a cancellation request and returns active or terminal view |
 | `/clear-divergence` | Removes a parked execution's divergence and makes it due now |
-| `/events` | Deprecated wait endpoint kept for legacy callers |
+| `/events` | Deprecated wait endpoint kept for legacy callers; `410` `EXECUTION_PRUNED` for a pruned execution |
 
 See [`@notation/durable/http`](../reference/http.md) for the complete `createRoutes` options, request schemas, and HTTP status code tables.
 

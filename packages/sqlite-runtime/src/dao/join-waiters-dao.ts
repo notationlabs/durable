@@ -47,6 +47,21 @@ export class JoinWaitersDao {
       });
   }
 
+  getWaiters(targetExecutionId: string): JoinWaiter[] {
+    return this.db
+      .query<JoinWaiterRow>(
+        `SELECT target_execution_id, execution_id, step_key FROM join_waiters
+         WHERE target_execution_id = $targetExecutionId
+         ORDER BY execution_id, step_key`
+      )
+      .all({ $targetExecutionId: targetExecutionId })
+      .map((row) => ({
+        targetExecutionId: row.target_execution_id,
+        executionId: row.execution_id,
+        stepKey: row.step_key,
+      }));
+  }
+
   getWaitingExecutionIds(targetExecutionId: string): string[] {
     return this.db
       .query<JoinWaiterRow>(
@@ -63,6 +78,13 @@ export class JoinWaitersDao {
         `DELETE FROM join_waiters WHERE execution_id = $executionId AND step_key = $stepKey`
       )
       .run({ $executionId: executionId, $stepKey: stepKey });
+  }
+
+  /** Deletes the waiters registered on a target, in its tombstone write. */
+  deleteTargetWaiters(targetExecutionId: string) {
+    this.db
+      .query(`DELETE FROM join_waiters WHERE target_execution_id = $targetExecutionId`)
+      .run({ $targetExecutionId: targetExecutionId });
   }
 
   deleteExecutionWaiters(executionId: string) {

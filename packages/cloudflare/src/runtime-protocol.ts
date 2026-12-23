@@ -52,10 +52,12 @@ export type ObjectMessage =
 const READS: ReadonlySet<string> = new Set([
   "executions.get",
   "executions.list",
+  "executions.listPendingPrunes",
   "effects.getEffect",
   "heap.readStep",
   "heap.readHistory",
   "heap.readSteps",
+  "joins.getWaiters",
   "stores.readStore",
   "stores.getAppliedStoreStep",
   "stores.listStores",

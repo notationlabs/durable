@@ -15,6 +15,7 @@ import { createWorkflowInvoker } from "@durable/test-invoker";
 import { MemoryRuntime } from "@durable/test-runtime";
 import { WorkflowStartError, createLocalSdk, workflow } from "@durable/sdk";
 import { ISOLATED_DELIVERIES } from "./isolated-test-invoker";
+import { findLiveRecord } from "@durable/runtime-conformance";
 
 const logger = { info() {}, error() {}, warn() {} } as unknown as Logger;
 
@@ -334,7 +335,7 @@ test("a throwing ExecutionClient.start rejects the delivery, and the dispatcher 
 
   expect(caught).toBe(false);
   expect(await readStep(executionId, "ship")).toBeNull();
-  const record = await runtime.executions.get(executionId);
+  const record = await findLiveRecord(runtime.executions, executionId);
   expect(record).toMatchObject({
     status: "admitted",
     unacknowledgedDeliveryCount: 1,
@@ -344,7 +345,7 @@ test("a throwing ExecutionClient.start rejects the delivery, and the dispatcher 
   advance(redeliveryDelay(1));
   await dispatcher.tick();
   await dispatcher.drain();
-  expect((await runtime.executions.get(executionId))?.outcome).toEqual({
+  expect((await findLiveRecord(runtime.executions, executionId))?.outcome).toEqual({
     status: "completed",
     result: { executionId: "target-1" },
   });
