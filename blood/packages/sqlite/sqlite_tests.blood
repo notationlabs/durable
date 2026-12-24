@@ -93,3 +93,37 @@ test "threads that share a connection don't mix their transactions" {
         }
     }
 }
+
+test "a statement runs again after a failure and after a change of the tables" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("durable-sqlite")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = std.path.join(dir.path(), "test.db")
+        provide { File(file, .{}), durable_db.Over } {
+            sql.exec_script("CREATE TABLE t(n INTEGER PRIMARY KEY)")?
+            let add = "INSERT INTO t (n) VALUES (?)"
+            assert sql.exec(add, [.Int(1)])? == 1
+            assert (try sql.exec(add, [.Int(1)])) == .Err(.UniqueViolation)
+            assert sql.exec(add, [.Int(2)])? == 1
+            sql.exec_script("ALTER TABLE t ADD COLUMN m INTEGER DEFAULT 7")?
+            assert sql.exec(add, [.Int(3)])? == 1
+            // Another connection changes the tables.
+            provide { File(file, .{}), durable_db.Over } {
+                sql.exec_script("CREATE TABLE other(n INTEGER); CREATE INDEX t_m ON t(m)")?
+            }
+            assert sql.exec(add, [.Int(4)])? == 1
+            assert sql.scalar<i64>("SELECT count(*) FROM t WHERE m = 7", [])? == 4
+        }
+    }
+}
+
+test "a connection runs more different statements than it keeps" {
+    provide { Memory, durable_db.Over } {
+        sql.exec_script("CREATE TABLE t(a INTEGER PRIMARY KEY)")?
+        for _ in 0..2 {
+            for i in 0..MOST_STATEMENTS + 10 {
+                assert sql.scalar<i64>("SELECT $i + count(*) FROM t", [])? == i.to_i64()
+            }
+        }
+    }
+}
