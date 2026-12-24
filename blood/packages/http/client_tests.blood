@@ -3,7 +3,7 @@ namespace durable_http
 // The client against the routes, over a real socket. probes/http checks both
 // against the TypeScript library.
 
-@derive(std.Json, Eq, std.Show)
+@derive(Copy, std.Json, Eq, std.Show)
 priv struct Receipt {
     total: u64
 }
@@ -38,7 +38,7 @@ priv fn run_server(options: RouteOptions, ready: std.sync.Channel<http.ServerHan
     } catch {
         BadRouteOptions { message } => std.Log.error(message),
         std.sys.IoError { path, .. } => std.Log.error(path),
-        _ => std.Log.error("route conflict"),
+        e => std.Log.error("$e"),
     }
     std.sync.Channel.close(ready)
 }

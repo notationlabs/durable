@@ -296,7 +296,7 @@ priv fn send(
     c: Client,
     route: str,
     body: str,
-) -> http.ClientResponse needs { http.Client } fails { RouteError, Unreachable } {
+) -> http.ClientResponse needs { http.Client } fails { Unreachable } {
     let options = http.RequestOptions {
         bearer: c.bearer.clone(),
         headers: c.headers.clone(),

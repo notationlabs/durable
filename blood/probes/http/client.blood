@@ -16,7 +16,7 @@ struct CardDeclined {
     pence: u64
 }
 
-pub fn main() needs { std.sys.Env, std.sys.Stdio } {
+pub fn main() needs { std.sys.Env } {
     let url = std.os.args().get_cloned(0) ?? ""
     let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(config) } {
@@ -37,7 +37,7 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio } {
 
 fn say(ok: bool, what: str) needs { std.sys.Stdio } {
     let mark = if ok { "ok" } else { "FAIL" }
-    std.sys.Stdio.write_out("$mark $what\n") catch { std.sys.IoError { .. } => {} }
+    std.sys.Stdio.write_out("$mark $what\n") catch { std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("can't write to $path") }
 }
 
 fn start(
