@@ -1,10 +1,6 @@
 namespace refused
 
-fn run_the_worker(options: durable.DispatcherOptions) needs { durable_db.Connection, durable_host.Live } fails { durable.Infrastructure } {
-    durable.work(options) { worker => try serve(worker) }?
-}
-
-fn serve(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Live } fails { durable.Infrastructure } {
+fn work(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Live } fails { durable.Infrastructure } {
     provide { durable.Worker } {
         worker.run()?
     }
