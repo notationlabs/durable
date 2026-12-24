@@ -996,8 +996,11 @@ pub layer Step.Live: Step needs { Heap, Clock } {
             r.branch_raised(mut group, branch)
         }
         if decided is .Some(decision) {
-            // A write that fails has ended the delivery.
-            try { write_attempt(state, group.step, true, decision, .None)? } catch { Stopped {} => {} }
+            let written = try write_attempt(state, group.step, true, decision, .None)
+            if written.is_err() {
+                // `write_attempt` has stored why the delivery ends.
+                return
+            }
         }
     }
 
