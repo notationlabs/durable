@@ -105,9 +105,31 @@ pub struct Progress {
 /// the branches that waited for a place among the calls.
 pub fn Progress.returned(mut p: Progress, position: str) {
     p.flying = p.flying.filter { f => f.position != position }
-    p.skipped = p.skipped.filter { s =>
-        s.why is .Lost || (!position.starts_with(s.prefix) && !(s.why is .Call && !p.flying.any { f => f.position.starts_with(s.prefix) }))
+    let has_calls: Set<str> = Set.new()
+    for f in p.flying {
+        for prefix in branches_around(f.position) {
+            has_calls.insert(prefix.clone())
+        }
     }
+    p.skipped = p.skipped.filter { s =>
+        s.why is .Lost || (!position.starts_with(s.prefix) && !(s.why is .Call && !has_calls.contains(s.prefix)))
+    }
+}
+
+/// The start of the positions in each branch that the step at `position` is in, such
+/// as `3.0.` and `3.0.1.2.` for `3.0.1.2.5`.
+pub fn branches_around(position: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let dots: u64 = 0
+    for i in 0..position.len() {
+        if position.byte(i) == '.' {
+            dots += 1
+            if dots % 2 == 0 {
+                out.push(position[0..i + 1].clone())
+            }
+        }
+    }
+    out
 }
 
 pub fn Progress.is_flying(p: Progress, position: str) -> bool {
@@ -155,6 +177,16 @@ pub struct Group {
     pub failed_first: Option<u64> = .None
     /// Whether the workflow has to run again at once.
     pub again: bool = false
+    /// The nodes that the next node of a graph depends on.
+    pub depends_on: Vec<u64> = []
+    /// The nodes that this run needs for its call. With `.None` it can need any node.
+    pub wanted: Option<Set<u64>> = .None
+}
+
+/// Whether this run has to enter `branch`. It is checked before `Step.enter_branch`,
+/// because a run for one call leaves out most nodes of a large graph.
+pub fn Group.wants(g: Group, branch: u64) -> bool {
+    if g.wanted is .Some(wanted) { wanted.contains(branch) } else { true }
 }
 
 pub fn Group.prefix(g: Group, branch: u64) -> str {
