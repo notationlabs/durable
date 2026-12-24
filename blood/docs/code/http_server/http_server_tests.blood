@@ -22,6 +22,7 @@ test "users see only their own executions" {
         std.sys.Clock.Fixed,
         durable.Random.Sequence,
         std.Log.Null,
+        durable.Shutdown.Never,
         durable_sqlite.Memory,
         durable.Clock.Manual,
         durable.Stored,

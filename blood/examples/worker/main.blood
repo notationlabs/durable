@@ -19,7 +19,7 @@ priv layer Warehouse.Slow: Warehouse needs { std.sys.Clock, std.sys.Stdio } {
 }
 
 /// Runs the workflow on one thread.
-priv fn serve(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Live } fails { durable.Infrastructure } {
+priv fn serve(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Serving } fails { durable.Infrastructure } {
     provide { durable.Worker, Warehouse.Slow, Warehouse.Recorded, ship.Route } {
         worker.run()?
     }
@@ -46,7 +46,7 @@ pub fn main() fails {
     durable.NoResult,
     std.tasks.Cancelled,
 } {
-    provide { std.sys.SystemEnv, durable_host.Live } {
+    provide { std.sys.SystemEnv, durable_host.Serving } {
         let args = std.os.args()
         if args.len() != 2 {
             fail durable.Infrastructure { message: "usage: ship FILE ORDER" }

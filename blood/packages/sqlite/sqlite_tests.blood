@@ -127,3 +127,26 @@ test "a connection runs more different statements than it keeps" {
         }
     }
 }
+
+priv fn open_and_close(path: str) needs { std.sys.Fs, std.sys.Clock } fails { durable.Infrastructure } {
+    let options = Options {}
+    close_pool(open_file_pool(path, options)?)
+}
+
+test "a file that can't be opened has a reason" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("durable-sqlite")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let text = std.path.join(dir.path(), "notes.txt")
+        std.sys.write_text(text, std.text.repeat("Not a database. ", 100))?
+        let cases = [
+            (text.clone(), "not a SQLite 3 database"),
+            (std.path.join(text, "app.db"), "it can't be created, read or written"),
+            (dir.path().clone(), "it can't be created, read or written"),
+        ]
+        for (path, reason) in cases {
+            assert (try open_and_close(path)) is .Err(e) && e.message == "can't open the database \"$path\": $reason"
+        }
+        open_and_close(std.path.join(dir.path(), "new/folder/app.db"))?
+    }
+}

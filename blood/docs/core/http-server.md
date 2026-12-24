@@ -77,7 +77,22 @@ pub layer OwnExecutionsOnly: durable_http.Observation needs { durable.Executions
 
 `serve` needs `durable.Executions`, so the program provides the database around it. The example [`blood/examples/server`](../../examples/server/main.blood) is a complete program, with a worker in the same process.
 
-`durable_http.serve` returns when the program is [told to stop](../environments/running-a-program.md#stopping-a-program), after it has answered the requests that have begun. `durable_http.serve_with_handle` gives you the handle of the server instead, to stop it yourself.
+`durable_http.serve` returns when the program is [told to stop](../environments/running-a-program.md#stopping-a-program), after it has answered the requests that have begun. `durable.Shutdown` is the service that says so. The bundle `durable_host.Serving` has a layer for it that receives SIGTERM and Ctrl-C.
+
+### The address
+
+The server accepts connections only from the same computer, because `http.ServerConfig` has the address `127.0.0.1` by default. In a container, or for clients on other computers, set `addr` too:
+
+```blood [every_address.blood]
+/// Accepts connections from other computers too.
+pub fn every_address(port: u16) -> http.ServerConfig {
+    http.ServerConfig { addr: http.ANY_ADDR, port }
+}
+```
+
+The server logs its address when it starts, such as `Listening on http://0.0.0.0:8080`.
+
+`durable_http.serve_with_port` also calls a function of yours with the port. A test can then use the port `0`, for which the system chooses a free port.
 
 ## The layers
 
@@ -106,6 +121,8 @@ The routes, bodies and error codes are the same as in TypeScript, so a client in
 ## Long waits
 
 `/wait` keeps the connection open until the execution ends or `max_wait` has passed. It then responds `timed-out`, and the SDK sends another request.
+
+The server also responds `timed-out` to every open wait when the program has to stop. If another process serves the same address, such as one behind the same load balancer, the next request goes there. Otherwise the wait of the client fails, because it can't connect.
 
 | Option | Default | Description |
 | :--- | :--- | :--- |
@@ -162,7 +179,7 @@ A program that provides no `Observation` layer doesn't compile. In TypeScript, t
 
 ```blood [refused/no_policy.blood]
 provide { durable_http.Trigger.Admit } {
-    durable_http.serve_with_handle(.{ base_path: "/durable" }, http.ServerConfig { port: 8080 }) { _ => {} }?
+    durable_http.serve(.{ base_path: "/durable" }, http.ServerConfig { port: 8080 })?
 }
 ```
 

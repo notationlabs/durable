@@ -19,7 +19,7 @@ Each thread calls a function of yours, which provides the layers and calls `work
 
 ```blood [main.blood]
 /// Runs workflows on one thread.
-priv fn work(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Live } fails { durable.Infrastructure } {
+priv fn work(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Serving } fails { durable.Infrastructure } {
     provide { durable.Worker, Email.Printed, approval.Email.Recorded, approval.expense.Route } {
         worker.run()?
     }
@@ -39,9 +39,9 @@ The worker checks these layers when it starts. If a layer `Recorded` is missing,
 This program serves the [HTTP routes](../core/http-server.md) and runs the workflows. `all` runs both, and returns when both have ended:
 
 ```blood [main.blood]
-provide { durable_sqlite.File(args[0], .{}) } {
+provide { durable_host.Signals, durable_sqlite.File(args[0], .{}) } {
     let _ = all {
-        listen(port.to_u16())?,
+        listen(port)?,
         durable.work(options) { worker => try work(worker) }?,
     }
 }
@@ -51,14 +51,22 @@ The threads of the worker and the server share the database connection. `listen`
 
 ```blood [main.blood]
 /// Serves the routes until the program has to stop.
-priv fn listen(port: u16) needs { durable_db.Connection, durable_host.Live } fails { durable.Infrastructure } {
+priv fn listen(port: u16) needs { durable_db.Connection, durable_host.Serving } fails { durable.Infrastructure } {
     provide { durable.Client, durable_http.Trigger.Admit, Everybody } {
         durable_http.serve(.{ base_path: "/durable" }, http.ServerConfig { port })?
     }
 }
 ```
 
-`main` provides `durable_host.Live` around both, and `std.sys.SystemEnv` to read its arguments. The bundle `durable_host.Live` has the threads, files, network and clock of the computer, prints log events on stderr, and receives the signals that stop the program.
+`main` provides `durable_host.Live` around this, and `std.sys.SystemEnv` to read its arguments. These layers of `durable_host` connect a program to the computer:
+
+| Layer | What it does |
+| :--- | :--- |
+| `durable_host.Live` | A bundle with the threads, files, network and clock of the computer. It prints log events on stderr |
+| `durable_host.Signals` | Lets SIGTERM and Ctrl-C [stop](#stopping-a-program) the worker and the server |
+| `durable_host.Serving` | A bundle with both |
+
+This program provides `Signals` only where it serves, because it also has the command `approve`, which ends by itself. A program that only serves provides `Serving` in `main`, as the [Quickstart](../core/quickstart.md) does.
 
 Build it, and start it with a file and a port:
 
@@ -93,11 +101,35 @@ An operation that never returns keeps its thread for ever. Durable can't stop it
 
 If a call takes longer than `stop_ms`, which is 20 seconds by default, the worker releases its lease and ends the program with the exit status 1. Another process then makes the call again. Set `stop_ms` below the time that your system waits before it kills a program. A second signal ends the program at once.
 
+The server answers open requests to `/wait` with `timed-out` before it stops, so a [client](../core/http-server.md#long-waits) can ask another process.
+
 In TypeScript, you call `dispatcher.stop()` in a signal handler of your own. It waits for the whole delivery, and not only for the call.
 
 The worker also stops if its scope is cancelled, for example because another branch of `race` has ended. It then lets the running deliveries finish.
 
-To stop for another reason, write a layer for `durable.Shutdown`. `durable.Shutdown.Never` is a layer for programs without signals.
+### Which bundle to provide
+
+`durable_host.Signals` keeps SIGTERM and Ctrl-C from ending the program, so that the worker and the server can stop in an orderly way. A program that calls neither `durable.work` nor `durable_http.serve` provides `durable_host.Live`, and the signals end it at once as usual. An example is a job that calls `durable.dispatch_due`, or a tool that starts an execution and waits for it.
+
+`durable.Shutdown` is the service that tells the worker and the server to stop, and `Signals` is a layer for it. The compiler therefore refuses a worker with only `Live`:
+
+::dont[The worker can't be told to stop]
+
+```blood [refused/no_signals.blood]
+fn work(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Live } fails { durable.Infrastructure } {
+    provide { durable.Worker } {
+        worker.run()?
+    }
+}
+```
+
+```text [refused/no_signals.txt]
+layer `durable.Step.HandsOver` needs `durable.Shutdown`, which nothing provides here
+```
+
+::
+
+To stop for another reason, write a layer for `durable.Shutdown`. `durable.Shutdown.Never` is a layer for programs that nothing has to stop, such as a test.
 
 ### After a crash
 

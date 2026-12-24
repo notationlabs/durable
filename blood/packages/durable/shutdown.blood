@@ -1,7 +1,7 @@
 namespace durable
 
 /// Says when the program has to stop, so that a worker can hand over what it has.
-/// `durable_host.Live` has a layer for it that knows the signals of the system.
+/// The bundle `durable_host.Serving` has a layer for it that knows the signals of the system.
 pub shareable service Shutdown {
     fn is_requested() -> bool
     /// Ends the program, because a call goes on for too long after the request.

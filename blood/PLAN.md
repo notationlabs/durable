@@ -223,13 +223,13 @@ These differences from TypeScript come from the runtime:
 A program with a worker looks like this. `docs/core/quickstart.md` has the whole program:
 
 ```blood
-fn serve(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Live } fails { durable.Infrastructure } {
+fn serve(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Serving } fails { durable.Infrastructure } {
     provide { durable.Worker, Email.Printed, Email.Recorded, onboarding.Route } {
         worker.run()?
     }
 }
 
-provide { durable_host.Live, durable_sqlite.File(FILE, .{}) } {
+provide { durable_host.Serving, durable_sqlite.File(FILE, .{}) } {
     durable.work(.{ concurrency: 2 }) { worker => try serve(worker) }?
 }
 ```
@@ -255,7 +255,8 @@ provide { durable_host.Live, durable_sqlite.File(FILE, .{}) } {
 - `Step.HandsOver` suspends the execution before its next call, and makes it due at once. The call in progress is recorded first. An execution that is handed over doesn't wait for a lease or for the delay of a released delivery.
 - A workflow with a long part without calls, such as many updates of a store, isn't interrupted. It ends its delivery, or `stop_ms` passes.
 - A thread can't be stopped from outside. After `stop_ms` the worker therefore releases the leases that are left and calls `exit(1)`. The call in progress may be made twice, as after a crash.
-- On Linux the signals have to be watched before other threads start. A program therefore provides `durable_host.Live` in `main`, outside `durable.work`.
+- On Linux the signals have to be watched before other threads start. A program therefore provides `durable_host.Signals` in `main`, outside `durable.work`.
+- The layer `Signals` keeps the signals from ending the program, and only `durable.work` and `durable_http.serve` react to them. So it isn't in `durable_host.Live`, but in the bundle `durable_host.Serving`. A worker with only `Live` doesn't compile, because nothing provides `durable.Shutdown`. The opposite mistake, a tool that provides `Serving` and never serves, isn't found.
 - The signals were tested on macOS only, with `examples/worker/stop.sh` and `examples/server/check.sh`.
 
 **The router is a chain of layers for the same service.** Each `<fn>.Route` answers for its own workflow and calls the `Router` below it. A duplicate ID and a missing `Recorded` are found through the same chain. A router that the app writes with a `match` still works. It doesn't report a missing `Recorded` at the start, but its workflows end their deliveries with an error before they make a call.
@@ -316,6 +317,7 @@ let dispatcher = durable.Dispatcher.new(.{
 - **`bsqlite` checked the whole file after each commit of another connection.** With several connections, each write therefore took longer as the file grew. `durable_sqlite` now lets `open_rw` check the file once, and then uses `open_rw_trusted`, which doesn't check it again. Damage that happens to the file while a program runs is found later than before, or not at all. `synchronous` and the journal are the same. `probes/sqlite/stress.sh` and `examples/worker/kill.sh` found no lost write.
 - **An `UPDATE` or `DELETE` finds its rows with a `SELECT` first**, because `bsqlite` uses an index only for a `SELECT`. In a table of 20,000 rows, deleting by an indexed column took 53 ms, and by rowid less than 0.1 ms.
 - `bsqlite` doesn't use an index that has a `WHERE`. It also sorts every match for `ORDER BY a, b LIMIT n`, even if an index on `a` gives the same order.
+- **A write that waits for another process blocks the reads of its program too**, because it keeps the shared connection for up to `busy_ms`. In a test, a read waited 1.3 s behind it. We keep the shared connection, because it is faster, and the transactions of Durable are short.
 - `durable_sqlite` keeps 64 prepared statements for a connection. `bsqlite` prepares them again when the tables change.
 - **A call in a graph replays only the nodes that it depends on.** If a workflow uses `Node.get` before it has declared every node, the delivery notices that the call isn't reached, and replays every node from then on. The time still grows faster than the number of nodes, because the workflow is also replayed as a whole whenever calls have returned.
 
@@ -424,6 +426,9 @@ The server differs from `createRoutes` in these ways:
 - Middleware is a layer that wraps `Trigger` or `Observation`. A program that doesn't choose an `Observation` layer doesn't compile, so the startup warning isn't needed. A policy calls `durable.Executions.poll` instead of `load()`.
 - **The routes and the client use the types of `durable`.** `Execution.details` has the params, the context and the delivery counts. It is an `Option`, because the routes don't send them. An execution from the client would otherwise have invented values there.
 - The layer `durable_http.Remote` implements `durable.Executions` over the client. `Executions.poll_ended` exists for it, so that `durable.wait` sends one long request and not one every 10 ms.
+- `durable_http.serve` answers the open waits with `timed-out` before it stops. After a `TickAction.Stop` or `ServerHandle.shutdown`, Blood's server doesn't ask for more of an open response, and cuts it after `drain_ms`. So `serve` doesn't give the handle to the program, and stops through `durable.Shutdown` or the cancellation of its task.
+- Blood's server closes the connection if it gets more than 256 KiB for an open response that the caller isn't ready to read. The routes therefore send the answer of a wait in parts of 64 KiB.
+- A failed request is a `RequestError`, with a `status` if the server answered with an error. It is a struct and not an enum, because a `catch` arm can't take all variants of an enum at once.
 - `Client` keeps functions of its own next to that layer, because `durable.Executions` has no failures for a denial or a lost connection. In the layer they are `Infrastructure`.
 - `/list` with the status `pruned` has a request of its own for policies, `ListPruned`, because the runtime lists tombstones with another operation.
 - The params of an execution have to be an object in the runtime. A trigger without params gets `{}`, and the client always sends them. A trigger with a list or a number gets `400`.

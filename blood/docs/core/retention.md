@@ -122,7 +122,7 @@ These are the answers of the other operations:
 | `durable.Executions.list_pruned` | Returns its tombstone |
 | `durable.Executions.clear_divergence` | Returns `.Some(false)`, because it isn't parked |
 
-The HTTP routes give the same answers as those of TypeScript. A policy for `durable_http.Observation` gets `.Some(.Pruned(tombstone))` from `durable_http.Executions.get`. A tombstone has no context, so decide what a user may see of it.
+The HTTP routes give the same answers as those of TypeScript. A policy for `durable_http.Observation` that reads the execution with `durable.Executions.poll` has to handle `durable.ExecutionPruned`. A tombstone has no context, so decide what a user may see of it.
 
 ### Using the ID again
 

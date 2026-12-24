@@ -129,7 +129,7 @@ pub bundle Storage = { durable_sqlite.Memory, durable.Clock.Manual, durable.Stor
 
 priv const EXECUTION_ROUTES: [str; 3] = ["poll", "wait", "events"]
 
-pub bundle Quiet = { std.sys.Clock.Fixed, std.sys.Random.Live, std.Log.Null }
+pub bundle Quiet = { std.sys.Clock.Fixed, std.sys.Random.Live, std.Log.Null, durable.Shutdown.Never }
 
 /// Denies every request with `decision`, and doesn't read the execution.
 priv layer Observation.Always(decision: Decision): Observation {

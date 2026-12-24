@@ -15,8 +15,6 @@ pub fn wait_for_export(
         durable.NoResult.Cancelled { .. } => "The export was cancelled",
         durable.NoResult.Unfinished => "The export needs more time",
         durable.ExecutionPruned { .. } => "The export is too old",
-        durable_http.RouteError { status, .. } => if status == 401 { "Your session has expired" } else { "HTTP $status" },
-        durable_http.BadResponse { message } => message.clone(),
-        durable_http.Unreachable { message } => message.clone(),
+        durable_http.RequestError { status, message, .. } => if status == .Some(401u16) { "Your session has expired" } else { message.clone() },
     }
 }

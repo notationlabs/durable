@@ -25,14 +25,14 @@ priv layer Everybody: durable_http.Observation {
 priv const DAY: u64 = 86_400_000
 
 /// Runs workflows on one thread.
-priv fn work(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Live } fails { durable.Infrastructure } {
+priv fn work(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Serving } fails { durable.Infrastructure } {
     provide { durable.Worker, Email.Printed, approval.Email.Recorded, approval.expense.Route } {
         worker.run()?
     }
 }
 
 /// Serves the routes until the program has to stop.
-priv fn listen(port: u16) needs { durable_db.Connection, durable_host.Live } fails { durable.Infrastructure } {
+priv fn listen(port: u16) needs { durable_db.Connection, durable_host.Serving } fails { durable.Infrastructure } {
     provide { durable.Client, durable_http.Trigger.Admit, Everybody } {
         durable_http.serve(.{ base_path: "/durable" }, http.ServerConfig { port })?
     }
@@ -40,6 +40,14 @@ priv fn listen(port: u16) needs { durable_db.Connection, durable_host.Live } fai
 
 priv fn approve(file: str, id: str) needs { durable_host.Live } fails { durable.Infrastructure } {
     provide { durable_sqlite.File(file, .{}), durable.Client } { approval.approve(id)? }
+}
+
+priv fn parse_port(text: str) -> u16 fails { durable.Infrastructure } {
+    let port = std.num.parse_u64(text) ?? 0
+    if port == 0 || port > std.u16.MAX.to_u64() {
+        fail durable.Infrastructure { message: "$text isn't a port. Choose a number from 1 to 65535" }
+    }
+    port.to_u16()
 }
 
 pub fn main() fails { durable.Infrastructure } {
@@ -52,7 +60,7 @@ pub fn main() fails { durable.Infrastructure } {
         if args.len() != 3 || args[1] != "serve" {
             fail durable.Infrastructure { message: "usage: server FILE serve PORT | server FILE approve ID" }
         }
-        let port = std.num.parse_u64(args[2]) ?? 0
+        let port = parse_port(args[2])?
         let options = durable.DispatcherOptions {
             concurrency: 2,
             // The lease is short, so that a restart doesn't wait long for it after a crash.
@@ -60,9 +68,9 @@ pub fn main() fails { durable.Infrastructure } {
             retain: .Some(.{ default: .{ completed: .Some(7 * DAY), failed: .Some(30 * DAY), cancelled: .Some(7 * DAY) } }),
         }
         // Both end when the program has to stop. If one of them fails, the other one stops too.
-        provide { durable_sqlite.File(args[0], .{}) } {
+        provide { durable_host.Signals, durable_sqlite.File(args[0], .{}) } {
             let _ = all {
-                listen(port.to_u16())?,
+                listen(port)?,
                 durable.work(options) { worker => try work(worker) }?,
             }
         }

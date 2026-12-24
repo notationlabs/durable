@@ -60,7 +60,7 @@ namespace quickstart
 const FILE: str = "durable.sqlite"
 
 /// Runs workflows on one thread. The worker calls it once for each of its threads.
-fn serve(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Live } fails { durable.Infrastructure } {
+fn serve(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Serving } fails { durable.Infrastructure } {
     provide { durable.Worker, Email.Printed, Email.Recorded, onboarding.Route } {
         worker.run()?
     }
@@ -75,7 +75,7 @@ fn onboard(email: str) needs { durable_db.Connection, durable_host.Live } fails 
 }
 
 pub fn main() fails { durable.Infrastructure, durable.NotCompleted } {
-    provide { durable_host.Live, durable_sqlite.File(FILE, .{}) } {
+    provide { durable_host.Serving, durable_sqlite.File(FILE, .{}) } {
         race {
             onboard("ada@example.com")?,
             durable.work(.{ concurrency: 2 }) { worker => try serve(worker) }?,
@@ -134,7 +134,7 @@ The delivery ends when the workflow reaches `durable.Step.delay`, so the workflo
 
 | Layer | What it does |
 | :--- | :--- |
-| `durable_host.Live` | A bundle that gives the program its threads, files, clock and signals |
+| `durable_host.Serving` | A bundle that gives the program its threads, files and clock, and lets SIGTERM and Ctrl-C stop the worker. The part without the signals is the bundle `durable_host.Live`, which is enough for `onboard` |
 | `durable_sqlite.File(FILE, .{})` | Opens the database, and creates its tables |
 
 > [!NOTE]

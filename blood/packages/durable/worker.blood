@@ -43,13 +43,13 @@ pub bundle TestWorker = {
 /// the closure. The threads share a database connection, which is faster than one each:
 ///
 /// ```blood
-/// fn serve(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Live } fails { durable.Infrastructure } {
+/// fn serve(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Serving } fails { durable.Infrastructure } {
 ///     provide { durable.Worker, Email.Smtp, Email.Recorded, onboarding.Route } {
 ///         worker.run()?
 ///     }
 /// }
 ///
-/// provide { durable_host.Live, durable_sqlite.File("app.db", .{}) } {
+/// provide { durable_host.Serving, durable_sqlite.File("app.db", .{}) } {
 ///     durable.work(.{ concurrency: 4 }) { worker => try serve(worker) }?
 /// }
 /// ```
