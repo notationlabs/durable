@@ -583,11 +583,13 @@ priv fn Replay.open_group(
 /// Applies a decision to the rest of this run.
 priv fn Replay.follow(mut r: Replay, group: Group) {
     let .Some(d) = group.decision else { return }
+    let inside = "${group.step.position}."
+    r.progress.skipped = r.progress.skipped.filter { s => !s.prefix.starts_with(inside) }
     for position in d.held {
         r.run.held_back.push(position.clone())
     }
     if !(group.combinator is .All) && !(d.how is .Fulfilled) {
-        r.pass_over("${group.step.position}.")
+        r.pass_over(inside)
     }
 }
 
