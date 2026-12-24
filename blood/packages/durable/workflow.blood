@@ -56,6 +56,7 @@ pub fn end_stopped<R>() -> End<R> { .Stopped }
         result_unit,
         Branches,
         Turns,
+        no_turns,
         drive,
         std.tasks.Tasks,
     ],
@@ -173,17 +174,22 @@ priv fn workflow_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
     if !records.is_empty() {
         record = std.meta.push_expr(mut b, .Try { body: record, arms: records, pass_on: false })
     }
-    // A workflow with branches runs on several threads, so its run is a layer.
-    let first_items: Vec<std.meta.Item> = []
-    let deliver = if has_branches {
-        let turns = std.meta.declared_use(s, "durable.Turns")?
-        first_items.push(.Layer {
+    // A workflow with branches runs on several threads, so its run is a layer. A
+    // derive has to write each output that it declares, so other workflows get a
+    // layer that isn't used.
+    let turns = std.meta.declared_use(s, "durable.Turns")?
+    let run_body = if has_branches { record } else { generic_call(s, mut b, "durable.no_turns", [], [delivery])? }
+    let layer_needs: Vec<std.meta.Ty> = if has_branches { needs.clone() } else { [] }
+    let first_items: Vec<std.meta.Item> = [
+        .Layer {
             name: "${info.name}.Turns",
             params: [],
-            needs: needs.clone(),
-            ops: [std.meta.ImplFn { name: "run", overflow: .Default, body: record }],
+            needs: layer_needs,
+            ops: [std.meta.ImplFn { name: "run", overflow: .Default, body: run_body }],
             target: .Some(turns),
-        })
+        },
+    ]
+    let deliver = if has_branches {
         deliver_needs.push(std.meta.named_ty(mut b, std.meta.declared_use(s, "std.tasks.Tasks")?))
         let layer = std.meta.push_expr(mut b, .Def { target: std.meta.emitted_def(0) })
         let driven = std.meta.push_expr(mut b, .ProvideItems {

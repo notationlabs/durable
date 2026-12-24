@@ -25,6 +25,12 @@ pub shareable service Turns {
     fn run(delivery: Delivery) -> str
 }
 
+/// The body of `Turns.run` for a workflow without branches. It is never called,
+/// because `deliver` runs such a workflow directly.
+pub fn no_turns(_delivery: Delivery) -> str {
+    ""
+}
+
 /// Makes a delivery and returns the record of what the workflow returned or
 /// raised.
 pub fn drive(delivery: Delivery) -> str needs { Turns, Step, Branches, std.tasks.Tasks } {

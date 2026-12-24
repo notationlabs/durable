@@ -109,7 +109,7 @@ A branch multiplies the points by about 2.5 if its call has one result, and by a
 - A generated function infers its `fails` from its body, but only if the value after `fail` is written there as a struct or a variant.
 - Services that several threads use have to be `shareable`, and so does their state. `Step`, `Heap`, `Clock` and `Log` are, and so are the services of a workflow with branches.
 - A closure that can fail can't run on another thread, and generic code can't catch its failure. So the closures of branches run one after another. Each thread that makes a call runs the whole workflow up to that call, and a failure is raised only in the main run.
-- A derive can't write a closure in 0.0.19 (`not yet: plan expression Closure`). `durable.Workflow` writes a layer for the service `durable.Turns` instead.
+- A derive can't write a closure in 0.0.19 (`not yet: plan expression Closure`). `durable.Workflow` writes a layer for the service `durable.Turns` instead. A derive also has to write each output that it declares, so a workflow without branches gets a `Turns` layer that isn't used.
 - A generic helper that calls a closure inside the closure of `with_mutex` can make the check take many minutes or be refused. The layer `Step.Live` repeats `r.focus()` for this reason.
 - Blood has no functions with any number of type arguments, so there are `all2`, `all3` and `all4`, and `all_of` for a list.
 
