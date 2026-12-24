@@ -101,7 +101,7 @@ test "the caller hears that the CRM stayed unavailable for five attempts" {
     assert world.upserts == 5 && played.ended_at == 240_000
     let answer = try { sync_contact.result(played.outcome)? is .Synced } catch {
         Unavailable {} => false,
-        durable.NoResult.Failed(_) | durable.NoResult.Cancelled | durable.NoResult.Unfinished => true,
+        durable.NoResult.Failed(_) | durable.NoResult.Cancelled { .. } | durable.NoResult.Unfinished => true,
     }
     assert !answer
 }

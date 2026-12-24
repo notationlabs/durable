@@ -49,7 +49,7 @@ priv fn waits_twice() -> End<u64> needs { Step, Inbox } {
         let first = message_within(100)?
         let second = message_within(50)?
         .Done(if first.is_some() { 1 } else { 0 } + if second.is_some() { 1 } else { 0 })
-    } catch { Stopped {} => .Stopped }
+    } catch { why => end_stopped(why) }
 }
 
 priv fn story_of(messages: u64) -> str {
@@ -86,7 +86,7 @@ priv fn asks_twice() -> End<str> needs { Step, Inbox } {
                 .Done("$first $second")
             },
         }
-    } catch { Stopped {} => .Stopped }
+    } catch { why => end_stopped(why) }
 }
 
 test "a step can ask more than once before its record" {
@@ -113,7 +113,7 @@ priv fn no_longer_fits(result: str) -> bool {
         let read = try {
             revive_ok<u64>(result)?
             true
-        } catch { Stopped {} => false }
+        } catch { _ => false }
         let ending = Step.finish(.None)
         !read && ending is .Diverged(d) && d.code == STEP_SCHEMA_CHANGED
     }
@@ -143,4 +143,51 @@ test "a kind of step can be generic" {
         Step.start(delivery_of("workflow", "{}"))
         assert Step.constant(7u64)? == 7 && Step.constant("text")? == "text"
     }
+}
+
+/// Raises the cancellation without one.
+priv fn cancels_itself() -> End<u64> { .Cancelled }
+
+/// Takes the cancellation for a wait that is over.
+priv fn swallows_everything() -> End<u64> needs { Step } {
+    Step.delay(5) ?? ()
+    .Done(1)
+}
+
+test "the checker finds a workflow that raises a cancellation itself" {
+    let text = provide { Checker } { explore(.{}, { => cancels_itself() }, { _path, _end => .None }) }.text()
+    assert text.starts_with("the workflow raised durable.Stopped.Cancelled, but nobody")
+}
+
+test "a catch for everything is found, because it catches the wait too" {
+    let text = provide { Checker } { explore(.{ cancels: false }, { => swallows_everything() }, { _path, _end => .None }) }.text()
+    assert text.starts_with("the workflow caught durable.Stopped.Waiting")
+}
+
+/// One wait, two calls to an inbox, and nothing to undo.
+priv fn waits_then_reads() -> End<u64> needs { Step, Inbox } {
+    try {
+        Step.delay(5)?
+        let _ = message_within(10)?
+        .Done(1)
+    } catch { why => end_stopped(why) }
+}
+
+/// Whether the checker tries a cancellation after `before`.
+priv fn cancels_after(before: str) -> bool {
+    let story = "${before}the execution is cancelled"
+    provide { Checker, Inbox.Checked } {
+        explore(.{ crashes: 0 }, { => waits_then_reads() }, { path, end =>
+            if end is .Cancelled && std.text.join(path.story, "; ") == story { .Some("found") } else { .None }
+        })
+    }.text().starts_with("found")
+}
+
+test "the checker cancels before the first step, in each wait, and between the steps" {
+    assert cancels_after("")
+    assert cancels_after("5 ms pass; ")
+    assert cancels_after("5 ms pass; Inbox.read -> nothing yet; ")
+    // No step is left after these.
+    assert !cancels_after("5 ms pass; Inbox.read -> a message; ")
+    assert !cancels_after("5 ms pass; Inbox.read -> nothing yet; 10 ms pass; Inbox.read -> nothing yet; ")
 }

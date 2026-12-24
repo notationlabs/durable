@@ -1,0 +1,209 @@
+namespace shipping
+
+// Parents and children on the real runtime, with a database in memory.
+
+/// What the fake services do and have seen.
+priv struct World {
+    loses: bool = false
+    calls: Vec<str> = []
+}
+
+priv layer Courier.Fake(world: view std.sync.Shared<std.sync.Mutex<World>>): Courier {
+    fn buy_label(order: str) -> str fails { Refused, durable.Stopped } {
+        std.sync.Shared.with_mutex(world) { mut w => w.calls.push("buy $order") }
+        if order == "refused" { fail Refused {} }
+        "label-$order"
+    }
+
+    fn collect(label: str) fails { Lost, durable.Stopped } {
+        let loses = std.sync.Shared.with_mutex(world) { mut w =>
+            w.calls.push("collect $label")
+            w.loses
+        }
+        if loses { fail Lost {} }
+    }
+}
+
+priv layer Orders.Fake(world: view std.sync.Shared<std.sync.Mutex<World>>): Orders {
+    fn cancel(order: str) { std.sync.Shared.with_mutex(world) { mut w => w.calls.push("cancel $order") } }
+    fn send_receipt(order: str) { std.sync.Shared.with_mutex(world) { mut w => w.calls.push("receipt $order") } }
+    fn send_delay_notice(order: str) { std.sync.Shared.with_mutex(world) { mut w => w.calls.push("notice $order") } }
+}
+
+/// Ships an order, and takes back what it did when it is cancelled. The cleanup
+/// waits, and starts a child.
+@derive(durable.Workflow)
+priv fn cleans_up(order: str) -> str needs { Orders, durable.Step, durable.Children } fails { Lost, Refused, durable.JoinError, durable.Stopped } {
+    ship_order.call(order) catch {
+        durable.Stopped.Cancelled => {
+            let why = if durable.Step.cancellation() is .Some(c) { c.reason.clone() ?? "" } else { "" }
+            durable.Step.delay(1_000)?
+            audit_order.start("after $why")?
+            Orders.cancel(order)?
+            fail durable.Stopped.Cancelled
+        },
+        _ => ?,
+    }
+}
+
+/// Goes on after a cancellation.
+@derive(durable.Workflow)
+priv fn shrugs() -> str needs { durable.Step } fails { durable.Stopped } {
+    durable.Step.delay(1_000) catch {
+        durable.Stopped.Cancelled => return "anyway",
+        _ => ?,
+    }
+    "on time"
+}
+
+@derive(durable.Workflow)
+priv fn joins_itself() -> str needs { durable.Step, durable.Children } fails { Lost, Refused, durable.JoinError, durable.Stopped } {
+    let id = durable.Step.event().execution_id
+    ship_order.join(id)?
+}
+
+priv layer Workflows: durable.Router needs { Courier, Orders, durable.Step, durable.Children } {
+    fn deliver(delivery: durable.Delivery) -> durable.RunOutcome fails { durable.LeaseLost, durable.Infrastructure } {
+        match delivery.workflow_id {
+            "ship-order" => ship_order.deliver(delivery)?,
+            "audit-order" => audit_order.deliver(delivery)?,
+            "place-order" => place_order.deliver(delivery)?,
+            "with-receipt" => place_order_with_receipt.deliver(delivery)?,
+            "with-deadline" => place_order_with_deadline.deliver(delivery)?,
+            "cleans-up" => cleans_up.deliver(delivery)?,
+            "shrugs" => shrugs.deliver(delivery)?,
+            "joins-itself" => joins_itself.deliver(delivery)?,
+            _ => durable.unknown_workflow(delivery),
+        }
+    }
+}
+
+/// What happens to the execution "x" while it runs.
+priv struct Event {
+    /// Milliseconds after the start.
+    at: u64
+    options: durable.CancelOptions = durable.CancelOptions {}
+}
+
+priv struct Ran {
+    /// Each execution with its status and result, the oldest first.
+    executions: Vec<str>
+    calls: Vec<str>
+}
+
+priv fn one(text: str) -> Vec<str> { [text.clone()] }
+
+/// What `run_for` needs from the test.
+priv bundle Quiet = { std.sys.Clock.Fixed, durable.Random.Sequence, std.Log.Null }
+
+/// Runs a workflow and its children for `ms`, one second after another.
+priv fn run_for(
+    ms: u64,
+    workflow_id: str,
+    order: str,
+    loses: bool,
+    cancel: Option<Event>,
+) -> Ran needs { std.sys.Clock, std.sys.Random, std.Log } {
+    let world = std.sync.Shared.new_mutex<World>(World { loses })
+    let executions: Vec<str> = try {
+        provide {
+            durable_sqlite.Memory,
+            durable.Clock.Manual,
+            durable.Stored,
+            durable.Step.Live,
+            Courier.Fake(world),
+            Courier.Recorded,
+            Orders.Fake(world),
+            Orders.Recorded,
+            Workflows,
+        } {
+            let _ = durable.Executions.trigger(durable.Trigger {
+                workflow_id: workflow_id.clone(),
+                params: ship_order.params(order),
+                execution_id: .Some("x"),
+            })?
+            let now: u64 = 0
+            while now <= ms {
+                let _ = durable.dispatch_due(.{})?
+                if cancel is .Some(event) && event.at == now {
+                    let _ = durable.Executions.cancel("x", event.options)?
+                    let _ = durable.dispatch_due(.{})?
+                }
+                durable.Clock.Control.advance(1_000)
+                now += 1_000
+            }
+            let out: Vec<str> = []
+            for e in durable.Executions.list(.{})?.executions {
+                out.push(match e.outcome {
+                    .Some(.Completed(result)) => "${e.workflow_id} $result",
+                    .Some(.Failed(f)) => "${e.workflow_id} ${f.name} ${f.value}",
+                    .Some(.Cancelled { reason, source }) => "${e.workflow_id} cancelled ${reason ?? "-"} ${source ?? "-"}",
+                    _ => "${e.workflow_id} ${e.status.as_str()}",
+                })
+            }
+            out.reverse()
+            out
+        }
+    } catch {
+        durable.Infrastructure { message } => one(message),
+        durable.TriggerError { message, .. } => one(message),
+        durable.ListRequestError { message } => one(message),
+        e => one(durable.storage_failed(e).message),
+    }
+    let calls = std.sync.Shared.with_mutex(world) { mut w => w.calls.clone() }
+    std.sync.Shared.release_mutex(move world)
+    Ran { executions, calls }
+}
+
+test "a parent gets the result of its child" {
+    let ran = provide { Quiet } { run_for(60_000, "place-order", "7", false, .None) }
+    assert ran.executions == ["place-order \"label-7\"", "ship-order \"label-7\""]
+    assert ran.calls == ["buy 7", "collect label-7"]
+}
+
+test "a failure of a child has its own type in the parent" {
+    let ran = provide { Quiet } { run_for(60_000, "place-order", "7", true, .None) }
+    assert ran.executions == ["place-order null", "ship-order Lost {}"]
+    assert ran.calls == ["buy 7", "collect label-7", "cancel 7"]
+    let raised = provide { Quiet } { run_for(60_000, "with-deadline", "refused", false, .None) }
+    assert raised.executions == ["with-deadline Refused {}", "ship-order Refused {}"]
+}
+
+test "a parent can work while its child runs" {
+    let ran = provide { Quiet } { run_for(60_000, "with-receipt", "7", false, .None) }
+    assert ran.executions == ["with-receipt \"label-7\"", "audit-order null", "ship-order \"label-7\""]
+    assert ran.calls.len() == 4 && ran.calls.contains("receipt 7")
+}
+
+test "an execution can't wait for itself" {
+    let ran = provide { Quiet } { run_for(0, "joins-itself", "7", false, .None) }
+    assert ran.executions.len() == 1 && ran.executions[0].contains("JoinError") && ran.executions[0].contains("Itself")
+}
+
+test "a cancellation reaches the child, and lets the parent clean up over several deliveries" {
+    let event = Event { at: 5_000, options: .{ reason: .Some("rain") } }
+    let ran = provide { Quiet } { run_for(10_000, "cleans-up", "7", false, .Some(event)) }
+    assert ran.executions == ["cleans-up cancelled rain -", "ship-order cancelled rain x", "audit-order null"]
+    // The parent doesn't wait for the child that its cleanup starts.
+    assert ran.calls == ["buy 7", "cancel 7", "receipt after rain"]
+}
+
+test "a detached child goes on when its parent is cancelled" {
+    let ran = provide { Quiet } { run_for(60_000, "with-receipt", "7", false, .Some(Event { at: 5_000 })) }
+    assert ran.executions == ["with-receipt cancelled - -", "audit-order null", "ship-order cancelled - x"]
+}
+
+test "a forced cancellation runs no cleanup" {
+    let event = Event { at: 5_000, options: .{ force: true } }
+    let ran = provide { Quiet } { run_for(10_000, "cleans-up", "7", false, .Some(event)) }
+    assert ran.executions == ["cleans-up cancelled - -", "ship-order cancelled - x"]
+    assert ran.calls == ["buy 7"]
+}
+
+test "a workflow can go on after a cancellation" {
+    let ran = provide { Quiet } { run_for(0, "shrugs", "7", false, .Some(Event { at: 0 })) }
+    assert ran.executions == ["shrugs \"anyway\""]
+    // The delay is over before the cancellation, so there is no step left for it.
+    let late = provide { Quiet } { run_for(1_000, "shrugs", "7", false, .Some(Event { at: 1_000 })) }
+    assert late.executions == ["shrugs \"on time\""]
+}
