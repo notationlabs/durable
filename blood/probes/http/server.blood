@@ -1,0 +1,100 @@
+namespace http_probe.server
+
+// A server with executions in memory, for `interop.ts`. The workflow ID says what
+// happens to an execution 50 ms after its admission.
+
+pub fn main() needs { std.sys.Env, std.sys.Stdio } {
+    let port = std.num.parse_u64(std.os.args().get_cloned(0) ?? "0") ?? 0
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.Log.Null,
+        durable_http.Executions.Memory,
+        durable_http.Trigger.Admit,
+        OwnersOnly,
+    } {
+        run(port.to_u16()) catch {
+            std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("I/O error: $path"),
+            durable_http.BadRouteOptions { message } => std.sys.Stdio.eprintln(message),
+            _ => std.sys.Stdio.eprintln("route conflict"),
+        }
+    }
+}
+
+/// Refuses callers whose token is `intruder`.
+layer OwnersOnly: durable_http.Observation {
+    fn decide(
+        req: http.Request,
+        _request: durable_http.ObservationRequest,
+    ) -> durable_http.Decision fails { durable.Infrastructure } {
+        if req.bearer() == .Some("intruder") { .Forbidden } else { .Allow }
+    }
+}
+
+fn run(port: u16) needs {
+    durable_http.Executions,
+    durable_http.MemoryControl,
+    durable_http.Trigger,
+    durable_http.Observation,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    std.Log,
+} fails { std.sys.IoError, durable_http.BadRouteOptions, http.RouteConflict } {
+    let options = durable_http.RouteOptions { base_path: "/durable", max_wait: 300, poll_interval: 5 }
+    scope {
+        let worker = fork { deliver_all() }
+        defer std.tasks.Task.cancel(move worker)
+        durable_http.serve(options, http.ServerConfig { port }) { handle =>
+            std.sys.Stdio.write_out("listening ${handle.port()}\n") catch {
+                std.sys.IoError { .. } => handle.shutdown(),
+            }
+        }?
+    }
+}
+
+/// Runs until the process is killed.
+fn deliver_all() needs { durable_http.Executions, durable_http.MemoryControl, std.sys.Clock } {
+    let admitted = durable_http.ListQuery { status: .Some(.Is(.Admitted)) }
+    while !std.tasks.scope_cancelled() {
+        std.sys.Clock.sleep(std.time.millis(50))
+        let page = durable_http.Executions.list(.None, admitted) catch {
+            durable.Infrastructure { .. } => return,
+        }
+        for found in page.executions {
+            if found is .Live(record) { deliver(record) }
+        }
+    }
+}
+
+fn deliver(record: durable_http.Record) needs { durable_http.MemoryControl } {
+    let id: str = record.execution.execution_id.clone()
+    let workflow: str = record.execution.workflow_id.clone()
+    if workflow == "echo" {
+        durable_http.MemoryControl.set_state(id, .Completed { result: record.params.clone() })
+    } else if workflow == "context" {
+        durable_http.MemoryControl.set_state(id, .Completed { result: record.context.get("user") })
+    } else if workflow == "large" {
+        durable_http.MemoryControl.set_state(id, .Completed { result: .Some("{\"n\":18446744073709551615}") })
+    } else if workflow == "decline" {
+        let failure = durable.Failure {
+            name: "CardDeclinedError",
+            value: "{\"message\":\"card declined\",\"code\":\"CARD_DECLINED\",\"pence\":1200}",
+        }
+        durable_http.MemoryControl.set_state(id, .Failed { failure })
+    } else if workflow == "bare-failure" {
+        durable_http.MemoryControl.set_state(id, .Failed { failure: durable.Failure { name: "Declined", value: "{}" } })
+    } else if workflow == "prune" {
+        durable_http.MemoryControl.set_state(id, .Completed { result: .None })
+        durable_http.MemoryControl.prune(id)
+    } else if workflow == "diverge" && record.execution.divergence is .None && record.execution.cancellation is .None {
+        durable_http.MemoryControl.diverge(id, durable.Divergence {
+            code: "NONDETERMINISTIC_REPLAY",
+            position: .Some("2"),
+            message: "Replay diverged",
+            detected_at: 1,
+        })
+    }
+}
