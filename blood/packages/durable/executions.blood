@@ -49,6 +49,14 @@ pub fn TriggerErrorCode.as_str(code: TriggerErrorCode) -> str {
     }
 }
 
+pub fn TriggerErrorCode.parse(text: str) -> Option<TriggerErrorCode> {
+    let all: [TriggerErrorCode; 5] = [.ExecutionIdConflict, .ExecutionPruned, .ExecutionRequestMismatch, .IdempotentTriggerRequiresId, .InvalidExecutionEvent]
+    for code in all {
+        if code.as_str() == text { return .Some(code) }
+    }
+    .None
+}
+
 /// The trigger was refused, and nothing changed.
 @derive(Eq)
 pub struct TriggerError {
@@ -61,19 +69,12 @@ pub struct TriggerError {
 pub struct Execution {
     pub execution_id: str
     pub workflow_id: str
-    pub params: str
-    pub context: str
     pub status: Status
     /// How it ended. It is `Completed`, `Failed` or `Cancelled`, and only a
     /// terminal execution has it.
     pub outcome: Option<RunOutcome>
     pub admitted_at: u64
     pub updated_at: u64
-    /// Deliveries in a row that ended without an outcome.
-    pub unacknowledged_deliveries: u64
-    /// Those of them that ended with an expired lease, which the delivery limit
-    /// counts.
-    pub expired_deliveries: u64
     /// Set from the first step record on.
     pub workflow_version: Option<u64>
     /// Set while the execution is parked, because its history doesn't fit the code.
@@ -82,6 +83,22 @@ pub struct Execution {
     pub parent: Option<Parent> = .None
     /// Set from the first request to cancel the execution on.
     pub cancellation: Option<Cancellation> = .None
+    /// `.None` if the execution was read over HTTP, because the routes leave it out.
+    pub details: Option<ExecutionDetails> = .None
+}
+
+/// What only code with access to the storage sees of an execution.
+@derive(Eq)
+pub struct ExecutionDetails {
+    /// The arguments, as a JSON object.
+    pub params: str
+    /// What the trigger attached to the execution, as a JSON object.
+    pub context: str
+    /// Deliveries in a row that ended without an outcome.
+    pub unacknowledged_deliveries: u64
+    /// Those of them that ended with an expired lease, which the delivery limit
+    /// counts.
+    pub expired_deliveries: u64
 }
 
 @derive(Eq)
@@ -131,6 +148,10 @@ pub shareable service Executions {
     fn trigger(trigger: Trigger) -> TriggerAck fails { TriggerError, Infrastructure }
     /// `.None` means that the ID was never used.
     fn poll(execution_id: str) -> Option<Execution> fails { ExecutionPruned, Infrastructure }
+    /// Like `poll`, but an implementation can take up to `timeout_ms` to answer while
+    /// the execution is active. The HTTP client does, so that `wait` doesn't send a
+    /// request every few milliseconds. The answer can come earlier.
+    fn poll_ended(execution_id: str, timeout_ms: Option<u64>) -> Option<Execution> fails { ExecutionPruned, Infrastructure }
     /// Lists executions in the order in which they were stored. New executions
     /// don't change the later pages. Pruned executions are left out.
     fn list(request: ListRequest) -> ExecutionPage fails { ListRequestError, Infrastructure }
@@ -203,9 +224,12 @@ pub fn wait(
 ) -> Option<Execution> needs { Executions, std.sys.Clock, std.tasks.Tasks } fails { ExecutionPruned, std.tasks.Cancelled, Infrastructure } {
     let started = std.sys.Clock.now()
     loop {
-        let execution = Executions.poll(execution_id)? ?? return .None
-        let waited_ms = (std.sys.Clock.now() - started) / 1_000_000
-        if execution.status.is_terminal() || (timeout_ms is .Some(ms) && waited_ms >= ms) {
+        let left_ms: Option<u64> = .None
+        if timeout_ms is .Some(ms) {
+            left_ms = .Some(ms - std.num.min(ms, (std.sys.Clock.now() - started) / 1_000_000))
+        }
+        let execution = Executions.poll_ended(execution_id, left_ms)? ?? return .None
+        if execution.status.is_terminal() || left_ms == .Some(0) {
             return .Some(execution)
         }
         std.tasks.sleep(std.time.millis(WAIT_POLL_MS))?

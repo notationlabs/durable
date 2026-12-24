@@ -3,26 +3,18 @@ namespace durable_http
 // The equivalent of the two kinds of middleware in packages/http-server. Each is a
 // service, and a middleware is a layer that wraps it.
 
-/// A trigger request that has been read, and not yet admitted.
-pub struct TriggerEvent {
-    pub execution_id: Option<str>
-    pub workflow_id: str
-    pub params: Option<str>
-    /// It starts with what the caller sent. Clear or replace every value that the
-    /// application trusts, such as the user, because a caller can send any value.
-    pub context: Context
-    pub idempotent: bool
-}
-
 /// Answers `/trigger`. A layer that wraps it can refuse the request, change the
-/// event before it is admitted, and change the response:
+/// event before it is admitted, and change the response.
+///
+/// The context of the event starts with what the caller sent. Clear it, or replace
+/// every value that the application trusts, such as the user:
 ///
 /// ```blood
 /// layer RequireUser: durable_http.Trigger needs { durable_http.Trigger } {
-///     fn trigger(req: http.Request, move event: durable_http.TriggerEvent) -> http.Response fails { durable.Infrastructure } {
+///     fn trigger(req: http.Request, move event: durable.Trigger) -> http.Response fails { durable.Infrastructure } {
 ///         let user = user_of(req) ?? return http.Response.error_json(401, "UNAUTHORIZED", "Sign in first")
-///         event.context.clear()
-///         event.context.set_text("userId", user)
+///         event.context = "{}"
+///         event.set_context("userId", user)
 ///         durable_http.Trigger.trigger(req, move event)?
 ///     }
 /// }
@@ -30,26 +22,23 @@ pub struct TriggerEvent {
 ///
 /// It doesn't protect the other routes. `Observation` does.
 pub shareable service Trigger {
-    fn trigger(req: http.Request, move event: TriggerEvent) -> http.Response fails { durable.Infrastructure }
+    fn trigger(req: http.Request, move event: durable.Trigger) -> http.Response fails { durable.Infrastructure }
 }
 
 /// Admits the execution.
-pub layer Trigger.Admit: Trigger needs { Executions } {
-    fn trigger(_req: http.Request, move event: TriggerEvent) -> http.Response fails { durable.Infrastructure } {
-        let TriggerEvent { execution_id, workflow_id, params, context, idempotent } = move event
-        if idempotent && execution_id is .None {
-            let message = "An idempotent admission requires an executionId"
-            return error_response(400, rejection_name(.IdRequired), message)
+pub layer Trigger.Admit: Trigger needs { durable.Executions } {
+    fn trigger(_req: http.Request, move event: durable.Trigger) -> http.Response fails { durable.Infrastructure } {
+        if event.idempotent && event.execution_id is .None {
+            return refusal(.IdempotentTriggerRequiresId, "An idempotent admission requires an executionId")
         }
-        let admitted = try {
-            Executions.admit(Admission { execution_id, workflow_id, params, context, idempotent })?
-        } catch {
-            Rejected { code, message } => return error_response(rejection_status(code), rejection_name(code), message),
-            e => fail e,
+        let ack = durable.Executions.trigger(event) catch {
+            durable.TriggerError { code, message } => return refusal(code, message),
+            _ => ?,
         }
-        match admitted {
-            .Accepted { execution_id: id } => ack_response(202, id, "accepted"),
-            .Existing { execution_id: id } => ack_response(200, id, "existing"),
+        if ack.existing {
+            ack_response(200, ack.execution_id, "existing")
+        } else {
+            ack_response(202, ack.execution_id, "accepted")
         }
     }
 }
@@ -60,13 +49,15 @@ pub enum ObservationRequest {
     Poll { execution_id: str }
     Wait { execution_id: str }
     Events { execution_id: str }
-    List { workflow_id: Option<str>, status: Option<StatusFilter>, diverged: Option<bool> }
+    List(durable.ListRequest)
+    /// `/list` with the status `pruned`.
+    ListPruned(durable.PrunedRequest)
     Cancel { execution_id: str, force: bool }
     /// This changes the execution, like `Cancel`.
     ClearDivergence { execution_id: str }
 }
 
-/// The execution that the request names. It is `.None` for `List`.
+/// The execution that the request names. It is `.None` for `List` and `ListPruned`.
 pub fn ObservationRequest.execution_id(r: ObservationRequest) -> Option<str> {
     match r {
         .Poll { execution_id } => .Some(execution_id.clone()),
@@ -74,7 +65,7 @@ pub fn ObservationRequest.execution_id(r: ObservationRequest) -> Option<str> {
         .Events { execution_id } => .Some(execution_id.clone()),
         .Cancel { execution_id, .. } => .Some(execution_id.clone()),
         .ClearDivergence { execution_id } => .Some(execution_id.clone()),
-        .List { .. } => .None,
+        .List(_) | .ListPruned(_) => .None,
     }
 }
 
@@ -90,7 +81,7 @@ pub enum Decision {
 
 /// Decides who can use the routes other than `/trigger`. The routes ask it before
 /// they read an execution. A layer that needs the execution, with its context,
-/// lists `Executions` in `needs` and calls `Executions.get`.
+/// lists `durable.Executions` in `needs` and calls `poll`.
 pub shareable service Observation {
     fn decide(req: http.Request, request: ObservationRequest) -> Decision fails { durable.Infrastructure }
 }
@@ -103,29 +94,12 @@ pub layer Observation.Open: Observation {
     }
 }
 
-priv fn rejection_name(code: RejectionCode) -> str {
-    match code {
-        .IdConflict => "EXECUTION_ID_CONFLICT",
-        .Pruned => "EXECUTION_PRUNED",
-        .RequestMismatch => "EXECUTION_REQUEST_MISMATCH",
-        .InvalidEvent => "INVALID_EXECUTION_EVENT",
-        .IdRequired => "IDEMPOTENT_TRIGGER_REQUIRES_ID",
+priv fn refusal(code: durable.TriggerErrorCode, message: str) -> http.Response {
+    let status: u16 = match code {
+        .ExecutionIdConflict | .ExecutionPruned | .ExecutionRequestMismatch => 409,
+        .InvalidExecutionEvent | .IdempotentTriggerRequiresId => 400,
     }
-}
-
-priv fn rejection_of(name: str) -> Option<RejectionCode> {
-    let all: [RejectionCode; 5] = [.IdConflict, .Pruned, .RequestMismatch, .InvalidEvent, .IdRequired]
-    for code in all {
-        if rejection_name(code) == name { return .Some(code) }
-    }
-    .None
-}
-
-priv fn rejection_status(code: RejectionCode) -> u16 {
-    match code {
-        .IdConflict | .Pruned | .RequestMismatch => 409,
-        .InvalidEvent | .IdRequired => 400,
-    }
+    error_response(status, code.as_str(), message)
 }
 
 priv fn json_response(status: u16, move json: str) -> http.Response {

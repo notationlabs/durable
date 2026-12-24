@@ -3,7 +3,6 @@ Package {
     deps: [
         Dep { name: "durable", caps: [.Clock] }
         Dep { name: "durable_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "durable_server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     test_deps: [Dep { name: "durable_sqlite", caps: [.Clock, .Fs, .Stdio] }]

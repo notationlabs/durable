@@ -161,7 +161,7 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 
 | TypeScript | Blood | Status |
 |---|---|---|
-| `createRoutes` | `durable_http.serve`, or the layer `durable_http.Routes` | Works. The layer `durable_server.Runtime` connects them to the runtime |
+| `createRoutes` | `durable_http.serve`, or the layer `durable_http.Routes` | Works, over any layer for `durable.Executions` |
 | `/trigger`, `/poll`, `/wait`, `/list`, `/cancel`, `/clear-divergence` | The same routes, bodies and codes | Works, also between the languages |
 | `/events` (deprecated) | The same route | Works for ended executions. Answers `503` for an active one |
 | `createMiddleware` | A layer that wraps `durable_http.Trigger` | Works |
@@ -169,8 +169,9 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 | `invoker` option, to end waits early | None | Missing. A wait ends within `poll_interval` |
 | `createHttpSdkFactory` | `durable_http.Client` | Works, with JSON params and a text workflow ID |
 | `waitForResult` | `Client.wait_for_result<T>` | Works |
-| `HttpRouteError`, `ExecutionAdmissionError`, `ExecutionListRequestError` | `RouteError`, `Rejected`, `BadListRequest` | Works |
-| `registerErrorClass` in the client | `ExecutionFailed.decode<E>(name)` | Works |
+| Helpers that take `ExecutionObserver` or `ExecutionControl` | Functions that need `durable.Executions`, with the layer `durable_http.Remote` | Works. The failures of a request become `Infrastructure` |
+| `HttpRouteError`, `ExecutionAdmissionError`, `ExecutionListRequestError` | `RouteError`, `durable.TriggerError`, `durable.ListRequestError` | Works |
+| `registerErrorClass` in the client | `durable.Failure.decode<E>(name)` | Works |
 | `signal` on `wait` | Cancelling the task that waits | Works |
 
 ## Conformance

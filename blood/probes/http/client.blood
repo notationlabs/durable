@@ -22,14 +22,15 @@ pub fn main() needs { std.sys.Env } {
     provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(config) } {
         let client = durable_http.Client.new(url)
         check_all(client) catch {
-            durable_http.Rejected { message, .. } => say(false, "rejected: $message"),
+            durable.TriggerError { message, .. } => say(false, "rejected: $message"),
             durable_http.RouteError { status, message, .. } => say(false, "HTTP $status: $message"),
             durable_http.BadResponse { message } => say(false, "bad response: $message"),
             durable_http.Unreachable { message } => say(false, "unreachable: $message"),
-            durable_http.BadListRequest { message } => say(false, "bad list: $message"),
-            durable_http.ExecutionFailed { failure } => say(false, "failed: ${failure.name}"),
-            durable_http.ExecutionCancelled { .. } => say(false, "cancelled"),
-            durable_http.ExecutionPruned { .. } => say(false, "pruned"),
+            durable.ListRequestError { message } => say(false, "bad list: $message"),
+            durable.NoResult.Failed(failure) => say(false, "failed: ${failure.name}"),
+            durable.NoResult.Cancelled { .. } => say(false, "cancelled"),
+            durable.NoResult.Unfinished => say(false, "unfinished"),
+            durable.ExecutionPruned { .. } => say(false, "pruned"),
             durable_http.UnknownExecution {} => say(false, "unknown"),
         }
     }
@@ -45,23 +46,22 @@ fn start(
     workflow: str,
     params: Option<str>,
 ) -> str needs { http.Client } fails {
-    durable_http.Rejected,
+    durable.TriggerError,
     durable_http.RouteError,
     durable_http.BadResponse,
     durable_http.Unreachable,
 } {
-    client.trigger(durable_http.Admission { workflow_id: workflow.clone(), params: params.clone() })?.execution_id()
+    client.trigger(.{ workflow_id: workflow.clone(), params: params.clone() ?? "{}" })?.execution_id
 }
 
 fn check_all(client: durable_http.Client) needs { http.Client, std.sys.Clock, std.sys.Stdio } fails {
-    durable_http.Rejected,
+    durable.TriggerError,
     durable_http.RouteError,
     durable_http.BadResponse,
     durable_http.Unreachable,
-    durable_http.BadListRequest,
-    durable_http.ExecutionFailed,
-    durable_http.ExecutionCancelled,
-    durable_http.ExecutionPruned,
+    durable.ListRequestError,
+    durable.NoResult,
+    durable.ExecutionPruned,
     durable_http.UnknownExecution,
 } {
     let receipt = Receipt { total: 7, note: .Some("caf\u{e9}") }
@@ -78,13 +78,13 @@ fn check_all(client: durable_http.Client) needs { http.Client, std.sys.Clock, st
     client.wait(special, .None)?
     seen = client.poll(special)?
     say(
-        seen is .Some(.Live(e)) && e.state == .Completed { result: .Some(values) },
+        seen is .Some(e) && e.outcome == .Some(durable.RunOutcome.Completed { result: values }),
         "dates, bigints, maps and sets have the nearest JSON, and undefined is left out",
     )
 
     let decline = start(client, "decline", .None)?
     let declined: Option<CardDeclined> = try { client.wait_for_result<Receipt>(decline)?; .None } catch {
-        durable_http.ExecutionFailed { failure } => durable_http.ExecutionFailed { failure: failure.clone() }.decode<CardDeclined>("CardDeclinedError"),
+        durable.NoResult.Failed(failure) => failure.decode<CardDeclined>("CardDeclinedError"),
         _ => ?,
     }
     let want = CardDeclined { message: "card declined", code: "CARD_DECLINED", pence: 1200 }
@@ -92,38 +92,38 @@ fn check_all(client: durable_http.Client) needs { http.Client, std.sys.Clock, st
 
     let hold = start(client, "hold", .None)?
     let waited = client.wait(hold, .Some(700))?
-    say(waited is .Some(.TimedOut(e)) && e.execution_id == hold, "a wait outlasts the server's maxWait")
-    let asked = client.cancel(hold, .Some("abandoned"))?
-    say(asked is .Some(.Requested(e)) && e.cancellation is .Some(_), "a cancel is requested")
-    let ended = client.cancel(hold, .None, true)?
+    say(waited is .Some(e) && e.status == .Suspended && e.execution_id == hold, "a wait outlasts the server's maxWait")
+    let asked = client.cancel(hold, .{ reason: .Some("abandoned") })?
+    say(asked is .Some(e) && !e.status.is_terminal() && e.cancellation is .Some(_), "a cancel is requested")
+    let ended = client.cancel(hold, .{ force: true })?
     say(
-        ended is .Some(.Ended(.Live(e))) && e.state == .Cancelled { reason: .Some("abandoned"), source: .None },
+        ended is .Some(e) && e.outcome == .Some(durable.RunOutcome.Cancelled { reason: .Some("abandoned"), source: .None }),
         "a forced cancel ends the execution",
     )
     say(client.clear_divergence(hold)? == .Some(false), "there is no divergence to clear")
 
     say(client.poll("unknown")? is .None, "an unknown ID is None")
-    let page = client.list(durable_http.ListRequest { limit: .Some(2) })?
+    let page = client.list(.{ limit: 2 })?
     say(page.executions.len() == 2 && page.cursor is .Some(_), "a page has a cursor")
-    let rest = client.list(durable_http.ListRequest { cursor: page.cursor.clone(), status: .Some(.Is(.Completed)) })?
+    let rest = client.list(.{ cursor: page.cursor.clone(), status: .Some(.Completed) })?
     say(rest.executions.len() == 3, "a cursor and a filter work together")
-    let refused = try { client.list(durable_http.ListRequest { limit: .Some(0) })?; false } catch {
-        durable_http.BadListRequest { .. } => true,
+    let refused = try { client.list(.{ limit: 0 })?; false } catch {
+        durable.ListRequestError { .. } => true,
         _ => ?,
     }
     say(refused, "a bad list request is refused")
 
-    let order = durable_http.Admission {
+    let order = durable.Trigger {
         execution_id: .Some("order-42"),
         workflow_id: "hold",
-        params: .Some("{\"b\":1.50,\"a\":1e3}"),
+        params: "{\"b\":1.50,\"a\":1e3}",
         idempotent: true,
     }
     client.trigger(order)?
-    say(client.trigger(order)? is .Existing { .. }, "a repeat is existing")
-    let conflict: Option<durable_http.RejectionCode> = try { client.trigger(durable_http.Admission { idempotent: false, ..order })?; .None } catch {
-        durable_http.Rejected { code, .. } => .Some(code),
+    say(client.trigger(order)?.existing, "a repeat is existing")
+    let conflict: Option<durable.TriggerErrorCode> = try { client.trigger(durable.Trigger { idempotent: false, ..order })?; .None } catch {
+        durable.TriggerError { code, .. } => .Some(code),
         _ => ?,
     }
-    say(conflict == .Some(durable_http.RejectionCode.IdConflict), "a used ID is a conflict")
+    say(conflict == .Some(durable.TriggerErrorCode.ExecutionIdConflict), "a used ID is a conflict")
 }

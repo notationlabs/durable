@@ -345,9 +345,12 @@ The server differs from `createRoutes` in these ways:
 - `/events` answers `503` with the code `EXECUTION_ACTIVE` while the execution is active. TypeScript keeps the request open. The status of `/events` depends on the outcome, but Blood's HTTP server sends the status before it waits. The route is deprecated, and `/wait` doesn't have this problem.
 - If storage fails while a `/wait` is open, the response is `timed-out` with the last known view, and the error is logged. The status `200` was sent before the wait. The client repeats the request, and gets the `500` if storage still fails.
 - An open wait only sees an outcome when it next reads the execution, after `poll_interval` at most. The equivalent of passing `invoker` needs a signal from the runtime.
-- Middleware is a layer that wraps `Trigger` or `Observation`. A program that doesn't choose an `Observation` layer doesn't compile, so the startup warning isn't needed. A policy calls `Executions.get` instead of `load()`.
-- `packages/server` connects the routes to the runtime, over any layer for `durable.Executions`.
-- The params of an execution have to be an object in the runtime. A trigger without params gets `{}`, and one with a list or a number gets `400`.
+- Middleware is a layer that wraps `Trigger` or `Observation`. A program that doesn't choose an `Observation` layer doesn't compile, so the startup warning isn't needed. A policy calls `durable.Executions.poll` instead of `load()`.
+- **The routes and the client use the types of `durable`.** `Execution.details` has the params, the context and the delivery counts. It is an `Option`, because the routes don't send them. An execution from the client would otherwise have invented values there.
+- The layer `durable_http.Remote` implements `durable.Executions` over the client. `Executions.poll_ended` exists for it, so that `durable.wait` sends one long request and not one every 10 ms.
+- `Client` keeps functions of its own next to that layer, because `durable.Executions` has no failures for a denial or a lost connection. In the layer they are `Infrastructure`.
+- `/list` with the status `pruned` has a request of its own for policies, `ListPruned`, because the runtime lists tombstones with another operation.
+- The params of an execution have to be an object in the runtime. A trigger without params gets `{}`, and the client always sends them. A trigger with a list or a number gets `400`.
 - Policies and storage calls run on the server's only thread, so a slow call delays all requests.
 - The server closes the connection after each wait that it held open. It refuses a body larger than 1 MiB with `413`, unless `ServerConfig` says otherwise.
 - The client takes a workflow ID as text, and params as JSON. A typed client can be built on the workflow router.

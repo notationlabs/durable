@@ -294,7 +294,7 @@ priv fn unused_id_is_reserved() needs { Runtime } fails { Broken } {
     expect_answer(order, "accepted", "a trigger with a new ID")?
     let e = look("order-42")?
     expect_text(e.workflow_id, "charge-order", "the workflow ID")?
-    expect_text(e.params, "{\"order\":42}", "the params")?
+    expect_text(details_of(e)?.params, "{\"order\":42}", "the params")?
 }
 
 priv fn used_id_is_rejected() needs { Runtime } fails { Broken } {
@@ -330,7 +330,7 @@ priv fn new_id_is_chosen() needs { Runtime } fails { Broken } {
         expect(!ack.execution_id.is_empty(), "an execution got an empty ID")?
         expect(!ack.existing, "a trigger without an ID found an execution")?
         expect(ids.insert(ack.execution_id.clone()), "two executions got the ID `${ack.execution_id}`")?
-        expect_text(look(ack.execution_id)?.params, params, "the params")?
+        expect_text(look_inside(ack.execution_id)?.params, params, "the params")?
     }
 }
 
@@ -339,12 +339,12 @@ priv fn event_is_kept() needs { Runtime } fails { Broken } {
     let params = r#"{"empty":{},"float":1.5,"int":42,"large":18446744073709551615,"list":[1,"two",{"three":[null]}],"negative":-3,"nested":{"a":{"b":{"c":"d"}}},"no":false,"nothing":null,"small":-9223372036854775808,"text":"é🚀 \"quoted\"\n","yes":true}"#
     let context = r#"{"7":{"roles":["admin"]},"count":2,"nothing":null,"tenant":"acme"}"#
     expect_answer(durable.Trigger { workflow_id: "charge-order", execution_id: .Some("event"), params: params.clone(), context: context.clone() }, "accepted", "the trigger")?
-    let e = look("event")?
-    expect_text(e.params, params, "the params")?
-    expect_text(e.context, context, "the context")?
+    let d = look_inside("event")?
+    expect_text(d.params, params, "the params")?
+    expect_text(d.context, context, "the context")?
 
     expect_answer(durable.Trigger { workflow_id: "workflow", execution_id: .Some("bare") }, "accepted", "a trigger without params")?
-    let bare = look("bare")?
+    let bare = look_inside("bare")?
     expect_text(bare.params, "{}", "the params of a trigger without params")?
     expect_text(bare.context, "{}", "the context of a trigger without context")?
 }
@@ -1097,7 +1097,7 @@ priv fn idempotent_is_accepted() needs { Runtime } fails { Broken } {
     expect_answer(charge(), "accepted", "the first idempotent trigger")?
     let e = look("order-42")?
     expect_text(e.workflow_id, "charge-order", "the workflow ID")?
-    expect_text(e.params, charge().params, "the params")?
+    expect_text(details_of(e)?.params, charge().params, "the params")?
     expect_text(e.status.as_str(), "admitted", "the status")?
     expect_number(e.admitted_at, durable.Clock.now(), "the time of admission")?
     expect_due("order-42")?
@@ -1116,7 +1116,7 @@ priv fn repeat_is_existing() needs { Runtime } fails { Broken } {
 priv fn repeat_ignores_context() needs { Runtime } fails { Broken } {
     expect_answer(charge(), "accepted", "the first idempotent trigger")?
     expect_answer(durable.Trigger { context: "{\"token\":\"refreshed\"}", ..charge() }, "existing", "a repeat with another context")?
-    expect_text(look("order-42")?.context, "{\"token\":\"first\"}", "the context")?
+    expect_text(look_inside("order-42")?.context, "{\"token\":\"first\"}", "the context")?
 }
 
 priv fn repeat_ignores_key_order() needs { Runtime } fails { Broken } {

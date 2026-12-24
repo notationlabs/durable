@@ -43,8 +43,8 @@ test "a trigger stores an execution that is due" {
         assert ack == TriggerAck { execution_id: "x", existing: false }
         let e = Executions.poll("x")? ?? fail Infrastructure { message: "no execution" }
         assert e.status == .Admitted
-        assert e.params == "{\"a\":[2,{\"c\":2,\"d\":1}],\"b\":1}"
-        assert e.context == "{\"user\":\"u1\"}"
+        assert e.details is .Some(d) && d.context == "{\"user\":\"u1\"}" && d.text("user") == .Some("u1")
+            && d.params == "{\"a\":[2,{\"c\":2,\"d\":1}],\"b\":1}"
         assert e.admitted_at == 5_000
         assert e.outcome.is_none()
         assert Executions.poll("y")?.is_none()
@@ -52,7 +52,7 @@ test "a trigger stores an execution that is due" {
         let claimed = Leases.claim_due(ClaimRequest { lease_ms: 1_000 })?.deliveries
         assert claimed.len() == 1
         assert claimed[0].workflow_id == "order"
-        assert claimed[0].params == e.params
+        assert claimed[0].params == "{\"a\":[2,{\"c\":2,\"d\":1}],\"b\":1}"
         assert claimed[0].lease == Lease { execution_id: "x", token: 1, expires_at: 6_000 }
     }
 }
@@ -199,9 +199,9 @@ test "each failed delivery doubles the delay, and progress resets it" {
             Clock.Control.advance(1)
         }
         let lease = claim_only()?
-        assert (Executions.poll("x")? ?? fail Infrastructure { message: "gone" }).unacknowledged_deliveries == 3
+        assert Executions.poll("x")? is .Some(e) && e.details is .Some(d) && d.unacknowledged_deliveries == 3
         let _ = Heap.write_step(lease, step("1", 1, false, ""))?
-        assert (Executions.poll("x")? ?? fail Infrastructure { message: "gone" }).unacknowledged_deliveries == 3
+        assert Executions.poll("x")? is .Some(e) && e.details is .Some(d) && d.unacknowledged_deliveries == 3
         let _ = Heap.write_step(lease, step("1", 2, true, ""))?
         Leases.release(lease)?
         Clock.Control.advance(1_000)
