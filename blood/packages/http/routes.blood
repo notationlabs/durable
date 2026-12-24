@@ -188,7 +188,7 @@ priv fn continue_wait(wait: OpenWait, now: u64) -> Option<str> needs { Execution
             return .Some(wait.last.clone())
         },
     }
-    // An execution is never deleted, so this doesn't happen.
+    // A pruned execution leaves a tombstone, so this doesn't happen.
     let .Some(record) = found else { return .Some(wait.last.clone()) }
     let view = record.view()
     let json = try {

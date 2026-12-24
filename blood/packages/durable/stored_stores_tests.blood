@@ -90,7 +90,7 @@ priv fn start_workflow(id: str, workflow_id: str, params: str) needs { Execution
 }
 
 /// What the execution returned, or its status if it hasn't completed.
-priv fn answer_of(id: str) -> str needs { Executions } fails { Infrastructure } {
+priv fn answer_of(id: str) -> str needs { Executions } fails { ExecutionPruned, Infrastructure } {
     let e = Executions.poll(id)? ?? return "missing"
     if e.outcome is .Some(.Completed(result)) { result.clone() } else { e.status.as_str() }
 }
@@ -342,6 +342,7 @@ priv fn feed_takers(path: str, count: u64) -> Vec<str> needs { std.tasks.Tasks, 
         }
     } catch {
         TriggerError { message, .. } | Infrastructure { message } => [message.clone()],
+        ExecutionPruned { .. } => ["pruned"],
         std.tasks.Cancelled {} => ["cancelled"],
         e => [storage_failed(e).message.clone()],
     }

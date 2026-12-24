@@ -49,6 +49,9 @@ pub struct ExecutionState {
     pub parent_position: Option<str>
     /// Whether this child goes on when its parent is cancelled.
     pub detached: bool
+    /// Set on a tombstone. Its `status` stays terminal, so it ignores wakes and
+    /// cancellations.
+    pub pruned_at: Option<u64>
 }
 
 /// The delay after one delivery that wasn't acknowledged. It doubles with each
@@ -99,6 +102,7 @@ pub fn ExecutionState.admitted(execution_id: str, workflow_id: str, params: str,
         parent_id: .None,
         parent_position: .None,
         detached: false,
+        pruned_at: .None,
     }
 }
 

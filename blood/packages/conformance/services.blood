@@ -51,13 +51,13 @@ pub service Faults {
 /// The same data, seen through another connection.
 pub service Peer {
     fn trigger(trigger: durable.Trigger) -> durable.TriggerAck fails { durable.TriggerError, durable.Infrastructure }
-    fn poll(execution_id: str) -> Option<durable.Execution> fails { durable.Infrastructure }
+    fn poll(execution_id: str) -> Option<durable.Execution> fails { durable.ExecutionPruned, durable.Infrastructure }
     fn list(request: durable.ListRequest) -> durable.ExecutionPage fails { durable.ListRequestError, durable.Infrastructure }
     fn clear_divergence(execution_id: str) -> Option<bool> fails { durable.Infrastructure }
     fn claim_due(request: durable.ClaimRequest) -> durable.Claimed fails { durable.Infrastructure }
     fn read_steps(execution_id: str) -> Vec<durable.StepRecord> fails { durable.Infrastructure }
     fn write_step(lease: durable.Lease, record: durable.StepRecord) -> durable.StepRecord fails { durable.LeaseLost, durable.Infrastructure }
-    fn cancel(execution_id: str, options: durable.CancelOptions) -> Option<durable.Execution> fails { durable.Infrastructure }
+    fn cancel(execution_id: str, options: durable.CancelOptions) -> Option<durable.Execution> fails { durable.ExecutionPruned, durable.Infrastructure }
     fn read_store(key: durable.StoreKey) -> Option<durable.StoredState> fails { durable.Infrastructure }
     fn create_store(key: durable.StoreKey, state: str) -> durable.StoredState fails { durable.Infrastructure }
     fn write_store(key: durable.StoreKey, seen: durable.StoredState, change: durable.StoreChange) -> bool fails { durable.Infrastructure }
@@ -72,13 +72,13 @@ pub service Peer {
 /// Makes the storage around it the peer of a storage that is provided further inside.
 pub layer Peer.Outer: Peer needs { durable.Executions, durable.Leases, durable.Heap, durable.Stores, durable.Effects, durable.Children } {
     fn trigger(trigger: durable.Trigger) -> durable.TriggerAck fails { durable.TriggerError, durable.Infrastructure } { durable.Executions.trigger(trigger)? }
-    fn poll(execution_id: str) -> Option<durable.Execution> fails { durable.Infrastructure } { durable.Executions.poll(execution_id)? }
+    fn poll(execution_id: str) -> Option<durable.Execution> fails { durable.ExecutionPruned, durable.Infrastructure } { durable.Executions.poll(execution_id)? }
     fn list(request: durable.ListRequest) -> durable.ExecutionPage fails { durable.ListRequestError, durable.Infrastructure } { durable.Executions.list(request)? }
     fn clear_divergence(execution_id: str) -> Option<bool> fails { durable.Infrastructure } { durable.Executions.clear_divergence(execution_id)? }
     fn claim_due(request: durable.ClaimRequest) -> durable.Claimed fails { durable.Infrastructure } { durable.Leases.claim_due(request)? }
     fn read_steps(execution_id: str) -> Vec<durable.StepRecord> fails { durable.Infrastructure } { durable.Heap.read_steps(execution_id)? }
     fn write_step(lease: durable.Lease, record: durable.StepRecord) -> durable.StepRecord fails { durable.LeaseLost, durable.Infrastructure } { durable.Heap.write_step(lease, record)? }
-    fn cancel(execution_id: str, options: durable.CancelOptions) -> Option<durable.Execution> fails { durable.Infrastructure } { durable.Executions.cancel(execution_id, options)? }
+    fn cancel(execution_id: str, options: durable.CancelOptions) -> Option<durable.Execution> fails { durable.ExecutionPruned, durable.Infrastructure } { durable.Executions.cancel(execution_id, options)? }
     fn read_store(key: durable.StoreKey) -> Option<durable.StoredState> fails { durable.Infrastructure } { durable.Stores.read(key)? }
     fn create_store(key: durable.StoreKey, state: str) -> durable.StoredState fails { durable.Infrastructure } { durable.Stores.create(key, state)? }
     fn write_store(key: durable.StoreKey, seen: durable.StoredState, change: durable.StoreChange) -> bool fails { durable.Infrastructure } { durable.Stores.write(key, seen, change)? }

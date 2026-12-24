@@ -22,12 +22,16 @@ pub struct JoinRequest {
     pub workflow_id: str
     /// The results that the checker tries. Empty outside the checker.
     pub possible: Vec<Outcome> = []
+    /// Whether the step has waited already. Its target isn't pruned from then on.
+    pub has_waited: bool = false
 }
 
 pub enum JoinTarget {
     Ended(RunOutcome)
     /// It hasn't ended, and its end wakes the execution that waits.
     Active
+    /// It has ended, and its outcome isn't kept any more.
+    Pruned
     Missing
 }
 
@@ -62,6 +66,8 @@ pub enum JoinError {
     /// one.
     Cancelled { execution_id: str, reason: Option<str>, source: Option<str> }
     NotFound { execution_id: str }
+    /// It had ended, and its retention period was over before this step looked at it.
+    Pruned { execution_id: str }
     /// The execution tried to wait for itself.
     Itself { execution_id: str }
 }
@@ -77,6 +83,7 @@ priv enum Joined {
     Ended { record: str }
     Cancelled { reason: Option<str>, source: Option<str> }
     NotFound
+    Pruned
     Itself
     TimedOut
 }
@@ -169,7 +176,8 @@ priv fn join_step(join: JoinRequest, within: Option<u64>) -> Joined needs { Step
 
 /// `.None` if the target hasn't ended.
 priv fn look_once(step: OpenStep, join: JoinRequest) -> Option<Joined> needs { Step, Children } fails { Stopped } {
-    let target = try { Children.look(Step.lease(), step.position, join)? } catch {
+    let request = JoinRequest { has_waited: step.state.is_some(), ..join.clone() }
+    let target = try { Children.look(Step.lease(), step.position, request)? } catch {
         LeaseLost {} => {
             Step.lose()?
             JoinTarget.Active
@@ -184,6 +192,7 @@ priv fn look_once(step: OpenStep, join: JoinRequest) -> Option<Joined> needs { S
     match target {
         .Active => .None,
         .Missing => .Some(.NotFound),
+        .Pruned => .Some(.Pruned),
         .Ended(outcome) => match outcome {
             .Cancelled { reason, source } => .Some(.Cancelled { reason: reason.clone(), source: source.clone() }),
             _ => .Some(.Ended(outcome_record(outcome) ?? "")),
@@ -207,6 +216,7 @@ priv fn record_of(joined: Joined, execution_id: str) -> str fails { JoinError } 
         .TimedOut => "",
         .Cancelled { reason, source } => fail JoinError.Cancelled { execution_id: id, reason: reason.clone(), source: source.clone() },
         .NotFound => fail JoinError.NotFound { execution_id: id },
+        .Pruned => fail JoinError.Pruned { execution_id: id },
         .Itself => fail JoinError.Itself { execution_id: id },
     }
 }
@@ -254,6 +264,7 @@ priv fn store_child(
                 if !insert_execution(tx, e)? {
                     fail Infrastructure { message: "execution \"$id\" already exists" }
                 }
+                add_waiter(tx, started_topic(id), lease.execution_id, position)?
                 id.clone()
             }
         }?
@@ -274,7 +285,9 @@ priv fn look_at_target(
         sql.tx_write { tx =>
             let _ = load_held(tx, lease)?
             if load_execution(tx, execution_id)? is .Some(target) {
-                if seen_at(target, Clock.now()).outcome is .Some(outcome) {
+                if target.pruned_at.is_some() {
+                    JoinTarget.Pruned
+                } else if seen_at(target, Clock.now()).outcome is .Some(outcome) {
                     JoinTarget.Ended(outcome.clone())
                 } else {
                     add_waiter(tx, ended_topic(execution_id), lease.execution_id, position)?
@@ -295,10 +308,11 @@ priv fn look_at_target(
 priv const RUNS: str = ":running"
 priv const WAS_CANCELLED: str = ":cancelled"
 priv const MISSING: str = ":missing"
+priv const PRUNED: str = ":pruned"
 
 /// Children whose results the checker chooses. A child can return each sample of its
-/// result, fail in each way that it declares, fail in another way, be cancelled, or
-/// still be running.
+/// result, fail in each way that it declares, fail in another way, be cancelled, be
+/// pruned, or still be running.
 pub layer Children.Checked: Children needs { Step, Explorer } {
     fn start_child(_lease: Lease, position: str, child: ChildRequest) -> str fails { Stopped } {
         let _ = ask(Question {
@@ -316,6 +330,9 @@ pub layer Children.Checked: Children needs { Step, Explorer } {
         outcomes.push(Outcome { name: "it reaches the delivery limit", record: "DeliveryLimitError:{}" })
         outcomes.push(Outcome { name: "it was cancelled", record: WAS_CANCELLED })
         outcomes.push(Outcome { name: "it still runs", record: RUNS, is_final: false })
+        if !join.has_waited {
+            outcomes.push(Outcome { name: "it was pruned", record: PRUNED })
+        }
         if !started_here {
             outcomes.push(Outcome { name: "there is no such execution", record: MISSING })
         }
@@ -331,6 +348,7 @@ pub layer Children.Checked: Children needs { Step, Explorer } {
         match record {
             r if r == RUNS => .Active,
             r if r == MISSING => .Missing,
+            r if r == PRUNED => .Pruned,
             r if r == WAS_CANCELLED => .Ended(.Cancelled { reason: .None, source: .None }),
             _ => {
                 let (name, value) = split_record(record)

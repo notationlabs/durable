@@ -82,6 +82,7 @@ priv fn follow(
     } catch {
         durable.Infrastructure { message } => message,
         durable.TriggerError { message, .. } => message,
+        durable.ExecutionPruned { .. } => "it ended long ago, and its result isn't kept",
         durable.NoResult.Failed(f) => "failed: ${f.name}",
         durable.NoResult.Cancelled { .. } | durable.NoResult.Unfinished => "cancelled",
         std.tasks.Cancelled {} => "stopped",
