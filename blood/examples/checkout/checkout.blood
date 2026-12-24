@@ -135,7 +135,7 @@ pub fn await_pickup(
 pub fn notify_suppliers(
     items: Vec<str>,
 ) needs { Suppliers, durable.Step, durable.Branches } fails { durable.Stopped } {
-    durable.Step.all_of(items, at_once: 5) { item => Suppliers.notify(item)? }?
+    let _ = durable.Step.all_of(items, 5) { item => Suppliers.notify(item)? }?
 }
 
 /// Makes every check, whether or not another one fails.
