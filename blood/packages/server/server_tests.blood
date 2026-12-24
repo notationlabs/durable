@@ -75,9 +75,18 @@ test "the routes serve the executions that a worker runs from the same file" {
             assert post("list", "{\"status\":\"completed\"}").contains("\"g\"")
             assert post("list", "{\"status\":\"pruned\"}") == "200 {\"executions\":[]}"
 
-            // The runtime can't cancel yet.
-            assert post("cancel", "{\"executionId\":\"w\"}").starts_with("500 ")
-            assert post("cancel", "{\"executionId\":\"g\"}").starts_with("200 ")
+            let asked = post("cancel", "{\"executionId\":\"w\",\"reason\":\"sold out\"}")
+            assert asked.starts_with("200 ") && asked.contains("\"suspended\"") && asked.contains("sold out")
+            // The workflow receives it, and has nothing to clean up.
+            assert work(file)? == 1
+            let cancelled = post("poll", "{\"executionId\":\"w\"}")
+            assert cancelled.contains("\"status\":\"cancelled\"") && cancelled.contains("sold out")
+            assert post("trigger", "{\"executionId\":\"f\",\"workflowId\":\"waits\",\"params\":{}}").starts_with("202 ")
+            assert post("cancel", "{\"executionId\":\"f\",\"force\":true}").contains("\"status\":\"cancelled\"")
+            assert work(file)? == 0
+
+            // An execution that has ended doesn't change.
+            assert post("cancel", "{\"executionId\":\"g\"}").contains("\"completed\"")
             assert post("cancel", "{\"executionId\":\"nobody\"}").starts_with("404 ")
         }
     }
