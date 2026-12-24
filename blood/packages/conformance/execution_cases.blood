@@ -1,6 +1,7 @@
 namespace durable_conformance
 
-// The cases of packages/runtime-conformance/src/execution.ts, in the same order.
+// The cases of packages/runtime-conformance/src/execution.ts, in about the same order. Some
+// cases that are separate there are one case here.
 
 @derive(Copy, std.Enum)
 priv enum ExecutionCase {
