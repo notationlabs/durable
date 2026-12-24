@@ -1,0 +1,4 @@
+Package {
+    name: "conversation"
+    deps: [Dep { name: "durable", caps: [.Clock] }]
+}

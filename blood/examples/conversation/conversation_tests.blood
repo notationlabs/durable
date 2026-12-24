@@ -1,0 +1,59 @@
+namespace conversation
+
+priv layer Customer: durable.Outside needs { durable.Stores } {
+    fn events() -> Vec<str> {
+        ["the customer writes \"hello\"", "the customer writes \"hello\"", "the customer writes \"help\""]
+    }
+
+    fn happen(event: str) fails { durable.Infrastructure } {
+        let text = if event.contains("hello") { "hello" } else { "help" }
+        let _ = post_message("7", Message { id: text, text })?
+    }
+}
+
+priv fn unread(path: durable.Path) -> u64 {
+    let c = path.store<Conversation>("7") ?? return 0
+    c.inbox.len()
+}
+
+test "every message is answered once" {
+    provide { durable.Checker, durable.CheckedStores, Customer, Replies.Checked } {
+        durable.check(.{}, { => answer_messages.run("7") }, { path, end =>
+            if end is .Done(_) && unread(path) > 0 {
+                .Some("closed with an unread message")
+            } else if end is .Done(n) && n != Replies.send_count(path) {
+                .Some("counted wrong")
+            } else if Replies.send_count(path) > 2 {
+                .Some("answered twice")
+            } else {
+                .None
+            }
+        })
+    }
+}
+
+/// Closes without looking at the inbox again.
+@derive(durable.Workflow)
+priv fn closes_at_once(
+    id: str,
+) needs { Replies, durable.Step, durable.StoreSteps } fails { durable.Stopped } {
+    let conversation = durable.Step.store<Conversation>(id)
+    while conversation.when_by(.After(30 * MINUTE), { c => !c.inbox.is_empty() })? {
+        let message = conversation.take { mut c => c.next_message() }?
+        Replies.send(id, message.text)?
+    }
+    conversation.update { mut c => c.is_open = false }?
+}
+
+test "the checker finds a message that arrives as the conversation closes" {
+    let report = provide { durable.Checker, durable.CheckedStores, Customer, Replies.Checked } {
+        durable.explore(.{}, { => closes_at_once.run("7") }, { path, end =>
+            if end is .Done(_) && unread(path) > 0 { .Some("closed with an unread message") } else { .None }
+        })
+    }
+    assert report.text() == """
+        closed with an unread message
+          1800000 ms pass
+          the customer writes "hello"
+        """
+}

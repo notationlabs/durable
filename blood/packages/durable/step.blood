@@ -64,6 +64,13 @@ pub enum Wake {
     Never
 }
 
+/// The record of an attempt that a kind of step stores itself, in one write with
+/// tables of its own.
+pub struct Attempt {
+    pub lease: Lease
+    pub record: StepRecord
+}
+
 /// Why a delivery ended, apart from what the workflow returned.
 pub enum Ending {
     /// Nothing stopped the workflow.
@@ -94,6 +101,12 @@ pub service Step {
     fn settle(step: OpenStep, result: str) fails { Stopped }
     /// Records an attempt that didn't finish the step, and ends the delivery.
     fn hold(step: OpenStep, state: str, wake: Wake) fails { Stopped }
+    /// Makes the record of an attempt and doesn't store it, for a step that stores
+    /// it together with a change of its own. Follow it with `stored`.
+    fn attempt(step: OpenStep, done: bool, result: str, wake_at: Option<u64>) -> Attempt fails { Stopped }
+    /// Takes in how the write of an attempt went. `problem` is why the delivery has
+    /// to end, if the write failed.
+    fn stored(attempt: Attempt, problem: Option<Ending>) fails { Stopped }
     /// Ends the delivery without a record, because a recorded attempt still waits.
     fn suspend(wake_at: Option<u64>) fails { Stopped }
     /// Parks the execution, because the code doesn't fit what is recorded.
@@ -358,6 +371,14 @@ pub layer Step.Live: Step needs { Heap, Clock } {
         std.sync.Shared.with_mutex(state) { mut r => r.wait(wake_at)? }
     }
 
+    fn attempt(step: OpenStep, done: bool, result: str, wake_at: Option<u64>) -> Attempt fails { Stopped } {
+        make_attempt(state, step, done, result, wake_at)?
+    }
+
+    fn stored(attempt: Attempt, problem: Option<Ending>) fails { Stopped } {
+        take_in_attempt(state, attempt, problem)?
+    }
+
     fn suspend(wake_at: Option<u64>) fails { Stopped } {
         std.sync.Shared.with_mutex(state) { mut r => r.wait(wake_at)? }
     }
@@ -442,6 +463,42 @@ priv fn Replay.finish(mut r: Replay, now: u64, failure: Option<str>) -> Ending {
     ending
 }
 
+priv fn make_attempt(
+    state: std.sync.Shared<std.sync.Mutex<Replay>>,
+    step: OpenStep,
+    done: bool,
+    result: str,
+    wake_at: Option<u64>,
+) -> Attempt fails { Stopped } {
+    let (lease, version) = std.sync.Shared.with_mutex(state) { mut r =>
+        r.assert_running()?
+        (r.delivery.lease.clone(), r.version())
+    }
+    Attempt {
+        lease,
+        record: StepRecord {
+            position: step.position.clone(),
+            kind: step.kind.clone(),
+            request: step.request.clone(),
+            attempt: step.attempt,
+            done,
+            result: result.clone(),
+            wake_at,
+            workflow_version: version,
+        },
+    }
+}
+
+priv fn take_in_attempt(
+    state: std.sync.Shared<std.sync.Mutex<Replay>>,
+    _attempt: Attempt,
+    problem: Option<Ending>,
+) fails { Stopped } {
+    if problem is .Some(why) {
+        std.sync.Shared.with_mutex(state) { mut r => r.end(why)? }
+    }
+}
+
 priv fn write_attempt(
     state: std.sync.Shared<std.sync.Mutex<Replay>>,
     step: OpenStep,
@@ -449,31 +506,20 @@ priv fn write_attempt(
     result: str,
     wake_at: Option<u64>,
 ) needs { Heap } fails { Stopped } {
-    let (lease, version) = std.sync.Shared.with_mutex(state) { mut r =>
-        r.assert_running()?
-        (r.delivery.lease.clone(), r.version())
-    }
-    let record = StepRecord {
-        position: step.position.clone(),
-        kind: step.kind.clone(),
-        request: step.request.clone(),
-        attempt: step.attempt,
-        done,
-        result: result.clone(),
-        wake_at,
-        workflow_version: version,
-    }
+    let attempt = make_attempt(state, step, done, result, wake_at)?
     let problem: Option<Ending> = try {
-        if Heap.write_step(lease, record)? == record {
+        if Heap.write_step(attempt.lease, attempt.record)? == attempt.record {
             .None
         } else {
-            .Some(.Aborted("another delivery has recorded step ${step.position}"))
+            .Some(already_recorded(step.position))
         }
     } catch {
         LeaseLost {} => .Some(.Lost),
         Infrastructure { message } => .Some(.Aborted(message.clone())),
     }
-    if problem is .Some(why) {
-        std.sync.Shared.with_mutex(state) { mut r => r.end(why)? }
-    }
+    take_in_attempt(state, attempt, problem)?
+}
+
+priv fn already_recorded(position: str) -> Ending {
+    .Aborted("another delivery has recorded step $position")
 }

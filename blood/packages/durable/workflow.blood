@@ -24,8 +24,9 @@ pub fn end_stopped<R>() -> End<R> { .Stopped }
 ///   returned, or raises its failure.
 ///
 /// It refuses a function that needs a host service, such as the clock or the
-/// network, because a replay would get a different answer from it. It can't tell
-/// whether a service of the app is an activity.
+/// network, because a replay would get a different answer from it. For the same
+/// reason it refuses `durable.Stores`, which is for code outside a workflow. It
+/// can't tell whether a service of the app is an activity.
 @deriver(
     derive_workflow,
     outputs: ["fn {T}.run", "fn {T}.deliver", "fn {T}.params", "fn {T}.result"],
@@ -74,6 +75,9 @@ priv fn workflow_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         let path = std.meta.def_info(s, need).path.clone()
         if path.starts_with("std.") {
             fail std.meta.Refused { field: "", reason: "a workflow can't use `$path`, because a replay would get a different answer" }
+        }
+        if path == "durable.Stores" {
+            fail std.meta.Refused { field: "", reason: "a workflow can't use `durable.Stores`, because its calls aren't recorded. Use `durable.Step.store`, which needs `durable.StoreSteps`" }
         }
         has_step = has_step || path == "durable.Step"
         needs.push(std.meta.named_ty(mut b, need))

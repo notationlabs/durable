@@ -1,0 +1,124 @@
+namespace durable
+
+/// State that workflows share with each other and with the code around them. A
+/// store is a type and an ID, and exists from the first time it is used.
+///
+/// ```blood
+/// @derive(durable.Store, std.Json)
+/// pub struct Approval {
+///     pub approved: bool = false
+/// }
+/// ```
+///
+/// A new store has the defaults of the fields. Implement the trait by hand if the
+/// first state depends on the ID.
+///
+/// The path of the type is part of the stored format, so a store that is renamed or
+/// moved to another namespace starts again with no state.
+/// `@durable.Store(name: "approval")` chooses a name that doesn't change.
+///
+/// Workflows open a store with `Step.store`, and other code with `Stores.store`.
+@deriver(derive_store, attrs: StoreAttrs, uses: [store_text])
+pub trait Store {
+    /// What the stores of this type are filed under.
+    fn store_name() -> str
+    /// The state of a new store. It has to be the same each time for the same ID.
+    fn initial(id: str) -> Self from {}
+}
+
+pub struct StoreAttrs {
+    pub name: str = ""
+}
+
+pub fn store_text(text: str) -> str { text.clone() }
+
+pub fn derive_store(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { store_items(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn store_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let fields = match info.shape {
+        .Struct { fields, .. } => fields,
+        _ => fail std.meta.Refused { field: "", reason: "this derive goes on a struct" },
+    }
+    for f in fields {
+        if f.default is .Required {
+            fail std.meta.Refused { field: f.name.clone(), reason: "give it a default, which is its value in a new store, or implement `durable.Store` by hand" }
+        }
+    }
+    let b = std.meta.builder(s)
+    let chosen = std.meta.attr_str(std.meta.def_attrs(s, s.target), "name", "")?
+    let name = std.meta.str_lit(mut b, if chosen.is_empty() { info.path } else { chosen })
+    let first = std.meta.push_expr(mut b, .StructInit { ty: s.target, type_args: [], fields: [] })
+    let owned = generic_call(s, mut b, "durable.store_text", [], [name])?
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "store_name", overflow: .Default, body: owned },
+        std.meta.ImplFn { name: "initial", overflow: .Default, body: first },
+    ])
+}
+
+@derive(Eq, std.Json)
+pub struct StoreKey {
+    pub name: str
+    pub id: str
+}
+
+pub fn store_key<T: Store>(id: str) -> StoreKey {
+    StoreKey { name: Store.store_name<T>(), id: id.clone() }
+}
+
+/// A store as it is kept.
+@derive(Eq, Hash, std.Json)
+pub struct StoredState {
+    /// JSON.
+    pub state: str
+    /// Differs for a store that was deleted and made again.
+    pub instance: str
+    /// 0 for a new store, and one more after each change.
+    pub version: u64
+}
+
+/// Whether nothing has changed the store between the two reads.
+pub fn StoredState.is_same(a: StoredState, b: StoredState) -> bool {
+    a.instance == b.instance && a.version == b.version
+}
+
+/// What to do to a store that hasn't changed since it was read.
+@derive(Eq)
+pub enum StoreChange {
+    /// Only makes sure that it hasn't changed.
+    Keep
+    Replace { state: str }
+    Delete
+    /// Wakes the execution of the step on each later change, until the step is done.
+    Watch
+}
+
+/// The state of a store at one moment.
+pub struct Snapshot<T> {
+    pub state: T
+    pub version: u64
+    pub instance: str
+}
+
+/// The store has changed since the snapshot was taken, so nothing was done to it.
+@derive(Eq, std.Json)
+pub struct StoreChanged {
+    pub expected_instance: str
+    pub actual_instance: str
+    pub expected_version: u64
+    pub actual_version: u64
+}
+
+priv fn Snapshot.compare<T>(s: Snapshot<T>, found: StoredState) -> Option<StoreChanged> {
+    if s.instance == found.instance && s.version == found.version {
+        return .None
+    }
+    .Some(StoreChanged {
+        expected_instance: s.instance.clone(),
+        actual_instance: found.instance.clone(),
+        expected_version: s.version,
+        actual_version: found.version,
+    })
+}
