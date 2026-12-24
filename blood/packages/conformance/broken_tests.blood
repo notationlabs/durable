@@ -52,7 +52,7 @@ test "the suite finds a storage that doesn't refuse a stale lease or show the st
     provide { std.sys.Host } {
         let suite = executions(.{ restarts: false })
         while suite.next() is .Some(_) {
-            provide { durable_sqlite.Memory, durable.Clock.Manual, durable.Stored, SqlWakes, Forgiving, Echoing } {
+            provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything, Forgiving, Echoing } {
                 provide { Peer.Outer } { suite.run_executions() }
             }
         }
@@ -73,7 +73,7 @@ test "the suite finds a storage that loses what it stored" {
     provide { std.sys.Host } {
         let suite = replay(.{})
         while suite.next() is .Some(_) {
-            provide { durable_sqlite.Memory, durable.Clock.Manual, durable.Stored, SqlWakes } {
+            provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything } {
                 provide { Peer.Outer } { suite.run_replay() }
             }
         }

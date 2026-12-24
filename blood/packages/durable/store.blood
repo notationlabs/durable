@@ -79,6 +79,14 @@ pub struct StoredState {
     pub version: u64
 }
 
+/// Stands for a store that there isn't yet, with the state that it would begin with. A
+/// change that has seen it makes the store in the same write.
+pub fn StoredState.missing(first: str) -> StoredState {
+    StoredState { state: first.clone(), instance: "", version: 0 }
+}
+
+pub fn StoredState.is_missing(s: StoredState) -> bool { s.instance.is_empty() }
+
 /// Whether nothing has changed the store between the two reads.
 pub fn StoredState.is_same(a: StoredState, b: StoredState) -> bool {
     a.instance == b.instance && a.version == b.version

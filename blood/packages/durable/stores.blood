@@ -11,7 +11,8 @@ pub shareable service Stores {
     /// first, it answers with the state of that one.
     fn create(key: StoreKey, state: str) -> StoredState fails { Infrastructure }
     /// Changes the store and wakes the workflows that wait for it, in one write.
-    /// Answers `false` and does neither if the store isn't as it was in `seen`.
+    /// Answers `false` and does neither if the store isn't as it was in `seen`. If that
+    /// is a `StoredState.missing`, the write makes the store first.
     fn write(key: StoreKey, seen: StoredState, change: StoreChange) -> bool fails { Infrastructure }
     /// The IDs under a name, in ascending order.
     fn ids(name: str) -> Vec<str> fails { Infrastructure }
@@ -55,6 +56,16 @@ priv fn RuntimeStore.read<T: Store + std.Json>(s: RuntimeStore<T>) -> StoredStat
     Stores.create(s.key, std.json.encode(first))?
 }
 
+/// Reads a store that the caller is about to change. It makes none, so that a change
+/// that fails doesn't leave one behind.
+priv fn RuntimeStore.read_to_change<T: Store + std.Json>(s: RuntimeStore<T>) -> StoredState needs { Stores } fails { Infrastructure } {
+    if Stores.read(s.key)? is .Some(found) {
+        return found.clone()
+    }
+    let first: T = Store.initial(s.key.id)
+    StoredState.missing(std.json.encode(first))
+}
+
 priv fn state_of<T: std.Json>(key: StoreKey, found: StoredState) -> T fails { Infrastructure } {
     std.json.decode<T>(found.state) ?? fail Infrastructure {
         message: "the state of store ${key.name} ${std.json.encode(key.id)} doesn't fit its type any more",
@@ -72,7 +83,7 @@ pub fn RuntimeStore.update<T: Store + std.Json, R>(
     change: (mut T) -> R fails E,
 ) -> R needs { Stores } fails { Infrastructure, E } {
     loop {
-        let seen = s.read()?
+        let seen = s.read_to_change()?
         let state = state_of<T>(s.key, seen)?
         let out = change(mut state)?
         if Stores.write(s.key, seen, .Replace(std.json.encode(state)))? {

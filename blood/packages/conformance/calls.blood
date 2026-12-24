@@ -95,11 +95,14 @@ priv fn shown(e: durable.Execution) -> str {
         .None => "none",
         .Some(.Completed(result)) => "completed $result",
         .Some(.Failed(failure)) => "failed ${failure.name} ${failure.value}",
+        .Some(.Cancelled { reason, source }) => "cancelled because of ${reason ?? "nothing"} by ${source ?? "itself"}",
         .Some(_) => "other",
     }
+    let parent = if e.parent is .Some(p) { "${p.execution_id} at ${p.position}, detached ${p.detached}" } else { "none" }
+    let cancellation = if e.cancellation is .Some(c) { std.json.encode(c) } else { "none" }
     let version = if e.workflow_version is .Some(v) { "$v" } else { "none" }
     let divergence = if e.divergence is .Some(d) { std.json.encode(d) } else { "none" }
-    "${e.execution_id} of ${e.workflow_id}, params ${e.params}, context ${e.context}, ${e.status.as_str()}, outcome $outcome, admitted ${e.admitted_at}, updated ${e.updated_at}, unacknowledged ${e.unacknowledged_deliveries}, expired ${e.expired_deliveries}, version $version, divergence $divergence"
+    "${e.execution_id} of ${e.workflow_id}, params ${e.params}, context ${e.context}, ${e.status.as_str()}, outcome $outcome, admitted ${e.admitted_at}, updated ${e.updated_at}, unacknowledged ${e.unacknowledged_deliveries}, expired ${e.expired_deliveries}, version $version, divergence $divergence, parent $parent, cancellation $cancellation"
 }
 
 priv fn expect_status(id: str, want: str) needs { durable.Executions } fails { Broken } {
@@ -341,4 +344,52 @@ priv fn expect_all_listed(request: durable.ListRequest, ids: str) needs { durabl
         }
     }
     expect_text(std.text.join(pages, " "), ids, "the pages of the list")?
+}
+
+/// Tells the storage to fail, and does it no longer after `repair`.
+priv fn inject(fault: Fault) needs { Faults } fails { Broken } {
+    Faults.inject(fault) catch { e => fail failed(e) }
+}
+
+priv fn repair() needs { Faults } fails { Broken } {
+    Faults.repair() catch { e => fail failed(e) }
+}
+
+/// Checks that a write with a planted fault failed.
+priv fn expect_fault<T>(result: Result<T, durable.Infrastructure>, what: str) fails { Broken } {
+    expect(result.is_err(), "$what succeeded, although a part of its write failed")?
+}
+
+/// A step that waits, before it has a result.
+priv fn waiting_step(position: str) -> durable.StepRecord {
+    durable.StepRecord { attempt: 0, done: false, ..step(position, "") }
+}
+
+/// Delivers a suspended execution, which records the result of a step and suspends.
+priv fn deliver_step(id: str, record: durable.StepRecord) needs { Runtime } fails { Broken } {
+    let lease = deliver_again(id)?
+    store(lease, record)?
+    suspend(lease)?
+}
+
+/// Wakes a suspended execution, and ends it.
+priv fn end_with(id: str, outcome: durable.RunOutcome) needs { Runtime } fails { Broken } {
+    settle(deliver_again(id)?, outcome)?
+}
+
+/// Claims `id` while other executions can be due.
+priv fn claim_only(id: str) -> durable.Lease needs { durable.Leases } fails { Broken } {
+    let leases = leases_of(claim_with(.{ limit: 1, filter: .{ execution_ids: .Some([id.clone()]) } })?)
+    expect_text(ids_of(leases), id, "what a claim with a filter returned")?
+    leases[0].clone()
+}
+
+/// Claims everything that is due, and suspends it again. `ids` are in alphabetical
+/// order.
+priv fn expect_woken(ids: str) needs { durable.Leases } fails { Broken } {
+    let leases = claim(100)?
+    expect_text(sorted_ids_of(leases), ids, "what was woken")?
+    for lease in leases {
+        suspend(lease)?
+    }
 }

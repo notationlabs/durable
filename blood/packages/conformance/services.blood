@@ -11,12 +11,41 @@ pub bundle Runtime = {
     Wakes,
 }
 
+/// What the cases for stores, effects, children and cancellation use besides.
+pub bundle SharedState = {
+    durable.Stores,
+    durable.StoreSteps,
+    durable.Effects,
+    durable.Children,
+    Faults,
+}
+
 /// Wakes an execution as the storage does it when a store changes, or when a child ends.
 /// Durable has no public call for this, so each storage has a layer for it here.
 pub service Wakes {
     /// Makes the execution due at `at`, unless it is due earlier. Answers `false` if it
     /// has ended or there is none.
     fn request_wake(execution_id: str, at: u64) -> bool fails { durable.Infrastructure }
+}
+
+/// A write that a storage can be told to fail.
+@derive(Eq)
+pub enum Fault {
+    /// Each change to the record of this execution.
+    Execution { execution_id: str }
+    /// Each record of a new execution.
+    NewExecution
+    /// Each registration of a step that waits.
+    Wait
+}
+
+/// Makes the storage fail in the middle of a write, so that a case can see whether
+/// the rest of the write is undone.
+pub service Faults {
+    /// Makes each write that includes `fault` fail with `Infrastructure`, until
+    /// `repair` is called. The write has to fail after it has begun.
+    fn inject(fault: Fault) fails { durable.Infrastructure }
+    fn repair() fails { durable.Infrastructure }
 }
 
 /// The same data, seen through another connection.
@@ -28,10 +57,20 @@ pub service Peer {
     fn claim_due(request: durable.ClaimRequest) -> durable.Claimed fails { durable.Infrastructure }
     fn read_steps(execution_id: str) -> Vec<durable.StepRecord> fails { durable.Infrastructure }
     fn write_step(lease: durable.Lease, record: durable.StepRecord) -> durable.StepRecord fails { durable.LeaseLost, durable.Infrastructure }
+    fn cancel(execution_id: str, options: durable.CancelOptions) -> Option<durable.Execution> fails { durable.Infrastructure }
+    fn read_store(key: durable.StoreKey) -> Option<durable.StoredState> fails { durable.Infrastructure }
+    fn create_store(key: durable.StoreKey, state: str) -> durable.StoredState fails { durable.Infrastructure }
+    fn write_store(key: durable.StoreKey, seen: durable.StoredState, change: durable.StoreChange) -> bool fails { durable.Infrastructure }
+    fn begin_effect(effect_id: str, operation: str, input: str) -> durable.EffectBegun fails { durable.Infrastructure }
+    fn settle_effect(effect_id: str, outcome: str) -> str fails { durable.Infrastructure }
+    fn watch_effect(effect_id: str, execution_id: str, position: str) fails { durable.Infrastructure }
+    fn read_effect(effect_id: str) -> Option<durable.EffectRecord> fails { durable.Infrastructure }
+    fn start_child(lease: durable.Lease, position: str, child: durable.ChildRequest) -> str fails { durable.Stopped, durable.StartMismatch, durable.LeaseLost, durable.Infrastructure }
+    fn look(lease: durable.Lease, position: str, join: durable.JoinRequest) -> durable.JoinTarget fails { durable.Stopped, durable.LeaseLost, durable.Infrastructure }
 }
 
 /// Makes the storage around it the peer of a storage that is provided further inside.
-pub layer Peer.Outer: Peer needs { durable.Executions, durable.Leases, durable.Heap } {
+pub layer Peer.Outer: Peer needs { durable.Executions, durable.Leases, durable.Heap, durable.Stores, durable.Effects, durable.Children } {
     fn trigger(trigger: durable.Trigger) -> durable.TriggerAck fails { durable.TriggerError, durable.Infrastructure } { durable.Executions.trigger(trigger)? }
     fn poll(execution_id: str) -> Option<durable.Execution> fails { durable.Infrastructure } { durable.Executions.poll(execution_id)? }
     fn list(request: durable.ListRequest) -> durable.ExecutionPage fails { durable.ListRequestError, durable.Infrastructure } { durable.Executions.list(request)? }
@@ -39,4 +78,14 @@ pub layer Peer.Outer: Peer needs { durable.Executions, durable.Leases, durable.H
     fn claim_due(request: durable.ClaimRequest) -> durable.Claimed fails { durable.Infrastructure } { durable.Leases.claim_due(request)? }
     fn read_steps(execution_id: str) -> Vec<durable.StepRecord> fails { durable.Infrastructure } { durable.Heap.read_steps(execution_id)? }
     fn write_step(lease: durable.Lease, record: durable.StepRecord) -> durable.StepRecord fails { durable.LeaseLost, durable.Infrastructure } { durable.Heap.write_step(lease, record)? }
+    fn cancel(execution_id: str, options: durable.CancelOptions) -> Option<durable.Execution> fails { durable.Infrastructure } { durable.Executions.cancel(execution_id, options)? }
+    fn read_store(key: durable.StoreKey) -> Option<durable.StoredState> fails { durable.Infrastructure } { durable.Stores.read(key)? }
+    fn create_store(key: durable.StoreKey, state: str) -> durable.StoredState fails { durable.Infrastructure } { durable.Stores.create(key, state)? }
+    fn write_store(key: durable.StoreKey, seen: durable.StoredState, change: durable.StoreChange) -> bool fails { durable.Infrastructure } { durable.Stores.write(key, seen, change)? }
+    fn begin_effect(effect_id: str, operation: str, input: str) -> durable.EffectBegun fails { durable.Infrastructure } { durable.Effects.begin_effect(effect_id, operation, input)? }
+    fn settle_effect(effect_id: str, outcome: str) -> str fails { durable.Infrastructure } { durable.Effects.settle_effect(effect_id, outcome)? }
+    fn watch_effect(effect_id: str, execution_id: str, position: str) fails { durable.Infrastructure } { durable.Effects.watch_effect(effect_id, execution_id, position)? }
+    fn read_effect(effect_id: str) -> Option<durable.EffectRecord> fails { durable.Infrastructure } { durable.Effects.read_effect(effect_id)? }
+    fn start_child(lease: durable.Lease, position: str, child: durable.ChildRequest) -> str fails { durable.Stopped, durable.StartMismatch, durable.LeaseLost, durable.Infrastructure } { durable.Children.start_child(lease, position, child)? }
+    fn look(lease: durable.Lease, position: str, join: durable.JoinRequest) -> durable.JoinTarget fails { durable.Stopped, durable.LeaseLost, durable.Infrastructure } { durable.Children.look(lease, position, join)? }
 }
