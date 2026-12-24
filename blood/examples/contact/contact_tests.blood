@@ -11,3 +11,110 @@ test "support hears about every invalid contact" {
         })
     }
 }
+
+test "the checker tries every attempt" {
+    let report = provide { durable.Checker, Crm.Checked, Mailer.Checked } {
+        durable.explore(.{ crashes: 0 }, { => sync_contact.run("customer-42") }, { _path, end =>
+            if end is .Failed("Unavailable") { .Some("gave up") } else { .None }
+        })
+    }
+    let text = report.text()
+    assert text == """
+        gave up
+          Crm.upsert_contact "customer-42" -> Unavailable:{}
+          60000 ms pass
+          Crm.upsert_contact "customer-42" -> Unavailable:{}
+          60000 ms pass
+          Crm.upsert_contact "customer-42" -> Unavailable:{}
+          60000 ms pass
+          Crm.upsert_contact "customer-42" -> Unavailable:{}
+          60000 ms pass
+          Crm.upsert_contact "customer-42" -> Unavailable:{}
+        """
+}
+
+priv struct World {
+    /// How many times the CRM is unavailable before it answers.
+    priv down_for: u64
+    priv valid: bool = true
+    priv upserts: u64 = 0
+    priv mails: Vec<str> = []
+}
+
+priv layer Crm.Fake(world: view std.sync.Shared<std.sync.Mutex<World>>): Crm {
+    fn upsert_contact(_customer: str) fails { InvalidContact, Unavailable } {
+        std.sync.Shared.with_mutex(world) { mut w =>
+            w.upserts += 1
+            if w.upserts <= w.down_for {
+                fail Unavailable {}
+            }
+            if !w.valid {
+                fail InvalidContact { field: "email" }
+            }
+        }
+    }
+}
+
+priv layer Mailer.Fake(world: view std.sync.Shared<std.sync.Mutex<World>>): Mailer {
+    fn send_invalid_contact(customer: str, field: str) {
+        std.sync.Shared.with_mutex(world) { mut w => w.mails.push("$customer: $field") }
+    }
+}
+
+priv layer App: durable.Router needs { durable.Step, Crm, Mailer } {
+    fn deliver(delivery: durable.Delivery) -> durable.RunOutcome fails { durable.LeaseLost, durable.Infrastructure } {
+        match delivery.workflow_id {
+            "sync-contact" => sync_contact.deliver(delivery)?,
+            _ => durable.unknown_workflow(delivery),
+        }
+    }
+}
+
+priv fn sync(move start: World, move history: durable.History) -> (durable.Played, World) {
+    let world = std.sync.Shared.new_mutex<World>(move start)
+    let store = std.sync.Shared.new_mutex<durable.History>(move history)
+    let played = provide {
+        durable.History.Store(store),
+        durable.Step.Live,
+        Crm.Fake(world),
+        Crm.Recorded,
+        Mailer.Fake(world),
+        Mailer.Recorded,
+        App,
+    } {
+        durable.History.play(store, "sync-contact", sync_contact.params("customer-42"))
+    }
+    let after = std.sync.Shared.with_mutex(world) { mut w => w.clone() }
+    std.sync.Shared.release_mutex(move world)
+    std.sync.Shared.release_mutex(move store)
+    (move played, move after)
+}
+
+test "the CRM is asked again a minute later" {
+    let (played, world) = sync(World { down_for: 2 }, durable.History.new())
+    assert sync_contact.result(played.outcome)? is .Synced
+    assert world.upserts == 3 && played.deliveries == 3 && played.ended_at == 120_000
+}
+
+test "the caller hears that the CRM stayed unavailable for five attempts" {
+    let (played, world) = sync(World { down_for: 9 }, durable.History.new())
+    assert world.upserts == 5 && played.ended_at == 240_000
+    let answer = try { sync_contact.result(played.outcome)? is .Synced } catch {
+        Unavailable {} => false,
+        durable.NoResult.Failed(_) | durable.NoResult.Cancelled | durable.NoResult.Unfinished => true,
+    }
+    assert !answer
+}
+
+test "another failure ends the retries" {
+    let (played, world) = sync(World { down_for: 1, valid: false }, durable.History.new())
+    assert sync_contact.result(played.outcome)? is .Invalid
+    assert world.upserts == 2
+    assert world.mails == ["customer-42: email"]
+}
+
+test "an attempt that wasn't recorded doesn't count" {
+    let (played, world) = sync(World { down_for: 9 }, durable.History.dies_at(1))
+    assert played.outcome is .Failed(_)
+    assert world.upserts == 6 && played.ended_at == 240_000
+}

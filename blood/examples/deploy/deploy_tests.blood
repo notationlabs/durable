@@ -1,0 +1,99 @@
+namespace deploy
+
+test "a site is published once its build has finished, and purged five minutes later" {
+    provide { durable.Checker, Builds.Checked, Hosting.Checked, Cdn.Checked } {
+        durable.check(.{}, { => deploy_site.run("docs") }, { path, end =>
+            if Hosting.publish_count(path) > Builds.wait_for_count(path) {
+                .Some("published an unfinished build")
+            } else if end is .Done(_) && Cdn.purge_count(path) != 1 {
+                .Some("didn't purge")
+            } else if Cdn.purge_count(path) > 0 && path.now < 5 * MINUTE {
+                .Some("purged too early")
+            } else {
+                .None
+            }
+        })
+    }
+}
+
+priv struct World {
+    /// How many checks find the build unfinished.
+    priv building: u64
+    priv checks: u64 = 0
+    priv done: Vec<str> = []
+}
+
+priv layer Builds.Fake(world: view std.sync.Shared<std.sync.Mutex<World>>): Builds {
+    fn start(site: str) -> str { "build of $site" }
+
+    fn wait_for(_build: str) fails { Building } {
+        std.sync.Shared.with_mutex(world) { mut w =>
+            w.checks += 1
+            if w.checks <= w.building {
+                fail Building {}
+            }
+        }
+    }
+}
+
+priv layer Hosting.Fake(world: view std.sync.Shared<std.sync.Mutex<World>>): Hosting {
+    fn publish(site: str, build: str) {
+        std.sync.Shared.with_mutex(world) { mut w => w.done.push("publish $build to $site") }
+    }
+}
+
+priv layer Cdn.Fake(world: view std.sync.Shared<std.sync.Mutex<World>>): Cdn {
+    fn purge(site: str) {
+        std.sync.Shared.with_mutex(world) { mut w => w.done.push("purge $site") }
+    }
+}
+
+priv layer App: durable.Router needs { durable.Step, Builds, Hosting, Cdn } {
+    fn deliver(delivery: durable.Delivery) -> durable.RunOutcome fails { durable.LeaseLost, durable.Infrastructure } {
+        deploy_site.deliver(delivery)?
+    }
+}
+
+priv fn deploy(building: u64, move start: durable.History) -> (durable.Played, World) {
+    let world = std.sync.Shared.new_mutex<World>(World { building })
+    let store = std.sync.Shared.new_mutex<durable.History>(move start)
+    let played = provide {
+        durable.History.Store(store),
+        durable.Step.Live,
+        Builds.Fake(world),
+        Builds.Recorded,
+        Hosting.Fake(world),
+        Hosting.Recorded,
+        Cdn.Fake(world),
+        Cdn.Recorded,
+        App,
+    } {
+        durable.History.play(store, "deploy-site", deploy_site.params("docs"))
+    }
+    let after = std.sync.Shared.with_mutex(world) { mut w => w.clone() }
+    std.sync.Shared.release_mutex(move world)
+    std.sync.Shared.release_mutex(move store)
+    (move played, move after)
+}
+
+test "a poll asks at each interval until the build has finished" {
+    let (played, world) = deploy(3, durable.History.new())
+    deploy_site.result(played.outcome)?
+    assert world.checks == 4 && played.ended_at == 3 * 10_000 + 5 * MINUTE
+    assert world.done == ["publish build of docs to docs", "purge docs"]
+}
+
+test "a poll that never succeeds fails after its last attempt" {
+    let (played, world) = deploy(99, durable.History.new())
+    assert played.outcome is .Failed(f) && f.name == "Building"
+    assert world.checks == 30 && world.done.is_empty()
+}
+
+test "a wait that has begun isn't started again after a crash" {
+    // The writes are the start, the poll, the publication and the delay, and
+    // then the end of the delay.
+    let (played, world) = deploy(0, durable.History.dies_at(4))
+    assert played.outcome is .Completed("null") && played.ended_at == 5 * MINUTE
+    assert played.deliveries == 3
+    assert world.done == ["publish build of docs to docs", "purge docs"]
+}
