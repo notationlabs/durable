@@ -120,61 +120,81 @@ test "the runtime on a file keeps the guarantees for cancellation" {
     }
 }
 
-test "the runtime in memory keeps the guarantees" {
+test "the runtime in memory keeps the guarantees for executions" {
     provide { std.sys.Host } {
-        let executions_suite = executions(.{ restarts: false })
-        while executions_suite.next() is .Some(_) {
+        let suite = executions(.{ restarts: false })
+        while suite.next() is .Some(_) {
             provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything } {
-                provide { Peer.Outer } { executions_suite.run_executions() }
+                provide { Peer.Outer } { suite.run_executions() }
             }
         }
-        executions_suite.check()
-        assert executions_suite.skipped().len() == 4
+        suite.check()
+        assert suite.skipped().len() == 4
+    }
+}
 
-        let replay_suite = replay(.{ restarts: false })
-        while replay_suite.next() is .Some(_) {
+test "the runtime in memory keeps the guarantees for replay" {
+    provide { std.sys.Host } {
+        let suite = replay(.{ restarts: false })
+        while suite.next() is .Some(_) {
             provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything } {
-                provide { Peer.Outer } { replay_suite.run_replay() }
+                provide { Peer.Outer } { suite.run_replay() }
             }
         }
-        replay_suite.check()
-        assert replay_suite.skipped().len() == 1
+        suite.check()
+        assert suite.skipped().len() == 1
+    }
+}
 
-        let stores_suite = stores(.{ restarts: false })
-        while stores_suite.next() is .Some(_) {
+test "the runtime in memory keeps the guarantees for stores" {
+    provide { std.sys.Host } {
+        let suite = stores(.{ restarts: false })
+        while suite.next() is .Some(_) {
             provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything } {
-                provide { Peer.Outer } { stores_suite.run_stores() }
+                provide { Peer.Outer } { suite.run_stores() }
             }
         }
-        stores_suite.check()
-        assert stores_suite.skipped().len() == 2
+        suite.check()
+        assert suite.skipped().len() == 2
+    }
+}
 
-        let effects_suite = effects(.{ restarts: false })
-        while effects_suite.next() is .Some(_) {
+test "the runtime in memory keeps the guarantees for effects" {
+    provide { std.sys.Host } {
+        let suite = effects(.{ restarts: false })
+        while suite.next() is .Some(_) {
             provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything } {
-                provide { Peer.Outer } { effects_suite.run_effects() }
+                provide { Peer.Outer } { suite.run_effects() }
             }
         }
-        effects_suite.check()
-        assert effects_suite.skipped().len() == 2
+        suite.check()
+        assert suite.skipped().len() == 2
+    }
+}
 
-        let children_suite = children(.{ restarts: false })
-        while children_suite.next() is .Some(_) {
+test "the runtime in memory keeps the guarantees for children" {
+    provide { std.sys.Host } {
+        let suite = children(.{ restarts: false })
+        while suite.next() is .Some(_) {
             provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything } {
-                provide { Peer.Outer } { children_suite.run_children() }
+                provide { Peer.Outer } { suite.run_children() }
             }
         }
-        children_suite.check()
-        assert children_suite.skipped().len() == 3
+        suite.check()
+        assert suite.skipped().len() == 3
+    }
+}
 
-        let cancellation_suite = cancellation(.{ restarts: false })
-        while cancellation_suite.next() is .Some(_) {
+test "the runtime in memory keeps the guarantees for cancellation" {
+    provide { std.sys.Host } {
+        let suite = cancellation(.{ restarts: false })
+        while suite.next() is .Some(_) {
             provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything } {
-                provide { Peer.Outer } { cancellation_suite.run_cancellation() }
+                provide { Peer.Outer } { suite.run_cancellation() }
             }
         }
-        cancellation_suite.check()
-        assert cancellation_suite.skipped().len() == 1
+        suite.check()
+        assert suite.skipped().len() == 1
     }
 }
 

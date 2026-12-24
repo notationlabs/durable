@@ -477,7 +477,7 @@ priv fn end_is_whole() needs { Runtime, SharedState } fails { Broken } {
     admit_joiner("b", "1", "target")?
     let lease = deliver_again("target")?
     inject(.Execution("b"))?
-    let ended = try { durable.Leases.acknowledge(lease, .Completed("null"))?; true } catch { _ => false }
+    let ended = try { durable.Leases.acknowledge(lease, .Completed("null"))?; true } catch { durable.Infrastructure { .. } => false, durable.LeaseLost { .. } => fail Broken { detail: "the lease was lost" } }
     repair()?
     expect(!ended, "an execution ended, although a part of the write failed")?
     expect_status("target", "running")?
