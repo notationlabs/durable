@@ -77,14 +77,16 @@ pub enum Ending {
 }
 
 /// The steps of the execution that is being delivered. Workflows use the
-/// functions `Step.delay`, `Step.patched` and `Step.event`. The other operations
+/// functions `Step.delay`, `Step.patched`, `Step.version` and `Step.event`. The other operations
 /// are for writing a new kind of step.
 pub service Step {
     /// Starts a delivery.
     fn start(delivery: Delivery)
-    /// Says which version the code has.
-    fn declare(version: u64)
     fn event() -> Event
+    /// Says that the code is version `current` now, and returns the version that
+    /// the execution started with. It has to come before the first step. The
+    /// version of a workflow that doesn't call it is 1.
+    fn version(current: u64) -> u64 fails { Stopped }
     /// Goes to the next step, and says what is recorded for it. `kind` and
     /// `request` have to be the same on every delivery.
     fn begin(kind: str, request: str) -> Begun fails { Stopped }
@@ -145,6 +147,15 @@ priv fn Replay.version(r: Replay) -> u64 {
     if r.records.is_empty() { r.declared } else { r.records[0].workflow_version }
 }
 
+priv fn Replay.declare(mut r: Replay, now: u64, current: u64) -> u64 fails { Stopped } {
+    r.assert_running()?
+    if r.scopes.len() > 1 || r.scopes[0].next > 0 {
+        r.diverge(now, VERSION_AFTER_STEP, r.last_position(), "Step.version has to be called before the first step")?
+    }
+    r.declared = current
+    r.version()
+}
+
 priv fn Replay.end(mut r: Replay, why: Ending) fails { Stopped } {
     if r.ended.is_none() {
         r.ended = .Some(why.clone())
@@ -173,11 +184,12 @@ priv fn Replay.assert_running(r: Replay) fails { Stopped } {
     }
 }
 
-/// The first recorded step that the workflow hasn't asked for.
-priv fn Replay.first_unreached(r: Replay) -> Option<str> {
+/// The first recorded step that the workflow hasn't asked for, apart from those
+/// in the branches of the step at `position`.
+priv fn Replay.first_unreached(r: Replay, position: str) -> Option<str> {
     if r.unreached > 0 {
         for i in 0..r.records.len() {
-            if !r.reached[i] {
+            if !r.reached[i] && !r.records[i].position.starts_with("$position.") {
                 return .Some(r.records[i].position.clone())
             }
         }
@@ -217,7 +229,7 @@ priv fn Replay.begin(mut r: Replay, now: u64, kind: str, request: str) -> Begun 
     }
     // Branches run in another order on each delivery, so they are only checked
     // when the delivery ends.
-    if r.scopes.len() == 1 && r.first_unreached() is .Some(missed) {
+    if r.scopes.len() == 1 && r.first_unreached(position) is .Some(missed) {
         let message = "Step $position would run `${named(kind, request)}`, but replay did not reach recorded step $missed"
         r.diverge(now, NONDETERMINISTIC_REPLAY, .Some(position.clone()), message)?
     }
@@ -287,6 +299,8 @@ pub const STEP_SCHEMA_CHANGED: str = "STEP_SCHEMA_CHANGED"
 
 pub const PATCH_IN_COMBINATOR: str = "PATCH_IN_COMBINATOR"
 
+pub const VERSION_AFTER_STEP: str = "VERSION_AFTER_STEP"
+
 /// Replays the steps from the `Heap`, and records new ones there.
 pub layer Step.Live: Step needs { Heap, Clock } {
     let state: std.sync.Shared<std.sync.Mutex<Replay>> = std.sync.Shared.new_mutex<Replay>(Replay { delivery: no_delivery() })
@@ -308,8 +322,9 @@ pub layer Step.Live: Step needs { Heap, Clock } {
         std.sync.Shared.with_mutex(state) { mut r => std.mem.swap(mut r, mut fresh) }
     }
 
-    fn declare(version: u64) {
-        std.sync.Shared.with_mutex(state) { mut r => r.declared = version }
+    fn version(current: u64) -> u64 fails { Stopped } {
+        let now = Clock.now()
+        std.sync.Shared.with_mutex(state) { mut r => r.declare(now, current)? }
     }
 
     fn event() -> Event {
@@ -411,7 +426,7 @@ priv fn Replay.leave(mut r: Replay) -> Ending {
 
 priv fn Replay.finish(mut r: Replay, now: u64, failure: Option<str>) -> Ending {
     let ending: Ending = if r.ended is .Some(why) { why.clone() } else { .Ran }
-    if ending is .Ran | .Waiting(_) && r.first_unreached() is .Some(missed) {
+    if ending is .Ran | .Waiting(_) && r.first_unreached("") is .Some(missed) {
         let message = "Replay did not reach recorded step $missed"
         if failure is .Some(name) {
             message.push(", because the workflow raised $name first")

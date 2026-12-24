@@ -52,3 +52,45 @@ pub layer History.Store(history: view std.sync.Shared<std.sync.Mutex<History>>):
         std.sync.Shared.with_mutex(history) { mut h => h.now }
     }
 }
+
+/// How an execution went.
+pub struct Played {
+    pub outcome: RunOutcome
+    pub deliveries: u64
+    /// The time when it ended, or stopped to wait for something else.
+    pub ended_at: u64
+}
+
+/// Delivers an execution until it ends, or waits for something other than time.
+/// A wait takes no real time. After a delivery that failed, it delivers again,
+/// up to 100 deliveries.
+pub fn History.play(
+    history: std.sync.Shared<std.sync.Mutex<History>>,
+    workflow_id: str,
+    params: str,
+) -> Played needs { Router } {
+    let deliveries: u64 = 0
+    let last: RunOutcome = .Suspended(.None)
+    while deliveries < 100 {
+        deliveries += 1
+        last = try { Router.deliver(delivery_of(workflow_id, params))? } catch {
+            LeaseLost {} | Infrastructure { .. } => continue,
+        }
+        if last is .Suspended(.Some(at)) {
+            std.sync.Shared.with_mutex(history) { mut h => h.now = std.num.max(h.now, at) }
+            continue
+        }
+        break
+    }
+    let ended_at = std.sync.Shared.with_mutex(history) { mut h => h.now }
+    Played { outcome: last, deliveries, ended_at }
+}
+
+/// A delivery of the one execution that a `History` has.
+pub fn delivery_of(workflow_id: str, params: str) -> Delivery {
+    Delivery {
+        workflow_id: workflow_id.clone(),
+        lease: Lease { execution_id: "execution", token: 1, expires_at: std.u64.MAX },
+        params: params.clone(),
+    }
+}

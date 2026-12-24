@@ -110,3 +110,10 @@ pub service Clock default Clock.System {
 pub layer Clock.System: Clock needs { std.sys.Clock } {
     fn now() -> u64 { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
 }
+
+/// The workflows of a worker. An app writes a layer for it, which passes each
+/// delivery to the `deliver` of the workflow that it names, and answers
+/// `unknown_workflow` for the others.
+pub service Router {
+    fn deliver(delivery: Delivery) -> RunOutcome fails { LeaseLost, Infrastructure }
+}
