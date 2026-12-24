@@ -9,15 +9,6 @@ priv layer Reports.Fake: Reports {
     }
 }
 
-priv layer Workflows: durable.Router needs { durable.Step, Reports } {
-    fn deliver(delivery: durable.Delivery) -> durable.RunOutcome fails { durable.LeaseLost, durable.Infrastructure } {
-        match delivery.workflow_id {
-            "export-report" => export_report.deliver(delivery)?,
-            _ => durable.unknown_workflow(delivery),
-        }
-    }
-}
-
 priv bundle Runtime = {
     durable.Random.Sequence,
     std.Log.Null,
@@ -25,9 +16,10 @@ priv bundle Runtime = {
     durable.Clock.Manual,
     durable.Stored,
     durable.Step.Live,
+    durable.Router.Empty,
     Reports.Fake,
     Reports.Recorded,
-    Workflows,
+    export_report.Route,
 }
 
 /// Runs everything that is due, now and a second later.
@@ -52,11 +44,7 @@ test "without idempotent, a second request with the same ID is refused" {
     provide { std.sys.Clock.Fixed, Runtime } {
         let _ = start_export("acme", "2026-11")?
         let message = try {
-            let _ = durable.Executions.trigger(durable.Trigger {
-                workflow_id: "export-report",
-                execution_id: .Some("export:acme:2026-11"),
-                params: export_report.params("acme", "2026-11"),
-            })?
+            let _ = durable.Executions.trigger(export_report.trigger("acme", "2026-11").with_id("export:acme:2026-11"))?
             ""
         } catch {
             durable.TriggerError { code, message } => "${code.as_str()}: $message",
@@ -85,4 +73,34 @@ test "a wait ends when the export has" {
         run_all()?
         assert is_exported(id)? && !is_exported("nobody")?
     }
+}
+
+test "one call starts an export, waits for it, and returns its URL or its failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, durable.Shutdown.Never } {
+        let dir = std.r#test.TempDir.with_prefix("durable-docs")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = std.path.join(dir.path(), "durable.sqlite")
+        assert race { follow(file, "acme"), work_until_cancelled(file) } == "https://example.com/acme/2026-11.csv"
+        assert race { follow(file, "big"), work_until_cancelled(file) } == "more than 5"
+    }
+}
+
+priv fn follow(file: str, account_id: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        provide { durable_sqlite.File(file, .{}), durable.Client } { run_export(account_id, "2026-11")? }
+    } catch {
+        QuotaExceeded { limit } => "more than $limit",
+        durable.NotCompleted { message } | durable.Infrastructure { message } => message.clone(),
+    }
+}
+
+priv fn work_until_cancelled(file: str) -> str needs { Machine } {
+    let ended = try durable.work(.{ concurrency: 1 }) { worker => try serve(worker, file) }
+    if ended is .Err(e) { e.message.clone() } else { "the worker stopped" }
+}
+
+priv bundle Machine = { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, durable.Shutdown.Never }
+
+priv fn serve(worker: durable.Dispatcher, file: str) needs { Machine } fails { durable.Infrastructure } {
+    provide { durable_sqlite.File(file, .{}), durable.Worker, Reports.Fake, Reports.Recorded, export_report.Route } { worker.run()? }
 }

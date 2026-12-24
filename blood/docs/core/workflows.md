@@ -33,11 +33,13 @@ pub service Invoices {
     /// Returns the URL of the PDF.
     @durable.Activity(idempotent)
     fn render_pdf(invoice_id: str) -> str fails { durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 
 @derive(durable.Activity)
 pub service Mailer {
     fn send(to: str, attachment: str) fails { durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 ```
 
@@ -127,8 +129,28 @@ pub fn verify_email(email: str) needs { Codes, durable.Step } fails { durable.St
 
 ::
 
-> [!WARNING]
-> The compiler doesn't know what your own services do. If you write a service that reads the clock and it doesn't have `@derive(durable.Activity)`, a workflow can use it, and Durable doesn't record its result.
+Your own services have to be activities. A service without `@derive(durable.Activity)` has no `is_recorded`, so a workflow can't use it:
+
+::dont[The service reads the clock, and Durable can't record it]
+
+```blood [refused/not_an_activity.blood]
+service Today {
+    fn day() -> u64
+}
+
+@derive(durable.Workflow)
+fn send_report(email: str) needs { Reports, Today } fails { durable.Stopped } {
+    Reports.send(email, Today.day())?
+}
+```
+
+```text [refused/not_an_activity.txt]
+no method `is_recorded` on `refused.Today`
+```
+
+::
+
+Every activity therefore declares `fn is_recorded() -> bool { false }`. The derive tells you to add this line if it is missing. [Steps](./steps.md#the-layer-that-records) explains what it does.
 
 `durable.Log` isn't recorded either, so a workflow writes a log line again in every delivery that reaches it.
 
@@ -140,9 +162,13 @@ The derive writes these functions for each workflow:
 
 | Function | Description |
 | :--- | :--- |
-| `send_invoice.params(invoice_id, email)` | Returns the params as JSON, for a trigger |
+| `send_invoice.Route` | A layer that adds the workflow to a [worker](#workflow-router) |
+| `send_invoice.trigger(invoice_id, email)` | Returns a `durable.Trigger`, with the ID and the params |
+| `send_invoice.trigger_and_wait(invoice_id, email)?` | [Starts an execution](./executions.md#starting-and-waiting-in-one-call) and returns its result |
+| `send_invoice.id()` | Returns the ID of the workflow, `"send-invoice"` |
+| `send_invoice.params(invoice_id, email)` | Returns the params as JSON |
 | `send_invoice.result(outcome)?` | Returns the result, with its type, or raises the failure of the workflow |
-| `send_invoice.deliver(delivery)?` | Runs one delivery. The router calls it |
+| `send_invoice.deliver(delivery)?` | Runs one delivery. `send_invoice.Route` calls it |
 | `send_invoice.run(invoice_id, email)` | Runs the workflow in the [checker](./testing.md) |
 
 ## The event
@@ -175,38 +201,39 @@ pub fn send_reminder(
 
 ```blood [trigger.blood]
 pub fn remind(email: str, user: str) -> str needs { durable.Executions } fails { durable.TriggerError, durable.Infrastructure } {
-    let ack = durable.Executions.trigger(durable.Trigger {
-        workflow_id: "send-reminder",
-        params: send_reminder.params(email),
-        context: durable.with_param("{}", "requestedBy", user),
-    })?
-    ack.execution_id
+    let trigger = send_reminder.trigger(email).with_context("requestedBy", user)
+    durable.Executions.trigger(trigger)?.execution_id
 }
 ```
 
 ::
 
-The context is JSON text in Blood, so the caller builds it with `durable.with_param`. `text` returns `.None` if the value isn't text. To read other values, decode `context`.
+`with_context` adds one value of any type with `std.Json`. `text` returns `.None` if the value isn't text. To read other values, decode `context`.
 
 A layer of the HTTP server can also put values in the context before [admission]{term}, such as the ID of the user. See [HTTP Server](./http-server.md).
 
 ## Workflow router
 
-The router is a layer that finds the workflow for each delivery:
+A worker finds the workflow for each delivery with the service `durable.Router`. You add a workflow to it with the layer `Route`:
 
-```blood [router.blood]
-pub layer Workflows: durable.Router needs { Invoices, Mailer, durable.Step, durable.Log } {
-    fn deliver(delivery: durable.Delivery) -> durable.RunOutcome fails { durable.LeaseLost, durable.Infrastructure } {
-        match delivery.workflow_id {
-            "send-invoice" => send_invoice.deliver(delivery)?,
-            "send-reminder" => send_reminder.deliver(delivery)?,
-            _ => durable.unknown_workflow(delivery),
-        }
-    }
-}
+```blood [workflows_tests.blood]
+Mailer.Fake,
+Mailer.Recorded,
+send_invoice.Route,
+send_reminder.Route,
 ```
 
-An execution with an ID that the router doesn't have fails in its first delivery. The failure has the name `UnknownWorkflow` and the message `No workflow registered for "<workflow_id>"`.
+Each `Route` delivers its own workflow, and passes other deliveries on to the layer before it. The first layer is `durable.Router.Empty`, which is part of the bundle `durable.Worker`. See [Running a Program](../environments/running-a-program.md).
+
+The ID of a workflow is the name of its function, with hyphens. It is in every stored execution. If you rename a function, also add its old ID, so that its executions still run:
+
+```blood [workflows_tests.blood]
+durable.Router.Renamed("remind", send_reminder.id()),
+```
+
+A worker with two workflows of the same ID doesn't start. An execution with an ID that no `Route` has fails in its first delivery. The failure has the name `UnknownWorkflow` and the message `No workflow registered for "<workflow_id>"`.
+
+You can also write a layer for `durable.Router` yourself, with a `match` on `delivery.workflow_id`.
 
 ## Compared with TypeScript
 
@@ -214,7 +241,7 @@ An execution with an ID that the router doesn't have fails in its first delivery
 | :--- | :--- |
 | `step`, `event` and `logger` are arguments of the generator | They are the services `durable.Step` and `durable.Log`, and `durable.Step.event()` |
 | `yield*` before each step | `?` after each step |
-| `Router` gives a trigger its types | `send_invoice.params(..)` checks the params. The compiler doesn't check the ID |
+| `Router` gives a trigger its types | `send_invoice.trigger(..)` has the ID, and checks the params |
 | `workflow({ version }, fn)` | `durable.Step.version(3)?` before the first step |
 
 The compiler checks the params where they are written:
@@ -222,10 +249,7 @@ The compiler checks the params where they are written:
 ::dont[The email address is a number]
 
 ```blood [refused/wrong_params.blood]
-let _ = durable.Executions.trigger(durable.Trigger {
-    workflow_id: "welcome",
-    params: welcome.params(42),
-})?
+let _ = durable.Executions.trigger(welcome.trigger(42))?
 ```
 
 ```text [refused/wrong_params.txt]

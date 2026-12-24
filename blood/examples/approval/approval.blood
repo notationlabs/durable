@@ -14,6 +14,7 @@ pub struct Approval {
 pub service Email {
     @durable.Activity(idempotent)
     fn send(to: str, subject: str) fails { durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 
 /// Tells the employee about the decision. Returns `false` if there is none within two

@@ -1,0 +1,147 @@
+namespace durable
+
+/// What a test can do to a `Shutdown`.
+priv shareable service Shutdown.Control {
+    fn request()
+    fn has_given_up() -> bool
+}
+
+priv layer Shutdown.Manual: Shutdown, Shutdown.Control {
+    let requested: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let gave_up: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn is_requested() -> bool { requested.load(std.sync.Ordering.SeqCst) }
+    fn give_up() { gave_up.store(true, std.sync.Ordering.SeqCst) }
+    fn request() { requested.store(true, std.sync.Ordering.SeqCst) }
+    fn has_given_up() -> bool { gave_up.load(std.sync.Ordering.SeqCst) }
+}
+
+@derive(Activity)
+priv service Pump {
+    fn fill(tank: u64) -> u64 fails { Stopped }
+    fn is_recorded() -> bool { false }
+}
+
+/// Counts the calls that reach the pump.
+priv shareable service Meter {
+    fn count()
+    fn calls() -> u64
+}
+
+priv layer Meter.Live: Meter {
+    let seen: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+
+    fn count() {
+        let _ = seen.fetch_add(1, std.sync.Ordering.SeqCst)
+    }
+    fn calls() -> u64 { seen.load(std.sync.Ordering.SeqCst) }
+}
+
+/// Requests the shutdown during its first call, which takes `slow_ms`.
+priv layer Pump.Stops(slow_ms: i64): Pump needs { Shutdown.Control, Meter, std.sys.Clock } {
+    fn fill(tank: u64) -> u64 {
+        Meter.count()
+        Shutdown.Control.request()
+        std.sys.Clock.sleep(std.time.millis(slow_ms))
+        tank * 10
+    }
+}
+
+priv layer Pump.Quick: Pump needs { Meter } {
+    fn fill(tank: u64) -> u64 {
+        Meter.count()
+        tank * 10
+    }
+}
+
+@derive(Workflow)
+priv fn fill_two() -> u64 needs { Pump } fails { Stopped } {
+    Pump.fill(1)? + Pump.fill(2)?
+}
+
+/// What a worker on a file needs.
+priv bundle Machine = { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, Shutdown.Never, Meter.Live }
+
+priv fn serve_slowly(worker: Dispatcher, path: str, slow_ms: i64) needs { Machine, Shutdown.Control } fails { Infrastructure } {
+    provide { durable_sqlite.File(path, .{}), Worker, Pump.Stops(slow_ms), Pump.Recorded, fill_two.Route } { worker.run()? }
+}
+
+priv fn serve_unrecorded(worker: Dispatcher, path: str) needs { Machine } fails { Infrastructure } {
+    provide { durable_sqlite.File(path, .{}), Worker, Pump.Quick, fill_two.Route } { worker.run()? }
+}
+
+test "a worker that has to stop finishes its call and hands the execution over" {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, Shutdown.Manual, Meter.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "test.db")
+        provide { durable_sqlite.File(path, .{}), Client } { let _ = Executions.trigger(fill_two.trigger().with_id("x"))? }
+        work(.{ concurrency: 2 }) { worker => try serve_slowly(worker, path, 50) }?
+        assert Meter.calls() == 1
+        assert !Shutdown.Control.has_given_up()
+        // Another worker goes on at once. It has another layer, and no `Shutdown`.
+        provide { durable_sqlite.File(path, .{}), Clock.System, Stored, Step.Live, Router.Empty, Pump.Quick, Pump.Recorded, fill_two.Route } {
+            let stopped = Executions.poll("x")? ?? fail Infrastructure { message: "gone" }
+            assert stopped.status == .Suspended && stopped.unacknowledged_deliveries == 0
+            assert dispatch_due(.{})? == 1
+            assert Meter.calls() == 2
+            let ended = Executions.poll("x")? ?? fail Infrastructure { message: "gone" }
+            assert ended.outcome == .Some(.Completed("30"))
+        }
+    }
+}
+
+test "a worker gives up a call that goes on for too long" {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, Shutdown.Manual, Meter.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "test.db")
+        provide { durable_sqlite.File(path, .{}), Client } { let _ = Executions.trigger(fill_two.trigger().with_id("x"))? }
+        work(.{ concurrency: 2, stop_ms: 100 }) { worker => try serve_slowly(worker, path, 1_000) }?
+        assert Shutdown.Control.has_given_up()
+        provide { durable_sqlite.File(path, .{}), Client } {
+            // The lease is free again, and the late record of the call was refused.
+            let left = Executions.poll("x")? ?? fail Infrastructure { message: "gone" }
+            assert left.status == .Admitted && left.unacknowledged_deliveries == 1
+            assert Heap.read_steps("x")?.is_empty()
+        }
+    }
+}
+
+test "a worker without the layer Recorded doesn't start, and makes no call" {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, Shutdown.Never, Meter.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "test.db")
+        let started = try work() { worker => try serve_unrecorded(worker, path) }
+        assert started is .Err(e) && e.message.contains("`durable.Pump.Recorded`")
+        assert Meter.calls() == 0
+    }
+}
+
+priv layer HandWritten: Router needs { Pump, Step } {
+    fn deliver(delivery: Delivery) -> RunOutcome fails { LeaseLost, Infrastructure } { fill_two.deliver(delivery)? }
+}
+
+test "a router that the app wrote doesn't run a workflow without Recorded either" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, Random.Sequence, Meter.Live, durable_sqlite.Memory, Clock.Manual, Stored, Step.Live, Pump.Quick, HandWritten } {
+        let ack = Executions.trigger(fill_two.trigger())?
+        assert dispatch_due(.{})? == 1
+        let e = Executions.poll(ack.execution_id)? ?? fail Infrastructure { message: "gone" }
+        assert e.status == .Admitted && Meter.calls() == 0
+    }
+}
+
+test "a worker refuses two workflows with the same ID, and knows an old one" {
+    provide { Meter.Live, durable_sqlite.Memory, TestWorker, Pump.Quick, Pump.Recorded } {
+        provide { Router.Empty, fill_two.Route, Router.Renamed("fill-two", "other") } {
+            assert (try dispatch_due(.{})) is .Err(e) && e.message.contains("fill-two")
+        }
+        provide { Router.Empty, fill_two.Route, Router.Renamed("fill-both", fill_two.id()) } {
+            let ack = Executions.trigger(Trigger { workflow_id: "fill-both" })?
+            assert dispatch_due(.{})? == 1
+            let e = Executions.poll(ack.execution_id)? ?? fail Infrastructure { message: "gone" }
+            assert e.outcome == .Some(.Completed("30"))
+        }
+    }
+}

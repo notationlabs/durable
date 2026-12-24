@@ -87,35 +87,18 @@ test "options without a pause between polls are refused" {
     assert !(DispatcherOptions { poll_ms: 0 }).is_valid()
 }
 
-/// One task of a dispatcher on the file `path`.
-priv fn serve_scripted(
-    path: str,
-    script: std.sync.Shared<std.sync.Mutex<Script>>,
-    dispatcher: Dispatcher,
-    task: u64,
-) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { Infrastructure } {
-    try {
-        provide { durable_sqlite.File(path, .{}), Clock.System, Stored, Router.Scripted(script) } { dispatcher.run(task) }
-    } catch {
-        Infrastructure { message } => fail Infrastructure { message },
-        e => fail storage_failed(e),
-    }
-}
-
 /// Triggers `ids` and runs a dispatcher until all of them have ended. Returns what
 /// was delivered.
 priv fn dispatch_all(
     ids: [str],
     options: DispatcherOptions,
     move start: Script,
-) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { std.sys.IoError, Infrastructure } {
+) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log, Shutdown } fails { std.sys.IoError, Infrastructure } {
     let script = std.sync.Shared.new_mutex<Script>(move start)
     defer std.sync.Shared.release_mutex(move script)
     let dir = std.r#test.TempDir.new()?
     let path = dir.join("test.db") catch { e => { std.r#test.TempDir.close(move dir)?; fail e } }
-    let dispatcher = Dispatcher.new(options)
-    let all_ended = race { trigger_and_follow(path, ids), serve_tasks(path, script, dispatcher) }
-    Dispatcher.close(move dispatcher)
+    let all_ended = race { trigger_and_follow(path, ids), work_on_script(path, script, options) }
     std.r#test.TempDir.close(move dir)?
     if !all_ended {
         fail Infrastructure { message: "the dispatcher stopped" }
@@ -123,13 +106,22 @@ priv fn dispatch_all(
     delivered(script)
 }
 
-priv fn serve_tasks(
+/// Works until it is cancelled, so it never says that everything has ended.
+priv fn work_on_script(
     path: str,
     script: std.sync.Shared<std.sync.Mutex<Script>>,
-    dispatcher: Dispatcher,
-) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
-    let _ = std.tasks.all_n(dispatcher.tasks(), dispatcher.tasks()) { task => try serve_scripted(path, script, dispatcher, task) }
+    options: DispatcherOptions,
+) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log, Shutdown } {
+    let _ = (try work(options) { worker => try serve_script(worker, path, script) }).is_ok()
     false
+}
+
+priv fn serve_script(
+    worker: Dispatcher,
+    path: str,
+    script: std.sync.Shared<std.sync.Mutex<Script>>,
+) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log, Shutdown } fails { Infrastructure } {
+    provide { durable_sqlite.File(path, .{}), Clock.System, Stored, Router.Scripted(script) } { worker.run()? }
 }
 
 priv fn trigger_and_follow(path: str, ids: [str]) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
@@ -147,12 +139,11 @@ priv fn trigger_and_follow(path: str, ids: [str]) -> bool needs { std.tasks.Task
     } catch {
         // `all_ended` is false then, which fails the test.
         TriggerError { .. } | ExecutionPruned { .. } | Infrastructure { .. } | std.tasks.Cancelled {} => false,
-        e => { std.Log.error(storage_failed(e).message); false },
     }
 }
 
 test "a dispatcher runs its deliveries at the same time" {
-    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, Shutdown.Never } {
         let ids: Vec<str> = ["slow"]
         for i in 0..30 {
             ids.push("e$i")
@@ -166,7 +157,7 @@ test "a dispatcher runs its deliveries at the same time" {
 }
 
 test "a delivery that takes longer than its lease keeps it" {
-    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, Shutdown.Never } {
         assert dispatch_all(["slow"], .{ concurrency: 2, lease_ms: 2_000, renew_ms: .Some(300) }, Script { slow_ms: 5_000 })? == ["slow"]
     }
 }

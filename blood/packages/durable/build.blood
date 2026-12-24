@@ -19,6 +19,14 @@ pub fn generic_call(
     })
 }
 
+/// The operation that says whether the calls of a service are recorded.
+pub const IS_RECORDED: str = "is_recorded"
+
+/// The ID of a workflow, from the name of its function.
+pub fn workflow_id_of(name: str) -> str {
+    name.replace("_", "-")
+}
+
 /// `service.op(args)`.
 pub fn op_call(
     mut b: std.meta.Builder,

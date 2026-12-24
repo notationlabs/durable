@@ -13,13 +13,8 @@ pub fn start_export(
     account_id: str,
     month: str,
 ) -> str needs { durable.Executions } fails { durable.TriggerError, durable.Infrastructure } {
-    let ack = durable.Executions.trigger(durable.Trigger {
-        workflow_id: "export-report",
-        execution_id: .Some("export:$account_id:$month"),
-        idempotent: true,
-        params: export_report.params(account_id, month),
-    })?
-    ack.execution_id
+    let trigger = export_report.trigger(account_id, month).once("export:$account_id:$month")
+    durable.Executions.trigger(trigger)?.execution_id
 }
 
 pub enum Export {
@@ -64,6 +59,7 @@ pub service Reports {
     /// Writes the CSV file, and returns its URL.
     @durable.Activity(idempotent)
     fn export(account_id: str, month: str) -> str fails { QuotaExceeded, durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 
 @derive(durable.Workflow)
@@ -82,29 +78,25 @@ pub fn export_report(
 
 `trigger` saves the execution, makes it ready to run, and returns its ID. It doesn't wait until the workflow runs.
 
-| Field of `durable.Trigger` | Purpose |
-| :--- | :--- |
-| `workflow_id` | The ID of the workflow in the [router]{term="workflow router"} |
-| `params` | The params as JSON. `export_report.params(..)` writes them |
-| `context` | A JSON object with metadata, such as the ID of the user |
-| `execution_id` | An ID that you choose. Without it, Durable creates one |
-| `idempotent` | Makes a repeated trigger with the same ID safe |
+`export_report.trigger(..)` returns the `durable.Trigger` for a workflow. It has the ID of the workflow, and the compiler checks the arguments. These functions add to it:
 
-The compiler doesn't check that `workflow_id` belongs to `export_report`. The execution of an unknown ID fails in its first delivery.
+| Function | Purpose |
+| :--- | :--- |
+| `.with_id(id)` | Sets the execution ID. Without it, Durable creates one |
+| `.once(id)` | Sets the execution ID, and makes a repeated trigger with this ID safe |
+| `.with_context(name, value)` | Adds metadata, such as the ID of the user |
+
+`durable.Trigger` is a struct with the fields `workflow_id`, `params`, `context`, `execution_id` and `idempotent`. Write it yourself only if the ID of the workflow comes from outside, as in an HTTP request. The execution of an unknown ID fails in its first delivery.
 
 ### Chosen IDs and idempotent triggers
 
-An execution ID is never used again, also not after the execution has ended. To start the same work only once, choose the ID and set `idempotent`:
+An execution ID is never used again, also not after the execution has ended. To start the same work only once, choose the ID and use `once`:
 
 ::dont[The second request for this export fails]
 
 ```blood [executions_tests.blood]
 let message = try {
-    let _ = durable.Executions.trigger(durable.Trigger {
-        workflow_id: "export-report",
-        execution_id: .Some("export:acme:2026-11"),
-        params: export_report.params("acme", "2026-11"),
-    })?
+    let _ = durable.Executions.trigger(export_report.trigger("acme", "2026-11").with_id("export:acme:2026-11"))?
     ""
 } catch {
     durable.TriggerError { code, message } => "${code.as_str()}: $message",
@@ -115,30 +107,7 @@ let message = try {
 The second trigger fails with this message:
 
 ```blood [executions_tests.blood]
-        assert message == "EXECUTION_ID_CONFLICT: Execution \"export:acme:2026-11\" already exists"
-    }
-}
-
-test "exports are listed from the newest, and a failure has its name" {
-    provide { std.sys.Clock.Fixed, Runtime } {
-        let _ = start_export("acme", "2026-11")?
-        let big = start_export("big", "2026-11")?
-        let late = start_export("late", "2026-11")?
-        let _ = cancel_export(late)?
-        run_all()?
-        assert [e.execution_id.clone() for e in list_exports()?] == [late.clone(), big.clone(), "export:acme:2026-11"]
-        assert [e.execution_id.clone() for e in failed_exports()?] == [big.clone()]
-        assert get_export(big)? is .Failed("QuotaExceeded") && get_export(late)? is .Cancelled
-    }
-}
-
-test "a wait ends when the export has" {
-    provide { std.sys.Clock.Live, std.tasks.PoolTasks, Runtime } {
-        let id = start_export("acme", "2026-11")?
-        run_all()?
-        assert is_exported(id)? && !is_exported("nobody")?
-    }
-}
+assert message == "EXECUTION_ID_CONFLICT: Execution \"export:acme:2026-11\" already exists"
 ```
 
 ::
@@ -146,17 +115,13 @@ test "a wait ends when the export has" {
 ::do[The second request gets the same execution]
 
 ```blood [exports.blood]
-let ack = durable.Executions.trigger(durable.Trigger {
-    workflow_id: "export-report",
-    execution_id: .Some("export:$account_id:$month"),
-    idempotent: true,
-    params: export_report.params(account_id, month),
-})?
+let trigger = export_report.trigger(account_id, month).once("export:$account_id:$month")
+durable.Executions.trigger(trigger)?.execution_id
 ```
 
 ::
 
-With `idempotent: true`, Durable compares the request with the execution that has this ID:
+With `once`, Durable compares the request with the execution that has this ID:
 
 | Execution | Result |
 | :--- | :--- |
@@ -166,7 +131,7 @@ With `idempotent: true`, Durable compares the request with the execution that ha
 
 The order of the keys in `params` doesn't matter, and Durable doesn't compare the context. It doesn't matter either whether the execution has ended.
 
-`idempotent` without an ID raises `durable.TriggerError` with the code `IDEMPOTENT_TRIGGER_REQUIRES_ID`. TypeScript refuses this when it checks the types.
+In a `durable.Trigger` that you write yourself, `idempotent` without an ID raises `durable.TriggerError` with the code `IDEMPOTENT_TRIGGER_REQUIRES_ID`. TypeScript refuses this when it checks the types.
 
 ## Reading an execution
 
@@ -213,29 +178,20 @@ With `.None` instead of a time, `wait` has no limit. It reads the database, so i
 
 ### Starting and waiting in one call
 
-`durable.trigger_and_wait` does both, and returns the outcome:
+`export_report.trigger_and_wait` does both, and returns the result of the workflow:
 
 ```blood [run_export.blood]
 pub fn run_export(
     account_id: str,
     month: str,
-) -> str needs { durable.Executions, std.sys.Clock, std.tasks.Tasks } fails {
-    QuotaExceeded,
-    durable.NoResult,
-    durable.TriggerError,
-    durable.ExecutionPruned,
-    durable.Infrastructure,
-    std.tasks.Cancelled,
-} {
-    let outcome = durable.trigger_and_wait(durable.Trigger {
-        workflow_id: "export-report",
-        params: export_report.params(account_id, month),
-    })?
-    export_report.result(outcome)?
+) -> str needs { durable.Executions, std.sys.Clock, std.tasks.Tasks } fails { QuotaExceeded, durable.NotCompleted } {
+    export_report.trigger_and_wait(account_id, month)?
 }
 ```
 
-The `fails` of `run_export` lists each way in which there is no URL. TypeScript throws the same cases without a list.
+It raises the failures of the workflow, such as `QuotaExceeded`. `durable.NotCompleted` has a message for everything else, such as a cancellation or a database that can't be read.
+
+To handle those cases one by one, or to choose the execution ID, use `durable.trigger_and_wait(trigger)?`. It returns the outcome for `export_report.result(outcome)?`.
 
 ## Listing executions
 
@@ -247,7 +203,7 @@ pub fn list_exports() -> Vec<durable.Execution> needs { durable.Executions } fai
     let cursor: Option<str> = .None
     loop {
         let page = durable.Executions.list(.{
-            workflow_id: .Some("export-report"),
+            workflow_id: .Some(export_report.id()),
             limit: 100,
             cursor: cursor.clone(),
         })?
@@ -276,7 +232,7 @@ For example, this function finds the latest failures:
 
 ```blood [export_history.blood]
 pub fn failed_exports() -> Vec<durable.Execution> needs { durable.Executions } fails { durable.ListRequestError, durable.Infrastructure } {
-    durable.Executions.list(.{ workflow_id: .Some("export-report"), status: .Some(.Failed), limit: 20 })?.executions
+    durable.Executions.list(.{ workflow_id: .Some(export_report.id()), status: .Some(.Failed), limit: 20 })?.executions
 }
 ```
 

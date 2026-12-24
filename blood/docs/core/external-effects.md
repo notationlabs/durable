@@ -15,6 +15,7 @@ This workflow charges a customer with an ordinary activity:
 pub service Payments {
     /// Returns the ID of the payment.
     fn charge(order: str, pence: u64) -> str fails { durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 
 @derive(durable.Workflow)
@@ -53,6 +54,7 @@ pub service Payments {
     /// The provider lists a payment as soon as it accepts it.
     @durable.Activity(strict)
     fn find_charge(effect_id: str) -> str fails { Declined, durable.NotMade, durable.OutcomeUnknown, durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 ```
 

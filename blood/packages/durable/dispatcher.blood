@@ -22,6 +22,9 @@ pub struct DispatcherOptions {
     pub retain: Option<Retention> = .None
     /// The time from the end of one round of pruning to the start of the next.
     pub prune_ms: u64 = 60_000
+    /// How long a call can go on after a `Shutdown`. Then the worker gives up the leases of
+    /// what is still running, and ends the program.
+    pub stop_ms: u64 = 20_000
 }
 
 /// How many executions one call of `Pruning.prune` prunes.
@@ -43,32 +46,22 @@ priv fn is_empty_list(ids: Option<Vec<str>>) -> bool {
 }
 
 /// Delivers executions as they become due, in several tasks of this process.
+/// `durable.work` starts the tasks, and each of them calls `run` in layers of its own.
 ///
-/// A database connection belongs to one task, so each task provides the layers of
-/// the worker for itself:
-///
-/// ```blood
-/// let dispatcher = durable.Dispatcher.new(.{ concurrency: 4 })
-/// defer durable.Dispatcher.close(move dispatcher)
-/// let _ = std.tasks.all_n(dispatcher.tasks(), dispatcher.tasks()) { task => try serve(path, dispatcher, task) }?
-///
-/// fn serve(path: str, dispatcher: durable.Dispatcher, task: u64) needs { .. } fails { .. } {
-///     provide { durable_sqlite.File(path, .{}), durable.Clock.System, durable.Stored, durable.Step.Live, App } { dispatcher.run(task) }
-/// }
-/// ```
-///
-/// It stops when the scope of the tasks is cancelled. Then it claims nothing more,
-/// and `run` returns when the deliveries that have begun are finished.
+/// It stops when a `Shutdown` is requested, or when the scope of the tasks is cancelled.
+/// Then it claims nothing more, and `run` returns when nothing is running any more.
 pub struct Dispatcher {
     priv options: DispatcherOptions
+    /// How many tasks have called `run`.
+    priv joined: std.sync.Atomic<u64>
     /// Held by the task that looks for a due execution, so that the other idle ones
     /// wait instead of asking the database too.
     priv turn: std.sync.Mutex<()>
     /// The leases of the deliveries that are running.
     priv running: std.sync.Mutex<Vec<Lease>>
-    /// Never set. It is what the renewals wait on, because waiting on it ends when
-    /// the scope is cancelled.
-    priv never: std.sync.WaitFlag
+    /// Set when the dispatcher has to stop. The tasks that only work now and then wait
+    /// for it.
+    priv stopping: std.sync.WaitFlag
 }
 
 /// `options` trap with a `concurrency`, `poll_ms` or `prune_ms` of 0, a renewal that
@@ -76,17 +69,18 @@ pub struct Dispatcher {
 pub fn Dispatcher.new(options: DispatcherOptions) -> Dispatcher requires options.is_valid() {
     Dispatcher {
         options: options.clone(),
+        joined: std.sync.Atomic.new(0u64),
         turn: std.sync.Mutex.new(()),
         running: std.sync.Mutex.new([]),
-        never: std.sync.WaitFlag.new(),
+        stopping: std.sync.WaitFlag.new(),
     }
 }
 
 pub fn Dispatcher.close(move d: Dispatcher) {
-    let Dispatcher { turn, running, never, .. } = move d
+    let Dispatcher { turn, running, stopping, .. } = move d
     std.sync.Mutex.into_inner(move turn)
     let _ = std.sync.Mutex.into_inner(move running)
-    std.sync.WaitFlag.close(move never)
+    std.sync.WaitFlag.close(move stopping)
 }
 
 /// How many tasks have to call `run`: one for each delivery that can run at once,
@@ -95,9 +89,11 @@ pub fn Dispatcher.tasks(d: Dispatcher) -> u64 {
     d.options.concurrency + (if d.options.retain.is_some() { 2 } else { 1 })
 }
 
-/// Does the part of task number `task`, counted from 0, until the dispatcher
-/// stops.
-pub fn Dispatcher.run(d: Dispatcher, task: u64) needs { Leases, Pruning, Router, std.tasks.Tasks, std.sys.Clock, std.Log } {
+/// Does the part of one task, until the dispatcher stops. It fails at once if the
+/// `Router` has a mistake.
+pub fn Dispatcher.run(d: Dispatcher) needs { Leases, Pruning, Router, Shutdown, std.tasks.Tasks, std.sys.Clock, std.Log } fails { Infrastructure } {
+    let task = d.joined.fetch_add(1, std.sync.Ordering.SeqCst)
+    check_router()?
     if task == 0 {
         keep_renewing(d)
     } else if task == 1 && d.options.retain is .Some(retain) {
@@ -107,10 +103,21 @@ pub fn Dispatcher.run(d: Dispatcher, task: u64) needs { Leases, Pruning, Router,
     }
 }
 
+/// Makes the other tasks stop too, for example after one of them failed.
+fn Dispatcher.stop(d: Dispatcher) { d.stopping.notify_all() }
+
+priv fn Dispatcher.is_stopping(d: Dispatcher) -> bool needs { Shutdown } {
+    if !d.stopping.is_set() && (std.tasks.scope_cancelled() || Shutdown.is_requested()) {
+        d.stop()
+    }
+    d.stopping.is_set()
+}
+
 /// Delivers everything that is due now, one execution after another, and answers
 /// with the number of deliveries. For tests that control the clock, and for
 /// programs that run now and then. It doesn't prune, so call `Pruning.prune` for that.
 pub fn dispatch_due(options: DispatcherOptions) -> u64 needs { Leases, Router, std.Log } fails { Infrastructure } {
+    check_router()?
     let running: std.sync.Mutex<Vec<Lease>> = std.sync.Mutex.new([])
     defer drop_running(move running)
     let count: u64 = 0
@@ -133,10 +140,10 @@ priv fn drop_running(move running: std.sync.Mutex<Vec<Lease>>) {
 
 /// Claims and delivers one execution after another. The idle slots take turns, so
 /// that only one of them polls.
-priv fn run_slot(d: Dispatcher) needs { Leases, Router, std.tasks.Tasks, std.Log } {
+priv fn run_slot(d: Dispatcher) needs { Leases, Router, Shutdown, std.tasks.Tasks, std.Log } {
     loop {
         let next = d.turn.with { _ =>
-            let next = wait_for_delivery(d.options)
+            let next = wait_for_delivery(d)
             // Within the turn, because of how `keep_renewing` decides to stop.
             if next is .Some(delivery) {
                 d.running.with { mut leases => leases.push(delivery.lease.clone()) }
@@ -149,12 +156,12 @@ priv fn run_slot(d: Dispatcher) needs { Leases, Router, std.tasks.Tasks, std.Log
 }
 
 /// `.None` means that the dispatcher has to stop.
-priv fn wait_for_delivery(options: DispatcherOptions) -> Option<Delivery> needs { Leases, std.tasks.Tasks, std.Log } {
+priv fn wait_for_delivery(d: Dispatcher) -> Option<Delivery> needs { Leases, Shutdown, std.tasks.Tasks, std.Log } {
     loop {
-        if std.tasks.scope_cancelled() {
+        if d.is_stopping() {
             return .None
         }
-        let claimed = claim_one(options) catch {
+        let claimed = claim_one(d.options) catch {
             Infrastructure { message } => {
                 std.Log.error("Failed to claim due executions", [.Str("error", message)])
                 Claimed { deliveries: [], exhausted: [] }
@@ -164,7 +171,7 @@ priv fn wait_for_delivery(options: DispatcherOptions) -> Option<Delivery> needs 
             return .Some(delivery)
         }
         // An execution that reached the limit used up the claim, so others can be due.
-        if claimed.exhausted.is_empty() && (try std.tasks.sleep(std.time.millis(options.poll_ms.to_i64()))).is_err() {
+        if claimed.exhausted.is_empty() && (try std.tasks.sleep(std.time.millis(d.options.poll_ms.to_i64()))).is_err() {
             return .None
         }
     }
@@ -233,16 +240,16 @@ priv fn remove_lease(mut leases: Vec<Lease>, lease: Lease) -> bool {
 }
 
 /// Prunes at the start and then every `prune_ms`, until the dispatcher stops.
-priv fn keep_pruning(d: Dispatcher, retain: Retention) needs { Pruning, std.Log } {
-    while !std.tasks.scope_cancelled() {
-        prune_all(retain)
-        let _ = d.never.wait_cancel(.Some(d.options.prune_ms * 1_000_000))
+priv fn keep_pruning(d: Dispatcher, retain: Retention) needs { Pruning, Shutdown, std.Log } {
+    while !d.is_stopping() {
+        prune_all(d, retain)
+        let _ = d.stopping.wait_cancel(.Some(d.options.prune_ms * 1_000_000))
     }
 }
 
 /// Prunes one batch after another, until one isn't full.
-priv fn prune_all(retain: Retention) needs { Pruning, std.Log } {
-    while !std.tasks.scope_cancelled() {
+priv fn prune_all(d: Dispatcher, retain: Retention) needs { Pruning, Shutdown, std.Log } {
+    while !d.is_stopping() {
         let result = Pruning.prune(retain, PRUNE_BATCH) catch {
             Infrastructure { message } => {
                 std.Log.error("Failed to prune executions", [.Str("error", message)])
@@ -259,26 +266,40 @@ priv fn prune_all(retain: Retention) needs { Pruning, std.Log } {
     }
 }
 
+/// How often the renewing task looks whether the dispatcher has to stop. The other tasks
+/// can all be busy.
+priv const WATCH_NS: u64 = 100_000_000
+
 /// How often a dispatcher that is stopping looks whether it is finished.
-priv const STOP_POLL_NS: u64 = 20_000_000
+priv const STOP_POLL_MS: i64 = 20
 
 /// Renews the leases of all running deliveries. It goes on after the dispatcher is
 /// told to stop, until the last delivery is finished.
-priv fn keep_renewing(d: Dispatcher) needs { Leases, std.sys.Clock, std.Log } {
+priv fn keep_renewing(d: Dispatcher) needs { Leases, Shutdown, std.sys.Clock, std.Log } {
     let interval = d.options.renewal() * 1_000_000
     let next_at = std.sys.Clock.now() + interval
+    let give_up_at: Option<u64> = .None
     loop {
-        if std.tasks.scope_cancelled() {
+        if d.is_stopping() {
             // A slot that gets the turn now claims nothing, so once the turn has been
             // free, no lease can be added.
             d.turn.with { _ => () }
             if d.running.with({ mut leases => leases.is_empty() }) {
                 return
             }
-            let _ = d.never.wait_timeout(STOP_POLL_NS)
+            let now = std.sys.Clock.now()
+            if give_up_at.is_none() && Shutdown.is_requested() {
+                give_up_at = .Some(now + d.options.stop_ms * 1_000_000)
+            }
+            if give_up_at is .Some(at) && now >= at {
+                release_running(d)
+                Shutdown.give_up()
+                return
+            }
+            std.sys.Clock.sleep(std.time.millis(STOP_POLL_MS))
         } else {
             let now = std.sys.Clock.now()
-            let _ = d.never.wait_cancel(.Some(if next_at > now { next_at - now } else { 0 }))
+            let _ = d.stopping.wait_cancel(.Some(std.num.min(if next_at > now { next_at - now } else { 0 }, WATCH_NS)))
         }
         if std.sys.Clock.now() < next_at {
             continue
@@ -298,6 +319,20 @@ priv fn keep_renewing(d: Dispatcher) needs { Leases, std.sys.Clock, std.Log } {
                     std.Log.error("Failed to renew a lease", [.Str("execution_id", lease.execution_id), .Str("error", message)])
                 },
             }
+        }
+    }
+}
+
+/// Gives up the leases of the deliveries that are still running, so that another worker
+/// doesn't have to wait until they expire.
+priv fn release_running(d: Dispatcher) needs { Leases, std.Log } {
+    for lease in d.running.with({ mut leases => std.mem.take(mut leases) }) {
+        std.Log.error("A call didn't return in time after the worker was told to stop; its execution will be delivered again", [.Str("execution_id", lease.execution_id)])
+        try { Leases.release(lease)? } catch {
+            LeaseLost {} => warn_lost(lease),
+            Infrastructure { message } => {
+                std.Log.error("Failed to release a lease; it will expire", [.Str("execution_id", lease.execution_id), .Str("error", message)])
+            },
         }
     }
 }

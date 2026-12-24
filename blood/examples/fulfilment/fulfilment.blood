@@ -18,6 +18,7 @@ pub shareable service Warehouse {
 
     @durable.Activity(idempotent)
     fn hand_over(order: str) fails { durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 
 @derive(durable.Activity)
@@ -32,6 +33,7 @@ pub shareable service Insurer {
     /// Ends the policy of the order, also if there is none.
     @durable.Activity(idempotent)
     fn revoke(order: str) fails { durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 
 const MINUTE: u64 = 60_000
