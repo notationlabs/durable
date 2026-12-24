@@ -359,6 +359,8 @@ These TypeScript cases are missing. Those of D, E and F can be written now that 
 - **F:** `start`, joins, `recordCancellation`, a cancellation of a diverged execution, and lists of cancelled executions.
 - **D, E and F:** the suites for stores, effects, joins and cancellation.
 
+"The runtime on a file keeps the guarantees for executions" takes from 18 to 78 seconds on a busy computer, and `blood test` stops a test after 30 seconds. `--timeout=300` helps.
+
 The suite for retention has no cases for a pass that stops between a tombstone and its cleanup, because both are one write.
 
 The suite found these mistakes in the runtime, which are fixed:

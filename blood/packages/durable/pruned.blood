@@ -3,19 +3,19 @@ namespace durable
 // Pruning in SQLite. Everything that an execution leaves is deleted in the transaction
 // that writes its tombstone, so a pass that is interrupted leaves no work behind.
 
-/// Adds what a file from a version without pruning doesn't have.
-priv fn prepare_pruning() -> bool needs { sql.Db } fails { sql.Error } {
-    let made = sql"SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND name = 'executions_ended'"
-    if made.scalar<i64>()? > 0 {
-        return true
+/// Adds the column that a file from a version without pruning doesn't have. This has to
+/// happen before the script that creates the tables, because an index uses the column.
+priv fn add_pruned_at() needs { sql.Db } fails { sql.Error } {
+    let old = sql"SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'executions' AND instr(sql, 'pruned_at') = 0"
+    if old.scalar<i64>()? == 0 {
+        return
     }
     sql.tx_write { tx =>
-        if tx.scalar<i64>(sql"SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'executions' AND instr(sql, 'pruned_at') > 0")? == 0 {
+        // Another process can have added it since.
+        if tx.scalar<i64>(old)? > 0 {
             let _ = tx.exec(sql"ALTER TABLE executions ADD COLUMN pruned_at INTEGER")?
         }
-        let _ = tx.exec(sql"CREATE INDEX IF NOT EXISTS executions_ended ON executions(updated_at) WHERE pruned_at IS NULL AND status IN ('completed', 'failed', 'cancelled')")?
     }?
-    true
 }
 
 /// Matches the executions that no other execution needs. The waiters say which ones are
