@@ -1,6 +1,3 @@
 Workspace {
     members: ["packages/*", "examples/*", "probes/*"]
-    grants: [
-        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
-    ]
 }

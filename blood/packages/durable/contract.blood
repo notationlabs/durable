@@ -32,13 +32,13 @@ pub struct StepRecord {
 }
 
 /// A failure as it is stored and sent. `value` is its JSON.
-@derive(Eq, std.Json)
+@derive(Eq, Hash, std.Json)
 pub struct Failure {
     pub name: str
     pub value: str
 }
 
-@derive(Eq, std.Json)
+@derive(Eq, Hash, std.Json)
 pub struct Divergence {
     pub code: str
     pub position: Option<str>
@@ -56,7 +56,7 @@ pub enum RunOutcome {
     Diverged { divergence: Divergence }
 }
 
-@derive(Copy, Eq, std.Json)
+@derive(Copy, Eq, Hash, std.Json)
 pub enum Status {
     Admitted
     Running
@@ -68,7 +68,7 @@ pub enum Status {
 
 /// The right to deliver an execution until `expires_at`. A write with an older
 /// token than the latest one is refused.
-@derive(Eq)
+@derive(Eq, Hash)
 pub struct Lease {
     pub execution_id: str
     pub token: u64

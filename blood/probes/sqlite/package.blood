@@ -4,6 +4,6 @@ Package {
     entry: "sqlite_probe.main"
     deps: [
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
-        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "durable_sqlite", caps: [.Clock, .Fs, .Stdio] }
     ]
 }

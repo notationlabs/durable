@@ -1,0 +1,238 @@
+namespace durable
+
+// The tables of the runtime, and the building blocks for a change to them.
+//
+// Each function here that takes a `sql.Tx` runs in the caller's transaction, so a
+// caller can change its own tables and the state of an execution in one commit.
+// A store, for example, does this for an update:
+//
+//     sql.tx_write { tx =>
+//         ... write the new value of the store ...
+//         wake_waiters(tx, "store:cart/42", now)?
+//     }?
+//
+// and this for a wait that isn't satisfied yet:
+//
+//     sql.tx_write { tx =>
+//         ... read the store ...
+//         let stored = write_step(tx, lease, unfinished_record, now)?
+//         add_waiter(tx, "store:cart/42", lease.execution_id, stored.position)?
+//     }?
+//
+// Both read and write under the lock that `tx_write` takes, so an update can't
+// fall between the read and the registration. See `Stored` for how a layer creates
+// its tables.
+
+priv const TABLES: str = """
+    CREATE TABLE IF NOT EXISTS executions (
+        sequence INTEGER PRIMARY KEY,
+        execution_id TEXT NOT NULL UNIQUE,
+        workflow_id TEXT NOT NULL,
+        params TEXT NOT NULL,
+        context TEXT NOT NULL,
+        status TEXT NOT NULL,
+        result TEXT,
+        failure TEXT,
+        admitted_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        due_at INTEGER,
+        claimed_due_at INTEGER,
+        lease_token INTEGER NOT NULL,
+        lease_expires_at INTEGER,
+        unacknowledged INTEGER NOT NULL,
+        expired INTEGER NOT NULL,
+        redeliver_at INTEGER,
+        workflow_version INTEGER,
+        divergence TEXT,
+        next_claim_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS executions_next_claim ON executions(next_claim_at, execution_id);
+    CREATE INDEX IF NOT EXISTS executions_workflow ON executions(workflow_id);
+    CREATE TABLE IF NOT EXISTS steps (
+        sequence INTEGER PRIMARY KEY,
+        execution_id TEXT NOT NULL,
+        position TEXT NOT NULL,
+        attempt INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        request TEXT NOT NULL,
+        done INTEGER NOT NULL,
+        result TEXT NOT NULL,
+        wake_at INTEGER,
+        workflow_version INTEGER NOT NULL,
+        UNIQUE (execution_id, position, attempt)
+    );
+    CREATE TABLE IF NOT EXISTS waiters (
+        topic TEXT NOT NULL,
+        execution_id TEXT NOT NULL,
+        position TEXT NOT NULL,
+        PRIMARY KEY (topic, execution_id, position)
+    );
+    CREATE INDEX IF NOT EXISTS waiters_step ON waiters(execution_id, position);
+    """
+
+/// Creates the tables that are missing. Several processes can do this at once.
+pub fn create_tables() -> bool needs { sql.Db } fails { Infrastructure } {
+    create_tables_from(TABLES)?
+}
+
+/// Runs a script of `CREATE ... IF NOT EXISTS` statements. A layer calls it for
+/// its own tables in a `let` step.
+pub fn create_tables_from(script: str) -> bool needs { sql.Db } fails { Infrastructure } {
+    try { sql.exec_script("BEGIN IMMEDIATE; $script COMMIT;")? } catch { e => fail storage_failed(e) }
+    true
+}
+
+pub fn storage_failed(e: sql.Error) -> Infrastructure {
+    Infrastructure { message: "the storage failed: $e" }
+}
+
+// Values that a column holds as text.
+
+impl sql.FromVal for Status {
+    fn from_val(v: sql.Val) -> Status fails { sql.Error } {
+        match v {
+            .Text(text) => Status.parse(text) ?? fail sql.Error.Decode,
+            _ => fail sql.Error.Decode,
+        }
+    }
+}
+
+impl sql.FromVal for Failure {
+    fn from_val(v: sql.Val) -> Failure fails { sql.Error } { from_json_text<Failure>(v)? }
+}
+
+impl sql.FromVal for Divergence {
+    fn from_val(v: sql.Val) -> Divergence fails { sql.Error } { from_json_text<Divergence>(v)? }
+}
+
+priv fn from_json_text<T: std.Json>(v: sql.Val) -> T fails { sql.Error } {
+    match v {
+        .Text(text) => std.json.decode<T>(text) ?? fail sql.Error.Decode,
+        _ => fail sql.Error.Decode,
+    }
+}
+
+priv fn to_json_text<T: std.Json>(value: Option<T>) -> Option<str> {
+    if value is .Some(v) { .Some(std.json.encode(v)) } else { .None }
+}
+
+priv fn state_columns() -> sql.Query {
+    sql"execution_id, workflow_id, params, context, status, result, failure, admitted_at, updated_at, due_at, claimed_due_at, lease_token, lease_expires_at, unacknowledged, expired, redeliver_at, workflow_version, divergence"
+}
+
+pub fn load_execution(tx: sql.Tx, execution_id: str) -> Option<ExecutionState> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<ExecutionState>(sql"SELECT ${state_columns()} FROM executions WHERE execution_id = $execution_id")?
+}
+
+/// Answers `false` if the ID is in use, and changes nothing.
+pub fn insert_execution(tx: sql.Tx, e: ExecutionState) -> bool needs { sql.Db } fails { sql.Error } {
+    let inserted = tx.exec(sql"INSERT INTO executions (execution_id, workflow_id, params, context, status, admitted_at, updated_at, due_at, lease_token, unacknowledged, expired, next_claim_at) VALUES (${e.execution_id}, ${e.workflow_id}, ${e.params}, ${e.context}, ${e.status.as_str()}, ${e.admitted_at}, ${e.updated_at}, ${e.due_at}, 0, 0, 0, ${e.next_claim_at()}) ON CONFLICT (execution_id) DO NOTHING")?
+    inserted == 1
+}
+
+pub fn save_execution(tx: sql.Tx, e: ExecutionState) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"UPDATE executions SET status = ${e.status.as_str()}, result = ${e.result}, failure = ${to_json_text(e.failure)}, updated_at = ${e.updated_at}, due_at = ${e.due_at}, claimed_due_at = ${e.claimed_due_at}, lease_token = ${e.lease_token}, lease_expires_at = ${e.lease_expires_at}, unacknowledged = ${e.unacknowledged}, expired = ${e.expired}, redeliver_at = ${e.redeliver_at}, workflow_version = ${e.workflow_version}, divergence = ${to_json_text(e.divergence)}, next_claim_at = ${e.next_claim_at()} WHERE execution_id = ${e.execution_id}")?
+}
+
+@derive(sql.Row)
+priv struct IdRow {
+    execution_id: str
+}
+
+@derive(sql.Row)
+priv struct StepRow {
+    position: str
+    kind: str
+    request: str
+    attempt: u64
+    done: bool
+    result: str
+    wake_at: Option<u64>
+    workflow_version: u64
+}
+
+priv fn StepRow.into_record(move r: StepRow) -> StepRecord {
+    StepRecord {
+        position: r.position.clone(),
+        kind: r.kind.clone(),
+        request: r.request.clone(),
+        attempt: r.attempt,
+        done: r.done,
+        result: r.result.clone(),
+        wake_at: r.wake_at,
+        workflow_version: r.workflow_version,
+    }
+}
+
+/// The execution, if `lease` is its current lease. Every write of a delivery
+/// checks this in the transaction of the write.
+pub fn load_held(tx: sql.Tx, lease: Lease) -> ExecutionState needs { sql.Db } fails { LeaseLost, sql.Error } {
+    if load_execution(tx, lease.execution_id)? is .Some(e) && e.is_held_by(lease) {
+        return e.clone()
+    }
+    fail LeaseLost {}
+}
+
+/// Stores an attempt at a step, and removes the waiters of a step that is done.
+/// Answers with the stored attempt, which is an earlier write if there was one.
+pub fn write_step(tx: sql.Tx, lease: Lease, record: StepRecord) -> StepRecord needs { sql.Db } fails { LeaseLost, sql.Error } {
+    let before = load_held(tx, lease)?
+    let id = lease.execution_id.clone()
+    let inserted = tx.exec(sql"INSERT INTO steps (execution_id, position, attempt, kind, request, done, result, wake_at, workflow_version) VALUES ($id, ${record.position}, ${record.attempt}, ${record.kind}, ${record.request}, ${record.done}, ${record.result}, ${record.wake_at}, ${record.workflow_version}) ON CONFLICT (execution_id, position, attempt) DO NOTHING")?
+    if inserted == 0 {
+        let row = tx.query_one<StepRow>(sql"SELECT position, kind, request, attempt, done, result, wake_at, workflow_version FROM steps WHERE execution_id = $id AND position = ${record.position} AND attempt = ${record.attempt}")?
+        return StepRow.into_record(move row)
+    }
+    let after = before.clone()
+    after.stored_step(record)
+    if after != before {
+        save_execution(tx, after)?
+    }
+    if record.done {
+        remove_waiters(tx, id, record.position)?
+    }
+    record.clone()
+}
+
+/// Makes `wake_waiters` on `topic` wake the execution, until the step at
+/// `position` is done.
+pub fn add_waiter(tx: sql.Tx, topic: str, execution_id: str, position: str) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"INSERT INTO waiters (topic, execution_id, position) VALUES ($topic, $execution_id, $position) ON CONFLICT (topic, execution_id, position) DO NOTHING")?
+}
+
+/// Removes what the step waits for. `write_step` does this for a step that is
+/// done, so it is only for a step that ends in another way, such as the branch
+/// that loses a race.
+pub fn remove_waiters(tx: sql.Tx, execution_id: str, position: str) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM waiters WHERE execution_id = $execution_id AND position = $position")?
+}
+
+/// Makes each execution that waits for `topic` due now. The waiters stay, because
+/// the change may not be the one that they wait for.
+pub fn wake_waiters(tx: sql.Tx, topic: str, now: u64) needs { sql.Db } fails { sql.Error } {
+    for waiter in tx.query_as<IdRow>(sql"SELECT DISTINCT execution_id FROM waiters WHERE topic = $topic")? {
+        let _ = wake_execution(tx, waiter.execution_id, now, now)?
+    }
+}
+
+/// Makes an execution due at `at`, unless it is due earlier. Answers `false` if it
+/// has ended or there is none.
+pub fn wake_execution(tx: sql.Tx, execution_id: str, at: u64, now: u64) -> bool needs { sql.Db } fails { sql.Error } {
+    let e = load_execution(tx, execution_id)? ?? return false
+    if !e.wake(at, now) {
+        return false
+    }
+    save_execution(tx, e)?
+    true
+}
+
+/// The topic that is woken when an execution ends.
+pub fn ended_topic(execution_id: str) -> str { "execution:$execution_id" }
+
+/// Saves an execution that has just ended. Its own waiters go, and whoever waits
+/// for it wakes.
+pub fn save_ended(tx: sql.Tx, e: ExecutionState, now: u64) needs { sql.Db } fails { sql.Error } {
+    save_execution(tx, e)?
+    let _ = tx.exec(sql"DELETE FROM waiters WHERE execution_id = ${e.execution_id}")?
+    wake_waiters(tx, ended_topic(e.execution_id), now)?
+}
