@@ -1,5 +1,0 @@
-Package {
-    name: "machine"
-    version: "0.1.0"
-    deps: [Dep { name: "verify", source: .Blood, caps: [] }]
-}
