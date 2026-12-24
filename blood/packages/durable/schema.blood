@@ -53,6 +53,7 @@ priv const TABLES: str = """
     );
     CREATE INDEX IF NOT EXISTS executions_next_claim ON executions(next_claim_at, execution_id);
     CREATE INDEX IF NOT EXISTS executions_workflow ON executions(workflow_id);
+    CREATE INDEX IF NOT EXISTS executions_ended ON executions(updated_at) WHERE pruned_at IS NULL AND status IN ('completed', 'failed', 'cancelled');
     CREATE UNIQUE INDEX IF NOT EXISTS executions_parent ON executions(parent_id, parent_position) WHERE parent_id IS NOT NULL;
     CREATE TABLE IF NOT EXISTS steps (
         sequence INTEGER PRIMARY KEY,
@@ -79,10 +80,15 @@ priv const TABLES: str = """
 
 /// Creates the tables that are missing. Several processes can do this at once.
 pub fn prepare_tables() -> bool needs { durable_db.Connection } fails { Infrastructure } {
-    prepare_tables_from(TABLES)?
+    prepare_tables_with("")?
+}
+
+/// Creates the tables that are missing, and those of `script`, in one write.
+priv fn prepare_tables_with(script: str) -> bool needs { durable_db.Connection } fails { Infrastructure } {
     provide { durable_db.Over } {
-        try { prepare_pruning()? } catch { e => fail storage_failed(e) }
+        try { add_pruned_at()? } catch { e => fail storage_failed(e) }
     }
+    prepare_tables_from("$TABLES $script")?
 }
 
 /// Runs a script of `CREATE ... IF NOT EXISTS` statements. A layer calls it for

@@ -53,7 +53,7 @@ pub layer StoreSteps.Stored: StoreSteps needs { durable_db.Connection, Clock, st
 
 priv fn prepare_store_tables() -> bool needs { durable_db.Connection } fails { Infrastructure } {
     // A change of a store wakes executions, so it needs their tables too.
-    prepare_tables()? && prepare_tables_from(STORE_TABLES)?
+    prepare_tables_with(STORE_TABLES)?
 }
 
 /// The topic that each change of the store wakes.
