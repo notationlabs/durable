@@ -65,16 +65,21 @@ priv fn deliver_all() needs { durable.Leases, durable.Pruning, std.sys.Clock, st
         std.sys.Clock.sleep(std.time.millis(50))
         deliver_due() catch {
             durable.Infrastructure { message } => std.sys.Stdio.eprintln(message),
-            durable.LeaseLost {} => std.sys.Stdio.eprintln("a lease was lost"),
         }
     }
 }
 
-priv fn deliver_due() needs { durable.Leases, durable.Pruning } fails { durable.LeaseLost, durable.Infrastructure } {
+priv fn deliver_due() needs { durable.Leases, durable.Pruning } fails { durable.Infrastructure } {
     for delivery in durable.Leases.claim_due(.{ limit: 100 })?.deliveries {
-        durable.Leases.acknowledge(delivery.lease, outcome_of(delivery))?
+        durable.Leases.acknowledge(delivery.lease, outcome_of(delivery)) catch {
+            // A forced cancellation has ended it.
+            durable.LeaseLost {} => continue,
+            _ => ?,
+        }
         if delivery.workflow_id == "prune" {
             // No other execution is deleted, because the default is to keep them.
+            // A wait that reads the execution before this sees `completed`. The check for
+            // a pruned execution then fails, which is rare. Run the script again.
             let policy = durable.RetentionPolicy { completed: .Some(0) }
             let _ = durable.Pruning.prune(.{ default: .{}, workflows: [.{ workflow_id: "prune", policy }] }, 100)?
         }
