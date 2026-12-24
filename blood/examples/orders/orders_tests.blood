@@ -63,6 +63,14 @@ priv layer Courier.Loses: Courier {
     fn book(_order: str) -> str fails { Lost } { fail Lost {} }
 }
 
+priv fn order_42() -> durable.Delivery {
+    durable.Delivery {
+        workflow_id: "place-order",
+        lease: durable.Lease { execution_id: "order-42", token: 1, expires_at: 0 },
+        params: place_order.params("42"),
+    }
+}
+
 /// Delivers an order until it ends, and returns the deliveries, charges and refunds.
 priv fn deliver(move start: durable.History) -> (u64, u64, u64) {
     let world = std.sync.Shared.new_mutex<World>(World {})
@@ -70,18 +78,23 @@ priv fn deliver(move start: durable.History) -> (u64, u64, u64) {
     let deliveries: u64 = 0
     let cancelled = false
     while !cancelled && deliveries < 5 {
-        std.sync.Shared.with_mutex(history) { mut h => h.restart() }
         deliveries += 1
-        let end = provide {
-            durable.Journal.Memory(history),
-            Payments.Fake(world),
-            Payments.Recorded,
-            Courier.Loses,
-            Courier.Recorded,
-        } {
-            place_order.run("42")
+        let outcome = try {
+            provide {
+                durable.History.Store(history),
+                durable.Step.Live,
+                Payments.Fake(world),
+                Payments.Recorded,
+                Courier.Loses,
+                Courier.Recorded,
+            } {
+                place_order.deliver(order_42())?
+            }
+        } catch {
+            durable.Infrastructure { .. } => continue,
+            durable.LeaseLost {} => continue,
         }
-        cancelled = end is .Failed("Cancelled")
+        cancelled = outcome is .Failed(f) && f.name == "Cancelled"
     }
     let (charges, refunds) = std.sync.Shared.with_mutex(world) { mut w => (w.charges, w.refunds) }
     std.sync.Shared.release_mutex(move world)

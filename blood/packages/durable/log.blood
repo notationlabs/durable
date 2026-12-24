@@ -1,0 +1,21 @@
+namespace durable
+
+/// Logging from a workflow. A line is logged again on every delivery that
+/// reaches it.
+pub service Log {
+    fn info(message: str)
+    fn warn(message: str)
+    fn error(message: str)
+}
+
+pub layer Log.Live: Log needs { std.Log } {
+    fn info(message: str) { std.Log.info(message) }
+    fn warn(message: str) { std.Log.warn(message) }
+    fn error(message: str) { std.Log.error(message) }
+}
+
+pub layer Log.Silent: Log {
+    fn info(_message: str) {}
+    fn warn(_message: str) {}
+    fn error(_message: str) {}
+}
