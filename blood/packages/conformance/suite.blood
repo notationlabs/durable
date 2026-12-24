@@ -1,0 +1,173 @@
+namespace durable_conformance
+
+/// The cases of an area, and what they found out about a storage.
+///
+/// Each case needs an empty storage, and Blood keeps a layer only for the length of a
+/// `provide`. So the test has the loop, and opens the storage that `next` asks for:
+///
+/// ```blood
+/// test "my storage keeps the guarantees" {
+///     let suite = durable_conformance.executions(.{})
+///     while suite.next() is .Some(n) {
+///         let path = "$dir/$n.db"
+///         provide { MyStorage(path), durable.Clock.Manual, durable_conformance.Peer.Outer } {
+///             provide { MyStorage(path), MyWakes } { suite.run_executions() }
+///         }
+///     }
+///     suite.check()
+/// }
+/// ```
+///
+/// - `durable.Clock.Manual` is the clock of the storage. The cases move it.
+/// - The outer storage is the peer, which is a second connection to the same data. A
+///   storage that has only one connection provides `Peer.Outer` inside its own layer.
+/// - `MyWakes` is a layer for `Wakes`.
+/// - The storage needs random bytes that differ between calls, so
+///   `std.sys.Random.Fixed` doesn't work.
+pub struct Suite {
+    priv area: Area
+    priv titles: Vec<str>
+    priv options: Options
+    /// The case that is running, counted from 0. `.None` before the first.
+    priv current: Option<u64>
+    /// Whether the storage that `next` asked for has been tested.
+    priv ran: bool
+    /// Set while the case waits for its storage to be opened again.
+    priv kept: Option<Kept>
+    priv broken: Vec<str>
+    priv skipped: Vec<str>
+}
+
+/// The areas need different services, so each has a `run_<area>` of its own.
+@derive(Copy, Eq)
+pub enum Area {
+    Executions
+    Replay
+}
+
+@derive(Copy, Eq)
+pub struct Options {
+    /// Whether the storage can be opened again with what was stored in it. Otherwise
+    /// the cases that need this end where they would open it again.
+    pub restarts: bool = true
+}
+
+/// What a case keeps while its storage is closed.
+@derive(Eq)
+priv struct Kept {
+    now: u64
+    notes: Vec<str>
+}
+
+/// The storage broke a guarantee.
+pub struct Broken {
+    pub detail: str
+}
+
+/// The time at which each case begins.
+priv const START: u64 = 1_000_000
+
+/// What a case knows about restarts.
+priv struct Restart {
+    /// What the case noted before the restart, or `.None` before it.
+    before: Option<Vec<str>>
+    /// Set by the case to be run once more, after a restart.
+    wanted: Option<Vec<str>> = .None
+}
+
+priv fn new_suite(area: Area, titles: Vec<str>, options: Options) -> Suite {
+    Suite {
+        area,
+        titles: titles.clone(),
+        options,
+        current: .None,
+        ran: true,
+        kept: .None,
+        broken: [],
+        skipped: [],
+    }
+}
+
+/// Moves on, and answers with the number of the storage to open. A number that wasn't
+/// there before asks for an empty storage. The same number as last time asks for the
+/// same storage again, after it was closed. `.None` means that all cases have run.
+pub fn Suite.next(mut s: Suite) -> Option<u64> {
+    note_unused(mut s)
+    if s.kept.is_some() {
+        if s.options.restarts {
+            s.ran = false
+            return s.current
+        }
+        s.skipped.push(title_of(s))
+        s.kept = .None
+    }
+    let n: u64 = if s.current is .Some(i) { i + 1 } else { 0 }
+    s.current = .Some(n)
+    if n >= s.titles.len() {
+        return .None
+    }
+    s.ran = false
+    .Some(n)
+}
+
+/// A loop that opens a storage and doesn't test it would pass otherwise.
+priv fn note_unused(mut s: Suite) {
+    if !s.ran {
+        s.broken.push("${title_of(s)}: the case didn't run")
+        s.ran = true
+        s.kept = .None
+    }
+}
+
+priv fn title_of(s: Suite) -> str {
+    s.titles.get_cloned(s.current ?? 0) ?? ""
+}
+
+/// The guarantees that the storage broke so far, with what was wrong.
+pub fn Suite.broken(s: Suite) -> Vec<str> { s.broken.clone() }
+
+/// The cases that ended early, because the storage can't be opened again.
+pub fn Suite.skipped(s: Suite) -> Vec<str> { s.skipped.clone() }
+
+/// Fails the test if the storage broke a guarantee, and prints all that it broke.
+pub fn Suite.check(s: Suite) needs { std.r#test.Asserts, std.sys.Stdio } {
+    if (s.current ?? 0) < s.titles.len() {
+        std.r#test.fail_msg("The suite stopped before all of its cases had run")
+    }
+    if !s.broken.is_empty() {
+        // A failed test shows only the start of its message.
+        for broken in s.broken {
+            std.sys.Stdio.eprintln("broken: $broken")
+        }
+        std.r#test.fail_msg("The storage broke ${s.broken.len()} of ${s.titles.len()} guarantees")
+    }
+}
+
+/// The number of the case that is running, which has to belong to `area`.
+priv fn case_in(s: Suite, area: Area) -> u64 requires s.area == area {
+    s.current ?? 0
+}
+
+/// Sets the clock for the part of the case that comes next.
+priv fn begin_part(s: Suite) -> Restart needs { durable.Clock.Control } {
+    match s.kept {
+        .Some(kept) => {
+            durable.Clock.Control.set(kept.now)
+            Restart { before: .Some(kept.notes.clone()) }
+        },
+        .None => {
+            durable.Clock.Control.set(START)
+            Restart { before: .None }
+        },
+    }
+}
+
+priv fn end_part(mut s: Suite, restart: Restart, broken: Option<str>) needs { durable.Clock } {
+    s.ran = true
+    s.kept = .None
+    if broken is .Some(detail) {
+        s.broken.push("${title_of(s)}: $detail")
+    } else if restart.wanted is .Some(notes) {
+        s.kept = .Some(Kept { now: durable.Clock.now(), notes: notes.clone() })
+    }
+}

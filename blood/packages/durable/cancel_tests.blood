@@ -9,12 +9,12 @@ priv fn trigger_one(id: str) needs { Executions } fails { TriggerError, Infrastr
 
 /// Claims `id`, which has to be due.
 priv fn claim_of(id: str) -> Delivery needs { Leases } fails { Infrastructure } {
-    let request = ClaimRequest { lease_ms: 1_000, filter: ClaimFilter { execution_ids: [id.clone()] } }
+    let request = ClaimRequest { lease_ms: 1_000, filter: ClaimFilter { execution_ids: .Some([id.clone()]) } }
     Leases.claim_due(request)?.deliveries.get_cloned(0) ?? fail Infrastructure { message: "$id isn't due" }
 }
 
 priv fn is_due(id: str) -> bool needs { Leases } fails { Infrastructure } {
-    let request = ClaimRequest { lease_ms: 1_000, filter: ClaimFilter { execution_ids: [id.clone()] } }
+    let request = ClaimRequest { lease_ms: 1_000, filter: ClaimFilter { execution_ids: .Some([id.clone()]) } }
     !Leases.claim_due(request)?.deliveries.is_empty()
 }
 

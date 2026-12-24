@@ -1,0 +1,42 @@
+namespace durable_conformance
+
+/// What the cases use of a storage.
+pub bundle Runtime = {
+    durable.Executions,
+    durable.Leases,
+    durable.Heap,
+    durable.Clock,
+    durable.Clock.Control,
+    Peer,
+    Wakes,
+}
+
+/// Wakes an execution as the storage does it when a store changes, or when a child ends.
+/// Durable has no public call for this, so each storage has a layer for it here.
+pub service Wakes {
+    /// Makes the execution due at `at`, unless it is due earlier. Answers `false` if it
+    /// has ended or there is none.
+    fn request_wake(execution_id: str, at: u64) -> bool fails { durable.Infrastructure }
+}
+
+/// The same data, seen through another connection.
+pub service Peer {
+    fn trigger(trigger: durable.Trigger) -> durable.TriggerAck fails { durable.TriggerError, durable.Infrastructure }
+    fn poll(execution_id: str) -> Option<durable.Execution> fails { durable.Infrastructure }
+    fn list(request: durable.ListRequest) -> durable.ExecutionPage fails { durable.ListRequestError, durable.Infrastructure }
+    fn clear_divergence(execution_id: str) -> Option<bool> fails { durable.Infrastructure }
+    fn claim_due(request: durable.ClaimRequest) -> durable.Claimed fails { durable.Infrastructure }
+    fn read_steps(execution_id: str) -> Vec<durable.StepRecord> fails { durable.Infrastructure }
+    fn write_step(lease: durable.Lease, record: durable.StepRecord) -> durable.StepRecord fails { durable.LeaseLost, durable.Infrastructure }
+}
+
+/// Makes the storage around it the peer of a storage that is provided further inside.
+pub layer Peer.Outer: Peer needs { durable.Executions, durable.Leases, durable.Heap } {
+    fn trigger(trigger: durable.Trigger) -> durable.TriggerAck fails { durable.TriggerError, durable.Infrastructure } { durable.Executions.trigger(trigger)? }
+    fn poll(execution_id: str) -> Option<durable.Execution> fails { durable.Infrastructure } { durable.Executions.poll(execution_id)? }
+    fn list(request: durable.ListRequest) -> durable.ExecutionPage fails { durable.ListRequestError, durable.Infrastructure } { durable.Executions.list(request)? }
+    fn clear_divergence(execution_id: str) -> Option<bool> fails { durable.Infrastructure } { durable.Executions.clear_divergence(execution_id)? }
+    fn claim_due(request: durable.ClaimRequest) -> durable.Claimed fails { durable.Infrastructure } { durable.Leases.claim_due(request)? }
+    fn read_steps(execution_id: str) -> Vec<durable.StepRecord> fails { durable.Infrastructure } { durable.Heap.read_steps(execution_id)? }
+    fn write_step(lease: durable.Lease, record: durable.StepRecord) -> durable.StepRecord fails { durable.LeaseLost, durable.Infrastructure } { durable.Heap.write_step(lease, record)? }
+}
