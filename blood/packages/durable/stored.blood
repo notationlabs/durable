@@ -48,7 +48,7 @@ priv fn sorted(value: std.json.Value) -> std.json.Value {
                 order.push((keys.get(i).clone(), i))
             }
             order.sort_by { a, b => a.0.cmp(b.0) }
-            let out = std.json.ObjectBuilder.new()
+            let out = std.json.object()
             for (key, i) in order {
                 out.push(key, sorted(values.get(i)))
             }
@@ -79,7 +79,7 @@ priv fn store_trigger(trigger: Trigger) -> TriggerAck needs { sql.Db, Clock, std
     // so of two equal triggers at the same time one finds the other's execution.
     let found = try {
         sql.tx_write { tx =>
-            if insert_execution(tx, state)? { .None } else { load_execution(tx, id)? }
+            if insert_execution(tx, state)? { Option<ExecutionState>.None } else { load_execution(tx, id)? }
         }?
     } catch { e => fail storage_failed(e) }
     let .Some(earlier) = found else {
@@ -101,8 +101,8 @@ priv fn random_id() -> str needs { std.sys.Random } fails { Infrastructure } {
 
 priv fn seen_at(e: ExecutionState, now: u64) -> Execution {
     let outcome: Option<RunOutcome> = match e.status {
-        .Completed => .Some(.Completed(e.result ?? "null")),
-        .Failed => .Some(.Failed(e.failure ?? Failure { name: "Unknown", value: "null" })),
+        .Completed => .Some(.Completed(e.result.clone() ?? "null")),
+        .Failed => .Some(.Failed(e.failure.clone() ?? Failure { name: "Unknown", value: "null" })),
         .Cancelled => .Some(.Cancelled),
         _ => .None,
     }
@@ -303,8 +303,8 @@ priv fn read_latest_steps(execution_id: str) -> Vec<StepRecord> needs { sql.Db }
     let latest: Vec<StepRecord> = []
     let index: Map<str, u64> = Map.new()
     for row in move rows {
-        let record = StepRow.into_record(move row)
-        match index.get_view(record.position) {
+        let record = row_record(move row)
+        match index.lookup(record.position) {
             .Some(i) => {
                 if latest[i].attempt < record.attempt {
                     latest[i] = move record

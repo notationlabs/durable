@@ -151,7 +151,7 @@ priv struct StepRow {
     workflow_version: u64
 }
 
-priv fn StepRow.into_record(move r: StepRow) -> StepRecord {
+priv fn row_record(move r: StepRow) -> StepRecord {
     StepRecord {
         position: r.position.clone(),
         kind: r.kind.clone(),
@@ -181,7 +181,7 @@ pub fn write_step(tx: sql.Tx, lease: Lease, record: StepRecord) -> StepRecord ne
     let inserted = tx.exec(sql"INSERT INTO steps (execution_id, position, attempt, kind, request, done, result, wake_at, workflow_version) VALUES ($id, ${record.position}, ${record.attempt}, ${record.kind}, ${record.request}, ${record.done}, ${record.result}, ${record.wake_at}, ${record.workflow_version}) ON CONFLICT (execution_id, position, attempt) DO NOTHING")?
     if inserted == 0 {
         let row = tx.query_one<StepRow>(sql"SELECT position, kind, request, attempt, done, result, wake_at, workflow_version FROM steps WHERE execution_id = $id AND position = ${record.position} AND attempt = ${record.attempt}")?
-        return StepRow.into_record(move row)
+        return row_record(move row)
     }
     let after = before.clone()
     after.stored_step(record)

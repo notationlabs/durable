@@ -37,8 +37,8 @@ priv fn code_of(t: Trigger) -> str needs { Executions } fails { Infrastructure }
 }
 
 test "a trigger stores an execution that is due" {
-    let time = std.sync.Shared.new_atomic<u64>(5_000)
-    provide { durable_sqlite.Memory, Clock.Manual(time), std.sys.Random.Fixed, Stored } {
+    provide { durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored } {
+        Clock.Control.advance(5_000)
         let ack = Executions.trigger(Trigger { workflow_id: "order", params: "{ \"b\": 1, \"a\": [2, {\"d\":1,\"c\":2}] }", context: "{\"user\":\"u1\"}", execution_id: .Some("x") })?
         assert ack == TriggerAck { execution_id: "x", existing: false }
         let e = Executions.poll("x")? ?? fail Infrastructure { message: "no execution" }
@@ -55,7 +55,6 @@ test "a trigger stores an execution that is due" {
         assert claimed[0].params == e.params
         assert claimed[0].lease == Lease { execution_id: "x", token: 1, expires_at: 6_000 }
     }
-    std.sync.Shared.release_atomic(move time)
 }
 
 test "an execution without an ID gets a UUID" {
@@ -96,51 +95,46 @@ test "an ID is used once, and an idempotent trigger finds its execution" {
 }
 
 test "outcomes are stored once" {
-    let time = std.sync.Shared.new_atomic<u64>(0)
-    provide { durable_sqlite.Memory, Clock.Manual(time), std.sys.Random.Fixed, Stored } {
+    provide { durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored } {
         for id in ["done", "failed"] {
             let _ = Executions.trigger(order(id))?
         }
         let leases = claim(10)?
         assert status_of("done")? == "running"
-        advance(time, 10)
+        Clock.Control.advance(10)
         let failure = Failure { name: "Declined", value: "{\"reason\":\"funds\"}" }
         Leases.acknowledge(leases[0], .Completed("{\"n\":1}"))?
-        Leases.acknowledge(leases[1], .Failed(failure))?
+        Leases.acknowledge(leases[1], .Failed(failure.clone()))?
 
         let done = Executions.poll("done")? ?? fail Infrastructure { message: "gone" }
         assert done.status == .Completed
         assert done.outcome == .Some(.Completed("{\"n\":1}"))
         assert done.updated_at == 10
         let failed = Executions.poll("failed")? ?? fail Infrastructure { message: "gone" }
-        assert failed.outcome == .Some(.Failed(failure))
+        assert failed.outcome == .Some(.Failed(failure.clone()))
 
-        let late = try { Leases.acknowledge(leases[0], .Failed(failure))?; "stored" } catch { LeaseLost {} => "lost" }
+        let late = try { Leases.acknowledge(leases[0], .Failed(failure))?; "stored" } catch { LeaseLost {} => "lost", _ => ? }
         assert late == "lost"
         assert status_of("done")? == "completed"
     }
-    std.sync.Shared.release_atomic(move time)
 }
 
 test "a suspended delivery runs again at its wake time" {
-    let time = std.sync.Shared.new_atomic<u64>(0)
-    provide { durable_sqlite.Memory, Clock.Manual(time), std.sys.Random.Fixed, Stored } {
+    provide { durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored } {
         let _ = Executions.trigger(order("x"))?
         Leases.acknowledge(claim_only()?, .Suspended(.Some(500)))?
         assert status_of("x")? == "suspended"
-        advance(time, 499)
+        Clock.Control.advance(499)
         assert claim(10)?.is_empty()
-        advance(time, 1)
+        Clock.Control.advance(1)
         Leases.acknowledge(claim_only()?, .Suspended(.None))?
-        advance(time, 1_000_000)
+        Clock.Control.advance(1_000_000)
         assert claim(10)?.is_empty()
     }
-    std.sync.Shared.release_atomic(move time)
 }
 
 test "a wake during a delivery is kept, and the earliest wake counts" {
-    let time = std.sync.Shared.new_atomic<u64>(0)
-    provide { durable_sqlite.Memory, Clock.Manual(time), std.sys.Random.Fixed, Stored } {
+    provide { durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored } {
         let _ = Executions.trigger(order("x"))?
         let lease = claim_only()?
         let woken = sql.tx_write { tx => wake_execution(tx, "x", 100, 0)? }?
@@ -148,67 +142,61 @@ test "a wake during a delivery is kept, and the earliest wake counts" {
         assert sql.tx_write { tx => wake_execution(tx, "x", 200, 0)? }?
         assert !(sql.tx_write { tx => wake_execution(tx, "nobody", 200, 0)? }?)
         Leases.acknowledge(lease, .Suspended(.Some(900)))?
-        advance(time, 99)
+        Clock.Control.advance(99)
         assert claim(10)?.is_empty()
-        advance(time, 1)
+        Clock.Control.advance(1)
         Leases.acknowledge(claim_only()?, .Completed("null"))?
         assert !(sql.tx_write { tx => wake_execution(tx, "x", 200, 0)? }?)
         assert claim(10)?.is_empty()
     }
-    std.sync.Shared.release_atomic(move time)
 }
 
 test "an expired lease can be taken over, and its holder can't write any more" {
-    let time = std.sync.Shared.new_atomic<u64>(0)
-    provide { durable_sqlite.Memory, Clock.Manual(time), std.sys.Random.Fixed, Stored } {
+    provide { durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored } {
         let _ = Executions.trigger(order("x"))?
         let first = claim_only()?
         let _ = Heap.write_step(first, step("1", 1, true, "a"))?
-        advance(time, 1_000)
+        Clock.Control.advance(1_000)
         assert status_of("x")? == "admitted"
         // The lease is still current, because nobody claimed the execution since.
         let _ = Heap.write_step(first, step("2", 1, true, "b"))?
         assert claim(10)?.is_empty()
-        advance(time, 1_000)
+        Clock.Control.advance(1_000)
         let second = claim_only()?
         assert second.token == 2
 
         let refused: u64 = 0
-        try { let _ = Heap.write_step(first, step("3", 1, true, "stale"))? } catch { LeaseLost {} => refused += 1 }
-        try { let _ = Leases.renew(first, 1_000)? } catch { LeaseLost {} => refused += 1 }
-        try { Leases.release(first)? } catch { LeaseLost {} => refused += 1 }
-        try { Leases.acknowledge(first, .Completed("0"))? } catch { LeaseLost {} => refused += 1 }
+        try { let _ = Heap.write_step(first, step("3", 1, true, "stale"))? } catch { LeaseLost {} => refused += 1, _ => ? }
+        try { let _ = Leases.renew(first, 1_000)? } catch { LeaseLost {} => refused += 1, _ => ? }
+        try { Leases.release(first)? } catch { LeaseLost {} => refused += 1, _ => ? }
+        try { Leases.acknowledge(first, .Completed("0"))? } catch { LeaseLost {} => refused += 1, _ => ? }
         assert refused == 4
         assert [r.result.clone() for r in Heap.read_steps("x")?] == ["a", "b"]
         Leases.acknowledge(second, .Completed("1"))?
     }
-    std.sync.Shared.release_atomic(move time)
 }
 
 test "a renewed lease lasts longer" {
-    let time = std.sync.Shared.new_atomic<u64>(0)
-    provide { durable_sqlite.Memory, Clock.Manual(time), std.sys.Random.Fixed, Stored } {
+    provide { durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored } {
         let _ = Executions.trigger(order("x"))?
         let lease = claim_only()?
-        advance(time, 900)
+        Clock.Control.advance(900)
         assert Leases.renew(lease, 1_000)?.expires_at == 1_900
-        advance(time, 900)
+        Clock.Control.advance(900)
         assert status_of("x")? == "running"
         assert claim(10)?.is_empty()
         Leases.acknowledge(lease, .Completed("1"))?
     }
-    std.sync.Shared.release_atomic(move time)
 }
 
 test "each failed delivery doubles the delay, and progress resets it" {
-    let time = std.sync.Shared.new_atomic<u64>(0)
-    provide { durable_sqlite.Memory, Clock.Manual(time), std.sys.Random.Fixed, Stored } {
+    provide { durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored } {
         let _ = Executions.trigger(order("x"))?
         for delay in [1_000u64, 2_000, 4_000] {
             Leases.release(claim_only()?)?
-            advance(time, delay - 1)
+            Clock.Control.advance(delay - 1)
             assert claim(10)?.is_empty()
-            advance(time, 1)
+            Clock.Control.advance(1)
         }
         let lease = claim_only()?
         assert (Executions.poll("x")? ?? fail Infrastructure { message: "gone" }).unacknowledged_deliveries == 3
@@ -216,10 +204,9 @@ test "each failed delivery doubles the delay, and progress resets it" {
         assert (Executions.poll("x")? ?? fail Infrastructure { message: "gone" }).unacknowledged_deliveries == 3
         let _ = Heap.write_step(lease, step("1", 2, true, ""))?
         Leases.release(lease)?
-        advance(time, 1_000)
+        Clock.Control.advance(1_000)
         assert claim(10)?.len() == 1
     }
-    std.sync.Shared.release_atomic(move time)
 }
 
 test "the redelivery delay has a maximum" {
@@ -230,8 +217,7 @@ test "the redelivery delay has a maximum" {
 }
 
 test "an execution fails when its deliveries reach the limit" {
-    let time = std.sync.Shared.new_atomic<u64>(0)
-    provide { durable_sqlite.Memory, Clock.Manual(time), std.sys.Random.Fixed, Stored } {
+    provide { durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored } {
         let _ = Executions.trigger(order("x"))?
         let _ = Executions.trigger(order("waits"))?
         let request = ClaimRequest { lease_ms: 1_000, max_expired_deliveries: .Some(2), filter: ClaimFilter { execution_ids: ["x"] } }
@@ -241,9 +227,9 @@ test "an execution fails when its deliveries reach the limit" {
         Leases.acknowledge(joiner, .Suspended(.None))?
 
         let first = Leases.claim_due(request)?.deliveries[0].lease.clone()
-        advance(time, 2_000)
+        Clock.Control.advance(2_000)
         assert Leases.claim_due(request)?.deliveries.len() == 1
-        advance(time, 10_000)
+        Clock.Control.advance(10_000)
         let last = Leases.claim_due(request)?
         assert last.deliveries.is_empty()
         assert last.exhausted == [Exhausted { execution_id: "x", deliveries: 2 }]
@@ -252,15 +238,13 @@ test "an execution fails when its deliveries reach the limit" {
         assert first.token == 1
         assert claim_only()?.execution_id == "waits"
     }
-    std.sync.Shared.release_atomic(move time)
 }
 
 test "a claim takes what was due first, up to its limit, and only what matches" {
-    let time = std.sync.Shared.new_atomic<u64>(0)
-    provide { durable_sqlite.Memory, Clock.Manual(time), std.sys.Random.Fixed, Stored } {
+    provide { durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored } {
         for id in ["c", "a", "b"] {
             let _ = Executions.trigger(order(id))?
-            advance(time, 1)
+            Clock.Control.advance(1)
         }
         let _ = Executions.trigger(Trigger { workflow_id: "refund", ..order("r") })?
         let refunds = Leases.claim_due(ClaimRequest { limit: 9, filter: ClaimFilter { workflow_ids: ["refund", "other"] } })?.deliveries
@@ -268,7 +252,6 @@ test "a claim takes what was due first, up to its limit, and only what matches" 
         assert [l.execution_id.clone() for l in claim(2)?] == ["c", "a"]
         assert [l.execution_id.clone() for l in claim(2)?] == ["b"]
     }
-    std.sync.Shared.release_atomic(move time)
 }
 
 test "a step record is never replaced, and the latest attempt is read" {
@@ -287,8 +270,7 @@ test "a step record is never replaced, and the latest attempt is read" {
 }
 
 test "a topic wakes who waits for it, until the step is done" {
-    let time = std.sync.Shared.new_atomic<u64>(0)
-    provide { durable_sqlite.Memory, Clock.Manual(time), std.sys.Random.Fixed, Stored } {
+    provide { durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored } {
         let _ = Executions.trigger(order("x"))?
         let lease = claim_only()?
         sql.tx_write { tx =>
@@ -304,26 +286,24 @@ test "a topic wakes who waits for it, until the step is done" {
         Leases.acknowledge(again, .Suspended(.None))?
         assert claim(10)?.is_empty()
     }
-    std.sync.Shared.release_atomic(move time)
 }
 
 test "a diverged execution is parked until its divergence is cleared" {
-    let time = std.sync.Shared.new_atomic<u64>(7)
-    provide { durable_sqlite.Memory, Clock.Manual(time), std.sys.Random.Fixed, Stored } {
+    provide { durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored } {
+        Clock.Control.advance(7)
         let _ = Executions.trigger(order("x"))?
         assert Executions.clear_divergence("x")? == .Some(false)
         assert Executions.clear_divergence("y")? == .None
         let divergence = Divergence { code: "NONDETERMINISTIC_REPLAY", position: .Some("1"), message: "changed", detected_at: 7 }
-        Leases.acknowledge(claim_only()?, .Diverged(divergence))?
+        Leases.acknowledge(claim_only()?, .Diverged(divergence.clone()))?
         assert (Executions.poll("x")? ?? fail Infrastructure { message: "gone" }).divergence == .Some(divergence)
         assert Executions.list(ListRequest { diverged: .Some(true) })?.executions.len() == 1
         assert Executions.list(ListRequest { diverged: .Some(false) })?.executions.is_empty()
-        advance(time, 1_000_000)
+        Clock.Control.advance(1_000_000)
         assert claim(10)?.is_empty()
         assert Executions.clear_divergence("x")? == .Some(true)
         assert claim(10)?.len() == 1
     }
-    std.sync.Shared.release_atomic(move time)
 }
 
 priv fn listed(request: ListRequest) -> str needs { Executions } fails { ListRequestError, Infrastructure } {
@@ -332,8 +312,7 @@ priv fn listed(request: ListRequest) -> str needs { Executions } fails { ListReq
 }
 
 test "a list has the newest execution first, in pages that don't move" {
-    let time = std.sync.Shared.new_atomic<u64>(0)
-    provide { durable_sqlite.Memory, Clock.Manual(time), std.sys.Random.Fixed, Stored } {
+    provide { durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored } {
         for id in ["a", "b", "c", "d"] {
             let _ = Executions.trigger(order(id))?
         }
@@ -341,7 +320,7 @@ test "a list has the newest execution first, in pages that don't move" {
         assert listed(.{})? == "r d c b a"
         let page = Executions.list(ListRequest { limit: 2 })?
         let _ = Executions.trigger(order("new"))?
-        assert listed(ListRequest { limit: 2, cursor: page.cursor })? == "c b"
+        assert listed(ListRequest { limit: 2, cursor: page.cursor.clone() })? == "c b"
         let last = Executions.list(ListRequest { limit: 3, cursor: page.cursor })?
         assert last.executions.len() == 3
         assert last.cursor.is_none()
@@ -350,15 +329,14 @@ test "a list has the newest execution first, in pages that don't move" {
         let lease = Leases.claim_due(ClaimRequest { lease_ms: 1_000, filter: ClaimFilter { execution_ids: ["b"] } })?.deliveries[0].lease.clone()
         assert listed(ListRequest { status: .Some(.Running) })? == "b"
         assert listed(ListRequest { status: .Some(.Admitted), workflow_id: .Some("order") })? == "new d c a"
-        advance(time, 1_000)
+        Clock.Control.advance(1_000)
         assert listed(ListRequest { status: .Some(.Running) })? == ""
         Leases.acknowledge(lease, .Completed("1"))?
         assert listed(ListRequest { status: .Some(.Completed) })? == "b"
 
         for bad in [ListRequest { limit: 0 }, ListRequest { cursor: .Some("x") }] {
-            let refused = try { Executions.list(bad)?; false } catch { ListRequestError { .. } => true }
+            let refused = try { Executions.list(bad)?; false } catch { ListRequestError { .. } => true, _ => ? }
             assert refused
         }
     }
-    std.sync.Shared.release_atomic(move time)
 }
