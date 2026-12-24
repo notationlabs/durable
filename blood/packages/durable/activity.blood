@@ -90,6 +90,9 @@ priv fn activity_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         if !stops {
             fail std.meta.Refused { field: name, reason: "add `durable.Stopped` to its `fails`, so that Durable can stop the workflow at this call" }
         }
+        // The order in `fails` depends on what else is in the workspace, and the
+        // checker tries the failures in this order.
+        failures.sort_by { x, y => std.meta.def_info(s, x).path.cmp(std.meta.def_info(s, y).path) }
         let call_name = "${info.name}.$name"
         let ret = op.sig.return_type
         let is_unit = std.meta.ty_node(s, ret) is .Unit
