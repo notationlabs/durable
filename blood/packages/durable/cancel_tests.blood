@@ -44,7 +44,7 @@ priv fn child_of(lease: Lease, position: str, detached: bool) -> str needs { Chi
 priv fn join_of(id: str) -> JoinRequest { JoinRequest { execution_id: id.clone(), workflow_id: "ship" } }
 
 test "a cancellation makes a suspended execution due, and keeps the first reason" {
-    provide { durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored } {
+    provide { durable_sqlite.Memory, Clock.Manual, Random.Sequence, Stored } {
         trigger_one("x")?
         suspend("x")?
         assert !is_due("x")?
@@ -60,7 +60,7 @@ test "a cancellation makes a suspended execution due, and keeps the first reason
 }
 
 test "a cancellation doesn't end a delivery that runs" {
-    provide { durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored } {
+    provide { durable_sqlite.Memory, Clock.Manual, Random.Sequence, Stored } {
         trigger_one("waits")?
         trigger_one("returns")?
         let waits = claim_of("waits")?
@@ -77,7 +77,7 @@ test "a cancellation doesn't end a delivery that runs" {
 }
 
 test "the record of a cancelled step marks the cancellation as delivered, and ends its wait" {
-    provide { durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored } {
+    provide { durable_sqlite.Memory, Clock.Manual, Random.Sequence, Stored } {
         trigger_one("x")?
         trigger_one("target")?
         let first = claim_of("x")?
@@ -102,7 +102,7 @@ test "the record of a cancelled step marks the cancellation as delivered, and en
 }
 
 test "an execution ends cancelled only if somebody cancelled it" {
-    provide { durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored } {
+    provide { durable_sqlite.Memory, Clock.Manual, Random.Sequence, Stored } {
         trigger_one("x")?
         trigger_one("y")?
         let _ = Executions.cancel("x", CancelOptions { reason: .Some("late") })?
@@ -114,7 +114,7 @@ test "an execution ends cancelled only if somebody cancelled it" {
 }
 
 test "a forced cancellation ends the execution at once" {
-    provide { durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored } {
+    provide { durable_sqlite.Memory, Clock.Manual, Random.Sequence, Stored } {
         for id in ["x", "joiner", "target"] {
             trigger_one(id)?
         }
@@ -143,7 +143,7 @@ test "a forced cancellation ends the execution at once" {
 }
 
 test "an execution that has ended can't be cancelled, and an unknown one isn't there" {
-    provide { durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored } {
+    provide { durable_sqlite.Memory, Clock.Manual, Random.Sequence, Stored } {
         trigger_one("x")?
         Leases.acknowledge(claim_of("x")?.lease, .Completed("1"))?
         let before = seen("x")?
@@ -156,7 +156,7 @@ test "an execution that has ended can't be cancelled, and an unknown one isn't t
 
 test "a cancellation reaches the children and their children, but not the detached ones" {
     for force in [false, true] {
-        provide { durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored } {
+        provide { durable_sqlite.Memory, Clock.Manual, Random.Sequence, Stored } {
             trigger_one("root")?
             let root = claim_of("root")?.lease
             let child = child_of(root, "0", false)?
@@ -180,7 +180,7 @@ test "a cancellation reaches the children and their children, but not the detach
 }
 
 test "a forced cancellation after a graceful one reaches the children too" {
-    provide { durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored } {
+    provide { durable_sqlite.Memory, Clock.Manual, Random.Sequence, Stored } {
         trigger_one("root")?
         let child = child_of(claim_of("root")?.lease, "0", false)?
         let _ = Executions.cancel(child, CancelOptions { reason: .Some("own") })?
@@ -193,7 +193,7 @@ test "a forced cancellation after a graceful one reaches the children too" {
 }
 
 test "a child is cancelled from its start only until its parent has the cancellation" {
-    provide { durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored } {
+    provide { durable_sqlite.Memory, Clock.Manual, Random.Sequence, Stored } {
         trigger_one("root")?
         let first = claim_of("root")?.lease
         let _ = Executions.cancel("root", CancelOptions { reason: .Some("why") })?
@@ -207,7 +207,7 @@ test "a child is cancelled from its start only until its parent has the cancella
 }
 
 test "a step starts one child, however often it asks" {
-    provide { durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored } {
+    provide { durable_sqlite.Memory, Clock.Manual, Random.Sequence, Stored } {
         let _ = Executions.trigger(Trigger { workflow_id: "order", execution_id: .Some("root"), context: "{\"user\":\"u1\"}" })?
         let first = claim_of("root")?.lease
         let id = child_of(first, "0", false)?
@@ -234,7 +234,7 @@ test "a step starts one child, however often it asks" {
 }
 
 test "a join sees how its target ended, and wakes when it ends" {
-    provide { durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored } {
+    provide { durable_sqlite.Memory, Clock.Manual, Random.Sequence, Stored } {
         for id in ["a", "b", "target"] {
             trigger_one(id)?
         }
