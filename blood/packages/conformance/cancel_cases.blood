@@ -587,7 +587,7 @@ priv fn delivery_is_whole() needs { Runtime, SharedState } fails { Broken } {
     cancel("a", because("abandoned"), "suspended")?
     let lease = claim_one("a")?
     inject(.Execution("a"))?
-    let written = try { durable.Heap.write_step(lease, cancelled_step("1"))?; true } catch { _ => false }
+    let written = try { durable.Heap.write_step(lease, cancelled_step("1"))?; true } catch { durable.Infrastructure { .. } => false, durable.LeaseLost { .. } => fail Broken { detail: "the lease was lost" } }
     repair()?
     expect(!written, "a step received the cancellation, although a part of the write failed")?
     expect_steps("a", [waiting_step("1")])?

@@ -168,7 +168,7 @@ pub fn WorkflowStore.update_returning<T: Store + std.Json, R: std.Json>(
         .Open(step) => step.clone(),
     }
     loop {
-        let seen = read_or_create<T>(s.key, to_change: true)?
+        let seen = read_or_create<T>(s.key, true)?
         let state = fit_state<T>(s.key, seen)?
         let record = ok_record<R>(change(mut state))
         if write_with_step(step, true, record, .None, s.key, seen, .Replace(std.json.encode(state)))? {
