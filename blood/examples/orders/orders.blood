@@ -6,6 +6,7 @@ pub struct Declined {}
 @derive(std.Json, durable.Sample)
 pub struct Lost {}
 
+@derive(std.Json)
 pub struct Cancelled {}
 
 @derive(durable.Activity)
