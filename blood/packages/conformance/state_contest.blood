@@ -4,7 +4,7 @@ namespace durable_conformance
 /// settle the same effects, start the same children, and wait for what other tasks do
 /// at that moment.
 ///
-/// Use it as the example of `Contest` shows. Each task needs its own connection.
+/// Use it as the example of `Contest` shows.
 pub linear struct StateContest {
     priv tasks: u64
     priv seen: std.sync.Mutex<StateSeen>
@@ -44,7 +44,7 @@ pub bundle ContestedState = {
     durable.Children,
 }
 
-/// Takes part, in a task that has its own connection.
+/// Takes part, in a task of its own.
 pub fn StateContest.enter(c: StateContest) needs { ContestedState } {
     let me = c.seen.with { mut seen =>
         seen.entered += 1
