@@ -1,0 +1,16 @@
+namespace durable
+
+/// Waits for `ms` milliseconds. No worker runs during the wait.
+///
+/// The first delivery decides when the wait ends, so a new `ms` in the code
+/// doesn't change a wait that has begun.
+pub fn Step.delay(ms: u64) needs { Step } fails { Stopped } {
+    let .Open(step) = Step.begin("delay", "")? else { return }
+    if step.wake_at is .Some(at) && !step.is_due() {
+        Step.suspend(.Some(at))?
+    }
+    if step.state.is_none() && ms > 0 {
+        Step.hold(step, "", .After(ms))?
+    }
+    Step.settle(step, "")?
+}

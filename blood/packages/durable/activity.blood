@@ -10,13 +10,21 @@ namespace durable
 ///
 /// `@durable.Activity(idempotent)` on an operation says that the other system
 /// recognises a repeated call, and answers it as it did the first time.
+///
+/// `@durable.Activity(retry: "Unavailable", attempts: 5, interval: 60000)`
+/// makes the call again when it fails with `Unavailable`, up to 5 times in all
+/// and a minute apart. The workflow sees the failure of the last attempt. Write
+/// the attribute again for another failure.
 @deriver(
     derive_activity,
     attrs: ActivityAttrs,
     outputs: ["layer {T}.Recorded", "layer {T}.Checked", "fn {T}.{op}_count"],
     uses: [
         std.Option,
-        Journal,
+        Step,
+        Begun,
+        Retry,
+        std.Vec,
         Explorer,
         Path,
         with_arg,
@@ -25,9 +33,15 @@ namespace durable
         failed_record,
         failed_as,
         revive,
+        revive_ok,
+        expect_ok,
+        begin_call,
+        recorded,
+        no_retries,
+        and_retry,
         keep,
         own,
-        ask,
+        ask_call,
         ok_outcomes,
         unit_outcomes,
         failed_outcomes,
@@ -38,6 +52,12 @@ pub trait Activity {}
 
 pub struct ActivityAttrs {
     pub idempotent: bool = false
+    /// The name of a failure in the operation's `fails`.
+    pub retry: str = ""
+    /// How many times to make the call, including the first.
+    pub attempts: i64 = 0
+    /// Milliseconds between the attempts.
+    pub interval: i64 = -1
 }
 
 pub fn derive_activity(s: std.meta.Schema) -> std.meta.DerivePlan {
@@ -52,8 +72,8 @@ priv fn activity_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
     }
     let b = std.meta.builder(s)
     let service_ty = std.meta.named_ty(mut b, s.target)
-    let journal = std.meta.declared_use(s, "durable.Journal")?
-    let journal_ty = std.meta.named_ty(mut b, journal)
+    let step_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.Step")?)
+    let begun_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.Begun")?)
     let explorer_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.Explorer")?)
     let path_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.Path")?)
 
@@ -82,8 +102,16 @@ priv fn activity_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
             call = generic_call(s, mut b, "durable.with_arg", [p.ty], [call, value])?
             args.push(std.meta.CallArg { convention: p.convention, value })
         }
-        let replay = op_call(mut b, journal, "replay", [std.meta.read_arg(call)])
-        let replayed = propagate(mut b, replay)
+        let begin = propagate(mut b, generic_call(s, mut b, "durable.begin_call", [], [call])?)
+        let begun = std.meta.local(mut b, "begun")
+        let replayed = generic_call(s, mut b, "durable.recorded", [], [begun])?
+        let retries = generic_call(s, mut b, "durable.no_retries", [], [])?
+        for r in op_retries(op, name, failures, s)? {
+            let failure = std.meta.str_lit(mut b, r.failure)
+            let attempts = std.meta.u64_lit(mut b, r.attempts)
+            let interval = std.meta.u64_lit(mut b, r.interval)
+            retries = generic_call(s, mut b, "durable.and_retry", [], [retries, failure, attempts, interval])?
+        }
 
         // Recorded: make the call, and keep its result or its failure.
         let made = propagate(mut b, op_call(mut b, s.target, name, args))
@@ -104,9 +132,10 @@ priv fn activity_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         if !arms.is_empty() {
             record = std.meta.push_expr(mut b, .Try { body: record, arms, pass_on: true })
         }
-        let kept = propagate(mut b, generic_call(s, mut b, "durable.keep", [], [call, record])?)
+        let kept = propagate(mut b, generic_call(s, mut b, "durable.keep", [], [begun, record, retries])?)
         let first = some_or(s, mut b, replayed, kept)?
         let recorded_body = answer(s, mut b, first, failures, ret, is_unit)?
+        recorded_body = std.meta.let_expr(mut b, "begun", begun_ty, begin, recorded_body)
         recorded.push(std.meta.ImplFn { name: name.clone(), overflow: .Default, body: recorded_body })
 
         // Checked: ask the checker which result to continue with.
@@ -121,9 +150,11 @@ priv fn activity_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
             outcomes = generic_call(s, mut b, "durable.failed_outcomes", [failure_ty], [failure_name, outcomes])?
         }
         let idempotent = std.meta.bool_lit(mut b, op_is_idempotent(op)?)
-        let asked = propagate(mut b, generic_call(s, mut b, "durable.ask", [], [call, idempotent, outcomes])?)
-        let chosen = some_or(s, mut b, replayed, asked)?
-        let checked_body = answer(s, mut b, chosen, failures, ret, is_unit)?
+        let asked = propagate(mut b, generic_call(s, mut b, "durable.ask_call", [], [call, idempotent, outcomes, retries])?)
+        let chosen = propagate(mut b, generic_call(s, mut b, "durable.keep", [], [begun, asked, retries])?)
+        let settled = some_or(s, mut b, replayed, chosen)?
+        let checked_body = answer(s, mut b, settled, failures, ret, is_unit)?
+        checked_body = std.meta.let_expr(mut b, "begun", begun_ty, begin, checked_body)
         checked.push(std.meta.ImplFn { name: name.clone(), overflow: .Default, body: checked_body })
 
         let path = std.meta.param(mut b, 0)
@@ -140,13 +171,13 @@ priv fn activity_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
     items.push(.Layer {
         name: "${info.name}.Recorded",
         params: [],
-        needs: [service_ty, journal_ty],
+        needs: [service_ty, step_ty],
         ops: recorded,
     })
     items.push(.Layer {
         name: "${info.name}.Checked",
         params: [],
-        needs: [journal_ty, explorer_ty],
+        needs: [step_ty, explorer_ty],
         ops: checked,
     })
     std.meta.items(b, items)
@@ -163,9 +194,9 @@ priv fn answer(
 ) -> std.meta.Expr fails { std.meta.Refused } {
     let r = std.meta.local(mut b, "record")
     let out = if is_unit {
-        std.meta.unit(mut b)
+        propagate(mut b, generic_call(s, mut b, "durable.expect_ok", [], [r])?)
     } else {
-        propagate(mut b, generic_call(s, mut b, "durable.revive", [ret], [r])?)
+        propagate(mut b, generic_call(s, mut b, "durable.revive_ok", [ret], [r])?)
     }
     for f in failures {
         let failure_ty = std.meta.named_ty(mut b, f)
@@ -186,4 +217,44 @@ priv fn op_is_idempotent(op: std.meta.OpSig) -> bool fails { std.meta.Refused } 
         }
     }
     false
+}
+
+priv fn op_retries(
+    op: std.meta.OpSig,
+    name: str,
+    failures: Vec<std.meta.Def>,
+    s: std.meta.Schema,
+) -> Vec<Retry> fails { std.meta.Refused } {
+    let out: Vec<Retry> = []
+    for a in op.attrs {
+        let failure = std.meta.attr_str(a.args, "retry", "")?
+        let attempts = std.meta.attr_int(a.args, "attempts", 0)?
+        let interval = std.meta.attr_int(a.args, "interval", -1)?
+        if failure.is_empty() {
+            if attempts != 0 || interval != -1 {
+                fail std.meta.Refused { field: name.clone(), reason: "say which failure to repeat the call for, such as `retry: \"Unavailable\"`" }
+            }
+            continue
+        }
+        let known = false
+        for f in failures {
+            known = known || std.meta.def_info(s, f).name == failure
+        }
+        if !known {
+            fail std.meta.Refused { field: name.clone(), reason: "`$failure` isn't in its `fails`, so the call can't be repeated for it" }
+        }
+        for r in out {
+            if r.failure == failure {
+                fail std.meta.Refused { field: name.clone(), reason: "it has two retries for `$failure`" }
+            }
+        }
+        if attempts < 1 {
+            fail std.meta.Refused { field: name.clone(), reason: "a retry needs `attempts`, which is at least 1" }
+        }
+        if interval < 0 {
+            fail std.meta.Refused { field: name.clone(), reason: "a retry needs `interval`, in milliseconds" }
+        }
+        out.push(Retry { failure, attempts: attempts.to_u64(), interval: interval.to_u64() })
+    }
+    out
 }
