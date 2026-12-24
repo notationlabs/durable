@@ -9,8 +9,42 @@ namespace durable_http
 /// }
 /// ```
 ///
-/// `serve_with_handle` is for a program that shuts the server down itself.
-pub fn serve(options: RouteOptions, move config: http.ServerConfig) needs {
+/// Only programs on the same computer can connect, unless the `addr` of the config
+/// says otherwise. `http.ANY_ADDR` accepts connections from everywhere.
+///
+/// All requests share one thread, so a policy that calls another service delays
+/// every other request.
+pub fn serve(options: RouteOptions, move config: http.ServerConfig) needs { Server } fails { durable.Infrastructure } {
+    serve_with_port(options, move config) { _ => {} }?
+}
+
+/// Like `serve`, and calls `ready` with the port once the server accepts connections.
+/// A test can then use the port 0, for which the system chooses a free port.
+pub fn serve_with_port(options: RouteOptions, move config: http.ServerConfig, ready: u16 -> ()) needs { Server } fails { durable.Infrastructure } {
+    let address = "${std.sys.Ipv4Addr.from_bits(config.addr)}"
+    let port = config.port
+    try {
+        provide { Routes(options.clone()), http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+            let (server, handle) = http.BoundServer.bind(server_config(options, move config)) catch {
+                std.sys.IoError { kind, .. } => fail durable.Infrastructure {
+                    message: "the HTTP server can't listen on $address:$port: ${kind.message()}",
+                },
+            }
+            defer handle.release()
+            std.Log.info("Listening on http://$address:${handle.port()}")
+            ready(handle.port())
+            server.run()?
+        }
+    } catch {
+        BadRouteOptions { message } | durable.Infrastructure { message } => fail durable.Infrastructure { message },
+        std.sys.IoError { kind, .. } => fail durable.Infrastructure { message: "the HTTP server failed: ${kind.message()}" },
+        // The layer `Routes` has checked the paths, so this doesn't happen.
+        _ => fail durable.Infrastructure { message: "the routes don't fit together" },
+    }
+}
+
+/// What `serve` needs from the program.
+pub bundle Server = {
     durable.Executions,
     Trigger,
     Observation,
@@ -19,23 +53,4 @@ pub fn serve(options: RouteOptions, move config: http.ServerConfig) needs {
     std.sys.Poll,
     std.sys.Clock,
     std.Log,
-} fails { durable.Infrastructure } {
-    try {
-        provide { Routes(options.clone()), StopsWithProgram, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
-            let (server, handle) = http.BoundServer.bind(server_config(options, move config))?
-            defer handle.release()
-            std.Log.info("Listening on port ${handle.port()}")
-            server.run()?
-        }
-    } catch {
-        BadRouteOptions { message } => fail durable.Infrastructure { message },
-        std.sys.IoError { path, .. } => fail durable.Infrastructure { message: "the HTTP server failed: I/O error $path" },
-        _ => fail durable.Infrastructure { message: "the routes don't fit together" },
-    }
-}
-
-priv layer StopsWithProgram: http.Ticker needs { durable.Shutdown } {
-    fn on_tick(_now_ms: u64) -> http.TickAction {
-        if durable.Shutdown.is_requested() || std.tasks.scope_cancelled() { .Stop } else { .Continue }
-    }
 }

@@ -47,7 +47,7 @@ priv fn work(file: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random
 }
 
 test "the routes serve the executions that a worker runs from the same file" {
-    provide { std.sys.Host, std.Log.Null } {
+    provide { std.sys.Host, std.Log.Null, durable.Shutdown.Never } {
         let dir = std.r#test.TempDir.with_prefix("durable-http")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let file = std.path.join(dir.path(), "test.db")
@@ -111,7 +111,7 @@ priv fn prune(file: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Rando
 }
 
 test "the routes show the tombstone of a pruned execution" {
-    provide { std.sys.Host, std.Log.Null } {
+    provide { std.sys.Host, std.Log.Null, durable.Shutdown.Never } {
         let dir = std.r#test.TempDir.with_prefix("durable-http")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let file = std.path.join(dir.path(), "test.db")
