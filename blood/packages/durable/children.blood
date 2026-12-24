@@ -20,7 +20,7 @@ pub struct JoinRequest {
     pub execution_id: str
     /// The workflow that the caller takes it for.
     pub workflow_id: str
-    /// The results that the checker tries. Empty outside the checker.
+    /// The results that the checker tries. Other layers don't look at it.
     pub possible: Vec<Outcome> = []
 }
 
@@ -28,6 +28,7 @@ pub enum JoinTarget {
     Ended(RunOutcome)
     /// It hasn't ended, and its end wakes the execution that waits.
     Active
+    /// There is no such execution, or it is of another workflow.
     Missing
 }
 
@@ -47,8 +48,6 @@ pub shareable service Children {
     /// Looks whether an execution has ended. If it hasn't, its end wakes the holder
     /// of the lease, until the step at `position` is done.
     fn look(lease: Lease, position: str, join: JoinRequest) -> JoinTarget fails { Stopped, LeaseLost, Infrastructure }
-    /// Whether this is the checker, which needs `JoinRequest.possible`.
-    fn is_checked() -> bool
 }
 
 /// Why a joined execution has no result, apart from the failures that its workflow
@@ -61,6 +60,7 @@ pub enum JoinError {
     /// `source` is the execution where the cancellation began, if that was another
     /// one.
     Cancelled { execution_id: str, reason: Option<str>, source: Option<str> }
+    /// There is no execution of the workflow with this ID.
     NotFound { execution_id: str }
     /// The execution tried to wait for itself.
     Itself { execution_id: str }
@@ -265,16 +265,17 @@ priv fn store_child(
 priv fn look_at_target(
     lease: Lease,
     position: str,
-    execution_id: str,
+    join: JoinRequest,
 ) -> JoinTarget needs { sql.Db, Clock } fails { LeaseLost, Infrastructure } {
     try {
         sql.tx_write { tx =>
             let _ = load_held(tx, lease)?
-            if load_execution(tx, execution_id)? is .Some(target) {
+            // The caller reads the result with the types of `workflow_id`.
+            if load_execution(tx, join.execution_id)? is .Some(target) && target.workflow_id == join.workflow_id {
                 if seen_at(target, Clock.now()).outcome is .Some(outcome) {
                     JoinTarget.Ended(outcome.clone())
                 } else {
-                    add_waiter(tx, ended_topic(execution_id), lease.execution_id, position)?
+                    add_waiter(tx, ended_topic(join.execution_id), lease.execution_id, position)?
                     JoinTarget.Active
                 }
             } else {
@@ -335,6 +336,4 @@ pub layer Children.Checked: Children needs { Step, Explorer } {
             },
         }
     }
-
-    fn is_checked() -> bool { true }
 }

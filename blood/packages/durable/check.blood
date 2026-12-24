@@ -69,6 +69,9 @@ pub struct Answer {
 }
 
 pub shareable service Explorer {
+    /// The params of the execution, as a JSON object. They are `given` if the checker
+    /// has none yet, as in the first run.
+    fn params(given: str) -> str
     /// The next outcome that this path has for the step at `position`, or
     /// `.None` if the checker has to choose one first.
     fn answer(position: str) -> Option<str>
@@ -126,7 +129,8 @@ pub struct Lasting {
 
 /// Starts and ends the runs of the checker.
 pub shareable service Trials {
-    fn begin(state: Lasting, now: u64, answers: Vec<Answer>)
+    /// `params` are those that the first run ended with.
+    fn begin(state: Lasting, now: u64, answers: Vec<Answer>, params: Option<str>)
     fn end() -> Seen
 }
 
@@ -140,6 +144,8 @@ pub struct Seen {
     pub writes: Vec<Lasting>
     /// The answers that haven't led to a record.
     pub answers: Vec<Answer>
+    /// The params of the execution, if the run asked for them.
+    pub params: Option<str>
 }
 
 priv struct Trial {
@@ -151,6 +157,7 @@ priv struct Trial {
     /// Whether the answer with the same index has been given in this run.
     priv used: Vec<bool> = []
     priv asked: Vec<Asked> = []
+    priv params: Option<str> = .None
 }
 
 priv fn Trial.state(t: Trial) -> Lasting {
@@ -232,6 +239,15 @@ pub layer Checker.Trial: Heap, Clock, Explorer, Trials, World, Effects {
         std.sync.Shared.with_mutex(trial) { mut t => t.history.now }
     }
 
+    fn params(given: str) -> str {
+        std.sync.Shared.with_mutex(trial) { mut t =>
+            if t.params.is_none() {
+                t.params = .Some(given.clone())
+            }
+            t.params.clone() ?? given.clone()
+        }
+    }
+
     fn answer(position: str) -> Option<str> {
         std.sync.Shared.with_mutex(trial) { mut t =>
             let found: Option<str> = .None
@@ -251,7 +267,7 @@ pub layer Checker.Trial: Heap, Clock, Explorer, Trials, World, Effects {
         }
     }
 
-    fn begin(state: Lasting, now: u64, answers: Vec<Answer>) {
+    fn begin(state: Lasting, now: u64, answers: Vec<Answer>, params: Option<str>) {
         std.sync.Shared.with_mutex(trial) { mut t =>
             t.history = History { records: state.records.clone(), now }
             t.world = state.world.clone()
@@ -260,12 +276,13 @@ pub layer Checker.Trial: Heap, Clock, Explorer, Trials, World, Effects {
             t.answers = answers.clone()
             t.used = [false for _ in answers]
             t.asked = []
+            t.params = params.clone()
         }
     }
 
     fn end() -> Seen {
         std.sync.Shared.with_mutex(trial) { mut t =>
-            Seen { asked: t.asked.clone(), state: t.state(), writes: t.writes.clone(), answers: t.answers.clone() }
+            Seen { asked: t.asked.clone(), state: t.state(), writes: t.writes.clone(), answers: t.answers.clone(), params: t.params.clone() }
         }
     }
 }
@@ -629,8 +646,9 @@ pub fn explore<R>(
 }
 
 /// Tries every path through `old` on which `new` is deployed at some point
-/// before the end. It reports steps that don't fit `new`, and a rule that
-/// the two versions break together.
+/// before the end. It reports steps and params that don't fit `new`, and a rule
+/// that the two versions break together. `new` gets the params that `old` was given, and
+/// not the arguments in the closure `new`.
 pub fn upgrade<R>(
     options: CheckOptions,
     old: () -> End<R>,
@@ -653,6 +671,7 @@ priv fn walk<R>(
         frontier.add(first.cancelled_at(Lasting {}))
     }
     let visited: Set<str> = Set.new()
+    let params: Option<str> = .None
     let i: u64 = 0
     while i < frontier.points.len() {
         let point = frontier.points[i].clone()
@@ -664,7 +683,7 @@ priv fn walk<R>(
         let ending: Ending = .Again
         let asked: Vec<Asked> = []
         while ending is .Again {
-            Trials.begin(after.state(), point.path.now, after.answers)
+            Trials.begin(after.state(), point.path.now, after.answers, params)
             Step.start(Delivery {
                 workflow_id: "workflow",
                 lease: Lease { execution_id: "execution", token: 1, expires_at: std.u64.MAX },
@@ -676,6 +695,7 @@ priv fn walk<R>(
             ending = Step.finish(if end is .Failed(name) { .Some(name.clone()) } else { .None })
             after.progress = Step.progress()
             let seen = Trials.end()
+            params = seen.params.clone()
             for a in seen.asked {
                 if !asked.any({ other => other.position == a.position }) {
                     asked.push(a.clone())
@@ -821,7 +841,9 @@ priv fn Frontier.add_death(mut f: Frontier, died: Point, options: CheckOptions) 
 /// A mistake that no workflow may make.
 priv fn fault_in<R>(point: Point, end: End<R>, ending: Ending) -> Option<str> {
     match ending {
-        .Diverged(d) => .Some(if d.code == NONDETERMINISTIC_REPLAY || d.code == STEP_SCHEMA_CHANGED {
+        .Diverged(d) => .Some(if d.code == PARAMS_SCHEMA_CHANGED && point.upgraded {
+            "the new code doesn't fit the stored params"
+        } else if d.code == NONDETERMINISTIC_REPLAY || d.code == STEP_SCHEMA_CHANGED {
             if point.upgraded {
                 "the new code doesn't fit the journal"
             } else {

@@ -82,6 +82,11 @@ test "an execution of a workflow that the worker doesn't have fails" {
     }
 }
 
+test "options without a pause between polls are refused" {
+    assert (DispatcherOptions {}).is_valid()
+    assert !(DispatcherOptions { poll_ms: 0 }).is_valid()
+}
+
 /// One task of a dispatcher on the file `path`.
 priv fn serve_scripted(
     path: str,

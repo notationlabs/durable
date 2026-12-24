@@ -40,6 +40,39 @@ pub fn propagate(mut b: std.meta.Builder, value: std.meta.Expr) -> std.meta.Expr
     std.meta.push_expr(mut b, .Propagate { value })
 }
 
+/// The failures in `fails` that a record can have, which are all but
+/// `durable.Stopped`. Every derive lists failures with this function.
+///
+/// They are sorted by path. The compiler gives them in an order that depends on what
+/// else is in the workspace, and the checker tries them in the order of this list.
+///
+/// A record has only the short name of a failure, so it refuses two failures with the
+/// same one. `owner` is the function or operation to name in the message.
+pub fn recorded_failures(
+    s: std.meta.Schema,
+    owner: str,
+    fails: Vec<std.meta.Def>,
+) -> Vec<std.meta.Def> fails { std.meta.Refused } {
+    let paths: Map<str, str> = Map.new()
+    let out: Vec<std.meta.Def> = []
+    for f in fails {
+        let failure = std.meta.def_info(s, f)
+        if paths.lookup(failure.name) is .Some(other) {
+            if other == failure.path {
+                continue
+            }
+            let (first, second) = if other < failure.path { (other.clone(), failure.path.clone()) } else { (failure.path.clone(), other.clone()) }
+            fail std.meta.Refused { field: owner.clone(), reason: "it can raise both `$first` and `$second`, and a record has only the name `${failure.name}`. Rename one of them" }
+        }
+        paths.insert(failure.name.clone(), failure.path.clone())
+        if failure.path != "durable.Stopped" {
+            out.push(f)
+        }
+    }
+    out.sort_by { x, y => std.meta.def_info(s, x).path.cmp(std.meta.def_info(s, y).path) }
+    out
+}
+
 pub fn read_param(name: str, ty: std.meta.Ty) -> std.meta.ParamSig {
     std.meta.ParamSig { name: name.clone(), ty, convention: .Read, attrs: [], refined: .None }
 }
