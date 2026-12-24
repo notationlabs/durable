@@ -1,0 +1,46 @@
+namespace contact
+
+// The Blood version of `syncContact` in docs/core/errors-and-retries.md. It
+// doesn't retry when the CRM is unavailable, because Durable for Blood has no
+// waits yet.
+
+@derive(std.Json, durable.Sample)
+pub struct InvalidContact {
+    pub field: str
+}
+
+@derive(std.Json, durable.Sample)
+pub struct Unavailable {}
+
+@derive(durable.Activity)
+pub service Crm {
+    @durable.Activity(idempotent)
+    fn upsert_contact(customer: str) fails { InvalidContact, Unavailable, durable.Stopped }
+}
+
+@derive(durable.Activity)
+pub service Mailer {
+    fn send_invalid_contact(customer: str, field: str) fails { durable.Stopped }
+}
+
+@derive(Eq)
+pub enum Status {
+    Synced
+    Invalid
+}
+
+@derive(durable.Workflow)
+pub fn sync_contact(
+    customer: str,
+) -> Status needs { Crm, Mailer } fails { Unavailable, durable.Stopped } {
+    try {
+        Crm.upsert_contact(customer)?
+        .Synced
+    } catch {
+        InvalidContact { field } => {
+            Mailer.send_invalid_contact(customer, field)?
+            .Invalid
+        },
+        _ => ?,
+    }
+}

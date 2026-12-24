@@ -1,0 +1,13 @@
+namespace contact
+
+test "support hears about every invalid contact" {
+    provide { durable.Checker, Crm.Checked, Mailer.Checked } {
+        durable.check(.{}, { => sync_contact.run("customer-42") }, { path, end =>
+            if end is .Done(.Invalid) && Mailer.send_invalid_contact_count(path) == 0 {
+                .Some("support wasn't told")
+            } else {
+                .None
+            }
+        })
+    }
+}
