@@ -13,6 +13,7 @@ The code in this folder is a prototype on Blood 0.0.19. [What we tested](#what-w
 | `packages/durable` | The derives, the journal and the checker |
 | `examples/orders` | An order with a refund, planted mistakes, and new versions of the workflow |
 | `examples/expense` | A claim with a manager's decision |
+| `examples/contact` | The Blood version of `syncContact` from the TypeScript docs |
 | `probes/machine` | The second form, with a transition function |
 
 ## The programming model
