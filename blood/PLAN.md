@@ -52,8 +52,39 @@ An area is done when:
 - The computer is shared with other work, and is busy. Test the package or file that you changed, and run the whole suite once at the end. Do not run several `blood` commands at once.
 - Commit as you go. Do not push.
 
+## Adding a kind of step
+
+`packages/durable/delay.blood` is the shortest example, and `check_tests.blood` has a step that waits for a message until a deadline. A kind of step is a function with `needs { Step }`. Name it `Step.<name>` and put it in a file of its own. Blood allows this for functions in any file of the package, and they can be generic.
+
+1. Call `Step.begin(kind, request)?`. If it returns `.Settled(result)`, return that result.
+2. For `.Open(step)`, do the work. `step.position` identifies the step in the execution. `step.state` and `step.wake_at` are what the last attempt recorded.
+3. Call `Step.settle(step, result)?` to record the result. To wait, call `Step.hold(step, state, wake)?`, which records an attempt and ends the delivery. If a recorded wait isn't over, call `Step.suspend(step.wake_at)?`, which records nothing.
+4. If the runtime fails, call `Step.abort(message)?`. The delivery then has no outcome.
+
+Put what the step needs from outside in a service. The runtime has a layer for it, and the checker has another one:
+
+- The checker's layer calls `durable.ask(Question { .. })?` with every way in which the service can answer. The checker continues once for each of them.
+- `takes_effect: true` also makes the checker try a worker that dies after the call and before the record.
+- `Checker.Trial` has a clock. When a delivery waits, the checker moves the clock to the end of the wait.
+- Add the layer to the bundle `durable.Checker` if every test needs it.
+
+A branch uses `Step.enter(step, branch)` and `Step.leave()`. Its steps have positions below the step of the combinator, such as `3.0.1`. A branch that waits raises `Stopped`, and the combinator catches it, calls `leave` and continues with the next branch. This works for branches that run one after another in a delivery. Branches in parallel threads need another way to say which branch a step is in.
+
 ## Findings
 
 - A clone of a generic value counts as a borrow of it, so generic code that returns owned values has to move them.
 - Blood cannot pass the same closure to a call twice, or keep a closure in a field or a local.
 - A `catch` arm cannot bind a whole failure and also check its type. `failure_patterns` in `build.blood` works around this in generated code.
+- An attribute can't be written on a function, or twice on the same operation, and its numbers can't contain `_`. This is why the version of a workflow is a call, and why an operation has only one retry policy.
+- A derive on a workflow only sees the name of a service in `needs`. It can't tell whether the service is an activity, so a service of the app that reads the clock is still accepted.
+- A closure type can only forward `fails E`, so a function can't catch a particular failure of a closure. The runtime calls workflows through the service `Router` for this reason.
+- A generated function infers its `fails` from its body, but only if the value after `fail` is written there as a struct or a variant.
+- Services that several threads use have to be `shareable`, and so does their state. `Step`, `Heap` and `Clock` aren't yet.
+
+These differences from TypeScript come from positions and typed calls:
+
+- A changed argument of a finished call diverges. In TypeScript only the key counts.
+- Finished steps that change places diverge. In TypeScript each step finds its record by its key.
+- A new duration for a delay doesn't affect a wait that has begun. This is the same as in TypeScript.
+- A retry that isn't due waits, even if the execution is delivered early after a crash. TypeScript makes the call at once outside a combinator.
+- The runtime doesn't get a step record for the result of a workflow. TypeScript has one, so that a crash before the acknowledgement can't change the result. The runtime should store the outcome in one write.

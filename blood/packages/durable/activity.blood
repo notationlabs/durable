@@ -13,8 +13,8 @@ namespace durable
 ///
 /// `@durable.Activity(retry: "Unavailable", attempts: 5, interval: 60000)`
 /// makes the call again when it fails with `Unavailable`, up to 5 times in all
-/// and a minute apart. The workflow sees the failure of the last attempt. Write
-/// the attribute again for another failure.
+/// and a minute apart. The workflow sees the failure of the last attempt.
+/// `retry: "Unavailable, Busy"` does the same for both failures.
 @deriver(
     derive_activity,
     attrs: ActivityAttrs,
@@ -52,7 +52,7 @@ pub trait Activity {}
 
 pub struct ActivityAttrs {
     pub idempotent: bool = false
-    /// The name of a failure in the operation's `fails`.
+    /// The names of failures in the operation's `fails`, with commas between them.
     pub retry: str = ""
     /// How many times to make the call, including the first.
     pub attempts: i64 = 0
@@ -236,25 +236,23 @@ priv fn op_retries(
             }
             continue
         }
-        let known = false
-        for f in failures {
-            known = known || std.meta.def_info(s, f).name == failure
-        }
-        if !known {
-            fail std.meta.Refused { field: name.clone(), reason: "`$failure` isn't in its `fails`, so the call can't be repeated for it" }
-        }
-        for r in out {
-            if r.failure == failure {
-                fail std.meta.Refused { field: name.clone(), reason: "it has two retries for `$failure`" }
-            }
-        }
         if attempts < 1 {
             fail std.meta.Refused { field: name.clone(), reason: "a retry needs `attempts`, which is at least 1" }
         }
         if interval < 0 {
             fail std.meta.Refused { field: name.clone(), reason: "a retry needs `interval`, in milliseconds" }
         }
-        out.push(Retry { failure, attempts: attempts.to_u64(), interval: interval.to_u64() })
+        for part in failure.split(",") {
+            let one = part.trim()
+            let known = false
+            for f in failures {
+                known = known || std.meta.def_info(s, f).name == one
+            }
+            if !known {
+                fail std.meta.Refused { field: name.clone(), reason: "`$one` isn't in its `fails`, so the call can't be repeated for it" }
+            }
+            out.push(Retry { failure: one, attempts: attempts.to_u64(), interval: interval.to_u64() })
+        }
     }
     out
 }

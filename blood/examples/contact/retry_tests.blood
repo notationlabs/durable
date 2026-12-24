@@ -1,0 +1,101 @@
+namespace contact
+
+@derive(std.Json, durable.Sample)
+priv struct Busy {}
+
+@derive(Eq, std.Json)
+priv struct Line {
+    priv item: str
+    priv count: u64
+}
+
+@derive(Eq, std.Json)
+priv struct Quote {
+    priv id: str
+    priv lines: Vec<Line>
+    priv note: Option<str>
+}
+
+impl durable.Sample for Quote {
+    fn sample(i: u64) -> Option<Self> { if i == 0 { .Some(a_quote()) } else { .None } }
+}
+
+priv fn a_quote() -> Quote {
+    Quote { id: "q-1", lines: [Line { item: "a \"pear\"", count: 1 }], note: .None }
+}
+
+@derive(durable.Activity)
+priv service Prices {
+    /// Two failures share the attempts, and there is no wait between them.
+    @durable.Activity(retry: "Unavailable, Busy", attempts: 2, interval: 0)
+    fn quote(items: Option<Vec<str>>) -> Quote fails { Unavailable, Busy, InvalidContact, durable.Stopped }
+}
+
+@derive(durable.Workflow)
+priv fn price(
+    items: Option<Vec<str>>,
+) -> Quote needs { Prices, durable.Step } fails { Unavailable, Busy, InvalidContact, durable.Stopped } {
+    let quote = Prices.quote(items)?
+    durable.Step.delay(10)?
+    quote
+}
+
+priv fn check_price(rule_name: str) -> str {
+    provide { durable.Checker, Prices.Checked } {
+        durable.explore(.{ crashes: 0 }, { => price.run(.Some(["apples"])) }, { path, end =>
+            if end is .Failed(name) && name == rule_name {
+                .Some("$name at ${path.now}")
+            } else if end is .Done(q) && q != a_quote() {
+                .Some("changed by the replay")
+            } else {
+                .None
+            }
+        })
+    }.text()
+}
+
+test "attempts are counted over all of the failures that are retried" {
+    assert check_price("Busy") == """
+        Busy at 0
+          Prices.quote ["apples"] -> Unavailable:{}
+          Prices.quote ["apples"] -> Busy:{}
+        """
+}
+
+test "a failure that isn't retried ends the call" {
+    assert check_price("InvalidContact") == """
+        InvalidContact at 0
+          Prices.quote ["apples"] -> InvalidContact:{"field":"example"}
+        """
+}
+
+test "a value is the same after a replay" {
+    assert check_price("no failure").starts_with("proved")
+}
+
+test "arguments that don't fit the workflow fail the execution" {
+    let outcome = provide { durable.Checker, Prices.Checked } {
+        price.deliver(durable.delivery_of("price", "{\"items\":7}"))?
+    }
+    assert outcome is .Failed(f) && f.name == "InvalidParams" && f.value.contains("items")
+}
+
+test "params are a JSON object with the names of the arguments" {
+    assert price.params(.Some(["a"])) == "{\"items\":[\"a\"]}"
+    assert place.params("x", 2) == "{\"name\":\"x\",\"n\":2}"
+    assert ping.params() == "{}"
+}
+
+@derive(durable.Workflow)
+priv fn place(name: str, n: u64) -> str { "$name $n" }
+
+@derive(durable.Workflow)
+priv fn ping() {}
+
+test "a workflow without steps completes" {
+    provide { durable.Checker } {
+        let placed = place.deliver(durable.delivery_of("place", place.params("x", 2)))?
+        assert place.result(placed)? == "x 2"
+        assert ping.deliver(durable.delivery_of("ping", "{}"))? is .Completed("null")
+    }
+}
