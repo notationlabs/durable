@@ -46,6 +46,49 @@ pub layer File(path: str, options: Options): sql.Db needs { std.sys.Fs, std.sys.
     fn rollback(tx_id: u64) fails { sql.Error } { rollback_in_pool(pool, tx_id)? }
 }
 
+/// The connection of a layer, for code that several threads can call. `sql.Db` isn't
+/// shareable, so provide `Over` where it is needed:
+///
+/// ```blood
+/// provide { durable_sqlite.Connection.File(path, .{}) } {
+///     // In any thread:
+///     provide { durable_sqlite.Over } { .. }
+/// }
+/// ```
+///
+/// There is one connection, and a transaction has it to itself. The other threads wait
+/// for up to `busy_ms`.
+pub shareable service Connection {
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val]) -> sql.BatchOut fails { sql.Error }
+    fn exec_script(s: str) fails { sql.Error }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error }
+    fn commit(tx_id: u64) fails { sql.Error }
+    fn rollback(tx_id: u64) fails { sql.Error }
+}
+
+/// A database file, as `File` opens it.
+pub layer Connection.File(path: str, options: Options): Connection needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let pool: Pool = open_file_pool(path, options)?
+    defer close_pool(move pool)
+
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val]) -> sql.BatchOut fails { sql.Error } { run_in_pool(pool, tx, kind, s, params)? }
+    fn exec_script(s: str) fails { sql.Error } { script_in_pool(pool, s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { begin_in_pool(pool, mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { commit_in_pool(pool, tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { rollback_in_pool(pool, tx_id)? }
+}
+
+/// The database of a `Connection`. It opens nothing, so it can be provided for each
+/// call.
+pub layer Over: sql.Db needs { Connection } {
+    fn dialect() -> sql.Dialect { .Sqlite }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } { Connection.run(tx, kind, s, params)? }
+    fn exec_script(s: str) fails { sql.Error } { Connection.exec_script(s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { Connection.begin(mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { Connection.commit(tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { Connection.rollback(tx_id)? }
+}
+
 /// A database of its own in memory, for tests.
 pub layer Memory: sql.Db fails { sql.Error } {
     let pool: Pool = open_memory()?

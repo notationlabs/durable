@@ -1,0 +1,286 @@
+namespace durable
+
+// Two workflows wait for items in one store, and other code puts items there and
+// deletes the store. The model tries every order of what they do.
+//
+// A workflow acts in two parts, as in store_steps.blood: it reads the store, and then
+// writes on the condition that the store hasn't changed. lease_model_tests.blood has
+// the leases, so here a delivery only has a time when it is due.
+
+priv const TAKERS: u64 = 2
+
+@derive(Copy, Eq, Hash)
+priv enum TakerEnd {
+    Going
+    Took
+    TimedOut
+}
+
+@derive(Eq, Hash)
+priv enum TakerJob {
+    /// No delivery is running.
+    Idle
+    Read
+    /// It read this, and writes next.
+    Write { seen: StoredState }
+}
+
+@derive(Eq, Hash)
+priv struct Taker {
+    job: TakerJob
+    due: bool
+    /// The wait is recorded.
+    waits: bool
+    /// Changes of the store wake it.
+    watches: bool
+    deadline_passed: bool
+    end: TakerEnd
+}
+
+@derive(Eq, Hash)
+priv struct StoreModelWorld {
+    /// Each item is a letter.
+    store: Option<StoredState>
+    takers: [Taker; 2]
+    puts: u64
+    deletes: u64
+    crashes: u64
+    made: u64
+    taken: str
+    deleted: str
+    broken: Option<str>
+}
+
+@derive(Copy, Eq, Hash)
+priv enum StoreMove {
+    Deliver(u64)
+    Work(u64)
+    Crash(u64)
+    PassDeadline(u64)
+    Put
+    Delete
+}
+
+@derive(Copy, Eq)
+priv enum StoreBug {
+    None
+    /// The wait is registered although the store has changed.
+    WatchesUnchecked
+    /// The claim is stored although the store has changed.
+    TakesUnchecked
+    /// The timeout is stored although the store has changed.
+    TimesOutUnchecked
+    /// The check looks only at the version.
+    IgnoresInstance
+}
+
+@derive(Copy)
+priv struct StoreProtocol {
+    bug: StoreBug = .None
+    /// Whether the waits of the first workflow have a deadline.
+    has_deadline: bool = true
+    max_puts: u64 = 2
+}
+
+priv const ITEMS: str = "abc"
+
+priv fn wake_takers(mut s: StoreModelWorld) {
+    for w in 0..TAKERS {
+        if s.takers[w].watches { s.takers[w].due = true }
+    }
+}
+
+priv fn new_store(mut s: StoreModelWorld) -> StoredState {
+    s.made += 1
+    let made = StoredState { state: "", instance: "${s.made}", version: 0 }
+    s.store = .Some(made.clone())
+    made
+}
+
+priv fn current_store(mut s: StoreModelWorld) -> StoredState {
+    if s.store is .Some(found) { return found.clone() }
+    new_store(mut s)
+}
+
+/// What the check of a write says.
+priv fn is_unchanged(m: StoreProtocol, s: StoreModelWorld, seen: StoredState) -> bool {
+    let found = s.store.clone() ?? return false
+    if m.bug is .IgnoresInstance { found.version == seen.version } else { found.is_same(seen) }
+}
+
+priv fn replace_state(mut s: StoreModelWorld, state: str) {
+    if s.store is .Some(found) {
+        s.store = .Some(StoredState { state: state.clone(), instance: found.instance.clone(), version: found.version + 1 })
+    }
+    wake_takers(mut s)
+}
+
+priv fn end_taker(mut s: StoreModelWorld, w: u64, end: TakerEnd) {
+    s.takers[w].end = end
+    s.takers[w].job = .Idle
+    s.takers[w].due = false
+    s.takers[w].watches = false
+}
+
+priv fn write_taker(m: StoreProtocol, mut s: StoreModelWorld, w: u64, seen: StoredState) {
+    let same = is_unchanged(m, s, seen)
+    if !seen.state.is_empty() {
+        if !same && !(m.bug is .TakesUnchecked) {
+            s.takers[w].job = .Read
+            return
+        }
+        s.taken.push(seen.state[0..1])
+        replace_state(mut s, seen.state[1..seen.state.len()].clone())
+        end_taker(mut s, w, .Took)
+        return
+    }
+    if s.takers[w].deadline_passed {
+        if !same && !(m.bug is .TimesOutUnchecked) {
+            s.takers[w].job = .Read
+            return
+        }
+        if s.store is .Some(found) && !found.state.is_empty() {
+            s.broken = .Some("timed out although there was an item")
+        }
+        end_taker(mut s, w, .TimedOut)
+        return
+    }
+    if !s.takers[w].waits {
+        if !same && !(m.bug is .WatchesUnchecked) {
+            s.takers[w].job = .Read
+            return
+        }
+        s.takers[w].waits = true
+        s.takers[w].watches = true
+    }
+    s.takers[w].job = .Idle
+}
+
+/// Whether each item that was put is in exactly one place.
+priv fn all_items_kept(s: StoreModelWorld) -> bool {
+    let places = "${s.taken}${s.deleted}"
+    if s.store is .Some(found) { places.push(found.state) }
+    if places.len() != s.puts { return false }
+    for i in 0..s.puts {
+        if !places.contains(ITEMS[i..i + 1]) { return false }
+    }
+    true
+}
+
+impl verify.Model<StoreModelWorld, StoreMove> for StoreProtocol {
+    fn init(_m: Self, mut out: Vec<StoreModelWorld>) {
+        let taker = Taker { job: .Idle, due: true, waits: false, watches: false, deadline_passed: false, end: .Going }
+        out.push(StoreModelWorld {
+            store: .None,
+            takers: [taker.clone(), taker],
+            puts: 0,
+            deletes: 0,
+            crashes: 0,
+            made: 0,
+            taken: "",
+            deleted: "",
+            broken: .None,
+        })
+    }
+
+    fn actions(m: Self, s: StoreModelWorld, mut out: Vec<StoreMove>) {
+        for w in 0..TAKERS {
+            let t = s.takers[w].clone()
+            if !(t.end is .Going) { continue }
+            if t.job is .Idle {
+                if t.due || t.deadline_passed { out.push(.Deliver(w)) }
+            } else {
+                out.push(.Work(w))
+                if s.crashes == 0 { out.push(.Crash(w)) }
+            }
+            // The time counts from the record of the wait.
+            if m.has_deadline && w == 0 && t.waits && !t.deadline_passed { out.push(.PassDeadline(w)) }
+        }
+        if s.puts < m.max_puts { out.push(.Put) }
+        if s.deletes == 0 && s.store.is_some() { out.push(.Delete) }
+    }
+
+    fn step(m: Self, before: StoreModelWorld, a: StoreMove) -> Option<StoreModelWorld> {
+        let s = before.clone()
+        match a {
+            .Deliver(w) => {
+                s.takers[w].due = false
+                s.takers[w].job = .Read
+            },
+            .Work(w) => {
+                match before.takers[w].job {
+                    .Idle => return .None,
+                    .Read => {
+                        let seen = current_store(mut s)
+                        s.takers[w].job = .Write { seen }
+                    },
+                    .Write { seen } => write_taker(m, mut s, w, seen),
+                }
+            },
+            .Crash(w) => {
+                // The lease expires, and then the execution is delivered again.
+                s.takers[w].job = .Idle
+                s.takers[w].due = true
+                s.crashes += 1
+            },
+            .PassDeadline(w) => s.takers[w].deadline_passed = true,
+            .Put => {
+                let found = current_store(mut s)
+                let item: str = ITEMS[s.puts..s.puts + 1].clone()
+                s.puts += 1
+                replace_state(mut s, "${found.state}$item")
+            },
+            .Delete => {
+                if s.store is .Some(found) { s.deleted = found.state.clone() }
+                s.store = .None
+                s.deletes += 1
+                wake_takers(mut s)
+            },
+        }
+        .Some(s)
+    }
+
+    fn check(_m: Self, s: StoreModelWorld, mut broken: Vec<verify.FailureId>) {
+        if s.broken is .Some(rule) {
+            broken.push(verify.FailureId.invariant("store", .Custom(rule.clone())))
+        }
+        if !all_items_kept(s) {
+            broken.push(verify.FailureId.invariant("store", .Custom("an item was lost or taken twice")))
+        }
+        let has_item = s.store is .Some(found) && !found.state.is_empty()
+        for w in 0..TAKERS {
+            let t = s.takers[w].clone()
+            if has_item && t.end is .Going && t.job is .Idle && !t.due && !t.deadline_passed {
+                broken.push(verify.FailureId.invariant("store", .Custom("a wake was lost")))
+            }
+        }
+    }
+}
+
+priv fn prove_stores(m: StoreProtocol) -> verify.Proof<StoreMove> {
+    verify.spec<StoreProtocol, StoreModelWorld, StoreMove>(m).try_explore(.{ name: "stores", max_states: .Some(300_000) }).verdict
+}
+
+priv fn store_broken_by(bug: StoreBug, rule: str) -> verify.BreakVerdict {
+    verify.breaks(rule, prove_stores(StoreProtocol { bug }), op: .Some("store"), kind: .Some(.Custom(rule.clone())))
+}
+
+test "no wake or item is lost, whatever two waiting workflows do" {
+    prove_stores(StoreProtocol {}).assert_proved()
+}
+
+test "the model finds a wait that is registered for a store that has changed" {
+    store_broken_by(.WatchesUnchecked, "a wake was lost").assert_caught()
+}
+
+test "the model finds a claim of a store that has changed" {
+    store_broken_by(.TakesUnchecked, "an item was lost or taken twice").assert_caught()
+}
+
+test "the model finds a timeout that overlooks an item" {
+    store_broken_by(.TimesOutUnchecked, "timed out although there was an item").assert_caught()
+}
+
+test "the model finds a store that was deleted and made again" {
+    store_broken_by(.IgnoresInstance, "an item was lost or taken twice").assert_caught()
+}

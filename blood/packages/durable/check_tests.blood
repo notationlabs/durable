@@ -108,7 +108,7 @@ test "the checker finds a workflow that catches Stopped" {
 /// Whether a recorded result makes the execution diverge when it is read.
 priv fn no_longer_fits(result: str) -> bool {
     provide { Checker } {
-        Trials.begin([], 0, [])
+        Trials.begin([], 0, [], "")
         Step.start(delivery_of("workflow", "{}"))
         let read = try {
             revive_ok<u64>(result)?
@@ -139,7 +139,7 @@ priv fn Step.constant<T: std.Json>(value: T) -> T needs { Step } fails { Stopped
 
 test "a kind of step can be generic" {
     provide { Checker } {
-        Trials.begin([], 0, [])
+        Trials.begin([], 0, [], "")
         Step.start(delivery_of("workflow", "{}"))
         assert Step.constant(7u64)? == 7 && Step.constant("text")? == "text"
     }

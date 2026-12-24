@@ -37,7 +37,9 @@ pub fn failed_outcomes<E: Sample + std.Json>(name: str, others: Vec<Outcome>) ->
 /// checker continues once for each outcome.
 @derive(Eq)
 pub struct Question {
-    /// What is asked for, such as `Payments.charge "42" 1200`.
+    /// What is asked for, such as `Payments.charge "42" 1200`. If it is empty, the
+    /// story of a path has only the name of the outcome, or nothing if that is
+    /// empty too.
     pub call: str
     /// Whether asking changes something outside. If it does, the checker also
     /// tries a worker that dies after the change and before its record.
@@ -51,6 +53,13 @@ pub service Explorer {
     /// The record of the outcome that this path has, or `.None` if the checker
     /// has to choose one first.
     fn choose(question: Question) -> Option<str>
+}
+
+/// The state outside the steps on this path, such as the stores. A layer of the
+/// checker keeps it as text, and the checker goes back to it for each path.
+pub service World {
+    fn world() -> str
+    fn set_world(world: str)
 }
 
 /// Asks the checker how something turns out, and returns the record of it.
@@ -82,7 +91,7 @@ pub fn ask_call(
 
 /// Starts and ends the deliveries of the checker.
 pub service Trials {
-    fn begin(records: Vec<StepRecord>, now: u64, answers: Vec<str>)
+    fn begin(records: Vec<StepRecord>, now: u64, answers: Vec<str>, world: str)
     fn end() -> Seen
 }
 
@@ -90,6 +99,7 @@ pub struct Seen {
     /// The question that ended the delivery.
     pub asked: Option<Question>
     pub records: Vec<StepRecord>
+    pub world: str
     /// Whether the last answer led to a record.
     pub kept: bool
 }
@@ -100,10 +110,11 @@ priv struct Trial {
     priv used: u64 = 0
     priv kept: bool = true
     priv asked: Option<Question> = .None
+    priv world: str = ""
 }
 
 /// A runtime for the checker. The steps run on it as they do in production.
-pub layer Checker.Trial: Heap, Clock, Explorer, Trials {
+pub layer Checker.Trial: Heap, Clock, Explorer, Trials, World {
     let trial: std.sync.Shared<std.sync.Mutex<Trial>> = std.sync.Shared.new_mutex<Trial>(Trial {})
 
     fn read_steps(_execution_id: str) -> Vec<StepRecord> {
@@ -134,19 +145,28 @@ pub layer Checker.Trial: Heap, Clock, Explorer, Trials {
         }
     }
 
-    fn begin(records: Vec<StepRecord>, now: u64, answers: Vec<str>) {
+    fn begin(records: Vec<StepRecord>, now: u64, answers: Vec<str>, world: str) {
         std.sync.Shared.with_mutex(trial) { mut t =>
             t.history = History { records: records.clone(), now }
             t.answers = answers.clone()
             t.used = 0
             t.kept = true
             t.asked = .None
+            t.world = world.clone()
         }
+    }
+
+    fn world() -> str {
+        std.sync.Shared.with_mutex(trial) { mut t => t.world.clone() }
+    }
+
+    fn set_world(world: str) {
+        std.sync.Shared.with_mutex(trial) { mut t => t.world = world.clone() }
     }
 
     fn end() -> Seen {
         std.sync.Shared.with_mutex(trial) { mut t =>
-            Seen { asked: t.asked.clone(), records: t.history.records.clone(), kept: t.kept }
+            Seen { asked: t.asked.clone(), records: t.history.records.clone(), world: t.world.clone(), kept: t.kept }
         }
     }
 }
@@ -169,6 +189,8 @@ pub struct Path {
     pub story: Vec<str> = []
     /// Milliseconds since the execution began.
     pub now: u64 = 0
+    /// The state that `World` keeps.
+    pub world: str = ""
 }
 
 /// How many times `op` has succeeded outside.
@@ -253,7 +275,7 @@ priv fn walk<R>(
     while i < nodes.len() {
         let node = nodes[i].clone()
         i += 1
-        Trials.begin(node.path.records, node.path.now, node.answers)
+        Trials.begin(node.path.records, node.path.now, node.answers, node.path.world)
         Step.start(Delivery {
             workflow_id: "workflow",
             lease: Lease { execution_id: "execution", token: 1, expires_at: std.u64.MAX },
@@ -264,7 +286,9 @@ priv fn walk<R>(
         let seen = Trials.end()
         let fault = fault_in(node, end, ending)
         if fault.is_none() {
-            fault = rule(node.path, end)
+            let reached = node.path.clone()
+            reached.world = seen.world.clone()
+            fault = rule(reached, end)
         }
         if fault is .Some(why) {
             return .Broken { rule: why.clone(), story: node.path.story.clone() }
@@ -272,6 +296,7 @@ priv fn walk<R>(
         // The execution as the next delivery finds it.
         let after = node.clone()
         after.path.records = seen.records.clone()
+        after.path.world = seen.world.clone()
         after.answers = []
         let waited = false
         if ending is .Waiting(.Some(at)) {
@@ -317,7 +342,7 @@ priv fn walk<R>(
                 let died = next.clone()
                 died.crashes += 1
                 died.settled = .Some(Effect { call: q.call.clone(), outcome: o.clone() })
-                died.path.story.push("${q.call} -> ${o.name}, then the worker dies")
+                died.path.story.push("${story_line(q, o)}, then the worker dies")
                 nodes.push(move died)
             }
             next.settled = .None
@@ -325,14 +350,22 @@ priv fn walk<R>(
                 // The last answer isn't in the records, so the next delivery
                 // starts where this one did.
                 next.path.records = node.path.records.clone()
+                next.path.world = node.path.world.clone()
                 next.answers = node.answers.clone()
             }
             next.answers.push(o.record.clone())
-            next.path.story.push("${q.call} -> ${o.name}")
+            let line = story_line(q, o)
+            if !line.is_empty() {
+                next.path.story.push(line)
+            }
             nodes.push(move next)
         }
     }
     if bounded { .Bounded { points: nodes.len() } } else { .Proved { points: nodes.len() } }
+}
+
+priv fn story_line(q: Question, o: Outcome) -> str {
+    if q.call.is_empty() { o.name.clone() } else { "${q.call} -> ${o.name}" }
 }
 
 /// A mistake that no workflow may make.

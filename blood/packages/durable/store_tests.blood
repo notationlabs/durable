@@ -1,0 +1,86 @@
+namespace durable
+
+@derive(Store, std.Json, Eq)
+priv struct Desk {
+    inbox: Vec<str> = []
+    is_open: bool = true
+}
+
+@derive(Store, std.Json)
+@durable.Store(name: "counter")
+priv struct Counter {
+    n: u64 = 0
+}
+
+/// Its first state depends on the ID.
+@derive(std.Json)
+priv struct Room {
+    label: str
+}
+
+impl Store for Room {
+    fn store_name() -> str { "room" }
+    fn initial(id: str) -> Room { Room { label: "room $id" } }
+}
+
+test "a store has a name and a first state" {
+    assert store_key<Desk>("7") == StoreKey { name: "durable.Desk", id: "7" }
+    assert store_key<Counter>("7").name == "counter"
+    let first: Desk = Store.initial("7")
+    assert first == Desk {}
+    let room: Room = Store.initial("7")
+    assert room.label == "room 7"
+}
+
+/// Two messages, and the end of the day.
+priv layer Post: Outside needs { Stores } {
+    fn events() -> Vec<str> { ["a arrives", "b arrives"] }
+    fn happen(event: str) fails { Infrastructure } {
+        Stores.store<Desk>("7").update { mut d => d.inbox.push(event[0..1].clone()) }?
+    }
+}
+
+priv fn first_message(d: Desk) -> Option<str> { d.inbox.get_cloned(0) }
+
+priv fn pop_message(mut d: Desk) -> Option<str> {
+    (try d.inbox.remove(0)).ok()
+}
+
+/// Takes a message, or waits for one for `within` milliseconds.
+priv fn next_message(within: Option<u64>) -> End<str> needs { Step, StoreSteps } {
+    try {
+        let desk = Step.store<Desk>("7")
+        let ms = within ?? return .Done(desk.take { mut d => pop_message(mut d) }?)
+        .Done(desk.when_some_by(.After(ms), { d => first_message(d) })? ?? "late")
+    } catch { Stopped {} => .Stopped }
+}
+
+/// The shortest path on which `next_message` returns `wanted`, at `at` or later.
+priv fn path_to(within: Option<u64>, wanted: str, at: u64 = 0) -> str {
+    provide { Checker, CheckedStores, Post } {
+        explore(.{}, { => next_message(within) }, { path, end =>
+            if end is .Done(got) && got == wanted && path.now >= at { .Some("found") } else { .None }
+        })
+    }.text()
+}
+
+test "take waits for the first message" {
+    assert path_to(.None, "a") == "found\n  a arrives"
+    assert path_to(.None, "b") == "found\n  b arrives"
+    assert path_to(.None, "c").starts_with("proved")
+}
+
+test "a message can come before the deadline, with it, and never" {
+    assert path_to(.Some(100), "a") == "found\n  a arrives"
+    assert path_to(.Some(100), "a", 100) == "found\n  100 ms pass\n  a arrives"
+    assert path_to(.Some(100), "late") == "found\n  100 ms pass"
+}
+
+test "a rule can look at the stores" {
+    let text = provide { Checker, CheckedStores, Post } {
+        explore(.{}, { => next_message(.None) }, { path, end =>
+            if end is .Done(_) && path.store<Desk>("7") is .Some(desk) && desk.inbox.len() == 1 { .Some("one left") } else { .None }
+        })
+    }.text()
+    assert text == "one left\n  a arrives\n  b arrives"
+}
