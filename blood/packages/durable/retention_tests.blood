@@ -244,6 +244,7 @@ priv fn prune_file(path: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.
         }
     } catch {
         ListRequestError { message } => fail Infrastructure { message },
+        _ => ?,
     }
 }
 

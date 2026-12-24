@@ -197,8 +197,8 @@ priv enum Left {
     Lost
 }
 
-/// Runs a delivery, whose lease is in `running`, and records how it ended. An error of the storage while it
-/// records that leaves the lease to expire, after which the execution is delivered
+/// Runs a delivery, whose lease is in `running`, and records how it ended. If the
+/// storage fails while it records that, the lease expires and the execution is delivered
 /// again.
 priv fn deliver_and_settle(delivery: Delivery, running: std.sync.Mutex<Vec<Lease>>) needs { Leases, Router, std.Log } {
     let left: Left = try { .With(Router.deliver(delivery)?) } catch {

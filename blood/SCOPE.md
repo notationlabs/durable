@@ -12,6 +12,7 @@ The code in this folder is a prototype on Blood 0.0.19. [What we tested](#what-w
 |---|---|
 | `packages/durable` | The derives, the steps, the runtime and the checker |
 | `packages/db`, `packages/sqlite` | The connection that threads share, and SQLite behind it |
+| `packages/host` | What a program with a worker needs from the computer: threads, signals and a log on stderr |
 | `packages/http`, `packages/server` | The HTTP routes and client, and the routes over the runtime |
 | `examples/orders` | An order with a refund, planted mistakes, and new versions of the workflow |
 | `examples/expense` | A claim with a manager's decision |
@@ -57,7 +58,7 @@ fn upsert_contact(customer: str) fails { InvalidContact, Unavailable, durable.St
 
 `idempotent` says that the payment provider recognises a repeated call, and answers it as it did the first time.
 
-The derive writes two layers. `Payments.Recorded` goes in front of the real service and records each call. `Payments.Checked` replaces the real service in a test.
+The derive writes two layers. `Payments.Recorded` goes in front of the real service and records each call. It also answers `is_recorded` with `true`, so that a workflow can refuse to run without it. `Payments.Checked` replaces the real service in a test.
 
 A payment that must not happen twice is an effect. The service says so, and names the operation that looks it up:
 
@@ -111,7 +112,7 @@ let (in_stock, fraud, shipping) = durable.Step.all3(
 
 `durable.Step.race2` returns the branch that finishes first, and `durable.Step.graph` runs nodes that depend on each other. The calls are made at the same time, on threads. A workflow with branches lists `durable.Branches` in `needs`, and its services are declared with `pub shareable service`.
 
-The derive writes `place_order.deliver`, which makes a delivery for a worker, and `place_order.run`, which does so for the checker. It refuses a workflow that needs a host service:
+The derive writes `place_order.Route`, a layer that adds the workflow to a worker, `place_order.trigger`, which starts it, and `place_order.run`, which runs it in the checker. It refuses a workflow that needs a host service:
 
 ```text
 a workflow can't use `std.sys.Clock`, because a replay would get a different answer
@@ -208,7 +209,7 @@ The old code has to be available to the test, so a team has to keep each version
 - **At-least-once calls.** If the worker dies after a call and before its record, the next delivery makes the call again. The checker finds a workflow where that breaks a rule. An operation that must not happen twice has to be an effect.
 - **`idempotent` is a claim.** Durable trusts the author. The real service must send an idempotency key. Durable supplies one for effects, such as `Payments.charge_id(order, pence)`, and not yet for other calls.
 - **`durable.Stopped` is visible.** Blood has no generators, so a wait has to unwind the function with a failure. Each operation and workflow must list it. If a workflow catches `Stopped.Waiting`, the journal refuses all further calls and the checker reports the mistake. A workflow may catch `Stopped.Cancelled`, to clean up after a cancellation.
-- **Hidden host services.** The derive refuses names that start with `std.`. It accepts a service of the author's own that reads the clock and is not an activity.
+- **A missing `Recorded` layer compiles.** The worker refuses to start without it, and names it. Each activity has the line `fn is_recorded() -> bool { false }` for this check.
 - **Example values.** If a workflow branches on a number or on text, the author has to implement `durable.Sample` to supply values for each branch.
 - **Endless loops.** A loop with no end has no full proof. The checker says that it found no broken rule within its limits.
 - **Speed.** Each different history is a separate path. We have not measured a long workflow.
@@ -233,7 +234,7 @@ These parts of Durable carry over as designs. The code is new.
 |---|---|
 | Heap | Done. `Heap`, a service over SQLite in a file or in memory |
 | Leases and fencing tokens | Done, with the same protocol |
-| Dispatcher | `std.tasks`, with `Tasks.Deterministic` in tests |
+| Dispatcher | Done. `durable.work` runs it on several threads, and hands its executions over after `SIGTERM` |
 | `step.delay`, `when`, `take` | Done. `Step.delay`, and the operations of a store |
 | `step.all`, `step.race`, `step.dag` | Done, in `branches.blood`. Each branch has its own positions, below that of the combinator |
 | `step.effect` | Done. `effect:` and `lookup:` on an operation of a service |
@@ -262,6 +263,8 @@ We checked the messages of the derives by hand, because code that does not compi
 - Workers that are killed at random moments finish their orders, with four processes on one file.
 - An execution can be started, observed and cancelled over HTTP while a worker in the same program runs it.
 
+- A worker that gets `SIGTERM` during a call records the call and exits, and another one goes on at once.
+- A worker without the `Recorded` layer of a service doesn't start.
 - Executions are pruned after their retention period, by several processes at once, and stay as long as another execution needs them.
 
 **Not tested:** any storage except SQLite.
@@ -272,7 +275,7 @@ We checked the messages of the derives by hand, because code that does not compi
 
 ## Open questions
 
-- How can a derive on a workflow check that each service in `needs` is an activity? It only sees their names today.
+- How can a derive on a workflow provide the `Recorded` layer of each service in `needs`? It only sees the names of the services today.
 - Can we find changed workflows from Blood's store? The compiler caches tests by a digest of the code that they reach. If a program can read that digest for a workflow, Durable could warn before a deploy that executions in flight run different code.
 - Should a Blood worker and a TypeScript worker share a SQLite file? That would need the same tables and the same value codec. I suggest that they do not share one at first.
 - Blood is at 0.0.19 and makes no compatibility promise before 1.0. We should pin a version, and expect to rewrite the derives, which use `std.meta`.

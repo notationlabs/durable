@@ -56,7 +56,7 @@ priv fn listen(file: str, port: u16) needs { durable_host.Live } fails { durable
 }
 ```
 
-`main` provides `durable_host.Live` around both. This bundle has the threads, files, network and clock of the computer, prints log events on stderr, and receives the signals that stop the program.
+`main` provides `durable_host.Live` around both, and `std.sys.SystemEnv` to read its arguments. The bundle `durable_host.Live` has the threads, files, network and clock of the computer, prints log events on stderr, and receives the signals that stop the program.
 
 Build it, and start it with a file and a port:
 
