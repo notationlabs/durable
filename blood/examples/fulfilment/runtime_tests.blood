@@ -162,7 +162,7 @@ test "a cancellation reaches the child and the effect while nobody knows its out
     let ran = provide { Machine } { play(Plan { minutes: 90, pays_at: .Some(1), silent: 9, cancels_at: .Some(2) }) }
     assert ran.executions == ["fulfil cancelled rain", "deliver-parcel cancelled rain"]
     // Nothing asks the insurer after the cancellation, and the parcel stays.
-    assert ran.calls == ["reserve 42", "insure 42", "revoke 42"]
+    assert ran.calls == ["reserve 42", "insure 42", "revoke 42", "release 42"]
     assert ran.waits[1] == 2 && ran.waits[2] == 0
 }
 
