@@ -38,7 +38,8 @@ for round in $(seq "$rounds"); do
   missing=$(comm -23 <(cat "$dir"/*.out | grep -E '^[0-9]+$' | sort -u) <(sqlite3 "$db" "SELECT n FROM log" | sort -u) | wc -l | tr -d ' ')
   errors=$(cat "$dir"/*.err | sort | uniq -c | tr '\n' ';')
   verdict=ok
-  if [ "$integrity" != ok ] || [ "$n" != "$rows" ] || [ "$n" != "$max" ] || [ "$acked" != "$distinct" ] || [ "$missing" != 0 ]; then
+  # Without rows, every worker failed.
+  if [ -z "$n" ] || [ "$integrity" != ok ] || [ "$n" != "$rows" ] || [ "$n" != "$max" ] || [ "$acked" != "$distinct" ] || [ "$missing" != 0 ]; then
     verdict=BROKEN
     bad=1
   fi

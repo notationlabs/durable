@@ -88,3 +88,27 @@ These differences from TypeScript come from positions and typed calls:
 - A new duration for a delay doesn't affect a wait that has begun. This is the same as in TypeScript.
 - A retry that isn't due waits, even if the execution is delivered early after a crash. TypeScript makes the call at once outside a combinator.
 - The runtime doesn't get a step record for the result of a workflow. TypeScript has one, so that a crash before the acknowledgement can't change the result. The runtime should store the outcome in one write.
+
+### Runtime
+
+- **Several processes can use the same SQLite file safely.** We killed workers at random moments while others wrote to the same file. Every write that a worker saw commit was in the file afterwards. `probes/sqlite/stress.sh` repeats this.
+- **`sql.sqlite` fails when processes open a file at the same moment.** Its busy timeout starts only after the file is open. It also sets `synchronous` to `NORMAL`, so a power failure can undo the last commits. `packages/sqlite` replaces it with a layer that retries the opening and uses `FULL`.
+- **The lease protocol keeps its rules in the model**, and so in TypeScript too, as far as `execution.blood` makes the same transitions. The model has two workers, and up to two crashes or releases and two takeovers of an expired lease. The tests allow only one crash or release, to stay fast. Larger models didn't finish in five minutes.
+- A service that isn't `shareable` can't be used in a task that didn't provide it, and `sql.Db` isn't. So each task of the dispatcher provides its own layers and has its own connection. The app starts the tasks itself, because a function can't pass a closure on to other threads inside a closure of its own.
+- `sql.Db` is the interface to the storage. The runtime in memory is the same code on a SQLite database in memory, and not a separate runtime.
+
+How another area changes an execution together with its own tables:
+
+- Functions in `schema.blood` that take a `sql.Tx` run in the caller's transaction. Open it with `sql.tx_write`, and call them next to your own statements. Call `write_step` or `load_held` first, because they check the lease.
+- `add_waiter(tx, topic, execution_id, position)` registers a wait, and `wake_waiters(tx, topic, now)` wakes everything that waits for the topic. Choose a topic such as `store:<id>`. The topic `ended_topic(id)` is woken when an execution ends. TypeScript has a table for each kind of waiter instead.
+- Register the wait in the same transaction that looks at what it waits for. The lease model shows that a wake is lost otherwise.
+- `create_tables_from` creates the tables of an area.
+
+These differences from TypeScript come from the runtime:
+
+- The dispatcher can't abandon a delivery that doesn't stop, because Blood always waits for the tasks of a scope. An activity that never returns keeps its slot. After its lease is lost its writes are refused.
+- A delivery that lost its lease stops at its next step record, and not at once. The call that it is making isn't interrupted.
+- There are no worker processes. A trap in a workflow ends the whole process, and the executions are delivered again when their leases expire.
+- The dispatcher always polls every 10 ms, and has no wakes within a process.
+- The cursor of a list stays valid after `VACUUM`, because the order of admission has a column of its own.
+- Pages of a list have no filter for a parent, and an execution has no cancellation request. Areas F and H add these.
