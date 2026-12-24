@@ -130,6 +130,10 @@ priv fn find_lookup(
         if l.sig.params.len() != 1 || !std.meta.is_str(s, l.sig.params[0].ty) {
             fail std.meta.Refused { field: lookup_name.clone(), reason: "the lookup of `$name` takes one argument, the effect ID as a `str`" }
         }
+        // Equal types have the same ID in a schema.
+        if l.sig.return_type.id != op.sig.return_type.id {
+            fail std.meta.Refused { field: lookup_name.clone(), reason: "it has to return the same type as `$name`, because its result is stored as that of `$name`" }
+        }
         if !fails_with(s, l, "durable.NotMade") {
             fail std.meta.Refused { field: lookup_name.clone(), reason: "add `durable.NotMade` to its `fails`, for when `$name` was not made" }
         }
