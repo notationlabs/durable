@@ -1,0 +1,103 @@
+namespace durable_conformance
+
+/// Uses a storage from several connections at the same moment, which the cases of a
+/// `Suite` don't do. They all trigger the same executions, and share out the deliveries.
+///
+/// ```blood
+/// let contest = durable_conformance.Contest.new(4)
+/// let _ = std.tasks.all_n(4, 4) { _ => try enter(path, contest) }
+/// durable_conformance.Contest.check(move contest)
+///
+/// fn enter(path: str, contest: durable_conformance.Contest) needs { .. } fails { .. } {
+///     provide { MyStorage(path), durable.Clock.System } { contest.enter() }
+/// }
+/// ```
+///
+/// All tasks open the same storage, which is empty at first. They need the real clock,
+/// because `durable.Clock.Manual` belongs to one task.
+pub linear struct Contest {
+    priv tasks: u64
+    priv seen: std.sync.Mutex<Seen>
+}
+
+priv struct Seen {
+    finished: u64 = 0
+    accepted: u64 = 0
+    claimed: Vec<str> = []
+    broken: Vec<str> = []
+}
+
+priv const CONTESTED: u64 = 20
+
+/// Longer than any contest, so that no lease expires.
+priv const CONTEST_LEASE_MS: u64 = 3_600_000
+
+/// `tasks` is the number of tasks that will call `enter`.
+pub fn Contest.new(tasks: u64) -> Contest {
+    Contest { tasks, seen: std.sync.Mutex.new(Seen {}) }
+}
+
+/// Takes part, in a task that has its own connection.
+pub fn Contest.enter(c: Contest) needs { durable.Executions, durable.Leases, durable.Heap } {
+    let done = try contend(c)
+    c.seen.with { mut seen =>
+        if done is .Err(e) {
+            seen.broken.push(e.detail.clone())
+        }
+        seen.finished += 1
+    }
+}
+
+priv fn contend(c: Contest) needs { durable.Executions, durable.Leases, durable.Heap } fails { Broken } {
+    for i in 0..CONTESTED {
+        let answer = answer_to(durable.Trigger { idempotent: true, ..event("contested-${i + 10}", "workflow") })?
+        expect(answer == "accepted" || answer == "existing", "an idempotent trigger was answered with $answer")?
+        if answer == "accepted" {
+            c.seen.with { mut seen => seen.accepted += 1 }
+        }
+    }
+    // Every execution has been triggered by now, so an empty claim means that all of
+    // them are leased or have ended.
+    loop {
+        let claimed = durable.Leases.claim_due(.{ limit: 3, lease_ms: CONTEST_LEASE_MS }) catch { e => fail failed(e) }
+        if claimed.deliveries.is_empty() {
+            return
+        }
+        for lease in leases_of(claimed) {
+            c.seen.with { mut seen => seen.claimed.push(lease.execution_id.clone()) }
+            store(lease, step("1", "ok:1"))?
+            settle(lease, .Completed("1"))?
+        }
+    }
+}
+
+/// Fails the test if the storage broke a guarantee, or if a task didn't take part.
+pub fn Contest.check(move c: Contest) needs { std.r#test.Asserts, std.sys.Stdio } {
+    let broken = Contest.broken(move c)
+    if !broken.is_empty() {
+        for what in broken {
+            std.sys.Stdio.eprintln("broken with several connections: $what")
+        }
+        std.r#test.fail_msg("The storage broke ${broken.len()} guarantees with several connections")
+    }
+}
+
+/// What was wrong, for a test that looks at it itself.
+pub fn Contest.broken(move c: Contest) -> Vec<str> {
+    let Contest { tasks, seen } = move c
+    let result = std.sync.Mutex.into_inner(move seen)
+    let broken = result.broken.clone()
+    if result.finished != tasks {
+        broken.push("$tasks tasks should have taken part, and ${result.finished} did")
+    }
+    if result.accepted != CONTESTED {
+        broken.push("$CONTESTED executions should have been started, and ${result.accepted} were")
+    }
+    let claimed = result.claimed.clone()
+    claimed.sort()
+    let want = std.text.join(["contested-${i + 10}" for i in 0..CONTESTED], " ")
+    if std.text.join(claimed, " ") != want {
+        broken.push("each execution should have been leased once, and these were: ${std.text.join(claimed, " ")}")
+    }
+    broken
+}

@@ -1,0 +1,27 @@
+namespace durable
+
+priv fn all_plain(numbers: Vec<str>) -> str {
+    std.text.join([plain_number(n) for n in numbers], " ")
+}
+
+test "equal numbers have equal text" {
+    assert all_plain(["0", "-0", "0.0", "-0.0e5"]) == "0 0 0 0"
+    assert all_plain(["1", "1.0", "1e0", "10e-1", "0.1E+1"]) == "1 1 1 1 1"
+    assert all_plain(["-1200", "-1.2e3", "-1200.00"]) == "-1200 -1200 -1200"
+    assert all_plain(["1.5", "1.50", "15e-1", "0.05", "5e-2"]) == "1.5 1.5 1.5 0.05 0.05"
+    assert all_plain(["1e30", "10e29", "1.5e-30", "15e-31"]) == "1e30 1e30 15e-31 15e-31"
+}
+
+test "a number keeps all of its digits" {
+    let exact = ["18446744073709551615", "-9223372036854775808", "9007199254740993", "0.123456789012345678901", "12345678901234567890.5"]
+    for n in exact {
+        assert plain_number(n) == n
+    }
+    assert plain_number("1e99999999999999999999") == "1e99999999999999999999"
+}
+
+test "a float is decoded from the plain form of its text" {
+    for x in [0.0f64, 1.0, -2.5, 0.1, 1e300, 5e-324, 123456789.125] {
+        assert std.json.decode<f64>(plain_number(std.json.encode(x)))? == x
+    }
+}

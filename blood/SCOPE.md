@@ -300,7 +300,7 @@ We checked the messages of the derives by hand, because code that does not compi
 
 ## Plan
 
-[PLAN.md](PLAN.md) lists the areas of work and what each one found. [PARITY.md](PARITY.md) compares each part with TypeScript. Retention, a conformance suite, the Blood version of the docs, and Cloudflare are left.
+[PLAN.md](PLAN.md) lists the areas of work and what each one found. [PARITY.md](PARITY.md) compares each part with TypeScript. Retention, most of the conformance suite, the Blood version of the docs, and Cloudflare are left.
 
 ## Open questions
 

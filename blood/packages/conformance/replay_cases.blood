@@ -1,0 +1,378 @@
+namespace durable_conformance
+
+// The cases of packages/runtime-conformance/src/replay-stability.ts, in about the same order. Some
+// cases that are separate there are one case here.
+
+@derive(Copy, std.Enum)
+priv enum ReplayCase {
+    @std.Name(text: "steps: each step is read once, with its latest attempt, in the order in which the steps began")
+    LatestAttemptIsRead
+    @std.Name(text: "steps: a record keeps all of its fields")
+    RecordIsKept
+    @std.Name(text: "steps: an execution has only its own steps")
+    StepsBelongToExecution
+    @std.Name(text: "steps: a write with a lost lease stores no step and no version")
+    LostStepIsNotListed
+    @std.Name(text: "version: the first step record sets the workflow version")
+    VersionComesWithStep
+    @std.Name(text: "version: a workflow version is never replaced")
+    VersionStays
+    @std.Name(text: "version: an outcome doesn't set a workflow version")
+    OutcomeHasNoVersion
+    @std.Name(text: "version: a later delivery sets the version if the first stored no step")
+    NextDeliverySetsVersion
+    @std.Name(text: "divergence: a diverged execution is parked, and its lease ends")
+    DivergenceParks
+    @std.Name(text: "divergence: an execution that never suspended stays admitted")
+    DivergedStaysAdmitted
+    @std.Name(text: "divergence: a diverged execution isn't due, and keeps its wakes")
+    DivergedKeepsWakes
+    @std.Name(text: "divergence: a diverged delivery doesn't count as unacknowledged")
+    DivergenceIsNotCounted
+    @std.Name(text: "divergence: a stale lease can't park an execution")
+    StaleDivergenceIsLost
+    @std.Name(text: "clearing: an execution is due when its divergence is cleared")
+    ClearMakesDue
+    @std.Name(text: "clearing: the next delivery can diverge again")
+    CanDivergeAgain
+    @std.Name(text: "clearing: the next delivery can complete the execution")
+    ClearedCanComplete
+    @std.Name(text: "clearing: an execution without a divergence doesn't change")
+    ClearWithoutDivergence
+    @std.Name(text: "clearing: a divergence is cleared once")
+    ClearTwice
+    @std.Name(text: "clearing: an unknown execution is reported")
+    ClearUnknown
+    @std.Name(text: "list: a list can be limited to diverged executions")
+    ListByDivergence
+    @std.Name(text: "durability: steps, versions and divergences stay after a restart")
+    DivergenceAfterRestart
+}
+
+/// Step records, workflow versions and divergences.
+pub fn replay(options: Options) -> Suite {
+    new_suite(.Replay, [std.Name.name(c) for c in std.Variants.values<ReplayCase>()], options)
+}
+
+/// Runs a case of `replay` on the storage that `next` asked for.
+pub fn Suite.run_replay(mut s: Suite) needs { Runtime } {
+    let case = ReplayCase.at(case_in(s, .Replay)) ?? return
+    let restart = begin_part(s)
+    let done = try run_replay_case(case, mut restart)
+    end_part(mut s, restart, if done is .Err(e) { .Some(e.detail.clone()) } else { .None })
+}
+
+priv fn run_replay_case(case: ReplayCase, mut restart: Restart) needs { Runtime } fails { Broken } {
+    match case {
+        .LatestAttemptIsRead => latest_attempt_is_read()?,
+        .RecordIsKept => record_is_kept()?,
+        .StepsBelongToExecution => steps_belong_to_execution()?,
+        .LostStepIsNotListed => lost_step_is_not_listed()?,
+        .VersionComesWithStep => version_comes_with_step()?,
+        .VersionStays => version_stays()?,
+        .OutcomeHasNoVersion => outcome_has_no_version()?,
+        .NextDeliverySetsVersion => next_delivery_sets_version()?,
+        .DivergenceParks => divergence_parks()?,
+        .DivergedStaysAdmitted => diverged_stays_admitted()?,
+        .DivergedKeepsWakes => diverged_keeps_wakes()?,
+        .DivergenceIsNotCounted => divergence_is_not_counted()?,
+        .StaleDivergenceIsLost => stale_divergence_is_lost()?,
+        .ClearMakesDue => clear_makes_due()?,
+        .CanDivergeAgain => can_diverge_again()?,
+        .ClearedCanComplete => cleared_can_complete()?,
+        .ClearWithoutDivergence => clear_without_divergence()?,
+        .ClearTwice => clear_twice()?,
+        .ClearUnknown => clear_unknown()?,
+        .ListByDivergence => list_by_divergence()?,
+        .DivergenceAfterRestart => divergence_after_restart(mut restart)?,
+    }
+}
+
+priv const REPLAY: str = "NONDETERMINISTIC_REPLAY"
+
+/// Leases a suspended execution, and parks it because its replay diverged.
+priv fn park(id: str) -> durable.Lease needs { Runtime } fails { Broken } {
+    let lease = deliver_again(id)?
+    settle(lease, diverged(REPLAY, .Some("3")))?
+    lease
+}
+
+/// Whether the divergence was cleared. Otherwise the execution had none.
+priv fn clear(id: str) -> bool needs { Runtime } fails { Broken } {
+    let cleared = durable.Executions.clear_divergence(id) catch { e => fail failed(e) }
+    cleared ?? fail Broken { detail: "`$id` wasn't found when its divergence was cleared" }
+}
+
+priv fn expect_divergence(id: str, code: str, position: Option<str>) needs { Runtime } fails { Broken } {
+    let want = durable.Divergence { code: code.clone(), position: position.clone(), message: "Replay diverged", detected_at: durable.Clock.now() }
+    let got = look(id)?.divergence ?? fail Broken { detail: "`$id` has no divergence" }
+    expect_text(std.json.encode(got), std.json.encode(want), "the divergence of `$id`")?
+}
+
+priv fn expect_no_divergence(id: str) needs { Runtime } fails { Broken } {
+    expect(look(id)?.divergence.is_none(), "`$id` has a divergence")?
+}
+
+priv fn expect_version(e: durable.Execution, want: str) fails { Broken } {
+    let got = if e.workflow_version is .Some(v) { "$v" } else { "none" }
+    expect_text(got, want, "the workflow version")?
+}
+
+priv fn versioned(position: str, workflow_version: u64) -> durable.StepRecord {
+    durable.StepRecord { workflow_version, ..step(position, "ok:1") }
+}
+
+priv fn latest_attempt_is_read() needs { Runtime } fails { Broken } {
+    admit("a")?
+    let lease = claim_one("a")?
+    let wait = durable.StepRecord { kind: "when", done: false, wake_at: .Some(9), ..step("2", "") }
+    let first = durable.StepRecord { kind: "call", done: false, ..step("3.0.1", "Busy:{}") }
+    let second = durable.StepRecord { kind: "effect", attempt: 2, ..step("3.0.1", "ok:1") }
+    store(lease, step("1", "ok:1"))?
+    store(lease, first)?
+    store(lease, wait)?
+    store(lease, second)?
+    let want: Vec<durable.StepRecord> = [step("1", "ok:1"), second.clone(), wait.clone()]
+    expect_steps("a", want)?
+    expect_steps_on_peer("a", want)?
+    // A repeated write of an old attempt doesn't bring it back.
+    store(lease, first)?
+    expect_steps("a", want)?
+}
+
+priv fn record_is_kept() needs { Runtime } fails { Broken } {
+    admit("a")?
+    let lease = claim_one("a")?
+    let record = durable.StepRecord {
+        position: "1",
+        kind: "delay",
+        request: "delay \"é\"",
+        attempt: 1,
+        done: false,
+        result: "",
+        wake_at: .Some(1_700_000_000_000),
+        workflow_version: 7,
+    }
+    store(lease, record)?
+    expect_steps_on_peer("a", [record.clone()])?
+}
+
+priv fn steps_belong_to_execution() needs { Runtime } fails { Broken } {
+    admit("order-4")?
+    admit("order-42")?
+    expect_steps("order-4", [])?
+    expect_steps("order-unknown", [])?
+    let claimed = leases_of(claim_with(.{ filter: .{ execution_ids: .Some(["order-42"]) } })?)
+    expect_text(ids_of(claimed), "order-42", "what a claim with a filter returned")?
+    store(claimed[0], step("1", "ok:1"))?
+    expect_steps("order-4", [])?
+    expect_steps("order-42", [step("1", "ok:1")])?
+}
+
+priv fn lost_step_is_not_listed() needs { Runtime } fails { Broken } {
+    admit("a")?
+    let lease = claim_one("a")?
+    give_back(lease)?
+    expect(write(lease, versioned("1", 2))?.is_none(), "a step was stored with a released lease")?
+    expect_steps("a", [])?
+    expect_version(look("a")?, "none")?
+}
+
+priv fn version_comes_with_step() needs { Runtime } fails { Broken } {
+    admit("a")?
+    expect_version(look("a")?, "none")?
+    let lease = claim_one("a")?
+    expect_version(look("a")?, "none")?
+    store(lease, versioned("1", 2))?
+    expect_version(look_on_peer("a")?, "2")?
+    let listed = page_on_peer(.{})?
+    expect_text(ids_on(listed), "a", "the list")?
+    expect_version(listed.executions[0], "2")?
+}
+
+priv fn version_stays() needs { Runtime } fails { Broken } {
+    admit("a")?
+    let first = claim_one("a")?
+    // The version comes with the first record, even if its step isn't done.
+    store(first, durable.StepRecord { done: false, ..versioned("1", 2) })?
+    store(first, versioned("2", 3))?
+    suspend(first)?
+    expect_version(look("a")?, "2")?
+    advance(1_000)
+    let second = deliver_again("a")?
+    store(second, versioned("3", 4))?
+    settle(second, .Completed("null"))?
+    expect_version(look("a")?, "2")?
+}
+
+priv fn outcome_has_no_version() needs { Runtime } fails { Broken } {
+    let _ = admit_ended("a", .Completed("{\"shipped\":true}"))?
+    expect_version(look("a")?, "none")?
+}
+
+priv fn next_delivery_sets_version() needs { Runtime } fails { Broken } {
+    admit("a")?
+    give_back(claim_one("a")?)?
+    expect_version(look("a")?, "none")?
+    store(expect_due_in(durable.redelivery_delay(1), "a")?, versioned("1", 3))?
+    expect_version(look("a")?, "3")?
+}
+
+priv fn divergence_parks() needs { Runtime } fails { Broken } {
+    admit("a")?
+    let first = claim_one("a")?
+    store(first, versioned("1", 2))?
+    suspend(first)?
+    advance(1_000)
+    let lease = park("a")?
+    let e = look_on_peer("a")?
+    expect_text(e.status.as_str(), "suspended", "the status")?
+    expect_number(e.updated_at, durable.Clock.now(), "the time of the last change")?
+    expect(e.outcome.is_none(), "a diverged execution has an outcome")?
+    expect_version(e, "2")?
+    expect_counts("a", 0, 0)?
+    expect_divergence("a", REPLAY, .Some("3"))?
+    expect_lost(lease)?
+    expect_steps("a", [versioned("1", 2)])?
+}
+
+priv fn diverged_stays_admitted() needs { Runtime } fails { Broken } {
+    admit("a")?
+    settle(claim_one("a")?, diverged("STEP_SCHEMA_CHANGED", .None))?
+    expect_status("a", "admitted")?
+    expect_version(look("a")?, "none")?
+    expect_divergence("a", "STEP_SCHEMA_CHANGED", .None)?
+}
+
+priv fn diverged_keeps_wakes() needs { Runtime } fails { Broken } {
+    admit_suspended("a")?
+    let lease = deliver_again("a")?
+    wake_at("a", START)?
+    settle(lease, diverged(REPLAY, .Some("3")))?
+    expect_nothing_due()?
+    wake_at("a", START)?
+    advance(LONG_AFTER)
+    expect_nothing_due()?
+    let peer = Peer.claim_due(.{ limit: 100 }) catch { e => fail failed(e) }
+    expect(peer.deliveries.is_empty(), "the peer claimed a diverged execution")?
+    expect_status("a", "suspended")?
+    expect(clear("a")?, "a divergence couldn't be cleared")?
+    expect_due("a")?
+}
+
+priv fn divergence_is_not_counted() needs { Runtime } fails { Broken } {
+    admit_suspended("a")?
+    give_back(deliver_again("a")?)?
+    expect_counts("a", 1, 0)?
+    settle(expect_due_in(durable.redelivery_delay(1), "a")?, diverged(REPLAY, .None))?
+    expect_counts("a", 1, 0)?
+}
+
+priv fn stale_divergence_is_lost() needs { Runtime } fails { Broken } {
+    admit_suspended("a")?
+    let lease = deliver_again("a")?
+    give_back(lease)?
+    expect(!acknowledge(lease, diverged(REPLAY, .None))?, "a divergence was stored with a released lease")?
+    expect_no_divergence("a")?
+}
+
+priv fn clear_makes_due() needs { Runtime } fails { Broken } {
+    admit_suspended("a")?
+    let lease = park("a")?
+    advance(1_000)
+    let cleared = Peer.clear_divergence("a") catch { e => fail failed(e) }
+    expect(cleared is .Some(true), "the peer couldn't clear a divergence")?
+    let e = look("a")?
+    expect(e.divergence.is_none(), "a cleared divergence is still there")?
+    expect_text(e.status.as_str(), "suspended", "the status")?
+    expect_number(e.updated_at, durable.Clock.now(), "the time of the last change")?
+    let next = claim_one("a")?
+    expect(next.token > lease.token, "a later lease should have a higher token")?
+}
+
+priv fn can_diverge_again() needs { Runtime } fails { Broken } {
+    admit_suspended("a")?
+    let _ = park("a")?
+    advance(1_000)
+    expect(clear("a")?, "a divergence couldn't be cleared")?
+    settle(claim_one("a")?, diverged(REPLAY, .Some("4")))?
+    expect_divergence("a", REPLAY, .Some("4"))?
+    expect_nothing_due()?
+}
+
+priv fn cleared_can_complete() needs { Runtime } fails { Broken } {
+    admit_suspended("a")?
+    let _ = park("a")?
+    expect(clear("a")?, "a divergence couldn't be cleared")?
+    settle(claim_one("a")?, .Completed("{\"shipped\":true}"))?
+    expect_status("a", "completed")?
+    expect_no_divergence("a")?
+}
+
+priv fn clear_without_divergence() needs { Runtime } fails { Broken } {
+    admit_suspended("suspended")?
+    let _ = admit_ended("completed", .Completed("null"))?
+    let before = [look("suspended")?, look("completed")?]
+    advance(1_000)
+    for e in before {
+        expect(!clear(e.execution_id)?, "a divergence was cleared that wasn't there")?
+        expect_unchanged(e)?
+    }
+    expect_nothing_due()?
+}
+
+priv fn clear_twice() needs { Runtime } fails { Broken } {
+    admit_suspended("a")?
+    let _ = park("a")?
+    expect(clear("a")?, "a divergence couldn't be cleared")?
+    expect(!clear("a")?, "a divergence was cleared twice")?
+}
+
+priv fn clear_unknown() needs { Runtime } fails { Broken } {
+    let cleared = durable.Executions.clear_divergence("ghost") catch { e => fail failed(e) }
+    expect(cleared.is_none(), "the divergence of an unknown execution was cleared")?
+    expect(find("ghost")?.is_none(), "clearing a divergence created an execution")?
+}
+
+priv fn list_by_divergence() needs { Runtime } fails { Broken } {
+    for id in ["a", "b", "c"] {
+        admit_suspended(id)?
+    }
+    let _ = park("a")?
+    let _ = park("c")?
+    admit("d")?
+    for (request, ids) in [
+        (durable.ListRequest { diverged: .Some(true) }, "c a"),
+        (.{ diverged: .Some(false) }, "d b"),
+        (.{ diverged: .Some(true), status: .Some(.Suspended) }, "c a"),
+        (.{ diverged: .Some(false), status: .Some(.Suspended) }, "b"),
+        (.{ diverged: .None }, "d c b a"),
+    ] {
+        expect_text(ids_on(page_on_peer(request)?), ids, "the list of the peer")?
+    }
+    expect_all_listed(.{ diverged: .Some(true), limit: 1 }, "c a")?
+    expect(clear("a")?, "a divergence couldn't be cleared")?
+    expect_listed(.{ diverged: .Some(true) }, "c")?
+}
+
+priv fn divergence_after_restart(mut restart: Restart) needs { Runtime } fails { Broken } {
+    let record = durable.StepRecord { kind: "effect", ..versioned("1", 2) }
+    let .Some(before) = restart.before else {
+        admit("a")?
+        let lease = claim_one("a")?
+        store(lease, record)?
+        suspend(lease)?
+        let _ = park("a")?
+        restart.wanted = .Some([shown(look("a")?)])
+        return
+    }
+    expect_text(shown(look("a")?), before[0], "the execution after the restart")?
+    expect_version(look("a")?, "2")?
+    expect_divergence("a", REPLAY, .Some("3"))?
+    expect_steps("a", [record.clone()])?
+    wake_at("a", START)?
+    advance(LONG_AFTER)
+    expect_nothing_due()?
+    expect(clear("a")?, "a divergence couldn't be cleared after the restart")?
+    expect_due("a")?
+}

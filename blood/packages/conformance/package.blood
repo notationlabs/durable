@@ -1,0 +1,12 @@
+/// Tests whether a storage keeps the guarantees of Durable.
+Package {
+    name: "durable_conformance"
+    version: "0.1.0"
+    test_caps: [.Clock, .Env, .Fs, .Random, .Scheduler]
+    deps: [Dep { name: "durable", caps: [.Clock] }]
+    test_deps: [
+        Dep { name: "durable_db", caps: [.Clock] }
+        Dep { name: "durable_sqlite", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+}

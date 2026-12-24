@@ -3,6 +3,8 @@ namespace durable
 /// Moves the time of a `Clock.Manual`.
 pub service Clock.Control {
     fn advance(ms: u64)
+    /// Sets the time, which can also be earlier than it was.
+    fn set(now: u64)
 }
 
 /// A clock for tests. It starts at 0, and stands still until `Clock.Control`
@@ -12,6 +14,7 @@ pub layer Clock.Manual: Clock, Clock.Control {
 
     fn now() -> u64 { time.load(std.sync.Ordering.SeqCst) }
     fn advance(ms: u64) { let _ = time.fetch_add(ms, std.sync.Ordering.SeqCst) }
+    fn set(now: u64) { time.store(now, std.sync.Ordering.SeqCst) }
 }
 
 /// Random bytes for tests. They are the same in each run, but each call gets other

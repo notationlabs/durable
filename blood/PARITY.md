@@ -103,7 +103,7 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 | `SqliteRuntime` | The layers `durable_sqlite.File(path, .{})` and `durable.Stored` | Works, also with several processes on the same file |
 | `MemoryRuntime` | The layers `durable_sqlite.Memory` and `durable.Stored` | Works. Threads can share it |
 | `ExecutionDispatcher` | `durable.Dispatcher`, and `durable.dispatch_due` for tests | Works. It polls, and has no wakes |
-| `concurrency`, `pollInterval`, `leaseDuration`, `renewInterval`, `maxExpiredDeliveries`, `filter` | The same options in `DispatcherOptions` | Works. A filter can also name workflows |
+| `concurrency`, `pollInterval`, `leaseDuration`, `renewInterval`, `maxExpiredDeliveries`, `filter` | The same options in `DispatcherOptions` | Works. A filter can also name workflows, and can't have an empty list |
 | `abortGracePeriod`, worker processes | No equivalent | Missing. Blood waits for its tasks |
 | `trigger`, `idempotent` | `durable.Executions.trigger(..)` | Works, with the same error codes |
 | `poll`, `wait` | `durable.Executions.poll(id)`, `durable.wait(id, timeout_ms)` | Works |
@@ -163,3 +163,16 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 | `HttpRouteError`, `ExecutionAdmissionError`, `ExecutionListRequestError` | `RouteError`, `Rejected`, `BadListRequest` | Works |
 | `registerErrorClass` in the client | `ExecutionFailed.decode<E>(name)` | Works |
 | `signal` on `wait` | Cancelling the task that waits | Works |
+
+## Conformance
+
+| TypeScript | Blood | Status |
+|---|---|---|
+| `registerExecutionClientConformance` | `durable_conformance.executions(.{})` | Works. The cases for stores and child workflows are missing |
+| `registerReplayStabilityClientConformance` | `durable_conformance.replay(.{})` | Works. The cases for cancellation are missing |
+| `registerStoreClientConformance`, `registerEffectClientConformance`, `registerJoinClientConformance`, `registerCancellationClientConformance`, `registerRetentionClientConformance` | None | Missing. All but retention can be written now |
+| `create` | A loop in the test that opens the storage that `Suite.next` asks for | Works |
+| `createPeer` | The layer `Peer.Outer` | Works |
+| `restart` | `Suite.next` asks for the same storage again | Works. `Options.restarts` turns it off |
+| `failStartCommits`, `failEffectWatches`, `failExecutionWrites` | None | Missing. They belong to the cases that are missing |
+| No equivalent | `durable_conformance.Contest`, for connections that work at the same moment | Works |
