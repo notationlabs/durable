@@ -37,6 +37,15 @@ These are settled. If one turns out not to work in Blood, record why under [Find
 | **J. Docs.** A Blood version of each page's examples, each one compiled and tested, and a parity table | `/docs` | All |
 | **K. Cloudflare.** Find out what is possible with WebAssembly before building anything | `docs/environments/cloudflare-*.md` | B |
 
+### Cloudflare: what is known so far
+
+Workflows don't compile to WebAssembly yet, so Cloudflare support is blocked.
+
+- `sync_contact` was built for `wasm32-unknown-unknown`, with the CRM call as a JavaScript import. The build was refused because `pthread_self` can be reached and doesn't exist on that target.
+- The likely source is `std.sync.Mutex`, which stores the ID of the thread that locks it. `Step.Live` keeps the state of a delivery in a mutex. The next thing to try is to keep that state without a mutex, or to ask for the mutex to support WebAssembly.
+- If that is solved, there is a second problem. A call from WebAssembly to JavaScript is synchronous, and `fetch` is not. The delivery could end at each call, let JavaScript make it, record the result and deliver again. This is untested.
+- The storage and the dispatcher would also need layers over the Durable Object's API. This is untested too.
+
 ## Done
 
 An area is done when:
