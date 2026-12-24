@@ -1,0 +1,129 @@
+namespace http_probe.client
+
+// Calls the TypeScript server that `interop.ts` starts, and prints a line for
+// each check.
+
+@derive(std.Json, Eq)
+struct Receipt {
+    total: u64
+    note: Option<str> = .None
+}
+
+@derive(std.Json, Eq)
+struct CardDeclined {
+    message: str
+    code: str
+    pence: u64
+}
+
+pub fn main() needs { std.sys.Env } {
+    let url = std.os.args().get_cloned(0) ?? ""
+    let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(config) } {
+        let client = durable_http.Client.new(url)
+        check_all(client) catch {
+            durable_http.Rejected { message, .. } => say(false, "rejected: $message"),
+            durable_http.RouteError { status, message, .. } => say(false, "HTTP $status: $message"),
+            durable_http.BadResponse { message } => say(false, "bad response: $message"),
+            durable_http.Unreachable { message } => say(false, "unreachable: $message"),
+            durable_http.BadListRequest { message } => say(false, "bad list: $message"),
+            durable_http.ExecutionFailed { failure } => say(false, "failed: ${failure.name}"),
+            durable_http.ExecutionCancelled { .. } => say(false, "cancelled"),
+            durable_http.ExecutionPruned { .. } => say(false, "pruned"),
+            durable_http.UnknownExecution {} => say(false, "unknown"),
+        }
+    }
+}
+
+fn say(ok: bool, what: str) needs { std.sys.Stdio } {
+    let mark = if ok { "ok" } else { "FAIL" }
+    std.sys.Stdio.write_out("$mark $what\n") catch { std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("can't write to $path") }
+}
+
+fn start(
+    client: durable_http.Client,
+    workflow: str,
+    params: Option<str>,
+) -> str needs { http.Client } fails {
+    durable_http.Rejected,
+    durable_http.RouteError,
+    durable_http.BadResponse,
+    durable_http.Unreachable,
+} {
+    client.trigger(durable_http.Admission { workflow_id: workflow.clone(), params: params.clone() })?.execution_id()
+}
+
+fn check_all(client: durable_http.Client) needs { http.Client, std.sys.Clock, std.sys.Stdio } fails {
+    durable_http.Rejected,
+    durable_http.RouteError,
+    durable_http.BadResponse,
+    durable_http.Unreachable,
+    durable_http.BadListRequest,
+    durable_http.ExecutionFailed,
+    durable_http.ExecutionCancelled,
+    durable_http.ExecutionPruned,
+    durable_http.UnknownExecution,
+} {
+    let receipt = Receipt { total: 7, note: .Some("caf\u{e9}") }
+    let echo = start(client, "echo", .Some(std.json.encode(receipt)))?
+    say(client.wait_for_result<Receipt>(echo)? == receipt, "a result has the shape of the params")
+
+    let large = Receipt { total: 18_446_744_073_709_551_615 }
+    let exact = start(client, "echo", .Some(std.json.encode(large)))?
+    say(client.wait_for_result<Receipt>(exact)?.total == large.total, "a u64 beyond 2^53 is exact")
+
+    let special = start(client, "special", .None)?
+    let values = "{\"at\":\"2026-10-29T12:00:00.123Z\",\"big\":9007199254740993,\"map\":[[\"a\",1]],\"set\":[3,1]}"
+    let seen = client.poll(special)?
+    client.wait(special, .None)?
+    seen = client.poll(special)?
+    say(
+        seen is .Some(.Live(e)) && e.state == .Completed { result: .Some(values) },
+        "dates, bigints, maps and sets have the nearest JSON, and undefined is left out",
+    )
+
+    let decline = start(client, "decline", .None)?
+    let declined: Option<CardDeclined> = try { client.wait_for_result<Receipt>(decline)?; .None } catch {
+        durable_http.ExecutionFailed { failure } => durable_http.ExecutionFailed { failure: failure.clone() }.decode<CardDeclined>("CardDeclinedError"),
+        _ => ?,
+    }
+    let want = CardDeclined { message: "card declined", code: "CARD_DECLINED", pence: 1200 }
+    say(declined == .Some(want), "a TypeScript error decodes as a Blood failure")
+
+    let hold = start(client, "hold", .None)?
+    let waited = client.wait(hold, .Some(700))?
+    say(waited is .Some(.TimedOut(e)) && e.execution_id == hold, "a wait outlasts the server's maxWait")
+    let asked = client.cancel(hold, .Some("abandoned"))?
+    say(asked is .Some(.Requested(e)) && e.cancellation is .Some(_), "a cancel is requested")
+    let ended = client.cancel(hold, .None, true)?
+    say(
+        ended is .Some(.Ended(.Live(e))) && e.state == .Cancelled { reason: .Some("abandoned"), source: .None },
+        "a forced cancel ends the execution",
+    )
+    say(client.clear_divergence(hold)? == .Some(false), "there is no divergence to clear")
+
+    say(client.poll("unknown")? is .None, "an unknown ID is None")
+    let page = client.list(durable_http.ListRequest { limit: .Some(2) })?
+    say(page.executions.len() == 2 && page.cursor is .Some(_), "a page has a cursor")
+    let rest = client.list(durable_http.ListRequest { cursor: page.cursor.clone(), status: .Some(.Is(.Completed)) })?
+    say(rest.executions.len() == 3, "a cursor and a filter work together")
+    let refused = try { client.list(durable_http.ListRequest { limit: .Some(0) })?; false } catch {
+        durable_http.BadListRequest { .. } => true,
+        _ => ?,
+    }
+    say(refused, "a bad list request is refused")
+
+    let order = durable_http.Admission {
+        execution_id: .Some("order-42"),
+        workflow_id: "hold",
+        params: .Some("{\"b\":1.50,\"a\":1e3}"),
+        idempotent: true,
+    }
+    client.trigger(order)?
+    say(client.trigger(order)? is .Existing { .. }, "a repeat is existing")
+    let conflict: Option<durable_http.RejectionCode> = try { client.trigger(durable_http.Admission { idempotent: false, ..order })?; .None } catch {
+        durable_http.Rejected { code, .. } => .Some(code),
+        _ => ?,
+    }
+    say(conflict == .Some(durable_http.RejectionCode.IdConflict), "a used ID is a conflict")
+}
