@@ -61,13 +61,15 @@ pub fn store_topic(key: StoreKey) -> str { "store:${std.json.encode(key.name)}/$
 
 @derive(sql.Row)
 priv struct StoreRow {
+    /// The rowid.
+    row: u64
     state: str
     instance: str
     version: u64
 }
 
 priv fn store_query(key: StoreKey) -> sql.Query {
-    sql"SELECT state, instance, version FROM stores WHERE name = ${key.name} AND id = ${key.id}"
+    sql"SELECT rowid AS row, state, instance, version FROM stores WHERE name = ${key.name} AND id = ${key.id}"
 }
 
 priv fn stored_state(row: Option<StoreRow>) -> Option<StoredState> {
@@ -114,21 +116,23 @@ priv fn change_store(
             return false
         }
     }
-    let found = stored_state(tx.query_opt<StoreRow>(store_query(key))?) ?? return false
+    let stored = tx.query_opt<StoreRow>(store_query(key))? ?? return false
+    let row = stored.row
+    let found = stored_state(.Some(move stored)) ?? return false
     if !seen.is_missing() && !found.is_same(seen) {
         return false
     }
     match change {
         .Keep | .Watch => (),
         .Replace(state) => {
-            let _ = tx.exec(sql"UPDATE stores SET state = $state, version = version + 1 WHERE name = ${key.name} AND id = ${key.id}")?
+            let _ = tx.exec(sql"UPDATE stores SET state = $state, version = version + 1 WHERE rowid = $row")?
             // A condition that depends on the state alone still has the same answer.
             if state != found.state {
                 wake_waiters(tx, store_topic(key), now)?
             }
         },
         .Delete => {
-            let _ = tx.exec(sql"DELETE FROM stores WHERE name = ${key.name} AND id = ${key.id}")?
+            let _ = tx.exec(sql"DELETE FROM stores WHERE rowid = $row")?
             wake_waiters(tx, store_topic(key), now)?
         },
     }
@@ -191,7 +195,8 @@ priv struct StoreIdRow {
 priv fn remove_store(key: StoreKey) needs { sql.Db, Clock } fails { Infrastructure } {
     try {
         sql.tx_write { tx =>
-            if tx.exec(sql"DELETE FROM stores WHERE name = ${key.name} AND id = ${key.id}")? > 0 {
+            if tx.query_opt<StoreRow>(store_query(key))? is .Some(found) {
+                let _ = tx.exec(sql"DELETE FROM stores WHERE rowid = ${found.row}")?
                 wake_waiters(tx, store_topic(key), Clock.now())?
             }
         }?

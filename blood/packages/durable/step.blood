@@ -249,9 +249,15 @@ priv struct Run {
     priv patches: Map<str, bool> = Map.new()
     /// Calls that were being made when their branch was abandoned.
     priv held_back: Vec<str> = []
-    /// The start of the positions in each branch that this run didn't enter. The
-    /// list in `Progress` can change during the run, when a call returns.
-    priv skipped: Vec<str> = []
+    /// The start of the positions in each branch whose recorded steps count as asked for.
+    priv passed: Set<str> = Set.new()
+    /// The branches in `Progress` that this run doesn't enter, by the start of their
+    /// positions. The list in `Progress` can change during the run, when a call returns.
+    priv skips: Option<Map<str, Wait>> = .None
+    /// The branches that this run didn't enter. Only kept with `replays_all`.
+    priv skipped: Set<str> = Set.new()
+    /// `Replay.replays_all` when the run began.
+    priv replays_all: bool = false
     /// `Replay.returns` when the run began.
     priv returns: u64 = 0
     /// The call that this run is for. It does no other work.
@@ -263,9 +269,13 @@ priv struct Run {
 /// A call to make on another thread.
 priv struct Plan {
     priv position: str
-    /// The branches that the run which found the call didn't enter. A run on another
-    /// thread has to leave out the same ones to get to the call.
-    priv skipped: Vec<str>
+    priv request: str
+    /// The start of the positions in the branches that the call is in, and in the nodes
+    /// that these depend on. The run for the call leaves out the other nodes of a graph.
+    /// `.None` if it replays every node that has returned.
+    priv needed: Option<Set<str>>
+    /// The branches that the run which found the call didn't enter, if `needed` is `.None`.
+    priv skipped: Set<str>
 }
 
 /// One delivery.
@@ -284,6 +294,11 @@ priv struct Replay {
     /// makes its calls itself.
     priv threads: u64 = 0
     priv plans: Vec<Plan> = []
+    /// The nodes that each node of a graph depends on, by the start of their positions.
+    priv depends_on: Map<str, Vec<str>> = Map.new()
+    /// Whether a run for one call replays every node. It has to if the workflow gets the
+    /// value of a node with `Node.get` before the call.
+    priv replays_all: bool = false
     /// How many of `plans` the delivery knows of.
     priv handed_out: u64 = 0
     /// How turn 0 ended, once there is no more to do.
@@ -330,7 +345,7 @@ priv fn Replay.focus(mut r: Replay) {
 
 /// Starts to replay from the first step. With `only`, the run is for that call.
 priv fn Replay.restart(mut r: Replay, only: Option<Plan>) {
-    let fresh = Run { returns: r.returns }
+    let fresh = Run { returns: r.returns, replays_all: r.replays_all }
     // Turn 0 checks that every recorded step is reached. A run for one call leaves most of
     // them out, and has to stay cheap, because there is one for each call.
     if only.is_none() {
@@ -408,7 +423,7 @@ priv fn Replay.is_over(r: Replay) -> bool {
 priv fn Replay.first_unreached(r: Replay, position: str) -> Option<str> {
     if !r.run.expected.is_empty() {
         for record in r.records {
-            if r.run.expected.contains(record.position) && !record.position.starts_with("$position.") {
+            if r.run.expected.contains(record.position) && !record.position.starts_with("$position.") && !r.is_passed(record.position) {
                 return .Some(record.position.clone())
             }
         }
@@ -416,16 +431,23 @@ priv fn Replay.first_unreached(r: Replay, position: str) -> Option<str> {
     .None
 }
 
-/// Takes the steps below `prefix` as asked for.
+/// Takes the steps below `prefix`, which is the start of the positions in a branch or in
+/// all branches of a step, as asked for.
 priv fn Replay.pass_over(mut r: Replay, prefix: str) {
-    if r.run.expected.is_empty() {
-        return
+    if !r.run.expected.is_empty() {
+        let _ = r.run.passed.insert(prefix.clone())
     }
-    for record in r.records {
-        if record.position.starts_with(prefix) {
-            r.run.expected.remove(record.position)
+}
+
+priv fn Replay.is_passed(r: Replay, position: str) -> bool {
+    if !r.run.passed.is_empty() {
+        for i in 0..position.len() {
+            if position.byte(i) == '.' && r.run.passed.contains_str(position[0..i + 1]) {
+                return true
+            }
         }
     }
+    false
 }
 
 priv fn Replay.next_position(r: Replay) -> str {
@@ -584,7 +606,7 @@ priv fn Replay.patch(mut r: Replay, now: u64, id: str) -> Patch fails { Stopped 
     } else {
         false
     }
-    let applies = marked || r.run.expected.is_empty()
+    let applies = marked || r.first_unreached("").is_none()
     r.run.patches.insert(id.clone(), applies)
     if !applies {
         return .Known(false)
@@ -608,7 +630,12 @@ pub const VERSION_AFTER_STEP: str = "VERSION_AFTER_STEP"
 
 
 priv fn Replay.before_call(mut r: Replay, step: OpenStep) fails { Stopped } {
-    if r.run.only.is_some() {
+    if r.run.only is .Some(plan) {
+        // A node that depends on what `Node.get` returned can ask for something else if
+        // that node was left out.
+        if plan.request != step.request {
+            r.run_again()?
+        }
         r.run.made = true
         return
     }
@@ -620,9 +647,23 @@ priv fn Replay.before_call(mut r: Replay, step: OpenStep) fails { Stopped } {
     let is_new = r.next_attempt(step.position) == step.attempt
     if is_new && r.progress.flying.len() < r.threads && !r.progress.is_flying(step.position) && r.has_place() {
         r.progress.flying.push(Flying { position: step.position.clone(), reads: false })
-        r.plans.push(Plan { position: step.position.clone(), skipped: r.run.skipped.clone() })
+        r.plans.push(Plan { position: step.position.clone(), request: step.request.clone(), needed: if r.run.replays_all { .None } else { .Some(r.needed_for(step.position)) }, skipped: r.run.skipped.clone() })
     }
     r.pause(.Call)?
+}
+
+priv fn Replay.needed_for(r: Replay, position: str) -> Set<str> {
+    let needed: Set<str> = Set.new()
+    let left = branches_around(position)
+    while !left.is_empty() {
+        let prefix = left.pop() ?? ""
+        if needed.insert(prefix.clone()) && r.depends_on.get_cloned(prefix) is .Some(deps) {
+            for dep in deps {
+                left.push(dep.clone())
+            }
+        }
+    }
+    needed
 }
 
 /// Whether the combinators around this step let another call begin.
@@ -713,6 +754,15 @@ priv fn Replay.open_group(
     } else {
         group.arrange(r.progress)
     }
+    if r.run.only is .Some(plan) && plan.needed is .Some(needed) && group.decision.is_none() && combinator is .Graph {
+        let wanted: Set<u64> = Set.new()
+        for prefix in needed.items_view() {
+            if prefix.starts_with("$position.") {
+                wanted.insert(group.branch_at(prefix))
+            }
+        }
+        group.wanted = .Some(move wanted)
+    }
     move group
 }
 
@@ -729,6 +779,18 @@ priv fn Replay.follow(mut r: Replay, group: Group) {
     }
 }
 
+/// Why the run doesn't enter the branch whose positions start with `prefix`, if so.
+priv fn Replay.skip_reason(mut r: Replay, prefix: str) -> Option<Wait> {
+    if r.run.skips.is_none() {
+        let skips: Map<str, Wait> = Map.new()
+        for s in r.progress.skipped {
+            skips.insert(s.prefix.clone(), s.why)
+        }
+        r.run.skips = .Some(move skips)
+    }
+    if r.run.skips is .Some(skips) { skips.get_cloned(prefix) } else { .None }
+}
+
 priv fn Replay.enter_branch(mut r: Replay, mut g: Group, branch: u64) -> bool {
     if r.is_over() || r.run.scopes[r.run.scopes.len() - 1].waits.is_some() {
         return false
@@ -739,25 +801,26 @@ priv fn Replay.enter_branch(mut r: Replay, mut g: Group, branch: u64) -> bool {
     } else if r.run.only is .Some(plan) {
         let on_path = plan.position.starts_with(prefix)
         // The call can need the values of nodes that returned.
-        let gives_value = g.combinator is .Graph && !plan.skipped.contains(prefix)
+        let gives_value = g.combinator is .Graph && (if plan.needed is .Some(needed) { needed.contains(prefix) } else { !plan.skipped.contains(prefix) })
         if on_path || gives_value { .Live } else { .Skip }
-    } else {
-        let out: Entry = .Live
-        for s in r.progress.skipped {
-            if s.prefix == prefix {
-                g.note(s.why)
-                if s.why is .Lost && g.failed_first.is_none() {
-                    g.failed_first = .Some(branch)
-                }
-                out = .Skip
-            }
+    } else if r.skip_reason(prefix) is .Some(why) {
+        g.note(why)
+        if why is .Lost && g.failed_first.is_none() {
+            g.failed_first = .Some(branch)
         }
-        out
+        .Skip
+    } else {
+        .Live
     }
     if entry is .Skip {
         r.pass_over(prefix)
-        r.run.skipped.push(prefix.clone())
+        if r.run.replays_all {
+            r.run.skipped.insert(prefix.clone())
+        }
         return false
+    }
+    if r.run.only.is_none() && !g.depends_on.is_empty() && !r.depends_on.contains(prefix) {
+        r.depends_on.insert(prefix.clone(), [g.prefix(i) for i in g.depends_on])
     }
     let scope = Scope {
         prefix,
@@ -998,7 +1061,12 @@ priv fn Replay.end_turn(mut r: Replay, now: u64, turn: u64, record: str) -> Turn
         let position = plan.position.clone()
         if !r.run.made && !(ending is .Diverged(_)) && r.is_undecided(position) {
             let message = "Replay did not reach step $position again"
-            r.fatal = .Some(.Diverged(Divergence { code: NONDETERMINISTIC_REPLAY, position: .Some(position.clone()), message, detected_at: now }))
+            // The next turn 0 finds the call again, and then plans a run with every node.
+            if plan.needed.is_some() {
+                r.replays_all = true
+            } else {
+                r.fatal = .Some(.Diverged(Divergence { code: NONDETERMINISTIC_REPLAY, position: .Some(position.clone()), message, detected_at: now }))
+            }
         }
         r.returned(position)
     }

@@ -103,8 +103,8 @@ priv fn prune_in(tx: sql.Tx, retain: Retention, execution_id: str) -> bool needs
     e.prune(now)
     save_execution(tx, e)?
     let _ = tx.exec(sql"UPDATE executions SET params = '', context = '', parent_id = NULL, parent_position = NULL, detached = 0, pruned_at = ${e.pruned_at} WHERE sequence = ${sequence_of(tx, execution_id)?}")?
-    let _ = tx.exec(sql"DELETE FROM steps WHERE execution_id = $execution_id")?
-    let _ = tx.exec(sql"DELETE FROM waiters WHERE execution_id = $execution_id")?
+    delete_rows(tx, "steps", sql"execution_id = $execution_id")?
+    delete_rows(tx, "waiters", sql"execution_id = $execution_id")?
     if retain.policy_for(e.workflow_id).prune_own_stores {
         delete_own_stores(tx, execution_id, now)?
     }
@@ -120,7 +120,7 @@ priv struct StoreNameRow {
 /// and wait for its changes.
 priv fn delete_own_stores(tx: sql.Tx, execution_id: str, now: u64) needs { sql.Db } fails { sql.Error } {
     for store in tx.query_as<StoreNameRow>(sql"SELECT name FROM stores WHERE id = $execution_id")? {
-        let _ = tx.exec(sql"DELETE FROM stores WHERE name = ${store.name} AND id = $execution_id")?
+        delete_rows(tx, "stores", sql"name = ${store.name} AND id = $execution_id")?
         wake_waiters(tx, store_topic(StoreKey { name: store.name.clone(), id: execution_id.clone() }), now)?
     }
 }

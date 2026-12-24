@@ -210,7 +210,7 @@ The old code has to be available to the test, so a team has to keep each version
 - **Hidden host services.** The derive refuses names that start with `std.`. It accepts a service of the author's own that reads the clock and is not an activity.
 - **Example values.** If a workflow branches on a number or on text, the author has to implement `durable.Sample` to supply values for each branch.
 - **Endless loops.** A loop with no end has no full proof. The checker says that it found no broken rule within its limits.
-- **Speed.** Each different history is a separate path. We have not measured a long workflow.
+- **Speed.** Each different history is a separate path for the checker. The speed of the runtime is in the findings of [PLAN.md](PLAN.md#speed).
 
 ## Machine workflows
 

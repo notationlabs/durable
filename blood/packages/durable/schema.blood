@@ -22,6 +22,11 @@ namespace durable
 // Both read and write under the lock that `tx_write` takes, so an update can't
 // fall between the read and the registration. See `Stored` for how a layer creates
 // its tables.
+//
+// `bsqlite` 0.0.19 uses an index for a `SELECT`, but it reads the whole table for an
+// `UPDATE` or a `DELETE`, unless the condition is a rowid or the primary key of a table
+// `WITHOUT ROWID`. So a change finds its rows with a `SELECT` first. `bsqlite` also
+// doesn't use an index that has a `WHERE`.
 
 priv const TABLES: str = """
     CREATE TABLE IF NOT EXISTS executions (
@@ -54,7 +59,8 @@ priv const TABLES: str = """
     CREATE INDEX IF NOT EXISTS executions_next_claim ON executions(next_claim_at, execution_id);
     CREATE INDEX IF NOT EXISTS executions_workflow ON executions(workflow_id);
     CREATE INDEX IF NOT EXISTS executions_ended ON executions(updated_at) WHERE pruned_at IS NULL AND status IN ('completed', 'failed', 'cancelled');
-    CREATE UNIQUE INDEX IF NOT EXISTS executions_parent ON executions(parent_id, parent_position) WHERE parent_id IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS executions_child ON executions(parent_id, parent_position);
+    DROP INDEX IF EXISTS executions_parent;
     CREATE TABLE IF NOT EXISTS steps (
         sequence INTEGER PRIMARY KEY,
         execution_id TEXT NOT NULL,
@@ -150,9 +156,20 @@ pub fn insert_execution(tx: sql.Tx, e: ExecutionState) -> bool needs { sql.Db } 
     inserted == 1
 }
 
-/// The rowid of an execution. `bsqlite` uses an index to find it, and scans the whole
-/// table for an `UPDATE` with any other condition. The table has every execution that
-/// there ever was, because tombstones stay.
+@derive(sql.Row)
+priv struct RowidRow {
+    id: u64
+}
+
+/// Deletes the rows of `table` that match `condition`.
+priv fn delete_rows(tx: sql.Tx, table: str, condition: sql.Query) needs { sql.Db } fails { sql.Error } {
+    let name = sql.unsafe_raw(table)
+    for row in tx.query_as<RowidRow>(sql"SELECT rowid AS id FROM $name WHERE $condition")? {
+        let _ = tx.exec(sql"DELETE FROM $name WHERE rowid = ${row.id}")?
+    }
+}
+
+/// The rowid of an execution.
 priv fn sequence_of(tx: sql.Tx, execution_id: str) -> u64 needs { sql.Db } fails { sql.Error } {
     tx.scalar<u64>(sql"SELECT sequence FROM executions WHERE execution_id = $execution_id")?
 }
@@ -234,10 +251,17 @@ priv fn find_attempt(tx: sql.Tx, execution_id: str, record: StepRecord) -> Optio
 
 /// Whether a step with branches, of which the step at `position` is a part, is done.
 priv fn is_abandoned(tx: sql.Tx, execution_id: str, position: str) -> bool needs { sql.Db } fails { sql.Error } {
-    if !position.contains(".") {
-        return false
+    // The position in a branch is that of the step around it, the number of the branch
+    // and the number of the step in it, such as `3.0.1`.
+    let parts = position.split(".")
+    while parts.len() > 2 {
+        parts.truncate(parts.len() - 2)
+        let around = std.text.join(parts, ".")
+        if tx.scalar<i64>(sql"SELECT count(*) FROM steps WHERE execution_id = $execution_id AND position = $around AND done = 1")? > 0 {
+            return true
+        }
     }
-    tx.scalar<i64>(sql"SELECT count(*) FROM steps WHERE execution_id = $execution_id AND done = 1 AND substr($position, 1, length(position) + 1) = position || '.'")? > 0
+    false
 }
 
 /// Makes `wake_waiters` on `topic` wake the execution, until the step at
@@ -248,7 +272,7 @@ pub fn add_waiter(tx: sql.Tx, topic: str, execution_id: str, position: str) need
 
 /// Removes what the step and its branches wait for.
 priv fn remove_waiters(tx: sql.Tx, execution_id: str, position: str) needs { sql.Db } fails { sql.Error } {
-    let _ = tx.exec(sql"DELETE FROM waiters WHERE execution_id = $execution_id AND (position = $position OR substr(position, 1, length($position) + 1) = $position || '.')")?
+    delete_rows(tx, "waiters", sql"execution_id = $execution_id AND (position = $position OR substr(position, 1, length($position) + 1) = $position || '.')")?
 }
 
 /// Makes each execution that waits for `topic` due now. The waiters stay, because
@@ -282,7 +306,7 @@ pub fn started_topic(execution_id: str) -> str { "started:$execution_id" }
 /// for it wakes.
 pub fn save_ended(tx: sql.Tx, e: ExecutionState, now: u64) needs { sql.Db } fails { sql.Error } {
     save_execution(tx, e)?
-    let _ = tx.exec(sql"DELETE FROM waiters WHERE execution_id = ${e.execution_id}")?
+    delete_rows(tx, "waiters", sql"execution_id = ${e.execution_id}")?
     wake_waiters(tx, ended_topic(e.execution_id), now)?
 }
 
