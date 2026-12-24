@@ -215,9 +215,9 @@ pub fn StateContest.check(move c: StateContest) needs { std.r#test.Asserts, std.
     let broken = StateContest.broken(move c)
     if !broken.is_empty() {
         for what in broken {
-            std.sys.Stdio.eprintln("broken with several connections: $what")
+            std.sys.Stdio.eprintln("broken with several tasks: $what")
         }
-        std.r#test.fail_msg("The storage broke ${broken.len()} guarantees with several connections")
+        std.r#test.fail_msg("The storage broke ${broken.len()} guarantees with several tasks")
     }
 }
 

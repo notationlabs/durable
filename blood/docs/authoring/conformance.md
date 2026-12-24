@@ -15,7 +15,7 @@
 | `durable_conformance.children(.{})` | `registerJoinClientConformance` | Starting child workflows and joining them |
 | `durable_conformance.cancellation(.{})` | `registerCancellationClientConformance` | Requested and forced cancellation, also of children |
 | `durable_conformance.retention(.{})` | `registerRetentionClientConformance` | Which executions are pruned, and what is kept |
-| `durable_conformance.Contest`, `StateContest` | None | Several connections that claim work at the same moment |
+| `durable_conformance.Contest`, `StateContest` | None | Several tasks that claim work at the same moment |
 
 ## Running a suite
 
@@ -70,7 +70,7 @@ test "the runtime in memory keeps the guarantees for stores" {
 }
 ```
 
-## Connections that work at the same moment
+## Tasks that work at the same moment
 
 The TypeScript cases call two connections in turn. `Contest` lets several threads claim executions from the same file, and then checks that no execution was given to two of them:
 
@@ -86,6 +86,8 @@ test "several connections to a file share out the work" {
     }
 }
 ```
+
+In this test, each task has its own connection. `conformance_tests.blood` repeats it with a `File` that all tasks share, because the threads of a worker use the database in that way.
 
 ## What the suites don't test
 
