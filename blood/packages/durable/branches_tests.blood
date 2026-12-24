@@ -258,3 +258,29 @@ test "all of no branches returns, and a race of none fails" {
         })
     }
 }
+
+test "a run for one call enters only the branch of the call" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { History.Store(h.share()), Step.Live } {
+        Step.start(delivery_of("workflow", "{}"))
+        Step.use_threads(8)
+        Step.start_turn(0)
+        let found = Step.open_group(.All, 100, 8)?
+        assert found.order.len() == 100
+        assert Step.enter_branch(mut found, 42)
+        let waits = try {
+            if Step.begin("call", "Post.send")? is .Open(step) {
+                Step.before_call(step)?
+            }
+            false
+        } catch { Stopped.Waiting | Stopped.Cancelled => true }
+        assert waits
+        Step.branch_raised(mut found, 42)
+        Step.interrupt_group(mut found)
+        assert Step.end_turn(0, "").calls == 1
+
+        Step.start_turn(1)
+        assert Step.open_group(.All, 100, 8)?.order == [42]
+    }
+}

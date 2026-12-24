@@ -55,9 +55,8 @@ pub layer Stored: Executions, Leases, Heap, Children, Pruning needs { durable_db
         provide { durable_db.Over } { store_child(lease, position, child)? }
     }
     fn look(lease: Lease, position: str, join: JoinRequest) -> JoinTarget fails { LeaseLost, Infrastructure } {
-        provide { durable_db.Over } { look_at_target(lease, position, join.execution_id)? }
+        provide { durable_db.Over } { look_at_target(lease, position, join)? }
     }
-    fn is_checked() -> bool { false }
 
     fn prune(retain: Retention, limit: u64) -> PruneResult fails { Infrastructure } {
         provide { durable_db.Over } { prune_stored(retain, limit)? }
@@ -149,7 +148,7 @@ priv fn random_id() -> str needs { std.sys.Random } fails { Infrastructure } {
 
 priv fn seen_at(e: ExecutionState, now: u64) -> Execution {
     let outcome: Option<RunOutcome> = match e.status {
-        .Completed => .Some(.Completed(e.result.clone() ?? "null")),
+        .Completed => .Some(.Completed(e.result.clone() ?? "")),
         .Failed => .Some(.Failed(e.failure.clone() ?? Failure { name: "Unknown", value: "null" })),
         .Cancelled => .Some(if e.cancellation is .Some(c) {
             RunOutcome.Cancelled { reason: c.reason.clone(), source: c.source.clone() }
@@ -399,7 +398,7 @@ priv fn is_pruned(execution_id: str) -> bool needs { sql.Db } fails { Infrastruc
 
 priv fn read_latest_steps(execution_id: str) -> Vec<StepRecord> needs { sql.Db } fails { Infrastructure } {
     let rows = try {
-        sql"SELECT position, kind, request, attempt, done, result, wake_at, workflow_version, cancelled FROM steps WHERE execution_id = $execution_id ORDER BY sequence".query_as<StepRow>()?
+        sql"SELECT s.position, kind, request, s.attempt, done, result, wake_at, workflow_version, cancelled FROM steps AS s JOIN (SELECT position, max(attempt) AS attempt, min(sequence) AS began FROM steps WHERE execution_id = $execution_id GROUP BY position) AS latest ON s.position = latest.position AND s.attempt = latest.attempt WHERE s.execution_id = $execution_id ORDER BY latest.began".query_as<StepRow>()?
     } catch { e => fail storage_failed(e) }
     // A late delivery would take an empty history for a new execution, and repeat calls
     // that were recorded.
@@ -407,20 +406,8 @@ priv fn read_latest_steps(execution_id: str) -> Vec<StepRecord> needs { sql.Db }
         fail Infrastructure { message: "execution \"$execution_id\" was pruned" }
     }
     let latest: Vec<StepRecord> = []
-    let index: Map<str, u64> = Map.new()
     for row in move rows {
-        let record = row_record(move row)
-        match index.lookup(record.position) {
-            .Some(i) => {
-                if latest[i].attempt < record.attempt {
-                    latest[i] = move record
-                }
-            },
-            .None => {
-                index.insert(record.position.clone(), latest.len())
-                latest.push(move record)
-            },
-        }
+        latest.push(row_record(move row))
     }
     latest
 }

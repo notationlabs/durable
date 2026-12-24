@@ -4,7 +4,7 @@
 
 We should not translate the TypeScript API. In Durable for Blood, a workflow is an ordinary function. Durable records the service calls that it makes, and a checker can try every path through it, including worker crashes.
 
-We should build this form first. A second form, where the author writes a transition function, is possible but should wait until someone needs it.
+A second form, where the author writes a transition function, is possible but should wait until someone needs it. See [Machine workflows](#machine-workflows).
 
 The code in this folder is a prototype on Blood 0.0.19. [What we tested](#what-we-tested) separates what works from what we only expect.
 
@@ -27,7 +27,6 @@ The code in this folder is a prototype on Blood 0.0.19. [What we tested](#what-w
 | `examples/seats` | The Blood version of `holdSeats`, with its cleanup after a cancellation |
 | `examples/shipping` | Orders that start a shipment as a child, and wait for it |
 | `examples/stability` | The versions and patches of `placeOrder` from the TypeScript docs |
-| `probes/machine` | The second form, with a transition function |
 
 ## The programming model
 
@@ -180,7 +179,7 @@ Executions can be in progress when new code is deployed. `durable.upgrade` tries
 durable.upgrade(.{}, { => place_order.run("42") }, { => tries_again.run("42") }, { path, end => .. })
 ```
 
-It reports new code that doesn't fit an old journal. It also finds mistakes that neither version has on its own. Here the new version tries the courier again before it refunds:
+It reports new code that doesn't fit an old journal or the stored params. It also finds mistakes that neither version has on its own. Here the new version tries the courier again before it refunds:
 
 ```text
 sent a refunded order
@@ -215,47 +214,15 @@ The old code has to be available to the test, so a team has to keep each version
 
 ## Machine workflows
 
-Here the author writes the states, the events and the commands. `on` says where each event leads:
+We also tried a second form, and didn't choose it. The author writes a transition function from a state and an event to the next state and its commands. The runtime saves the state, so there is no replay, and `pkg/verify` can visit every state that can be reached.
 
-```blood
-fn on(w: Self, s: State, e: Event) -> Option<Next<State, Command>> {
-    match (s, e) {
-        (.Reserving, .Reserved) => .Some(Next { state: .Charging, run: [.Charge] }),
-        (.Shipping, .CourierLost) => .Some(Next { state: .Refunding, run: [.Refund] }),
-        ...
-    }
-}
-```
+It suits payments, orders and approvals that live for a very long time, and a loop with no end can be proved if its states repeat. We left it out for these reasons:
 
-The runtime saves the new state and its commands in the same transaction, and then runs the commands. There is no replay, so the length of the history does not affect the cost of a delivery.
+- Most workflows read better as a function. A transition function for a simple sequence is longer and harder to follow.
+- A state with a counter or a string has too many values to visit, so authors have to keep the data out of the checked state.
+- Saved states must still decode after a deploy, so replay stability becomes a state migration problem.
 
-(The enum names are shortened here. The full version is in [`order.blood`](probes/machine/order.blood).)
-
-The author also writes the rules, such as "a cancelled order has no unrefunded charge". Durable supplies the rest of the model, which is the part that is easy to get wrong:
-
-- each result that a command can have;
-- a worker that dies after a command took effect and before the result was recorded;
-- the repeated command after the crash, which has the same result only if the command is idempotent.
-
-`pkg/verify` then visits every state that can be reached. The same `on` function runs in production, so there is no separate specification to keep up to date.
-
-### What this does not solve
-
-- **The proof is about the model.** It covers the transitions, the declared outcomes and a limited number of crashes. It does not cover the code that performs a command, or an outcome that the author left out.
-- **Large state.** A state with a counter or a string has too many values to visit. Authors have to keep the data out of the checked state.
-- **Changed code.** Saved states must still decode after a deploy, so replay stability becomes a state migration problem.
-
-## Which form to recommend
-
-| | Direct | Machine |
-|---|---|---|
-| Good for | Sequences of calls, loops, agents | Payments, orders, approvals, very long lives |
-| Resumes by | Replaying the journal | Loading the state |
-| A deploy can break | The order of calls | The shape of the state |
-| Checked by | Trying every journal | Visiting every state |
-| A loop with no end | Checked up to a limit | Can be proved, if the states repeat |
-
-The machine form is not a replacement for the direct form. Most workflows read better as a function, and a transition function for a simple sequence is longer and harder to follow.
+The prototype was in `probes/machine`, up to commit `0584a41`.
 
 ## The runtime
 
@@ -284,7 +251,6 @@ Run `blood test` in this folder. All of the tests pass.
 - The checker tries each variant of a decision, and each value of a field in it.
 - With the generated `Recorded` layers and fake services, a run that dies continues without repeating a recorded call. It repeats a call that was not recorded.
 - `durable.upgrade` finds calls in another order, a changed argument, and a retry that sends a refunded order. It accepts a new call at the end.
-- The transition function form finds the same kinds of mistake.
 
 We checked the messages of the derives by hand, because code that does not compile cannot be a test here.
 
@@ -298,8 +264,6 @@ We checked the messages of the derives by hand, because code that does not compi
 - Executions are pruned after their retention period, by several processes at once, and stay as long as another execution needs them.
 
 **Not tested:** any storage except SQLite.
-
-**A limit of Blood that we found:** a clone of a generic value counts as a borrow of it. The transition function form needs a `snapshot` method in each workflow because of this. The main form does not, because its journal is not generic.
 
 ## Plan
 

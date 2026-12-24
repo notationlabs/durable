@@ -81,6 +81,12 @@ priv fn effect_plan(
             definite.push(one)
         }
         let lookup = find_lookup(s, ops, op, lookup_name)?
+        // The record of the effect can have a failure of either operation.
+        let either = op.sig.fails.clone()
+        for f in lookup.sig.fails {
+            either.push(f)
+        }
+        let _ = recorded_failures(s, name, either)?
         let input = std.meta.str_lit(mut b, "{}")
         for i in 0..op.sig.params.len() {
             let p = op.sig.params[i]
@@ -266,11 +272,8 @@ priv fn effect_attempt(
     }
     let is_lookup = op.sig.name == plan.lookup.sig.name
     let arms: Vec<std.meta.MatchArm> = []
-    for f in op.sig.fails {
+    for f in recorded_failures(s, op.sig.name, op.sig.fails)? {
         let failure = std.meta.def_info(s, f)
-        if failure.path == "durable.Stopped" {
-            continue
-        }
         let failure_ty = std.meta.named_ty(mut b, f)
         let failure_name = std.meta.str_lit(mut b, failure.name)
         for (pat, value) in failure_patterns(s, mut b, f)? {
@@ -305,17 +308,15 @@ priv fn effect_outcomes(
     others: std.meta.Expr,
 ) -> std.meta.Expr fails { std.meta.Refused } {
     let is_lookup = op.sig.name == plan.lookup.sig.name
-    let failures: Vec<std.meta.Def> = op.sig.fails.clone()
-    failures.sort_by { x, y => std.meta.def_info(s, x).path.cmp(std.meta.def_info(s, y).path) }
     let outcomes = others
     let can_be_unknown = false
-    for f in failures {
+    for f in recorded_failures(s, op.sig.name, op.sig.fails)? {
         let failure = std.meta.def_info(s, f)
         if is_certain(plan, failure, is_lookup) {
             let failure_ty = std.meta.named_ty(mut b, f)
             let failure_name = std.meta.str_lit(mut b, failure.name)
             outcomes = generic_call(s, mut b, "durable.failed_outcomes", [failure_ty], [failure_name, outcomes])?
-        } else if failure.path != "durable.Stopped" && failure.path != "durable.RequestMismatch" {
+        } else if failure.path != "durable.RequestMismatch" {
             can_be_unknown = true
         }
     }
@@ -359,7 +360,7 @@ priv fn effect_bodies(
     } else {
         generic_call(s, mut b, "durable.ok_outcomes", [ret], [])?
     }
-    let idempotent = std.meta.bool_lit(mut b, op_is_idempotent(op)?)
+    let idempotent = std.meta.bool_lit(mut b, op_flag(op, "idempotent")?)
     let outcomes = effect_outcomes(s, mut b, plan, op, results)?
     let asked = propagate(mut b, generic_call(s, mut b, "durable.ask_perform", [], [call_local, reached, idempotent, attempts, outcomes])?)
     let checked = effect_body(s, mut b, plan, call, asked_lookup, asked, failures, ret, is_unit)?

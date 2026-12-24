@@ -299,21 +299,30 @@ priv fn run_branches(mut group: Group, run: u64 -> () fails E) needs { Step } fa
     if group.is_cancelled() {
         // The branches still run, for the variables that they set. What is raised
         // first counts, whatever the branches raise.
-        defer run_from(mut group, 0, run)?
+        defer run_range(mut group, 0, group.order.len(), run)?
         fail Stopped.Cancelled
     }
-    run_from(mut group, 0, run)?
+    run_range(mut group, 0, group.order.len(), run)?
 }
 
-/// Runs the branches from number `k` of the order. A closure's failure can't be
-/// caught in Blood, so the next branches run in a `defer`, whatever this one
-/// raises. The first failure is the one that is raised in the end.
-priv fn run_from(mut group: Group, k: u64, run: u64 -> () fails E) needs { Step } fails { E, Stopped } {
-    if k == group.order.len() {
+/// Runs the branches from number `from` of the order up to number `to`. A closure's
+/// failure can't be caught in Blood, so the later branches run in a `defer`, whatever
+/// the earlier ones raise. The first failure is the one that is raised in the end.
+///
+/// It halves the range instead of taking one branch at a time. Each level of the
+/// recursion adds a step to every call of `run`, and with a level for each branch most
+/// of the time went there.
+priv fn run_range(mut group: Group, from: u64, to: u64, run: u64 -> () fails E) needs { Step } fails { E, Stopped } {
+    if from == to {
         return
     }
-    defer run_from(mut group, k + 1, run)?
-    let branch = group.order[k]
+    if to - from > 1 {
+        let middle = from + (to - from) / 2
+        defer run_range(mut group, middle, to, run)?
+        run_range(mut group, from, middle, run)?
+        return
+    }
+    let branch = group.order[from]
     if Step.enter_branch(mut group, branch) {
         {
             errdefer Step.branch_raised(mut group, branch)

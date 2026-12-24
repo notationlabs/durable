@@ -9,11 +9,53 @@ pub struct InvalidParams {
     pub reason: str
 }
 
-pub fn param<T: std.Json>(delivery: Delivery, name: str) -> T fails { InvalidParams } {
-    let params = std.json.Cursor.new(std.bytes.of_str(delivery.params))
-    try { params.field(name)?.decode<T>()? } catch {
-        std.json.Bad { .. } => fail InvalidParams { param: name.clone(), reason: "it is missing, or has another type" },
+/// The stored params of an execution that has begun don't fit the workflow any more.
+pub const PARAMS_SCHEMA_CHANGED: str = "PARAMS_SCHEMA_CHANGED"
+
+/// Reads an argument of the workflow. If it doesn't fit, an execution that has begun is
+/// parked, because a deploy must have changed the workflow. One without steps fails,
+/// because it was triggered with the wrong params.
+pub fn param<T: std.Json>(delivery: Delivery, name: str, is_option: bool) -> T needs { Step } fails { InvalidParams, Stopped } {
+    try { find_param<T>(delivery.params, name, is_option)? } catch {
+        std.json.Bad { .. } => {
+            if Step.has_records() {
+                Step.diverge(PARAMS_SCHEMA_CHANGED, unfit_param(name))?
+            }
+            fail InvalidParams { param: name.clone(), reason: MISSING_OR_OTHER_TYPE }
+        },
     }
+}
+
+/// The delivery that a run of the checker stands for. The first run on a path has the
+/// arguments of the trigger, and later code gets the same ones.
+pub fn trial_delivery(given: str) -> Delivery needs { Explorer } {
+    delivery_of("workflow", Explorer.params(given))
+}
+
+/// Like `param`, for the checker. It parks every execution, so that a deploy that would
+/// fail one without steps is a mistake too.
+pub fn trial_param<T: std.Json>(delivery: Delivery, name: str, is_option: bool) -> T needs { Step } fails { Stopped } {
+    try { find_param<T>(delivery.params, name, is_option)? } catch {
+        std.json.Bad { .. } => {
+            Step.diverge(PARAMS_SCHEMA_CHANGED, unfit_param(name))?
+            fail Stopped.Waiting
+        },
+    }
+}
+
+priv const MISSING_OR_OTHER_TYPE: str = "it is missing, or has another type"
+
+priv fn unfit_param(name: str) -> str {
+    "The stored param `$name` doesn't fit the workflow: $MISSING_OR_OTHER_TYPE"
+}
+
+/// A missing param is `.None` if it is an `Option`, as after a deploy that adds it.
+priv fn find_param<T: std.Json>(params: str, name: str, is_option: bool) -> T fails { std.json.Bad } {
+    let found = try std.json.Cursor.new(std.bytes.of_str(params)).field(name)
+    if is_option && found.is_err() {
+        return std.json.decode<T>("null")?
+    }
+    found?.decode<T>()?
 }
 
 /// `others`, which is a JSON object, with one more field.
@@ -51,7 +93,7 @@ pub fn conclude(record: str) -> RunOutcome needs { Step } fails { LeaseLost, Inf
                 // The workflow raised it itself.
                 .Failed(Failure { name: "Stopped", value: "{}" })
             } else if name == "ok" {
-                .Completed(if value.is_empty() { "null" } else { value })
+                .Completed(value)
             } else {
                 .Failed(Failure { name, value })
             }

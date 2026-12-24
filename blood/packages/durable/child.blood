@@ -51,7 +51,6 @@ namespace durable
         ok_outcomes,
         unit_outcomes,
         failed_outcomes,
-        no_outcomes,
         sample_some,
         sample_none,
         own,
@@ -82,14 +81,12 @@ priv fn child_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
         _ => fail std.meta.Refused { field: "", reason: "this derive goes on a workflow" },
     }
     let failures: Vec<std.meta.Def> = []
-    for f in sig.fails {
-        let path = std.meta.def_info(s, f).path.clone()
+    for f in recorded_failures(s, info.name, sig.fails)? {
         // A parent couldn't tell a `JoinError` of its child from its own.
-        if path != "durable.Stopped" && path != "durable.JoinError" {
+        if std.meta.def_info(s, f).path != "durable.JoinError" {
             failures.push(f)
         }
     }
-    failures.sort_by { x, y => std.meta.def_info(s, x).path.cmp(std.meta.def_info(s, y).path) }
     let shape = ChildShape {
         id: info.name.replace("_", "-"),
         ret: sig.return_type,
@@ -191,9 +188,6 @@ priv fn join_expr(
         let failure_ty = std.meta.named_ty(mut b, f)
         possible = generic_call(s, mut b, "durable.failed_outcomes", [failure_ty], [name, possible])?
     }
-    let is_checked = op_call(mut b, std.meta.declared_use(s, "durable.Children")?, "is_checked", [])
-    let none_needed = generic_call(s, mut b, "durable.no_outcomes", [], [])?
-    possible = std.meta.if_expr(mut b, is_checked, possible, none_needed)
 
     let id = std.meta.str_lit(mut b, shape.id)
     let child = std.meta.local(mut b, "child")

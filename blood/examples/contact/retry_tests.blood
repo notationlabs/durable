@@ -96,6 +96,6 @@ test "a workflow without steps completes" {
     provide { durable.Checker } {
         let placed = place.deliver(durable.delivery_of("place", place.params("x", 2)))?
         assert place.result(placed)? == "x 2"
-        assert ping.deliver(durable.delivery_of("ping", "{}"))? is .Completed("null")
+        assert ping.deliver(durable.delivery_of("ping", "{}"))? is .Completed("")
     }
 }

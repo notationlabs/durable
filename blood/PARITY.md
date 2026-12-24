@@ -15,6 +15,7 @@
 | `event.params` | The arguments of the function | Works |
 | `logger` | The service `durable.Log` | Works, but has no test |
 | `createWorkflowRouter` | A layer for `durable.Router`, with a `match` on the workflow ID | Works |
+| Stored params after a deploy | A new param of the type `Option` is `.None`. Other params that don't fit park an execution that has begun, with the code `PARAMS_SCHEMA_CHANGED` | Works |
 | Typed params of a trigger | `sync_contact.params(..)` | Works |
 | The result or error that a caller receives | `sync_contact.result(outcome)?` | Works |
 | Custom errors with `registerErrorClass` | `fails`, and `@derive(std.Json)` | Works, with nothing to register |
@@ -24,7 +25,7 @@
 | `NONDETERMINISTIC_REPLAY` | The same | Works. `clearDivergence` belongs to the runtime |
 | `PATCH_IN_COMBINATOR` | The same code, but it parks the execution | Works |
 | Step keys, keyless steps, `requireStepKeys` | Positions | Not needed |
-| Hand-over at a delivery's deadline | `Delivery.hand_over_at` | Works |
+| `handOverAfter` of the Cloudflare runtime | None | Missing. A delivery runs until the workflow waits or ends |
 
 ## Concurrency
 
@@ -94,7 +95,7 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 | No equivalent | A layer for `durable.Outside` says what changes the stores, and `durable.check` tries it at every point | Works |
 | No equivalent | `durable.check` with branches tries each order in which calls can return | Works. See `lost_calls` and `merge_orders` in `CheckOptions` for its limits |
 | No equivalent | `durable.check` tries every path | Works for each kind of step, also in branches, and for cancellations |
-| No equivalent | `durable.upgrade` tries a deploy at every point | Works for the same steps |
+| No equivalent | `durable.upgrade` tries a deploy at every point | Works for the same steps, and for changed params |
 
 ## Runtime
 
