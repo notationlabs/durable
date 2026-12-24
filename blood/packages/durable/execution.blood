@@ -1,0 +1,305 @@
+namespace durable
+
+// The rules for leases, wakes and outcomes, as functions on the state of one
+// execution. They don't touch storage or the clock, so that the storage and the
+// model in lease_model_tests.blood run the same code. Each has a counterpart in
+// packages/core/src/lib/execution-state.ts.
+
+/// An execution as it is stored. A storage applies each change below in one
+/// atomic write.
+///
+/// `status` is the status between deliveries, so it is never `Running`. Use
+/// `status_at` for the status that a user sees.
+@derive(Eq, Hash, sql.Row)
+pub struct ExecutionState {
+    pub execution_id: str
+    pub workflow_id: str
+    /// A JSON object with sorted keys, so that equal params have equal text.
+    pub params: str
+    pub context: str
+    pub status: Status
+    /// The JSON that a completed execution returned.
+    pub result: Option<str>
+    pub failure: Option<Failure>
+    pub admitted_at: u64
+    pub updated_at: u64
+    /// The earliest of the wakes that no lease covers.
+    pub due_at: Option<u64>
+    /// The earliest of the wakes that the current lease covers. They stay pending
+    /// until the lease is acknowledged.
+    pub claimed_due_at: Option<u64>
+    /// The highest token that was issued, or 0.
+    pub lease_token: u64
+    /// Set while the lease with `lease_token` is held. A lease that has expired is
+    /// still held, until a later claim issues a higher token.
+    pub lease_expires_at: Option<u64>
+    /// Deliveries in a row that ended with a release or an expired lease. A held
+    /// lease that has expired isn't counted yet.
+    pub unacknowledged: u64
+    /// Like `unacknowledged`, but without the releases.
+    pub expired: u64
+    /// When a released execution can be claimed again.
+    pub redeliver_at: Option<u64>
+    pub workflow_version: Option<u64>
+    /// While it is set, wakes stay pending and don't deliver the execution.
+    pub divergence: Option<Divergence>
+}
+
+/// The delay after one delivery that wasn't acknowledged. It doubles with each
+/// one after that, up to `REDELIVERY_DELAY_MAX`.
+pub const REDELIVERY_DELAY_BASE: u64 = 1_000
+
+pub const REDELIVERY_DELAY_MAX: u64 = 300_000
+
+pub fn redelivery_delay(unacknowledged: u64) -> u64 {
+    if unacknowledged == 0 {
+        return 0
+    }
+    // The ninth doubling passes the maximum.
+    let doublings = std.num.min(unacknowledged - 1, 9)
+    std.num.min(REDELIVERY_DELAY_BASE << doublings, REDELIVERY_DELAY_MAX)
+}
+
+priv fn earliest(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(std.num.min(x, y)),
+        (.Some(x), .None) => .Some(x),
+        (.None, y) => y,
+    }
+}
+
+/// A new execution, which is due now.
+pub fn ExecutionState.admitted(execution_id: str, workflow_id: str, params: str, context: str, now: u64) -> ExecutionState {
+    ExecutionState {
+        execution_id: execution_id.clone(),
+        workflow_id: workflow_id.clone(),
+        params: params.clone(),
+        context: context.clone(),
+        status: .Admitted,
+        result: .None,
+        failure: .None,
+        admitted_at: now,
+        updated_at: now,
+        due_at: .Some(now),
+        claimed_due_at: .None,
+        lease_token: 0,
+        lease_expires_at: .None,
+        unacknowledged: 0,
+        expired: 0,
+        redeliver_at: .None,
+        workflow_version: .None,
+        divergence: .None,
+    }
+}
+
+pub fn Status.is_terminal(s: Status) -> bool {
+    s is .Completed | .Failed | .Cancelled
+}
+
+/// The status as TypeScript, the HTTP API and the storage write it.
+pub fn Status.as_str(s: Status) -> str {
+    match s {
+        .Admitted => "admitted",
+        .Running => "running",
+        .Suspended => "suspended",
+        .Completed => "completed",
+        .Failed => "failed",
+        .Cancelled => "cancelled",
+    }
+}
+
+pub fn Status.parse(text: str) -> Option<Status> {
+    match text {
+        "admitted" => .Some(.Admitted),
+        "running" => .Some(.Running),
+        "suspended" => .Some(.Suspended),
+        "completed" => .Some(.Completed),
+        "failed" => .Some(.Failed),
+        "cancelled" => .Some(.Cancelled),
+        _ => .None,
+    }
+}
+
+/// `Running` while a lease is live, and `status` otherwise.
+pub fn ExecutionState.status_at(e: ExecutionState, now: u64) -> Status {
+    if e.lease_expires_at is .Some(at) && at > now { .Running } else { e.status }
+}
+
+/// 1 if a lease is held and has expired, which is a delivery that has ended but
+/// isn't counted yet.
+priv fn uncounted(e: ExecutionState, now: u64) -> u64 {
+    if e.lease_expires_at is .Some(at) && at <= now { 1 } else { 0 }
+}
+
+pub fn ExecutionState.unacknowledged_at(e: ExecutionState, now: u64) -> u64 {
+    e.unacknowledged + uncounted(e, now)
+}
+
+pub fn ExecutionState.expired_at(e: ExecutionState, now: u64) -> u64 {
+    e.expired + uncounted(e, now)
+}
+
+/// The earliest time when the execution can be claimed. It doesn't depend on the
+/// clock, so a storage can index it.
+pub fn ExecutionState.next_claim_at(e: ExecutionState) -> Option<u64> {
+    if e.status.is_terminal() || e.divergence.is_some() {
+        return .None
+    }
+    let due = earliest(e.due_at, e.claimed_due_at) ?? return .None
+    if e.lease_expires_at is .Some(at) {
+        // Once the lease expires, the delivery counts as unacknowledged.
+        return .Some(std.num.max(due, at + redelivery_delay(e.unacknowledged + 1)))
+    }
+    .Some(std.num.max(due, e.redeliver_at ?? 0))
+}
+
+/// Whether `lease` is the current one. Expiry alone doesn't end a lease.
+pub fn ExecutionState.is_held_by(e: ExecutionState, lease: Lease) -> bool {
+    e.lease_expires_at.is_some() && e.execution_id == lease.execution_id && e.lease_token == lease.token
+}
+
+/// What a claim did to an execution that was due.
+@derive(Eq)
+pub enum Claim {
+    Leased(Lease)
+    /// The execution reached the delivery limit and has failed. `deliveries` is
+    /// the number of deliveries that ended with an expired lease.
+    Exhausted { deliveries: u64 }
+}
+
+/// Issues the next lease. The caller checks first that `next_claim_at` has
+/// passed. `max_expired` is the delivery limit.
+pub fn ExecutionState.claim(mut e: ExecutionState, now: u64, duration: u64, max_expired: Option<u64>) -> Claim {
+    let took_over = e.lease_expires_at.is_some()
+    let expired = e.expired + (if took_over { 1 } else { 0 })
+    if took_over && max_expired is .Some(max) && expired >= max {
+        end_delivery(mut e, now)
+        e.status = .Failed
+        e.failure = .Some(delivery_limit_reached(expired))
+        e.due_at = .None
+        return .Exhausted { deliveries: expired }
+    }
+    if took_over {
+        e.unacknowledged += 1
+    }
+    e.expired = expired
+    e.claimed_due_at = earliest(e.due_at, e.claimed_due_at)
+    e.due_at = .None
+    e.lease_token += 1
+    e.lease_expires_at = .Some(now + duration)
+    e.redeliver_at = .None
+    .Leased(Lease { execution_id: e.execution_id.clone(), token: e.lease_token, expires_at: now + duration })
+}
+
+/// The failure of an execution that reached the delivery limit. No workflow code
+/// runs for it, so a workflow can't handle it.
+pub fn delivery_limit_reached(deliveries: u64) -> Failure {
+    let message = "Execution failed after $deliveries consecutive deliveries ended with an expired lease"
+    Failure {
+        name: "DeliveryLimitError",
+        value: "{\"code\":\"DELIVERY_LIMIT_REACHED\",\"deliveries\":$deliveries,\"message\":${std.json.encode(message)}}",
+    }
+}
+
+priv fn end_delivery(mut e: ExecutionState, now: u64) {
+    e.claimed_due_at = .None
+    e.lease_expires_at = .None
+    e.unacknowledged = 0
+    e.expired = 0
+    e.redeliver_at = .None
+    e.divergence = .None
+    e.updated_at = now
+}
+
+pub fn ExecutionState.renew(mut e: ExecutionState, lease: Lease, now: u64, duration: u64) -> Lease fails { LeaseLost } {
+    if !e.is_held_by(lease) {
+        fail LeaseLost {}
+    }
+    e.lease_expires_at = .Some(now + duration)
+    Lease { execution_id: lease.execution_id.clone(), token: lease.token, expires_at: now + duration }
+}
+
+/// Ends a delivery without an outcome. The next one waits for the redelivery
+/// delay.
+pub fn ExecutionState.release(mut e: ExecutionState, lease: Lease, now: u64) fails { LeaseLost } {
+    if !e.is_held_by(lease) {
+        fail LeaseLost {}
+    }
+    e.due_at = earliest(e.due_at, e.claimed_due_at)
+    e.claimed_due_at = .None
+    e.lease_expires_at = .None
+    e.unacknowledged += 1
+    e.redeliver_at = .Some(now + redelivery_delay(e.unacknowledged))
+}
+
+/// Records how a delivery ended, and ends its lease.
+pub fn ExecutionState.acknowledge(mut e: ExecutionState, lease: Lease, outcome: RunOutcome, now: u64) fails { LeaseLost } {
+    if !e.is_held_by(lease) {
+        fail LeaseLost {}
+    }
+    if outcome is .Diverged(divergence) {
+        // The wakes stay pending, for the delivery after the divergence is cleared.
+        e.due_at = earliest(e.due_at, e.claimed_due_at)
+        e.claimed_due_at = .None
+        e.lease_expires_at = .None
+        e.redeliver_at = .None
+        e.divergence = .Some(Divergence { detected_at: now, ..divergence.clone() })
+        e.updated_at = now
+        return
+    }
+    end_delivery(mut e, now)
+    if outcome is .Suspended(wake_at) {
+        // A wake that came during the delivery is still in `due_at`.
+        e.status = .Suspended
+        e.due_at = earliest(e.due_at, wake_at)
+        return
+    }
+    e.due_at = .None
+    match outcome {
+        .Completed(result) => {
+            e.status = .Completed
+            e.result = .Some(result.clone())
+        },
+        .Failed(failure) => {
+            e.status = .Failed
+            e.failure = .Some(failure.clone())
+        },
+        _ => e.status = .Cancelled,
+    }
+}
+
+/// Makes the execution due at `at`, unless it is due earlier. Answers `false` if
+/// it has ended, and changes nothing.
+pub fn ExecutionState.wake(mut e: ExecutionState, at: u64, now: u64) -> bool {
+    if e.status.is_terminal() {
+        return false
+    }
+    e.due_at = earliest(e.due_at, .Some(at))
+    e.updated_at = now
+    true
+}
+
+/// Notes that the holder of the lease stored a new step record. A step that is
+/// done resets the counts of failed deliveries. A step that isn't done doesn't,
+/// because each delivery that reaches a wait can store one.
+pub fn ExecutionState.stored_step(mut e: ExecutionState, record: StepRecord) {
+    if e.workflow_version.is_none() {
+        e.workflow_version = .Some(record.workflow_version)
+    }
+    if record.done {
+        e.unacknowledged = 0
+        e.expired = 0
+    }
+}
+
+/// Removes the divergence and makes the execution due now. Answers `false` if it
+/// has no divergence.
+pub fn ExecutionState.clear_divergence(mut e: ExecutionState, now: u64) -> bool {
+    if e.divergence.is_none() {
+        return false
+    }
+    e.divergence = .None
+    e.due_at = earliest(e.due_at, .Some(now))
+    e.updated_at = now
+    true
+}

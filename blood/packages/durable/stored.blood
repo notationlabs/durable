@@ -1,0 +1,329 @@
+namespace durable
+
+/// Keeps executions in a `sql.Db`, and creates the tables that are missing. The
+/// database can be a file that several processes share.
+///
+/// Another part of Durable that has tables of its own is another layer over the
+/// same `sql.Db`. It uses the functions in schema.blood to change an execution in
+/// the same transaction as its own tables.
+pub layer Stored: Executions, Leases, Heap needs { sql.Db, Clock, std.sys.Random } fails { Infrastructure } {
+    let _ready: bool = create_tables()?
+
+    fn trigger(trigger: Trigger) -> TriggerAck fails { TriggerError, Infrastructure } { store_trigger(trigger)? }
+    fn poll(execution_id: str) -> Option<Execution> fails { Infrastructure } { read_execution(execution_id)? }
+    fn list(request: ListRequest) -> ExecutionPage fails { ListRequestError, Infrastructure } { read_page(request)? }
+    fn clear_divergence(execution_id: str) -> Option<bool> fails { Infrastructure } { store_cleared(execution_id)? }
+
+    fn claim_due(request: ClaimRequest) -> Claimed fails { Infrastructure } { store_claims(request)? }
+    fn renew(lease: Lease, lease_ms: u64) -> Lease fails { LeaseLost, Infrastructure } { store_renewal(lease, lease_ms)? }
+    fn release(lease: Lease) fails { LeaseLost, Infrastructure } { store_release(lease)? }
+    fn acknowledge(lease: Lease, outcome: RunOutcome) fails { LeaseLost, Infrastructure } { store_outcome(lease, outcome)? }
+
+    fn read_steps(execution_id: str) -> Vec<StepRecord> fails { Infrastructure } { read_latest_steps(execution_id)? }
+    fn write_step(lease: Lease, record: StepRecord) -> StepRecord fails { LeaseLost, Infrastructure } { store_step(lease, record)? }
+}
+
+/// The JSON object in `text` with its keys sorted, at each level, and without
+/// spaces. `.None` if it isn't an object.
+priv fn canonical_object(text: str) -> Option<str> {
+    let value = (try std.json.Value.parse(text)).ok() ?? return .None
+    if !value.is_object() {
+        return .None
+    }
+    .Some(sorted(value).encode())
+}
+
+priv fn sorted(value: std.json.Value) -> std.json.Value {
+    match value {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                out.push(sorted(items.get(i)))
+            }
+            std.json.Value.List { items: out.items.clone() }
+        },
+        .Object { keys, values } => {
+            let order: Vec<(str, u64)> = []
+            for i in 0..keys.len() {
+                order.push((keys.get(i).clone(), i))
+            }
+            order.sort_by { a, b => a.0.cmp(b.0) }
+            let out = std.json.ObjectBuilder.new()
+            for (key, i) in order {
+                out.push(key, sorted(values.get(i)))
+            }
+            std.json.ObjectBuilder.finish(move out)
+        },
+        _ => value.clone(),
+    }
+}
+
+priv fn store_trigger(trigger: Trigger) -> TriggerAck needs { sql.Db, Clock, std.sys.Random } fails { TriggerError, Infrastructure } {
+    if trigger.workflow_id.is_empty() {
+        fail TriggerError { code: .InvalidExecutionEvent, message: "workflow_id must not be empty" }
+    }
+    if trigger.execution_id is .Some(id) && id.is_empty() {
+        fail TriggerError { code: .InvalidExecutionEvent, message: "execution_id must not be empty" }
+    }
+    if trigger.idempotent && trigger.execution_id.is_none() {
+        fail TriggerError { code: .IdempotentTriggerRequiresId, message: "An idempotent trigger requires an execution_id" }
+    }
+    let params = canonical_object(trigger.params) ?? return fail TriggerError { code: .InvalidExecutionEvent, message: "params must be a JSON object" }
+    let context = canonical_object(trigger.context) ?? return fail TriggerError { code: .InvalidExecutionEvent, message: "context must be a JSON object" }
+    let id = match trigger.execution_id {
+        .Some(id) => id.clone(),
+        .None => random_id()?,
+    }
+    let state = ExecutionState.admitted(id, trigger.workflow_id, params, context, Clock.now())
+    // The insert and the read of an execution that has the ID share a transaction,
+    // so of two equal triggers at the same time one finds the other's execution.
+    let found = try {
+        sql.tx_write { tx =>
+            if insert_execution(tx, state)? { .None } else { load_execution(tx, id)? }
+        }?
+    } catch { e => fail storage_failed(e) }
+    let .Some(earlier) = found else {
+        return TriggerAck { execution_id: id, existing: false }
+    }
+    if !trigger.idempotent {
+        fail TriggerError { code: .ExecutionIdConflict, message: "Execution \"$id\" already exists" }
+    }
+    if earlier.workflow_id != trigger.workflow_id || earlier.params != params {
+        fail TriggerError { code: .ExecutionRequestMismatch, message: "Execution \"$id\" was admitted with a different workflow ID or params" }
+    }
+    TriggerAck { execution_id: id, existing: true }
+}
+
+priv fn random_id() -> str needs { std.sys.Random } fails { Infrastructure } {
+    let id = std.Uuid.v4() catch { _ => fail Infrastructure { message: "the system has no random bytes" } }
+    "$id"
+}
+
+priv fn seen_at(e: ExecutionState, now: u64) -> Execution {
+    let outcome: Option<RunOutcome> = match e.status {
+        .Completed => .Some(.Completed(e.result ?? "null")),
+        .Failed => .Some(.Failed(e.failure ?? Failure { name: "Unknown", value: "null" })),
+        .Cancelled => .Some(.Cancelled),
+        _ => .None,
+    }
+    Execution {
+        execution_id: e.execution_id.clone(),
+        workflow_id: e.workflow_id.clone(),
+        params: e.params.clone(),
+        context: e.context.clone(),
+        status: e.status_at(now),
+        outcome,
+        admitted_at: e.admitted_at,
+        updated_at: e.updated_at,
+        unacknowledged_deliveries: e.unacknowledged_at(now),
+        expired_deliveries: e.expired_at(now),
+        workflow_version: e.workflow_version,
+        divergence: e.divergence.clone(),
+    }
+}
+
+priv fn read_execution(execution_id: str) -> Option<Execution> needs { sql.Db, Clock } fails { Infrastructure } {
+    let found = try {
+        sql"SELECT ${state_columns()} FROM executions WHERE execution_id = $execution_id".query_opt<ExecutionState>()?
+    } catch { e => fail storage_failed(e) }
+    if found is .Some(e) { .Some(seen_at(e, Clock.now())) } else { .None }
+}
+
+@derive(sql.Row)
+priv struct SequenceRow {
+    execution_id: str
+    sequence: u64
+}
+
+priv const MAX_LIST_LIMIT: u64 = 1_000
+
+priv fn read_page(request: ListRequest) -> ExecutionPage needs { sql.Db, Clock } fails { ListRequestError, Infrastructure } {
+    if request.limit == 0 {
+        fail ListRequestError { message: "limit must be a positive integer" }
+    }
+    let limit = std.num.min(request.limit, MAX_LIST_LIMIT)
+    let before = std.i64.MAX.to_u64()
+    if request.cursor is .Some(text) {
+        before = std.num.parse_u64(text) ?? fail ListRequestError { message: "cursor is not a list cursor" }
+        if before > std.i64.MAX.to_u64() {
+            fail ListRequestError { message: "cursor is not a list cursor" }
+        }
+    }
+    let now = Clock.now()
+    let filters: Vec<sql.Query> = [sql"sequence < $before"]
+    if request.workflow_id is .Some(id) {
+        filters.push(sql"workflow_id = $id")
+    }
+    if request.status is .Some(status) {
+        filters.push(if status is .Running {
+            sql"lease_expires_at > $now"
+        } else {
+            sql"status = ${status.as_str()} AND (lease_expires_at IS NULL OR lease_expires_at <= $now)"
+        })
+    }
+    if request.diverged is .Some(diverged) {
+        filters.push(if diverged { sql"divergence IS NOT NULL" } else { sql"divergence IS NULL" })
+    }
+    let matching = sql.where_all(filters.view_of())
+    // One more than the limit shows whether there is another page. The executions
+    // and their sequence numbers come from one snapshot.
+    let fetched = limit + 1
+    let (states, sequences) = try {
+        sql.tx { tx =>
+            let states = tx.query_as<ExecutionState>(sql"SELECT ${state_columns()} FROM executions $matching ORDER BY sequence DESC LIMIT $fetched")?
+            let sequences = tx.query_as<SequenceRow>(sql"SELECT execution_id, sequence FROM executions $matching ORDER BY sequence DESC LIMIT $fetched")?
+            (move states, move sequences)
+        }?
+    } catch { e => fail storage_failed(e) }
+    let executions: Vec<Execution> = []
+    for i in 0..std.num.min(limit, states.len()) {
+        executions.push(seen_at(states[i], now))
+    }
+    let cursor: Option<str> = if sequences.len() > limit { .Some("${sequences[limit - 1].sequence}") } else { .None }
+    ExecutionPage { executions, cursor }
+}
+
+priv fn store_cleared(execution_id: str) -> Option<bool> needs { sql.Db, Clock } fails { Infrastructure } {
+    let now = Clock.now()
+    try {
+        sql.tx_write { tx =>
+            match load_execution(tx, execution_id)? {
+                .None => .None,
+                .Some(found) => {
+                    let e = found.clone()
+                    let cleared = e.clear_divergence(now)
+                    if cleared {
+                        save_execution(tx, e)?
+                    }
+                    .Some(cleared)
+                },
+            }
+        }?
+    } catch { e => fail storage_failed(e) }
+}
+
+priv fn due_executions(request: ClaimRequest, now: u64) -> sql.Query {
+    let filters: Vec<sql.Query> = [sql"next_claim_at <= $now"]
+    if !request.filter.execution_ids.is_empty() {
+        filters.push(sql"execution_id IN ${sql.list(request.filter.execution_ids.view_of())}")
+    }
+    if !request.filter.workflow_ids.is_empty() {
+        filters.push(sql"workflow_id IN ${sql.list(request.filter.workflow_ids.view_of())}")
+    }
+    sql"SELECT execution_id FROM executions ${sql.where_all(filters.view_of())} ORDER BY next_claim_at, execution_id LIMIT ${request.limit}"
+}
+
+priv fn store_claims(request: ClaimRequest) -> Claimed needs { sql.Db, Clock } fails { Infrastructure } {
+    try {
+        // An idle dispatcher asks all the time, so look before taking the lock that
+        // every writer needs.
+        if due_executions(request, Clock.now()).query_as<IdRow>()?.is_empty() {
+            return Claimed { deliveries: [], exhausted: [] }
+        }
+        sql.tx_write { tx => claim_in(tx, request)? }?
+    } catch { e => fail storage_failed(e) }
+}
+
+priv fn claim_in(tx: sql.Tx, request: ClaimRequest) -> Claimed needs { sql.Db, Clock } fails { sql.Error } {
+    // The clock is read under the write lock. Otherwise a claim that waited for the
+    // lock would issue a lease that is already partly over.
+    let now = Clock.now()
+    let deliveries: Vec<Delivery> = []
+    let exhausted: Vec<Exhausted> = []
+    for due in tx.query_as<IdRow>(due_executions(request, now))? {
+        let e = load_execution(tx, due.execution_id)? ?? continue
+        match e.claim(now, request.lease_ms, request.max_expired_deliveries) {
+            .Leased(lease) => {
+                save_execution(tx, e)?
+                deliveries.push(Delivery {
+                    workflow_id: e.workflow_id.clone(),
+                    lease: lease.clone(),
+                    params: e.params.clone(),
+                    context: e.context.clone(),
+                })
+            },
+            .Exhausted { deliveries: count } => {
+                save_ended(tx, e, now)?
+                exhausted.push(Exhausted { execution_id: e.execution_id.clone(), deliveries: count })
+            },
+        }
+    }
+    Claimed { deliveries, exhausted }
+}
+
+priv fn store_renewal(lease: Lease, lease_ms: u64) -> Lease needs { sql.Db, Clock } fails { LeaseLost, Infrastructure } {
+    try {
+        sql.tx_write { tx =>
+            let e = load_held(tx, lease)?
+            let renewed = e.renew(lease, Clock.now(), lease_ms)?
+            save_execution(tx, e)?
+            renewed
+        }?
+    } catch {
+        LeaseLost {} => fail LeaseLost {},
+        e => fail storage_failed(e),
+    }
+}
+
+priv fn store_release(lease: Lease) needs { sql.Db, Clock } fails { LeaseLost, Infrastructure } {
+    try {
+        sql.tx_write { tx =>
+            let e = load_held(tx, lease)?
+            e.release(lease, Clock.now())?
+            save_execution(tx, e)?
+        }?
+    } catch {
+        LeaseLost {} => fail LeaseLost {},
+        e => fail storage_failed(e),
+    }
+}
+
+priv fn store_outcome(lease: Lease, outcome: RunOutcome) needs { sql.Db, Clock } fails { LeaseLost, Infrastructure } {
+    try {
+        sql.tx_write { tx =>
+            let now = Clock.now()
+            let e = load_held(tx, lease)?
+            e.acknowledge(lease, outcome, now)?
+            if e.status.is_terminal() {
+                save_ended(tx, e, now)?
+            } else {
+                save_execution(tx, e)?
+            }
+        }?
+    } catch {
+        LeaseLost {} => fail LeaseLost {},
+        e => fail storage_failed(e),
+    }
+}
+
+priv fn read_latest_steps(execution_id: str) -> Vec<StepRecord> needs { sql.Db } fails { Infrastructure } {
+    let rows = try {
+        sql"SELECT position, kind, request, attempt, done, result, wake_at, workflow_version FROM steps WHERE execution_id = $execution_id ORDER BY sequence".query_as<StepRow>()?
+    } catch { e => fail storage_failed(e) }
+    let latest: Vec<StepRecord> = []
+    let index: Map<str, u64> = Map.new()
+    for row in move rows {
+        let record = StepRow.into_record(move row)
+        match index.get_view(record.position) {
+            .Some(i) => {
+                if latest[i].attempt < record.attempt {
+                    latest[i] = move record
+                }
+            },
+            .None => {
+                index.insert(record.position.clone(), latest.len())
+                latest.push(move record)
+            },
+        }
+    }
+    latest
+}
+
+priv fn store_step(lease: Lease, record: StepRecord) -> StepRecord needs { sql.Db } fails { LeaseLost, Infrastructure } {
+    try {
+        sql.tx_write { tx => write_step(tx, lease, record)? }?
+    } catch {
+        LeaseLost {} => fail LeaseLost {},
+        e => fail storage_failed(e),
+    }
+}

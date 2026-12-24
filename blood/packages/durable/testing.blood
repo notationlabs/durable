@@ -1,0 +1,17 @@
+namespace durable
+
+/// A clock that stands still until a test moves it.
+pub layer Clock.Manual(time: view std.sync.Shared<std.sync.Atomic<u64>>): Clock {
+    fn now() -> u64 { read_manual(time) }
+}
+
+priv fn read_manual(time: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with(time) { t => std.sync.Atomic.load(t, std.sync.Ordering.SeqCst) }
+}
+
+/// Moves a `Clock.Manual` forward.
+pub fn advance(time: std.sync.Shared<std.sync.Atomic<u64>>, ms: u64) {
+    std.sync.Shared.with(time) { t =>
+        let _ = std.sync.Atomic.fetch_add(t, ms, std.sync.Ordering.SeqCst)
+    }
+}

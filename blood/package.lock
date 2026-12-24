@@ -4,6 +4,7 @@ Lock {
       name: "bsqlite"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
       commit: "2d107f137191b2c89b36998034017627a48fbf34"
       hash: "blake3:4f8d49e138781d56a61c6bc8e8cb867a8845fe0a57c2ec169cd82258ec859717"
       path: "pkg/bsqlite"
@@ -18,17 +19,6 @@ Lock {
       hash: "blake3:6d2ef96c2b35dac3d0165d7b67f5a9a51d5b55bcfa3b8fcda2497fe2dd3d8c3b"
       path: "pkg/sql"
       caps: [.Clock]
-    }
-    LockedDep {
-      name: "sql.sqlite"
-      url: "https://github.com/anomalyco/blood.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.0.19"
-      commit: "2d107f137191b2c89b36998034017627a48fbf34"
-      hash: "blake3:db47b4e58b6413b1125b990e8202d8b881a39190c1664fcc1ff3ff6a3b15b88f"
-      path: "pkg/sql/sqlite"
-      deps: ["bsqlite", "sql"]
-      caps: [.Clock, .Fs, .Stdio]
     }
     LockedDep {
       name: "verify"

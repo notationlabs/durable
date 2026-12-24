@@ -1,0 +1,209 @@
+namespace durable
+
+@derive(Eq)
+pub struct DispatcherOptions {
+    /// How many deliveries run at once.
+    pub concurrency: u64 = 10
+    /// How long to wait before looking again when nothing is due.
+    pub poll_ms: u64 = 10
+    /// How long a lease lasts without a renewal. After a crash, the executions of
+    /// the process wait this long, and then for the redelivery delay.
+    pub lease_ms: u64 = 30_000
+    /// The time between renewals. It is a third of `lease_ms` without a value.
+    pub renew_ms: Option<u64> = .None
+    pub filter: ClaimFilter = ClaimFilter {}
+    /// How many deliveries of an execution in a row can end with an expired lease
+    /// before the execution fails with a `DeliveryLimitError`. A restart of the
+    /// process ends its deliveries that way too, so a low limit fails executions
+    /// that have no fault. `.None` is no limit.
+    pub max_expired_deliveries: Option<u64> = .None
+}
+
+priv fn DispatcherOptions.renewal(o: DispatcherOptions) -> u64 {
+    o.renew_ms ?? std.num.max(o.lease_ms / 3, 1)
+}
+
+priv fn DispatcherOptions.is_valid(o: DispatcherOptions) -> bool {
+    let limit_is_valid = !(o.max_expired_deliveries is .Some(0))
+    o.concurrency > 0 && o.renewal() > 0 && o.renewal() < o.lease_ms && limit_is_valid
+}
+
+/// The deliveries that are running in this process.
+priv struct InFlight {
+    leases: Vec<Lease>
+    /// How many slots can still start or finish a delivery.
+    slots: u64
+}
+
+/// Delivers executions as they become due, until the scope that it runs in is
+/// cancelled. Then it claims nothing more, and returns when the deliveries that
+/// have begun are finished.
+///
+/// It needs a `Tasks` layer that runs tasks at the same time. `options` with a
+/// `concurrency` of 0, a renewal that isn't shorter than the lease, or a delivery
+/// limit of 0 trap.
+pub fn dispatch(
+    options: DispatcherOptions,
+) needs { Leases, Router, std.tasks.Tasks, std.Log } requires options.is_valid() {
+    let turn: std.sync.Mutex<()> = std.sync.Mutex.new(())
+    let running: std.sync.Mutex<InFlight> = std.sync.Mutex.new(InFlight { leases: [], slots: options.concurrency })
+    let stopped = std.sync.WaitFlag.new()
+    std.tasks.parallel_for(options.concurrency + 1) { i =>
+        if i == 0 {
+            keep_renewing(options, running, stopped)
+        } else {
+            run_slot(options, turn, running)
+            let left = running.with { mut r =>
+                r.slots -= 1
+                r.slots
+            }
+            if left == 0 {
+                stopped.notify_all()
+            }
+        }
+    }
+    std.sync.WaitFlag.close(move stopped)
+    let _ = std.sync.Mutex.into_inner(move running)
+    std.sync.Mutex.into_inner(move turn)
+}
+
+/// Delivers everything that is due now, one execution after another, and answers
+/// with the number of deliveries. For tests that control the clock, and for
+/// programs that run now and then.
+pub fn dispatch_due(options: DispatcherOptions) -> u64 needs { Leases, Router, std.Log } fails { Infrastructure } {
+    let running: std.sync.Mutex<InFlight> = std.sync.Mutex.new(InFlight { leases: [], slots: 1 })
+    defer drop_in_flight(move running)
+    let count: u64 = 0
+    loop {
+        let claimed = claim_one(options)?
+        if claimed.deliveries.is_empty() && claimed.exhausted.is_empty() {
+            return count
+        }
+        for delivery in claimed.deliveries {
+            deliver_and_settle(delivery, running)
+            count += 1
+        }
+    }
+}
+
+priv fn drop_in_flight(move running: std.sync.Mutex<InFlight>) {
+    let _ = std.sync.Mutex.into_inner(move running)
+}
+
+/// Claims and delivers one execution after another. The idle slots take turns, so
+/// that only one of them polls.
+priv fn run_slot(
+    options: DispatcherOptions,
+    turn: std.sync.Mutex<()>,
+    running: std.sync.Mutex<InFlight>,
+) needs { Leases, Router, std.tasks.Tasks, std.Log } {
+    loop {
+        let next = turn.with { _ => wait_for_delivery(options) }
+        let .Some(delivery) = next else { return }
+        deliver_and_settle(delivery, running)
+    }
+}
+
+/// `.None` means that the dispatcher has to stop.
+priv fn wait_for_delivery(options: DispatcherOptions) -> Option<Delivery> needs { Leases, std.tasks.Tasks, std.Log } {
+    loop {
+        if std.tasks.scope_cancelled() {
+            return .None
+        }
+        let claimed = claim_one(options) catch {
+            Infrastructure { message } => {
+                std.Log.error("Failed to claim due executions", [.Str("error", message)])
+                Claimed { deliveries: [], exhausted: [] }
+            },
+        }
+        if claimed.deliveries.get_cloned(0) is .Some(delivery) {
+            return .Some(delivery)
+        }
+        // An execution that reached the limit used up the claim, so others can be due.
+        if claimed.exhausted.is_empty() && (try std.tasks.sleep(std.time.millis(options.poll_ms.to_i64()))).is_err() {
+            return .None
+        }
+    }
+}
+
+priv fn claim_one(options: DispatcherOptions) -> Claimed needs { Leases, std.Log } fails { Infrastructure } {
+    let claimed = Leases.claim_due(ClaimRequest {
+        limit: 1,
+        lease_ms: options.lease_ms,
+        filter: options.filter.clone(),
+        max_expired_deliveries: options.max_expired_deliveries,
+    })?
+    for e in claimed.exhausted {
+        std.Log.error("Execution failed: its deliveries reached the limit of expired leases", [.Str("execution_id", e.execution_id), .Uint("deliveries", e.deliveries)])
+    }
+    claimed
+}
+
+/// Runs a delivery and records how it ended. An error of the storage while it
+/// records that leaves the lease to expire, after which the execution is delivered
+/// again.
+priv fn deliver_and_settle(delivery: Delivery, running: std.sync.Mutex<InFlight>) needs { Leases, Router, std.Log } {
+    let id = delivery.lease.execution_id.clone()
+    running.with { mut r => r.leases.push(delivery.lease.clone()) }
+    let ended = try Router.deliver(delivery)
+    // The renewals stop before the lease ends, so that its end isn't seen as a loss.
+    let still_held = running.with { mut r => remove_lease(mut r, delivery.lease) }
+    if !still_held {
+        return
+    }
+    let settled = try {
+        match ended {
+            .Ok(outcome) => Leases.acknowledge(delivery.lease, outcome)?,
+            .Err(.Infrastructure { message }) => {
+                std.Log.error("Delivery failed without an outcome, and will be repeated", [.Str("execution_id", id), .Str("error", message)])
+                Leases.release(delivery.lease)?
+            },
+            .Err(.LeaseLost {}) => fail LeaseLost {},
+        }
+    }
+    match settled {
+        .Ok(_) => (),
+        .Err(.LeaseLost {}) => warn_lost(delivery.lease),
+        .Err(.Infrastructure { message }) => {
+            std.Log.error("Failed to record how a delivery ended; its lease will expire", [.Str("execution_id", id), .Str("error", message)])
+        },
+    }
+}
+
+priv fn warn_lost(lease: Lease) needs { std.Log } {
+    std.Log.warn("Lease was lost to another claim; this delivery ends without an outcome", [.Str("execution_id", lease.execution_id), .Uint("token", lease.token)])
+}
+
+priv fn remove_lease(mut r: InFlight, lease: Lease) -> bool {
+    let before = r.leases.len()
+    r.leases.retain { l => !(l.execution_id == lease.execution_id && l.token == lease.token) }
+    r.leases.len() < before
+}
+
+/// Renews the leases of all running deliveries, until no slot is left. It goes on
+/// after the dispatcher is told to stop, because deliveries are still finishing.
+priv fn keep_renewing(
+    options: DispatcherOptions,
+    running: std.sync.Mutex<InFlight>,
+    stopped: std.sync.WaitFlag,
+) needs { Leases, std.Log } {
+    while !stopped.wait_timeout(options.renewal() * 1_000_000) {
+        let leases = running.with { mut r => r.leases.clone() }
+        for lease in leases {
+            let renewed = try Leases.renew(lease, options.lease_ms)
+            match renewed {
+                .Ok(_) => (),
+                .Err(.LeaseLost {}) => {
+                    // The delivery may have ended since the leases were copied.
+                    if running.with({ mut r => remove_lease(mut r, lease) }) {
+                        warn_lost(lease)
+                    }
+                },
+                // The lease is still valid, so the next renewal can succeed.
+                .Err(.Infrastructure { message }) => {
+                    std.Log.error("Failed to renew a lease", [.Str("execution_id", lease.execution_id), .Str("error", message)])
+                },
+            }
+        }
+    }
+}

@@ -1,0 +1,356 @@
+namespace durable
+
+// Two workers share one execution. The model tries every order in which they, the
+// clock, a store and the faults can act, and runs the transitions of
+// execution.blood, which the storage runs too.
+//
+// The workflow calls an activity, waits for a value in a store, and completes.
+// A worker can stop between any two of its actions, for any length of time. It can
+// also crash, or release its lease after a storage error.
+
+priv const MODEL_LEASE_MS: u64 = 2_000
+
+/// The time never changes. A tick moves every stored time one second into the past
+/// instead, so that the model has a finite number of states.
+priv const MODEL_NOW: u64 = 1_000_000
+
+priv const MODEL_TICK: u64 = 1_000
+
+/// Times that are longer ago than the longest delay in the model are equal.
+priv const MODEL_OLDEST: u64 = 984_000
+
+@derive(Copy, Eq, Hash)
+priv enum WaitPhase {
+    Nothing
+    Waiting
+    Done
+}
+
+/// What a worker does next. `Crashed` workers and idle ones are the same.
+@derive(Eq, Hash)
+priv enum WorkerJob {
+    Idle
+    /// It has the lease and reads the step records next.
+    Read { lease: Lease }
+    Call { lease: Lease }
+    WriteCall { lease: Lease }
+    /// It looks at the store, and stores the result of the wait in one transaction.
+    Wait { lease: Lease }
+    /// Only with `LeaseBug.LateRegistration`.
+    Register { lease: Lease }
+    Finish { lease: Lease, completed: bool }
+}
+
+@derive(Eq, Hash)
+priv struct LeaseWorld {
+    db: ExecutionState
+    called: WaitPhase
+    waited: WaitPhase
+    /// The execution is registered as a waiter of the store.
+    waiter: bool
+    store_has_value: bool
+    jobs: [WorkerJob; 2]
+    faults: u64
+    // What the rules need to know about the past.
+    claimer: u64
+    calls: u64
+    takeovers: u64
+    endings: u64
+    broken: Option<str>
+}
+
+@derive(Copy, Eq, Hash)
+priv enum LeaseMove {
+    Claim(u64)
+    Work(u64)
+    Renew(u64)
+    Release(u64)
+    Crash(u64)
+    PutValue
+    Tick
+}
+
+@derive(Copy, Eq)
+priv enum LeaseBug {
+    None
+    /// Fenced writes accept any lease.
+    NoFence
+    /// A suspended delivery forgets the wakes that came while it ran.
+    DropsWakes
+    /// The look at the store and the registration are two transactions.
+    LateRegistration
+    /// A claim keeps the token of the lease that it takes over.
+    ReusesToken
+}
+
+@derive(Copy)
+priv struct LeaseProtocol {
+    bug: LeaseBug = .None
+    max_faults: u64 = 2
+    /// How often a worker can claim an execution whose lease has expired.
+    max_takeovers: u64 = 2
+    max_expired: Option<u64> = .None
+    /// How far the clock of the second worker is ahead.
+    skew: u64 = 0
+}
+
+priv fn LeaseProtocol.clock(m: LeaseProtocol, w: u64) -> u64 { if w == 1 { MODEL_NOW + m.skew } else { MODEL_NOW } }
+
+priv fn job_lease(job: WorkerJob) -> Option<Lease> {
+    match job {
+        .Idle => .None,
+        .Read { lease } | .Call { lease } | .WriteCall { lease } | .Wait { lease } | .Register { lease } => .Some(lease.clone()),
+        .Finish { lease, .. } => .Some(lease.clone()),
+    }
+}
+
+/// Checks the lease as a fenced write does, and notes a write that it lets through
+/// although another worker has claimed the execution since.
+priv fn fenced(m: LeaseProtocol, mut s: LeaseWorld, w: u64, lease: Lease) -> bool {
+    if !s.db.is_held_by(lease) && !(m.bug is .NoFence) {
+        s.jobs[w] = .Idle
+        return false
+    }
+    if s.claimer != w {
+        s.broken = .Some("a stale worker wrote")
+    }
+    true
+}
+
+priv fn tick_back(t: Option<u64>) -> Option<u64> {
+    if t is .Some(at) { .Some(std.num.max(at - MODEL_TICK, MODEL_OLDEST)) } else { .None }
+}
+
+priv fn do_work(m: LeaseProtocol, mut s: LeaseWorld, w: u64) {
+    let now = m.clock(w)
+    let job = s.jobs[w].clone()
+    match job {
+        .Idle => (),
+        .Read { lease } => s.jobs[w] = if s.called is .Done { .Wait { lease } } else { .Call { lease } },
+        .Call { lease } => {
+            if s.called is .Done && s.db.is_held_by(lease) {
+                s.broken = .Some("the holder repeated a recorded call")
+            }
+            s.calls += 1
+            s.jobs[w] = .WriteCall { lease }
+        },
+        .WriteCall { lease } => {
+            if !fenced(m, mut s, w, lease) { return }
+            s.called = .Done
+            s.db.stored_step(model_step("1", true))
+            s.jobs[w] = .Wait { lease }
+        },
+        .Wait { lease } => {
+            if s.waited is .Done || s.store_has_value {
+                if !fenced(m, mut s, w, lease) { return }
+                s.waited = .Done
+                s.waiter = false
+                s.db.stored_step(model_step("2", true))
+                s.jobs[w] = .Finish { lease, completed: true }
+                return
+            }
+            if m.bug is .LateRegistration {
+                s.jobs[w] = .Register { lease }
+                return
+            }
+            if !fenced(m, mut s, w, lease) { return }
+            s.waited = .Waiting
+            s.waiter = true
+            s.db.stored_step(model_step("2", false))
+            s.jobs[w] = .Finish { lease, completed: false }
+        },
+        .Register { lease } => {
+            if !fenced(m, mut s, w, lease) { return }
+            s.waited = .Waiting
+            s.waiter = true
+            s.jobs[w] = .Finish { lease, completed: false }
+        },
+        .Finish { lease, completed } => {
+            if !fenced(m, mut s, w, lease) { return }
+            let outcome: RunOutcome = if completed { .Completed("null") } else { .Suspended(.None) }
+            // Only `NoFence` gets here with a lease that isn't current.
+            let current = Lease { execution_id: "x", token: s.db.lease_token, expires_at: 0 }
+            let _ = try s.db.acknowledge(current, outcome, now)
+            if m.bug is .DropsWakes && !completed {
+                s.db.due_at = .None
+            }
+            if completed {
+                s.endings += 1
+            }
+            s.jobs[w] = .Idle
+        },
+    }
+}
+
+priv fn model_step(position: str, done: bool) -> StepRecord {
+    StepRecord { position: position.clone(), kind: "call", request: "", attempt: 1, done, result: "", wake_at: .None }
+}
+
+impl verify.Model<LeaseWorld, LeaseMove> for LeaseProtocol {
+    fn init(_m: Self, mut out: Vec<LeaseWorld>) {
+        out.push(LeaseWorld {
+            db: ExecutionState.admitted("x", "w", "{}", "{}", MODEL_NOW),
+            called: .Nothing,
+            waited: .Nothing,
+            waiter: false,
+            store_has_value: false,
+            jobs: [.Idle, .Idle],
+            faults: 0,
+            claimer: 0,
+            calls: 0,
+            takeovers: 0,
+            endings: 0,
+            broken: .None,
+        })
+    }
+
+    fn actions(m: Self, s: LeaseWorld, mut out: Vec<LeaseMove>) {
+        for w in 0..2 {
+            if s.jobs[w] is .Idle {
+                let allowed = s.db.lease_expires_at.is_none() || s.takeovers < m.max_takeovers
+                if allowed && s.db.next_claim_at() is .Some(at) && at <= m.clock(w) {
+                    out.push(.Claim(w))
+                }
+                continue
+            }
+            out.push(.Work(w))
+            out.push(.Renew(w))
+            if s.faults < m.max_faults {
+                out.push(.Release(w))
+                out.push(.Crash(w))
+            }
+        }
+        if !s.store_has_value { out.push(.PutValue) }
+        out.push(.Tick)
+    }
+
+    fn step(m: Self, before: LeaseWorld, a: LeaseMove) -> Option<LeaseWorld> {
+        let s = before.clone()
+        match a {
+            .Claim(w) => {
+                let token = s.db.lease_token
+                let took_over = s.db.lease_expires_at.is_some()
+                match s.db.claim(m.clock(w), MODEL_LEASE_MS, m.max_expired) {
+                    .Leased(lease) => {
+                        if took_over {
+                            s.takeovers += 1
+                            if m.bug is .ReusesToken {
+                                s.db.lease_token = token
+                                lease.token = token
+                            }
+                        }
+                        s.claimer = w
+                        s.jobs[w] = .Read { lease }
+                    },
+                    .Exhausted { .. } => {
+                        s.waiter = false
+                        s.endings += 1
+                    },
+                }
+            },
+            .Work(w) => do_work(m, mut s, w),
+            .Renew(w) => {
+                let lease = job_lease(s.jobs[w]) ?? return .None
+                if (try s.db.renew(lease, m.clock(w), MODEL_LEASE_MS)).is_err() {
+                    s.jobs[w] = .Idle
+                }
+            },
+            .Release(w) => {
+                let lease = job_lease(s.jobs[w]) ?? return .None
+                let _ = try s.db.release(lease, m.clock(w))
+                s.jobs[w] = .Idle
+                s.faults += 1
+            },
+            .Crash(w) => {
+                s.jobs[w] = .Idle
+                s.faults += 1
+            },
+            .PutValue => {
+                s.store_has_value = true
+                if s.waiter {
+                    let _ = s.db.wake(MODEL_NOW, MODEL_NOW)
+                }
+            },
+            .Tick => {
+                s.db.due_at = tick_back(s.db.due_at)
+                s.db.claimed_due_at = tick_back(s.db.claimed_due_at)
+                s.db.lease_expires_at = tick_back(s.db.lease_expires_at)
+                s.db.redeliver_at = tick_back(s.db.redeliver_at)
+            },
+        }
+        // These don't decide anything, and would make equal states different.
+        s.db.updated_at = MODEL_NOW
+        for w in 0..2 {
+            s.jobs[w] = undated(s.jobs[w])
+        }
+        .Some(s)
+    }
+
+    fn check(_m: Self, s: LeaseWorld, mut broken: Vec<verify.FailureId>) {
+        if s.broken is .Some(rule) {
+            broken.push(verify.FailureId.invariant("lease", .Custom(rule.clone())))
+        }
+        if s.endings > 1 {
+            broken.push(verify.FailureId.invariant("lease", .Custom("ended twice")))
+        }
+        if s.calls > 1 && s.faults == 0 && s.takeovers == 0 {
+            broken.push(verify.FailureId.invariant("lease", .Custom("repeated a call without a fault")))
+        }
+        // An execution that isn't due can only be one that waits for the store.
+        let waits = s.waiter && !s.store_has_value && s.db.lease_expires_at.is_none()
+        if !s.db.status.is_terminal() && s.db.next_claim_at().is_none() && !waits {
+            broken.push(verify.FailureId.invariant("lease", .Custom("nothing will wake it")))
+        }
+    }
+}
+
+/// `expires_at` of a worker's copy of its lease is never read.
+priv fn undated(job: WorkerJob) -> WorkerJob {
+    match job {
+        .Idle => .Idle,
+        .Read { lease } => .Read { lease: Lease { expires_at: 0, ..lease.clone() } },
+        .Call { lease } => .Call { lease: Lease { expires_at: 0, ..lease.clone() } },
+        .WriteCall { lease } => .WriteCall { lease: Lease { expires_at: 0, ..lease.clone() } },
+        .Wait { lease } => .Wait { lease: Lease { expires_at: 0, ..lease.clone() } },
+        .Register { lease } => .Register { lease: Lease { expires_at: 0, ..lease.clone() } },
+        .Finish { lease, completed } => .Finish { lease: Lease { expires_at: 0, ..lease.clone() }, completed },
+    }
+}
+
+priv fn prove_leases(m: LeaseProtocol) -> verify.Proof<LeaseMove> {
+    verify.spec<LeaseProtocol, LeaseWorld, LeaseMove>(m).try_explore(.{ name: "leases" }).verdict
+}
+
+priv fn broken_by(m: LeaseProtocol, rule: str) -> verify.BreakVerdict {
+    verify.breaks(rule, prove_leases(m), op: .Some("lease"), kind: .Some(.Custom(rule.clone())))
+}
+
+test "the lease protocol keeps its rules, whatever two workers do" {
+    let proof = prove_leases(LeaseProtocol {})
+    dbg(proof)
+    proof.assert_proved()
+}
+
+test "the lease protocol keeps its rules with a delivery limit" {
+    prove_leases(LeaseProtocol { max_expired: .Some(2) }).assert_proved()
+}
+
+test "the lease protocol keeps its rules when the clocks of the workers differ" {
+    prove_leases(LeaseProtocol { skew: 1_000 }).assert_proved()
+}
+
+test "the model finds a write that isn't fenced" {
+    broken_by(LeaseProtocol { bug: .NoFence }, "a stale worker wrote").assert_caught()
+}
+
+test "the model finds a claim that reuses a token" {
+    broken_by(LeaseProtocol { bug: .ReusesToken }, "a stale worker wrote").assert_caught()
+}
+
+test "the model finds a wake that is lost at the end of a delivery" {
+    broken_by(LeaseProtocol { bug: .DropsWakes }, "nothing will wake it").assert_caught()
+}
+
+test "the model finds a wait that is registered too late" {
+    broken_by(LeaseProtocol { bug: .LateRegistration }, "nothing will wake it").assert_caught()
+}

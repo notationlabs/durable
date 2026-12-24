@@ -1,0 +1,57 @@
+namespace durable_sqlite
+
+priv fn count() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT count(*) FROM t", [])?
+}
+
+priv struct Refused {}
+
+test "a transaction commits, or leaves nothing" {
+    provide { Memory } {
+        sql.exec_script("CREATE TABLE t(a INTEGER PRIMARY KEY)")?
+        sql.tx_write { tx => tx.exec(sql"INSERT INTO t VALUES (1)")? }?
+        assert count()? == 1
+
+        let undone = try sql.tx_write<()> { tx =>
+            let _ = tx.exec(sql"INSERT INTO t VALUES (2)")?
+            fail Refused {}
+        }
+        assert undone.is_err()
+        assert count()? == 1
+
+        // The transaction before this one ended, so its connection is free.
+        sql.tx_write { tx => tx.exec(sql"INSERT INTO t VALUES (3)")? }?
+        assert count()? == 2
+    }
+}
+
+test "errors have the kind that sql gives them" {
+    provide { Memory } {
+        sql.exec_script("CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT NOT NULL)")?
+        let _ = sql.exec("INSERT INTO t VALUES (1, 'x')", [])?
+        assert (try sql.exec("INSERT INTO t VALUES (1, 'y')", [])) == .Err(.UniqueViolation)
+        assert (try sql.exec("INSERT INTO t VALUES (2, NULL)", [])) == .Err(.Constraint)
+        assert (try sql.exec("INSERT INTO nowhere VALUES (1)", [])).is_err()
+        assert (try sql.Db.commit(99)).is_err()
+    }
+}
+
+test "a file keeps what was committed, and two connections share it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("durable-sqlite")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = std.path.join(dir.path(), "test.db")
+        provide { File(file, .{}) } {
+            sql.exec_script("CREATE TABLE t(a INTEGER PRIMARY KEY)")?
+            let _ = sql.exec("INSERT INTO t VALUES (1)", [])?
+            provide { File(file, .{}) } {
+                assert count()? == 1
+                let _ = sql.exec("INSERT INTO t VALUES (2)", [])?
+            }
+            assert count()? == 2
+        }
+        provide { File(file, .{}) } {
+            assert count()? == 2
+        }
+    }
+}
