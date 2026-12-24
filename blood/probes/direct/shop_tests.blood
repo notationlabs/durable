@@ -31,7 +31,7 @@ priv fn deliver(fail_at: Option<u64>) -> (str, u64, u64) {
     let history = std.sync.Shared.new_mutex<direct.History>(direct.History { entries: [], fail_at })
     let out: str = ""
     while out.is_empty() {
-        std.sync.Shared.with_mutex(history) { mut h => h.at = 0 }
+        std.sync.Shared.with_mutex(history) { mut h => h.restart() }
         out = provide {
             direct.Journal.Memory(history),
             Payments.Fake(world),
@@ -67,7 +67,7 @@ test "replays a typed failure" {
     let history = std.sync.Shared.new_mutex<direct.History>(direct.History { entries: [] })
     let world = std.sync.Shared.new_mutex<World>(World {})
     for i in 0..2 {
-        std.sync.Shared.with_mutex(history) { mut h => h.at = 0 }
+        std.sync.Shared.with_mutex(history) { mut h => h.restart() }
         let reason = provide {
             direct.Journal.Memory(history),
             Payments.Broke,
