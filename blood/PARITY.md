@@ -105,11 +105,11 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 |---|---|---|
 | `SqliteRuntime` | The layers `durable_sqlite.File(path, .{})` and `durable.Stored` | Works, also with several processes on the same file |
 | `MemoryRuntime` | The layers `durable_sqlite.Memory` and `durable.Stored` | Works. Threads can share it |
-| The runtime, `createLocalSdk`, the dispatcher and the worker file of a program | `durable.work`, with the bundles `durable.Worker`, `durable.Client` and `durable_host.Live` | Works |
+| The runtime, `createLocalSdk`, the dispatcher and the worker file of a program | `durable.work`, with the bundles `durable.Worker`, `durable.Client` and `durable_host.Serving` | Works |
 | `createTestSdk` | The bundle `durable.TestWorker` | Works |
 | `ExecutionDispatcher` | `durable.work`, and `durable.dispatch_due` for tests | Works. It polls, and has no wakes |
 | `concurrency`, `pollInterval`, `leaseDuration`, `renewInterval`, `maxExpiredDeliveries`, `filter` | The same options in `DispatcherOptions` | Works. A filter can also name workflows, and can't have an empty list |
-| `dispatcher.stop()` | `durable.Shutdown`, which `durable_host.Live` connects to SIGTERM and SIGINT | Works. It ends a delivery before its next call, and TypeScript waits for the whole delivery |
+| `dispatcher.stop()` | `durable.Shutdown`, which `durable_host.Signals` connects to SIGTERM and SIGINT | Works. It ends a delivery before its next call, and TypeScript waits for the whole delivery |
 | `abortGracePeriod` | `stop_ms`, for a program that has to stop | Works for the program. A single delivery can't be stopped |
 | Worker processes | No equivalent | Missing. Workflows run on threads |
 | `trigger`, `idempotent` | `durable.Executions.trigger(..)` | Works, with the same error codes |
@@ -176,7 +176,7 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 | `createHttpSdkFactory` | `durable_http.Client` | Works, with JSON params and a text workflow ID |
 | `waitForResult` | `Client.wait_for_result<T>` | Works |
 | Helpers that take `ExecutionObserver` or `ExecutionControl` | Functions that need `durable.Executions`, with the layer `durable_http.Remote` | Works. The failures of a request become `Infrastructure` |
-| `HttpRouteError`, `ExecutionAdmissionError`, `ExecutionListRequestError` | `RouteError`, `durable.TriggerError`, `durable.ListRequestError` | Works |
+| `HttpRouteError`, `ExecutionAdmissionError`, `ExecutionListRequestError` | `RequestError`, `durable.TriggerError`, `durable.ListRequestError` | Works |
 | `registerErrorClass` in the client | `durable.Failure.decode<E>(name)` | Works |
 | `signal` on `wait` | Cancelling the task that waits | Works |
 

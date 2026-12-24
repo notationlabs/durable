@@ -1,0 +1,6 @@
+namespace http_server
+
+/// Accepts connections from other computers too.
+pub fn every_address(port: u16) -> http.ServerConfig {
+    http.ServerConfig { addr: http.ANY_ADDR, port }
+}

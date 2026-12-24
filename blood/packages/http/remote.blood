@@ -7,75 +7,54 @@ namespace durable_http
 /// provide { durable_http.Remote(client) } { cancel_if_active("export-42")? }
 /// ```
 ///
-/// A denial, a bad response and a lost connection all become `durable.Infrastructure`,
-/// because the service has no failures of its own for them. Call the functions of
-/// `Client` to tell them apart. The executions have no `details`.
+/// A `RequestError` becomes `durable.Infrastructure`, because the service has no failure
+/// of its own for a denial or a lost connection. Call the functions of `Client` to tell
+/// them apart. The executions have no `details`.
 pub layer Remote(client: Client): durable.Executions needs { http.Client } {
     fn trigger(trigger: durable.Trigger) -> durable.TriggerAck fails { durable.TriggerError, durable.Infrastructure } {
         client.trigger(trigger) catch {
-            RouteError { status, message, .. } => fail refused(status, message),
-            BadResponse { message } => fail unusable(message),
-            Unreachable { message } => fail unreachable(message),
+            RequestError { status, message, .. } => fail unanswered(status, message),
             _ => ?,
         }
     }
     fn poll(execution_id: str) -> Option<durable.Execution> fails { durable.ExecutionPruned, durable.Infrastructure } {
         client.poll(execution_id) catch {
-            RouteError { status, message, .. } => fail refused(status, message),
-            BadResponse { message } => fail unusable(message),
-            Unreachable { message } => fail unreachable(message),
+            RequestError { status, message, .. } => fail unanswered(status, message),
             _ => ?,
         }
     }
     fn poll_ended(execution_id: str, timeout_ms: Option<u64>) -> Option<durable.Execution> fails { durable.ExecutionPruned, durable.Infrastructure } {
         wait_once(client, execution_id, timeout_ms) catch {
-            RouteError { status, message, .. } => fail refused(status, message),
-            BadResponse { message } => fail unusable(message),
-            Unreachable { message } => fail unreachable(message),
+            RequestError { status, message, .. } => fail unanswered(status, message),
             _ => ?,
         }
     }
     fn list(request: durable.ListRequest) -> durable.ExecutionPage fails { durable.ListRequestError, durable.Infrastructure } {
         client.list(request) catch {
-            RouteError { status, message, .. } => fail refused(status, message),
-            BadResponse { message } => fail unusable(message),
-            Unreachable { message } => fail unreachable(message),
+            RequestError { status, message, .. } => fail unanswered(status, message),
             _ => ?,
         }
     }
     fn list_pruned(request: durable.PrunedRequest) -> durable.PrunedPage fails { durable.ListRequestError, durable.Infrastructure } {
         client.list_pruned(request) catch {
-            RouteError { status, message, .. } => fail refused(status, message),
-            BadResponse { message } => fail unusable(message),
-            Unreachable { message } => fail unreachable(message),
+            RequestError { status, message, .. } => fail unanswered(status, message),
             _ => ?,
         }
     }
     fn clear_divergence(execution_id: str) -> Option<bool> fails { durable.Infrastructure } {
         client.clear_divergence(execution_id) catch {
-            RouteError { status, message, .. } => fail refused(status, message),
-            BadResponse { message } => fail unusable(message),
-            Unreachable { message } => fail unreachable(message),
+            RequestError { status, message, .. } => fail unanswered(status, message),
         }
     }
     fn cancel(execution_id: str, options: durable.CancelOptions) -> Option<durable.Execution> fails { durable.ExecutionPruned, durable.Infrastructure } {
         client.cancel(execution_id, options) catch {
-            RouteError { status, message, .. } => fail refused(status, message),
-            BadResponse { message } => fail unusable(message),
-            Unreachable { message } => fail unreachable(message),
+            RequestError { status, message, .. } => fail unanswered(status, message),
             _ => ?,
         }
     }
 }
 
-priv fn refused(status: u16, message: str) -> durable.Infrastructure {
-    durable.Infrastructure { message: "the Durable server responded $status: $message" }
-}
-
-priv fn unusable(message: str) -> durable.Infrastructure {
-    durable.Infrastructure { message: "the Durable server sent a bad response: $message" }
-}
-
-priv fn unreachable(message: str) -> durable.Infrastructure {
-    durable.Infrastructure { message: "the Durable server can't be reached: $message" }
+priv fn unanswered(status: Option<u16>, message: str) -> durable.Infrastructure {
+    let what = if status is .Some(code) { "the Durable server responded $code" } else { "the request to the Durable server failed" }
+    durable.Infrastructure { message: "$what: $message" }
 }

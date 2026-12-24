@@ -3,7 +3,7 @@ namespace quickstart
 const FILE: str = "durable.sqlite"
 
 /// Runs workflows on one thread. The worker calls it once for each of its threads.
-fn serve(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Live } fails { durable.Infrastructure } {
+fn serve(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Serving } fails { durable.Infrastructure } {
     provide { durable.Worker, Email.Printed, Email.Recorded, onboarding.Route } {
         worker.run()?
     }
@@ -18,7 +18,7 @@ fn onboard(email: str) needs { durable_db.Connection, durable_host.Live } fails 
 }
 
 pub fn main() fails { durable.Infrastructure, durable.NotCompleted } {
-    provide { durable_host.Live, durable_sqlite.File(FILE, .{}) } {
+    provide { durable_host.Serving, durable_sqlite.File(FILE, .{}) } {
         race {
             onboard("ada@example.com")?,
             durable.work(.{ concurrency: 2 }) { worker => try serve(worker) }?,

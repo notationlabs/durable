@@ -23,9 +23,8 @@ pub fn main() needs { std.sys.Env } {
         let client = durable_http.Client.new(url)
         check_all(client) catch {
             durable.TriggerError { message, .. } => say(false, "rejected: $message"),
-            durable_http.RouteError { status, message, .. } => say(false, "HTTP $status: $message"),
-            durable_http.BadResponse { message } => say(false, "bad response: $message"),
-            durable_http.Unreachable { message } => say(false, "unreachable: $message"),
+            durable_http.RequestError { status: .Some(status), message, .. } => say(false, "HTTP $status: $message"),
+            durable_http.RequestError { message, .. } => say(false, "no answer: $message"),
             durable.ListRequestError { message } => say(false, "bad list: $message"),
             durable.NoResult.Failed(failure) => say(false, "failed: ${failure.name}"),
             durable.NoResult.Cancelled { .. } => say(false, "cancelled"),
@@ -47,18 +46,14 @@ fn start(
     params: Option<str>,
 ) -> str needs { http.Client } fails {
     durable.TriggerError,
-    durable_http.RouteError,
-    durable_http.BadResponse,
-    durable_http.Unreachable,
+    durable_http.RequestError,
 } {
     client.trigger(.{ workflow_id: workflow.clone(), params: params.clone() ?? "{}" })?.execution_id
 }
 
 fn check_all(client: durable_http.Client) needs { http.Client, std.sys.Clock, std.sys.Stdio } fails {
     durable.TriggerError,
-    durable_http.RouteError,
-    durable_http.BadResponse,
-    durable_http.Unreachable,
+    durable_http.RequestError,
     durable.ListRequestError,
     durable.NoResult,
     durable.ExecutionPruned,

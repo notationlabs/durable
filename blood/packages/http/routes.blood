@@ -29,8 +29,18 @@ priv struct OpenWait {
     last: str
 }
 
+/// The response to a wait that is over, while it is sent.
+priv struct Sending {
+    request_id: u64
+    body: Vec<u8>
+    sent: u64
+}
+
 priv struct Waits {
     open: Vec<OpenWait> = []
+    sending: Vec<Sending> = []
+    /// The program has to stop, so no wait stays open.
+    are_over: bool = false
 }
 
 priv enum Answer {
@@ -38,6 +48,10 @@ priv enum Answer {
     /// The execution is active, and the request can wait for it.
     Wait { execution_id: str, timeout: u64, last: str }
 }
+
+/// The server closes the connection if a pull gives it more than 256 KiB that the caller
+/// isn't ready to read.
+priv const PART_BYTES: u64 = 65_536
 
 priv const TRIGGER: u32 = 1
 priv const POLL: u32 = 2
@@ -50,8 +64,11 @@ priv const CLEAR_DIVERGENCE: u32 = 7
 /// The routes, for a server of your own. `serve` is simpler. An open wait reads its
 /// execution on the server's tick, so the server needs the `tick_ms` that
 /// `server_config` sets.
-pub layer Routes(move options: RouteOptions): http.Exchange
-    needs { durable.Executions, Trigger, Observation, std.sys.Clock, std.Log }
+///
+/// The layer also stops the server when the program has to stop. It first answers the
+/// open waits with `timed-out`, and a client then asks again.
+pub layer Routes(move options: RouteOptions): http.Exchange, http.Ticker
+    needs { durable.Executions, Trigger, Observation, durable.Shutdown, std.sys.Clock, std.Log }
     fails { BadRouteOptions } {
     let checked: RouteOptions = check_options(move options)?
     let waits: std.sync.Shared<std.sync.Mutex<Waits>> = std.sync.Shared.new_mutex(Waits {})
@@ -73,6 +90,10 @@ pub layer Routes(move options: RouteOptions): http.Exchange
                 let head = http.ResponseHead.ok().with_content_type("application/json") catch {
                     e => return .Reply(internal_error("$e")),
                 }
+                let are_over = std.sync.Shared.with_mutex(waits) { mut w => w.are_over }
+                if are_over {
+                    return .Reply(json_response(200, move last))
+                }
                 let now = std.sys.Clock.now()
                 let wait = OpenWait {
                     request_id: meta.request_id,
@@ -88,14 +109,17 @@ pub layer Routes(move options: RouteOptions): http.Exchange
     }
 
     fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let sent = std.sync.Shared.with_mutex(waits) { mut w => send_part(mut w, meta.request_id, mut out) }
+        if sent is .Some(step) { return step }
         let now = std.sys.Clock.now()
         let found = std.sync.Shared.with_mutex(waits) { mut w => find_wait(w, meta.request_id) }
         let .Some(wait) = found else { return .Abort }
         if now < wait.next_read { return .Wait }
         match continue_wait(wait, now) {
-            .Some(body) => {
-                out.push_str(body)
-                .Done
+            .Some(body) => std.sync.Shared.with_mutex(waits) { mut w =>
+                remove_wait(mut w, meta.request_id)
+                w.sending.push(Sending { request_id: meta.request_id, body: std.bytes.of_str(body), sent: 0 })
+                send_part(mut w, meta.request_id, mut out) ?? .Abort
             },
             .None => {
                 let next = std.num.min(now + checked.poll_interval * 1_000_000, wait.deadline)
@@ -106,8 +130,16 @@ pub layer Routes(move options: RouteOptions): http.Exchange
     }
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        std.sync.Shared.with_mutex(waits) { mut w => remove_wait(mut w, meta.request_id) }
+    }
+
+    // After `.Stop` the server has no more ticks, so it doesn't ask an open wait again, and
+    // cuts it after its `drain_ms`. So the open waits are answered before that.
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        if !durable.Shutdown.is_requested() && !std.tasks.scope_cancelled() { return .Continue }
         std.sync.Shared.with_mutex(waits) { mut w =>
-            w.open.retain { wait => wait.request_id != meta.request_id }
+            end_waits(mut w)
+            if w.open.is_empty() { .Stop } else { .Continue }
         }
     }
 }
@@ -116,44 +148,6 @@ pub layer Routes(move options: RouteOptions): http.Exchange
 pub fn server_config(options: RouteOptions, move config: http.ServerConfig) -> http.ServerConfig {
     config.tick_ms = .Some(std.num.min(options.poll_interval, config.tick_ms ?? options.poll_interval))
     config
-}
-
-/// Serves the routes until the server's handle shuts it down. `ready` is called with
-/// the handle, once the server accepts connections. Release a handle that you share.
-///
-/// ```blood
-/// provide { std.sys.Host, durable_http.Trigger.Admit, RequireOwner } {
-///     let options = durable_http.RouteOptions { base_path: "/durable" }
-///     durable_http.serve_with_handle(options, http.ServerConfig { port: 8080 }) { _ => {} }?
-/// }
-/// ```
-///
-/// All requests share one thread, so a policy that calls another service delays
-/// every other request.
-pub fn serve_with_handle(options: RouteOptions, move config: http.ServerConfig, ready: http.ServerHandle -> ()) needs {
-    durable.Executions,
-    Trigger,
-    Observation,
-    std.sys.Net,
-    std.sys.Poll,
-    std.sys.Clock,
-    std.Log,
-} fails { BadRouteOptions, std.sys.IoError } {
-    provide { Routes(options.clone()), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
-        let (server, handle) = http.BoundServer.bind(server_config(options, move config))?
-        defer handle.release()
-        ready(handle)
-        server.run() catch {
-            // The layer `Routes` has checked the paths, so this doesn't happen.
-            http.RouteConflict.Duplicate { .. }
-                | http.RouteConflict.AmbiguousParam { .. }
-                | http.RouteConflict.AmbiguousAffix { .. }
-                | http.RouteConflict.DuplicateRouteId { .. }
-                | http.RouteConflict.InvalidPattern { .. }
-                | http.RouteConflict.BacktrackLimitExceeded { .. } => fail BadRouteOptions { message: "the routes don't fit together" },
-            _ => ?,
-        }
-    }
 }
 
 priv fn add_routes(mut b: http.RouterBuilder, base: str) fails { http.RouteConflict } {
@@ -185,6 +179,32 @@ priv fn find_wait(w: Waits, request_id: u64) -> Option<OpenWait> {
         if wait.request_id == request_id { return .Some(wait.clone()) }
     }
     .None
+}
+
+priv fn remove_wait(mut w: Waits, request_id: u64) {
+    w.open.retain { wait => wait.request_id != request_id }
+    w.sending.retain { answer => answer.request_id != request_id }
+}
+
+/// Writes the next part of a response to `out`. It is `.None` if the wait isn't over.
+priv fn send_part(mut w: Waits, request_id: u64, mut out: std.bytes.Bytes) -> Option<http.PullStep> {
+    for answer in mut w.sending {
+        if answer.request_id != request_id { continue }
+        let end = std.num.min(answer.sent + PART_BYTES, answer.body.len())
+        out.push_bytes(answer.body[answer.sent..end])
+        answer.sent = end
+        return .Some(if end == answer.body.len() { .Done } else { .More })
+    }
+    .None
+}
+
+/// Makes the next pull of every open wait answer it.
+priv fn end_waits(mut w: Waits) {
+    w.are_over = true
+    for wait in mut w.open {
+        wait.next_read = 0
+        wait.deadline = 0
+    }
 }
 
 priv fn delay_wait(mut w: Waits, request_id: u64, next_read: u64) {

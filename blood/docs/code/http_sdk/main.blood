@@ -1,0 +1,10 @@
+namespace http_sdk
+
+const URL: str = "https://durable.example.com/durable"
+
+pub fn main() {
+    provide { std.sys.SystemEnv, durable_host.Live, http.DnsLookup, http.ClientFetch(.{}) } {
+        let client = client_for_user(URL, std.os.env("SESSION_TOKEN") ?? "")
+        std.sys.Stdio.eprintln(wait_for_export(client, "export:acct-1:2026-10"))
+    }
+}
