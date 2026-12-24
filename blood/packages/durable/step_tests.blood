@@ -22,7 +22,7 @@ priv fn went(
         delivery.hand_over_at = hand_over_at
         Step.start(delivery)
         let log: Vec<str> = []
-        try { run_body(body, mut log)? } catch { Stopped {} => log.push("stopped") }
+        try { run_body(body, mut log)? } catch { Stopped.Waiting | Stopped.Cancelled => log.push("stopped") }
         Went { ending: Step.finish(.None), log }
     }
 }
@@ -73,7 +73,7 @@ priv fn run_body(body: Body, mut log: Vec<str>) needs { Step } fails { Stopped }
         .Short => quick("a", mut log)?,
         .Nothing => {},
         .Catches => {
-            try { Step.delay(100)? } catch { Stopped {} => log.push("caught") }
+            try { Step.delay(100)? } catch { Stopped.Waiting | Stopped.Cancelled => log.push("caught") }
             quick("b", mut log)?
         },
         .Branches => branches(mut log)?,
@@ -92,7 +92,7 @@ priv fn run_body(body: Body, mut log: Vec<str>) needs { Step } fails { Stopped }
             quick("a", mut log)?
             let _ = Step.version(2)?
         },
-        .Raises => fail Stopped {},
+        .Raises => fail Stopped.Waiting,
     }
 }
 
@@ -108,7 +108,7 @@ priv fn branches(mut log: Vec<str>) needs { Step } fails { Stopped } {
             }
             quick("branch $i", mut log)?
         } catch {
-            Stopped {} => log.push("branch $i stopped"),
+            Stopped.Waiting | Stopped.Cancelled => log.push("branch $i stopped"),
         }
         if Step.leave() is .Waiting(at) {
             wake = at
@@ -256,9 +256,9 @@ test "a delivery that lost its lease has no outcome" {
     provide { History.Null, Step.Live } {
         Step.start(delivery_of("workflow", "{}"))
         let log: Vec<str> = []
-        assert (try { run_body(.Short, mut log)? } catch { Stopped {} => log.push("stopped") }) == ()
+        assert (try { run_body(.Short, mut log)? } catch { Stopped.Waiting | Stopped.Cancelled => log.push("stopped") }) == ()
         let lost = try {
-            conclude(stopped_record())?
+            conclude(stopped_record(.Waiting))?
             false
         } catch {
             LeaseLost {} => true,

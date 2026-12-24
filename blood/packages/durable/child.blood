@@ -1,0 +1,238 @@
+namespace durable
+
+/// Lets other workflows start a workflow, and wait for its result. It goes next to
+/// `durable.Workflow`, and writes these functions:
+///
+/// - `<fn>.id()` is the ID of the workflow, which is its name with hyphens. The
+///   `Router` has to deliver the workflow under this ID.
+/// - `<fn>.call(..)` starts a child with the arguments of the workflow, waits for it,
+///   and returns its result.
+/// - `<fn>.call_within(ms, ..)` returns `.None` if the child takes longer. The child
+///   goes on.
+/// - `<fn>.start(..)` starts a child and returns its execution ID at once.
+///   `<fn>.start_detached(..)` starts one that goes on when its parent is cancelled.
+/// - `<fn>.join(id)` waits for an execution, whoever started it, and
+///   `<fn>.join_within(id, ms)` does so for a limited time.
+///
+/// A failure of the child is raised in its parent with its own type. Everything else
+/// that can go wrong with a child is a `JoinError`.
+///
+/// For the rules of `durable.check` there are `<fn>.start_count(path)`, and
+/// `<fn>.completed_count(path)` for the children that returned a result.
+@deriver(
+    derive_child,
+    outputs: [
+        "fn {T}.id",
+        "fn {T}.call",
+        "fn {T}.call_within",
+        "fn {T}.start",
+        "fn {T}.start_detached",
+        "fn {T}.join",
+        "fn {T}.join_within",
+        "fn {T}.start_count",
+        "fn {T}.completed_count",
+    ],
+    uses: [
+        std.Option,
+        std.Vec,
+        Step,
+        Children,
+        Path,
+        JoinError,
+        with_param,
+        start_child,
+        join_child,
+        join_child_within,
+        timed_out,
+        joined_ok,
+        joined_unit,
+        failed_as,
+        revive,
+        ok_outcomes,
+        unit_outcomes,
+        failed_outcomes,
+        no_outcomes,
+        sample_some,
+        sample_none,
+        own,
+        count,
+    ],
+)
+pub trait Child {}
+
+pub fn no_outcomes() -> Vec<Outcome> { [] }
+
+pub fn derive_child(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { child_items(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+/// What the generated functions of a child have in common.
+priv struct ChildShape {
+    id: str
+    ret: std.meta.Ty
+    is_unit: bool
+    /// The failures that a parent sees with their own type.
+    failures: Vec<std.meta.Def>
+}
+
+priv fn child_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let sig = match info.shape {
+        .Fn { sig, .. } => sig,
+        _ => fail std.meta.Refused { field: "", reason: "this derive goes on a workflow" },
+    }
+    let failures: Vec<std.meta.Def> = []
+    for f in sig.fails {
+        let path = std.meta.def_info(s, f).path.clone()
+        // A parent couldn't tell a `JoinError` of its child from its own.
+        if path != "durable.Stopped" && path != "durable.JoinError" {
+            failures.push(f)
+        }
+    }
+    failures.sort_by { x, y => std.meta.def_info(s, x).path.cmp(std.meta.def_info(s, y).path) }
+    let shape = ChildShape {
+        id: info.name.replace("_", "-"),
+        ret: sig.return_type,
+        is_unit: std.meta.ty_node(s, sig.return_type) is .Unit,
+        failures,
+    }
+
+    let b = std.meta.builder(s)
+    let str_ty = std.meta.push_ty(mut b, .Str)
+    let ms_ty = std.meta.u64_ty(mut b)
+    let path_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.Path")?)
+    let limited_ty = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "std.Option")?, args: [shape.ret] })
+    let needs: Vec<std.meta.Ty> = [
+        std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.Step")?),
+        std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.Children")?),
+    ]
+    let args: Vec<std.meta.ParamSig> = [read_param(p.name, p.ty) for p in sig.params]
+    let limited_args: Vec<std.meta.ParamSig> = [read_param("within_ms", ms_ty)]
+    for p in sig.params {
+        limited_args.push(read_param(p.name, p.ty))
+    }
+    let first = std.meta.param(mut b, 0)
+    let second = std.meta.param(mut b, 1)
+
+    let started = start_expr(s, mut b, shape, sig.params, 0, false)?
+    let started_detached = start_expr(s, mut b, shape, sig.params, 0, true)?
+    let started_limited = start_expr(s, mut b, shape, sig.params, 1, false)?
+    let call = join_expr(s, mut b, shape, started, .None)?
+    let call_within = join_expr(s, mut b, shape, started_limited, .Some(first))?
+    let id_arg = generic_call(s, mut b, "durable.own", [], [first])?
+    let join = join_expr(s, mut b, shape, id_arg, .None)?
+    let join_within = join_expr(s, mut b, shape, id_arg, .Some(second))?
+
+    let id = std.meta.str_lit(mut b, shape.id)
+    let start_call = std.meta.str_lit(mut b, "start ${shape.id}")
+    let join_call = std.meta.str_lit(mut b, "join ${shape.id}")
+    let id_param = read_param("execution_id", str_ty)
+    let path_param = read_param("path", path_ty)
+    std.meta.items(b, [
+        child_fn(info.name, "id", [], str_ty, [], generic_call(s, mut b, "durable.own", [], [id])?),
+        child_fn(info.name, "call", args, shape.ret, needs, call),
+        child_fn(info.name, "call_within", limited_args, limited_ty, needs, call_within),
+        child_fn(info.name, "start", args, str_ty, needs, started),
+        child_fn(info.name, "start_detached", args, str_ty, needs, started_detached),
+        child_fn(info.name, "join", [id_param.clone()], shape.ret, needs, join),
+        child_fn(info.name, "join_within", [id_param.clone(), read_param("within_ms", ms_ty)], limited_ty, needs, join_within),
+        child_fn(info.name, "start_count", [path_param.clone()], ms_ty, [], generic_call(s, mut b, "durable.count", [], [first, start_call])?),
+        child_fn(info.name, "completed_count", [path_param.clone()], ms_ty, [], generic_call(s, mut b, "durable.count", [], [first, join_call])?),
+    ])
+}
+
+priv fn child_fn(
+    workflow: str,
+    name: str,
+    params: Vec<std.meta.ParamSig>,
+    return_type: std.meta.Ty,
+    needs: Vec<std.meta.Ty>,
+    body: std.meta.Expr,
+) -> std.meta.Item {
+    .Fn { name: "$workflow.$name", params: params.clone(), return_type, needs: needs.clone(), overflow: .Default, body }
+}
+
+/// Starts a child, with the params of the function from number `skip` on.
+priv fn start_expr(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    shape: ChildShape,
+    params: Vec<std.meta.ParamSig>,
+    skip: u64,
+    detached: bool,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let object = std.meta.str_lit(mut b, "{}")
+    for i in 0..params.len() {
+        let name = std.meta.str_lit(mut b, params[i].name)
+        let value = std.meta.param(mut b, (i + skip).to_u32())
+        object = generic_call(s, mut b, "durable.with_param", [params[i].ty], [object, name, value])?
+    }
+    let id = std.meta.str_lit(mut b, shape.id)
+    let is_detached = std.meta.bool_lit(mut b, detached)
+    propagate(mut b, generic_call(s, mut b, "durable.start_child", [], [id, object, is_detached])?)
+}
+
+/// Waits for the execution whose ID is `target`. With a limit, the value is an
+/// `Option`.
+priv fn join_expr(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    shape: ChildShape,
+    target: std.meta.Expr,
+    within: Option<std.meta.Expr>,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let possible = if shape.is_unit {
+        generic_call(s, mut b, "durable.unit_outcomes", [], [])?
+    } else {
+        generic_call(s, mut b, "durable.ok_outcomes", [shape.ret], [])?
+    }
+    for f in shape.failures {
+        let name = std.meta.str_lit(mut b, std.meta.def_info(s, f).name)
+        let failure_ty = std.meta.named_ty(mut b, f)
+        possible = generic_call(s, mut b, "durable.failed_outcomes", [failure_ty], [name, possible])?
+    }
+    let is_checked = op_call(mut b, std.meta.declared_use(s, "durable.Children")?, "is_checked", [])
+    let none_needed = generic_call(s, mut b, "durable.no_outcomes", [], [])?
+    possible = std.meta.if_expr(mut b, is_checked, possible, none_needed)
+
+    let id = std.meta.str_lit(mut b, shape.id)
+    let child = std.meta.local(mut b, "child")
+    let joined = if within is .Some(ms) {
+        generic_call(s, mut b, "durable.join_child_within", [], [id, child, ms, possible])?
+    } else {
+        generic_call(s, mut b, "durable.join_child", [], [id, child, possible])?
+    }
+
+    let ended = std.meta.local(mut b, "ended")
+    let value = if shape.is_unit {
+        propagate(mut b, generic_call(s, mut b, "durable.joined_unit", [], [child, ended])?)
+    } else {
+        propagate(mut b, generic_call(s, mut b, "durable.joined_ok", [shape.ret], [child, ended])?)
+    }
+    for f in shape.failures {
+        let failure_ty = std.meta.named_ty(mut b, f)
+        let name = std.meta.str_lit(mut b, std.meta.def_info(s, f).name)
+        let is_it = generic_call(s, mut b, "durable.failed_as", [], [ended, name])?
+        let failure = propagate(mut b, generic_call(s, mut b, "durable.revive", [failure_ty], [ended])?)
+        let raises: Vec<std.meta.MatchArm> = []
+        for (pat, again) in failure_patterns(s, mut b, f)? {
+            raises.push(std.meta.arm(mut b, pat, std.meta.push_expr(mut b, .Fail { value: again })))
+        }
+        value = std.meta.if_expr(mut b, is_it, std.meta.match_expr(mut b, failure, raises), value)
+    }
+    if within.is_some() {
+        let some = std.meta.push_expr(mut b, .Call {
+            callee: std.meta.declared_use(s, "durable.sample_some")?,
+            type_args: [shape.ret],
+            has_member: false,
+            member: "",
+            args: [std.meta.CallArg { convention: .Move, value }],
+        })
+        let is_late = generic_call(s, mut b, "durable.timed_out", [], [ended])?
+        let none = generic_call(s, mut b, "durable.sample_none", [shape.ret], [])?
+        value = std.meta.if_expr(mut b, is_late, none, some)
+    }
+    let str_ty = std.meta.push_ty(mut b, .Str)
+    let body = std.meta.let_expr(mut b, "ended", str_ty, propagate(mut b, joined), value)
+    std.meta.let_expr(mut b, "child", str_ty, target, body)
+}

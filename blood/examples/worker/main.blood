@@ -83,7 +83,7 @@ priv fn follow(
         durable.Infrastructure { message } => message,
         durable.TriggerError { message, .. } => message,
         durable.NoResult.Failed(f) => "failed: ${f.name}",
-        durable.NoResult.Cancelled | durable.NoResult.Unfinished => "cancelled",
+        durable.NoResult.Cancelled { .. } | durable.NoResult.Unfinished => "cancelled",
         std.tasks.Cancelled {} => "stopped",
         e => durable.storage_failed(e).message.clone(),
     }

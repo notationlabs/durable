@@ -1,0 +1,82 @@
+namespace shipping
+
+@derive(std.Json, durable.Sample)
+pub struct Lost {}
+
+@derive(std.Json, durable.Sample)
+pub struct Refused {}
+
+@derive(durable.Activity)
+pub service Courier {
+    @durable.Activity(idempotent)
+    fn buy_label(order: str) -> str fails { Refused, durable.Stopped }
+
+    @durable.Activity(idempotent)
+    fn collect(label: str) fails { Lost, durable.Stopped }
+}
+
+@derive(durable.Activity)
+pub service Orders {
+    @durable.Activity(idempotent)
+    fn cancel(order: str) fails { durable.Stopped }
+
+    @durable.Activity(idempotent)
+    fn send_receipt(order: str) fails { durable.Stopped }
+
+    @durable.Activity(idempotent)
+    fn send_delay_notice(order: str) fails { durable.Stopped }
+}
+
+/// Ships an order, and returns its tracking number.
+@derive(durable.Workflow, durable.Child)
+pub fn ship_order(order: str) -> str needs { Courier, durable.Step } fails { Lost, Refused, durable.Stopped } {
+    let label = Courier.buy_label(order)?
+    durable.Step.delay(60_000)?
+    Courier.collect(label)?
+    label
+}
+
+/// Keeps a log of an order. It goes on when the order is cancelled.
+@derive(durable.Workflow, durable.Child)
+pub fn audit_order(order: str) needs { Orders } fails { durable.Stopped } {
+    Orders.send_receipt(order)?
+}
+
+/// Cancels the order if it can't be shipped.
+@derive(durable.Workflow)
+pub fn place_order(
+    order: str,
+) -> Option<str> needs { Orders, durable.Step, durable.Children } fails { durable.JoinError, durable.Stopped } {
+    try { .Some(ship_order.call(order)?) } catch {
+        Lost {} | Refused {} => {
+            Orders.cancel(order)?
+            .None
+        },
+        _ => ?,
+    }
+}
+
+/// Sends the receipt while the order is on its way.
+@derive(durable.Workflow)
+pub fn place_order_with_receipt(
+    order: str,
+) -> str needs { Orders, durable.Step, durable.Children } fails { Lost, Refused, durable.JoinError, durable.Stopped } {
+    audit_order.start_detached(order)?
+    let shipment = ship_order.start(order)?
+    Orders.send_receipt(order)?
+    ship_order.join(shipment)?
+}
+
+const DAY: u64 = 86_400_000
+
+/// Tells the customer about a delay after three days.
+@derive(durable.Workflow)
+pub fn place_order_with_deadline(
+    order: str,
+) -> Option<str> needs { Orders, durable.Step, durable.Children } fails { Lost, Refused, durable.JoinError, durable.Stopped } {
+    let tracking = ship_order.call_within(3 * DAY, order)?
+    if tracking.is_none() {
+        Orders.send_delay_notice(order)?
+    }
+    tracking
+}

@@ -44,10 +44,15 @@ priv const TABLES: str = """
         redeliver_at INTEGER,
         workflow_version INTEGER,
         divergence TEXT,
+        cancellation TEXT,
+        parent_id TEXT,
+        parent_position TEXT,
+        detached INTEGER NOT NULL,
         next_claim_at INTEGER
     );
     CREATE INDEX IF NOT EXISTS executions_next_claim ON executions(next_claim_at, execution_id);
     CREATE INDEX IF NOT EXISTS executions_workflow ON executions(workflow_id);
+    CREATE UNIQUE INDEX IF NOT EXISTS executions_parent ON executions(parent_id, parent_position) WHERE parent_id IS NOT NULL;
     CREATE TABLE IF NOT EXISTS steps (
         sequence INTEGER PRIMARY KEY,
         execution_id TEXT NOT NULL,
@@ -59,6 +64,7 @@ priv const TABLES: str = """
         result TEXT NOT NULL,
         wake_at INTEGER,
         workflow_version INTEGER NOT NULL,
+        cancelled INTEGER NOT NULL,
         UNIQUE (execution_id, position, attempt)
     );
     CREATE TABLE IF NOT EXISTS waiters (
@@ -105,6 +111,10 @@ impl sql.FromVal for Divergence {
     fn from_val(v: sql.Val) -> Divergence fails { sql.Error } { from_json_text<Divergence>(v)? }
 }
 
+impl sql.FromVal for Cancellation {
+    fn from_val(v: sql.Val) -> Cancellation fails { sql.Error } { from_json_text<Cancellation>(v)? }
+}
+
 priv fn from_json_text<T: std.Json>(v: sql.Val) -> T fails { sql.Error } {
     match v {
         .Text(text) => std.json.decode<T>(text) ?? fail sql.Error.Decode,
@@ -117,7 +127,7 @@ priv fn to_json_text<T: std.Json>(value: Option<T>) -> Option<str> {
 }
 
 priv fn state_columns() -> sql.Query {
-    sql"execution_id, workflow_id, params, context, status, result, failure, admitted_at, updated_at, due_at, claimed_due_at, lease_token, lease_expires_at, unacknowledged, expired, redeliver_at, workflow_version, divergence"
+    sql"execution_id, workflow_id, params, context, status, result, failure, admitted_at, updated_at, due_at, claimed_due_at, lease_token, lease_expires_at, unacknowledged, expired, redeliver_at, workflow_version, divergence, cancellation, parent_id, parent_position, detached"
 }
 
 pub fn load_execution(tx: sql.Tx, execution_id: str) -> Option<ExecutionState> needs { sql.Db } fails { sql.Error } {
@@ -126,12 +136,12 @@ pub fn load_execution(tx: sql.Tx, execution_id: str) -> Option<ExecutionState> n
 
 /// Answers `false` if the ID is in use, and changes nothing.
 pub fn insert_execution(tx: sql.Tx, e: ExecutionState) -> bool needs { sql.Db } fails { sql.Error } {
-    let inserted = tx.exec(sql"INSERT INTO executions (execution_id, workflow_id, params, context, status, admitted_at, updated_at, due_at, lease_token, unacknowledged, expired, next_claim_at) VALUES (${e.execution_id}, ${e.workflow_id}, ${e.params}, ${e.context}, ${e.status.as_str()}, ${e.admitted_at}, ${e.updated_at}, ${e.due_at}, 0, 0, 0, ${e.next_claim_at()}) ON CONFLICT (execution_id) DO NOTHING")?
+    let inserted = tx.exec(sql"INSERT INTO executions (execution_id, workflow_id, params, context, status, admitted_at, updated_at, due_at, lease_token, unacknowledged, expired, cancellation, parent_id, parent_position, detached, next_claim_at) VALUES (${e.execution_id}, ${e.workflow_id}, ${e.params}, ${e.context}, ${e.status.as_str()}, ${e.admitted_at}, ${e.updated_at}, ${e.due_at}, 0, 0, 0, ${to_json_text(e.cancellation)}, ${e.parent_id}, ${e.parent_position}, ${e.detached}, ${e.next_claim_at()}) ON CONFLICT (execution_id) DO NOTHING")?
     inserted == 1
 }
 
 pub fn save_execution(tx: sql.Tx, e: ExecutionState) needs { sql.Db } fails { sql.Error } {
-    let _ = tx.exec(sql"UPDATE executions SET status = ${e.status.as_str()}, result = ${e.result}, failure = ${to_json_text(e.failure)}, updated_at = ${e.updated_at}, due_at = ${e.due_at}, claimed_due_at = ${e.claimed_due_at}, lease_token = ${e.lease_token}, lease_expires_at = ${e.lease_expires_at}, unacknowledged = ${e.unacknowledged}, expired = ${e.expired}, redeliver_at = ${e.redeliver_at}, workflow_version = ${e.workflow_version}, divergence = ${to_json_text(e.divergence)}, next_claim_at = ${e.next_claim_at()} WHERE execution_id = ${e.execution_id}")?
+    let _ = tx.exec(sql"UPDATE executions SET status = ${e.status.as_str()}, result = ${e.result}, failure = ${to_json_text(e.failure)}, updated_at = ${e.updated_at}, due_at = ${e.due_at}, claimed_due_at = ${e.claimed_due_at}, lease_token = ${e.lease_token}, lease_expires_at = ${e.lease_expires_at}, unacknowledged = ${e.unacknowledged}, expired = ${e.expired}, redeliver_at = ${e.redeliver_at}, workflow_version = ${e.workflow_version}, divergence = ${to_json_text(e.divergence)}, cancellation = ${to_json_text(e.cancellation)}, next_claim_at = ${e.next_claim_at()} WHERE execution_id = ${e.execution_id}")?
 }
 
 @derive(sql.Row)
@@ -149,6 +159,7 @@ priv struct StepRow {
     result: str
     wake_at: Option<u64>
     workflow_version: u64
+    cancelled: bool
 }
 
 priv fn row_record(move r: StepRow) -> StepRecord {
@@ -161,6 +172,7 @@ priv fn row_record(move r: StepRow) -> StepRecord {
         result: r.result.clone(),
         wake_at: r.wake_at,
         workflow_version: r.workflow_version,
+        cancelled: r.cancelled,
     }
 }
 
@@ -178,9 +190,9 @@ pub fn load_held(tx: sql.Tx, lease: Lease) -> ExecutionState needs { sql.Db } fa
 pub fn write_step(tx: sql.Tx, lease: Lease, record: StepRecord) -> StepRecord needs { sql.Db } fails { LeaseLost, sql.Error } {
     let before = load_held(tx, lease)?
     let id = lease.execution_id.clone()
-    let inserted = tx.exec(sql"INSERT INTO steps (execution_id, position, attempt, kind, request, done, result, wake_at, workflow_version) VALUES ($id, ${record.position}, ${record.attempt}, ${record.kind}, ${record.request}, ${record.done}, ${record.result}, ${record.wake_at}, ${record.workflow_version}) ON CONFLICT (execution_id, position, attempt) DO NOTHING")?
+    let inserted = tx.exec(sql"INSERT INTO steps (execution_id, position, attempt, kind, request, done, result, wake_at, workflow_version, cancelled) VALUES ($id, ${record.position}, ${record.attempt}, ${record.kind}, ${record.request}, ${record.done}, ${record.result}, ${record.wake_at}, ${record.workflow_version}, ${record.cancelled}) ON CONFLICT (execution_id, position, attempt) DO NOTHING")?
     if inserted == 0 {
-        let row = tx.query_one<StepRow>(sql"SELECT position, kind, request, attempt, done, result, wake_at, workflow_version FROM steps WHERE execution_id = $id AND position = ${record.position} AND attempt = ${record.attempt}")?
+        let row = tx.query_one<StepRow>(sql"SELECT position, kind, request, attempt, done, result, wake_at, workflow_version, cancelled FROM steps WHERE execution_id = $id AND position = ${record.position} AND attempt = ${record.attempt}")?
         return row_record(move row)
     }
     let after = before.clone()
@@ -235,4 +247,21 @@ pub fn save_ended(tx: sql.Tx, e: ExecutionState, now: u64) needs { sql.Db } fail
     save_execution(tx, e)?
     let _ = tx.exec(sql"DELETE FROM waiters WHERE execution_id = ${e.execution_id}")?
     wake_waiters(tx, ended_topic(e.execution_id), now)?
+}
+
+/// Cancels an execution and its descendants, except those below a detached child or
+/// one that has ended.
+pub fn cancel_execution(tx: sql.Tx, execution_id: str, request: CancelRequest, now: u64) needs { sql.Db } fails { sql.Error } {
+    let e = load_execution(tx, execution_id)? ?? return
+    if !e.cancel(request, now) {
+        return
+    }
+    if e.status.is_terminal() {
+        save_ended(tx, e, now)?
+    } else {
+        save_execution(tx, e)?
+    }
+    for child in tx.query_as<IdRow>(sql"SELECT execution_id FROM executions WHERE parent_id = $execution_id AND detached = 0 ORDER BY sequence")? {
+        cancel_execution(tx, child.execution_id, e.inherited_request(), now)?
+    }
 }

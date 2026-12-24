@@ -29,6 +29,9 @@ pub struct StepRecord {
     /// The version of the workflow that the execution started with. Every record
     /// of an execution has the same one.
     pub workflow_version: u64 = 1
+    /// The execution was cancelled at this step, so the step has no result. It is
+    /// done, and replay raises `Stopped.Cancelled` at it again.
+    pub cancelled: bool = false
 }
 
 /// A failure as it is stored and sent. `value` is its JSON.
@@ -51,7 +54,9 @@ pub struct Divergence {
 pub enum RunOutcome {
     Completed { result: str }
     Failed { failure: Failure }
-    Cancelled
+    /// `source` is the execution where the cancellation began, if that was another
+    /// one.
+    Cancelled { reason: Option<str>, source: Option<str> }
     Suspended { wake_at: Option<u64> }
     Diverged { divergence: Divergence }
 }
@@ -64,6 +69,20 @@ pub enum Status {
     Completed
     Failed
     Cancelled
+}
+
+/// A request to cancel an execution. It stays on the execution, however the
+/// execution ends.
+@derive(Eq, Hash, std.Json)
+pub struct Cancellation {
+    /// The reason of the first request.
+    pub reason: Option<str>
+    /// The execution where the cancellation began, if it came from a parent.
+    pub source: Option<str>
+    pub forced: bool
+    pub requested_at: u64
+    /// When the workflow received the cancellation.
+    pub delivered_at: Option<u64>
 }
 
 /// The right to deliver an execution until `expires_at`. A write with an older
@@ -87,6 +106,9 @@ pub struct Delivery {
     /// The time from which the delivery starts no more steps, so that another
     /// delivery can continue. It always runs at least one.
     pub hand_over_at: Option<u64> = .None
+    /// The cancellation, as it was when the lease was claimed. The workflow
+    /// receives it if it has no `delivered_at`.
+    pub cancellation: Option<Cancellation> = .None
 }
 
 /// Another worker has the execution now, so this delivery has to end.
@@ -98,7 +120,8 @@ pub service Heap {
     /// The latest attempt of each step, in the order in which the steps began.
     fn read_steps(execution_id: str) -> Vec<StepRecord> fails { Infrastructure }
     /// Stores an attempt and returns the stored one, which is an earlier write if
-    /// there was one. It never replaces a record.
+    /// there was one. It never replaces a record. A record that is `cancelled` also
+    /// marks the cancellation of the execution as delivered.
     fn write_step(lease: Lease, record: StepRecord) -> StepRecord fails { LeaseLost, Infrastructure }
 }
 

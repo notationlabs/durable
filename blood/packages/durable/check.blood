@@ -92,6 +92,8 @@ pub struct Seen {
     pub records: Vec<StepRecord>
     /// Whether the last answer led to a record.
     pub kept: bool
+    /// The records after each write of the delivery.
+    pub writes: Vec<Vec<StepRecord>>
 }
 
 priv struct Trial {
@@ -100,6 +102,7 @@ priv struct Trial {
     priv used: u64 = 0
     priv kept: bool = true
     priv asked: Option<Question> = .None
+    priv writes: Vec<Vec<StepRecord>> = []
 }
 
 /// A runtime for the checker. The steps run on it as they do in production.
@@ -113,7 +116,9 @@ pub layer Checker.Trial: Heap, Clock, Explorer, Trials {
     fn write_step(_lease: Lease, record: StepRecord) -> StepRecord fails { LeaseLost, Infrastructure } {
         std.sync.Shared.with_mutex(trial) { mut t =>
             t.kept = true
-            t.history.write(record)?
+            let stored = t.history.write(record)?
+            t.writes.push(t.history.records.clone())
+            stored
         }
     }
 
@@ -141,18 +146,19 @@ pub layer Checker.Trial: Heap, Clock, Explorer, Trials {
             t.used = 0
             t.kept = true
             t.asked = .None
+            t.writes = []
         }
     }
 
     fn end() -> Seen {
         std.sync.Shared.with_mutex(trial) { mut t =>
-            Seen { asked: t.asked.clone(), records: t.history.records.clone(), kept: t.kept }
+            Seen { asked: t.asked.clone(), records: t.history.records.clone(), kept: t.kept, writes: t.writes.clone() }
         }
     }
 }
 
 /// What `durable.check` needs, together with the `Checked` layer of each service.
-pub bundle Checker = { Checker.Trial, Step.Live, Log.Silent }
+pub bundle Checker = { Checker.Trial, Step.Live, Log.Silent, Children.Checked }
 
 /// A call that took effect outside, whether or not it was recorded.
 @derive(Eq)
@@ -185,6 +191,9 @@ pub fn count(path: Path, op: str) -> u64 {
 pub struct CheckOptions {
     /// How many times a worker can die on one path.
     pub crashes: u64 = 1
+    /// Whether to cancel the execution as well, before each step of each path. A
+    /// rule about the end of an execution then has to look at `End.Cancelled` too.
+    pub cancels: bool = true
     /// The longest path to try, in calls, waits and crashes.
     pub max_calls: u64 = 100
     pub max_points: u64 = 100_000
@@ -208,6 +217,14 @@ pub fn Report.text(r: Report) -> str {
     }
 }
 
+@derive(Copy, Eq)
+priv enum CancelStage {
+    Never
+    /// The next delivery raises the cancellation.
+    Requested
+    Delivered
+}
+
 priv struct Node {
     priv path: Path
     /// The outcomes of the questions that are asked before the next record.
@@ -215,6 +232,7 @@ priv struct Node {
     priv crashes: u64 = 0
     /// The call that the last worker made and didn't record before it died.
     priv settled: Option<Effect> = .None
+    priv cancel: CancelStage = .Never
     /// Whether the new code has been deployed.
     priv upgraded: bool = false
 }
@@ -248,6 +266,9 @@ priv fn walk<R>(
     rule: (Path, End<R>) -> Option<str>,
 ) -> Report needs { Trials, Step } {
     let nodes: Vec<Node> = [Node { path: Path {} }]
+    if options.cancels {
+        nodes.push(cancelled_at(nodes[0], []))
+    }
     let bounded = false
     let i: u64 = 0
     while i < nodes.len() {
@@ -258,6 +279,7 @@ priv fn walk<R>(
             workflow_id: "workflow",
             lease: Lease { execution_id: "execution", token: 1, expires_at: std.u64.MAX },
             context: options.context.clone(),
+            cancellation: node.cancellation(),
         })
         let end = run(node.upgraded)
         let ending = Step.finish(if end is .Failed(name) { .Some(name.clone()) } else { .None })
@@ -269,11 +291,27 @@ priv fn walk<R>(
         if fault is .Some(why) {
             return .Broken { rule: why.clone(), story: node.path.story.clone() }
         }
+        if options.cancels && node.cancel is .Never {
+            // A worker can stop between any two records, for example for a deploy,
+            // so the next delivery can raise a cancellation after any of them.
+            for records in seen.writes {
+                if nodes.len() < options.max_points {
+                    nodes.push(cancelled_at(node, records))
+                } else {
+                    bounded = true
+                }
+            }
+        }
         // The execution as the next delivery finds it.
         let after = node.clone()
         after.path.records = seen.records.clone()
         after.answers = []
-        let waited = false
+        if seen.records.any({ r => r.cancelled }) {
+            after.cancel = .Delivered
+        }
+        // Something other than time can end a wait. A delivery that recorded
+        // nothing would only do the same again.
+        let waited = ending is .Waiting(.None) && !seen.writes.is_empty()
         if ending is .Waiting(.Some(at)) {
             waited = true
             if at > node.path.now {
@@ -318,6 +356,9 @@ priv fn walk<R>(
                 died.crashes += 1
                 died.settled = .Some(Effect { call: q.call.clone(), outcome: o.clone() })
                 died.path.story.push("${q.call} -> ${o.name}, then the worker dies")
+                if options.cancels && node.cancel is .Never {
+                    nodes.push(cancelled_at(died, died.path.records))
+                }
                 nodes.push(move died)
             }
             next.settled = .None
@@ -335,6 +376,25 @@ priv fn walk<R>(
     if bounded { .Bounded { points: nodes.len() } } else { .Proved { points: nodes.len() } }
 }
 
+/// The execution at `node`, but with other records and a request to cancel it.
+priv fn cancelled_at(node: Node, records: Vec<StepRecord>) -> Node {
+    let out = node.clone()
+    out.path.records = records.clone()
+    out.path.story.push("the execution is cancelled")
+    out.answers = []
+    out.cancel = .Requested
+    out
+}
+
+priv fn Node.cancellation(node: Node) -> Option<Cancellation> {
+    let delivered_at: Option<u64> = match node.cancel {
+        .Never => return .None,
+        .Requested => .None,
+        .Delivered => .Some(node.path.now),
+    }
+    .Some(Cancellation { reason: .None, source: .None, forced: false, requested_at: 0, delivered_at })
+}
+
 /// A mistake that no workflow may make.
 priv fn fault_in<R>(node: Node, end: End<R>, ending: Ending) -> Option<str> {
     match ending {
@@ -347,8 +407,12 @@ priv fn fault_in<R>(node: Node, end: End<R>, ending: Ending) -> Option<str> {
         } else {
             d.message.clone()
         }),
-        .Ran => if end is .Stopped { .Some("the workflow raised durable.Stopped itself") } else { .None },
-        _ => if end is .Stopped { .None } else { .Some("the workflow caught durable.Stopped") },
+        .Ran => match end {
+            .Stopped => .Some("the workflow raised durable.Stopped.Waiting itself"),
+            .Cancelled if node.cancel is .Never => .Some("the workflow raised durable.Stopped.Cancelled, but nobody cancelled the execution"),
+            _ => .None,
+        },
+        _ => if end is .Stopped { .None } else { .Some("the workflow caught durable.Stopped.Waiting") },
     }
 }
 

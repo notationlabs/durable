@@ -1,0 +1,260 @@
+namespace durable
+
+// The same behaviour as packages/runtime-conformance/src/{cancellation,join}.ts, on
+// a database in memory.
+
+priv fn trigger_one(id: str) needs { Executions } fails { TriggerError, Infrastructure } {
+    let _ = Executions.trigger(Trigger { workflow_id: "order", execution_id: .Some(id.clone()) })?
+}
+
+/// Claims `id`, which has to be due.
+priv fn claim_of(id: str) -> Delivery needs { Leases } fails { Infrastructure } {
+    let request = ClaimRequest { lease_ms: 1_000, filter: ClaimFilter { execution_ids: [id.clone()] } }
+    Leases.claim_due(request)?.deliveries.get_cloned(0) ?? fail Infrastructure { message: "$id isn't due" }
+}
+
+priv fn is_due(id: str) -> bool needs { Leases } fails { Infrastructure } {
+    let request = ClaimRequest { lease_ms: 1_000, filter: ClaimFilter { execution_ids: [id.clone()] } }
+    !Leases.claim_due(request)?.deliveries.is_empty()
+}
+
+priv fn seen(id: str) -> Execution needs { Executions } fails { Infrastructure } {
+    Executions.poll(id)? ?? fail Infrastructure { message: "$id is gone" }
+}
+
+/// The reason, the source, whether it was forced, and whether it was delivered.
+priv fn cancellation_text(id: str) -> str needs { Executions } fails { Infrastructure } {
+    let .Some(c) = seen(id)?.cancellation else { return "none" }
+    "${c.reason ?? "-"} ${c.source ?? "-"} ${c.forced} ${c.delivered_at.is_some()}"
+}
+
+priv fn suspend(id: str) needs { Leases } fails { LeaseLost, Infrastructure } {
+    Leases.acknowledge(claim_of(id)?.lease, .Suspended(.None))?
+}
+
+priv fn cancelled_record(position: str, attempt: u64) -> StepRecord {
+    StepRecord { position: position.clone(), kind: "join", request: "x", attempt, done: true, result: "", wake_at: .None, cancelled: true }
+}
+
+/// Starts a child of the execution with the lease, for the step at `position`.
+priv fn child_of(lease: Lease, position: str, detached: bool) -> str needs { Children } fails { StartMismatch, LeaseLost, Infrastructure } {
+    Children.start_child(lease, position, ChildRequest { workflow_id: "ship", params: "{\"n\":1}", detached })?
+}
+
+priv fn join_of(id: str) -> JoinRequest { JoinRequest { execution_id: id.clone(), workflow_id: "ship" } }
+
+test "a cancellation makes a suspended execution due, and keeps the first reason" {
+    provide { durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored } {
+        trigger_one("x")?
+        suspend("x")?
+        assert !is_due("x")?
+        Clock.Control.advance(5)
+        let e = Executions.cancel("x", CancelOptions { reason: .Some("abandoned") })? ?? fail Infrastructure { message: "gone" }
+        assert e.status == .Suspended && e.outcome.is_none()
+        assert e.cancellation == .Some(Cancellation { reason: .Some("abandoned"), source: .None, forced: false, requested_at: 5, delivered_at: .None })
+        Clock.Control.advance(5)
+        let _ = Executions.cancel("x", CancelOptions { reason: .Some("other") })?
+        assert seen("x")? == e
+        assert claim_of("x")?.cancellation == e.cancellation
+    }
+}
+
+test "a cancellation doesn't end a delivery that runs" {
+    provide { durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored } {
+        trigger_one("waits")?
+        trigger_one("returns")?
+        let waits = claim_of("waits")?
+        let returns = claim_of("returns")?
+        assert waits.cancellation.is_none()
+        let _ = Executions.cancel("waits", .{})?
+        let _ = Executions.cancel("returns", .{})?
+        Leases.acknowledge(waits.lease, .Suspended(.None))?
+        assert claim_of("waits")?.cancellation.is_some()
+        Leases.acknowledge(returns.lease, .Completed("1"))?
+        let e = seen("returns")?
+        assert e.outcome == .Some(.Completed("1")) && e.cancellation.is_some()
+    }
+}
+
+test "the record of a cancelled step marks the cancellation as delivered, and ends its wait" {
+    provide { durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored } {
+        trigger_one("x")?
+        trigger_one("target")?
+        let first = claim_of("x")?
+        let refused = try {
+            Heap.write_step(first.lease, cancelled_record("0", 0))?
+            false
+        } catch { Infrastructure { .. } => true, LeaseLost {} => false }
+        assert refused && Heap.read_steps("x")?.is_empty()
+
+        assert Children.look(first.lease, "0", join_of("target"))? is .Active
+        Leases.acknowledge(first.lease, .Suspended(.None))?
+        let _ = Executions.cancel("x", .{})?
+        let second = claim_of("x")?
+        assert Heap.write_step(second.lease, cancelled_record("0", 1))?.cancelled
+        assert Heap.read_steps("x")? == [cancelled_record("0", 1)]
+        assert cancellation_text("x")? == "- - false true"
+        Leases.acknowledge(second.lease, .Suspended(.None))?
+        // The target no longer wakes it.
+        Leases.acknowledge(claim_of("target")?.lease, .Completed("1"))?
+        assert !is_due("x")?
+    }
+}
+
+test "an execution ends cancelled only if somebody cancelled it" {
+    provide { durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored } {
+        trigger_one("x")?
+        trigger_one("y")?
+        let _ = Executions.cancel("x", CancelOptions { reason: .Some("late") })?
+        Leases.acknowledge(claim_of("x")?.lease, .Cancelled { reason: .None, source: .None })?
+        assert seen("x")?.outcome == .Some(.Cancelled { reason: .Some("late"), source: .None })
+        Leases.acknowledge(claim_of("y")?.lease, .Cancelled { reason: .None, source: .None })?
+        assert seen("y")?.status == .Failed
+    }
+}
+
+test "a forced cancellation ends the execution at once" {
+    provide { durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored } {
+        for id in ["x", "joiner", "target"] {
+            trigger_one(id)?
+        }
+        let joiner = claim_of("joiner")?.lease
+        assert Children.look(joiner, "0", join_of("x"))? is .Active
+        Leases.acknowledge(joiner, .Suspended(.None))?
+        let held = claim_of("x")?.lease
+        assert Children.look(held, "0", join_of("target"))? is .Active
+
+        let _ = Executions.cancel("x", CancelOptions { reason: .Some("first") })?
+        let e = Executions.cancel("x", CancelOptions { reason: .Some("second"), force: true })? ?? fail Infrastructure { message: "gone" }
+        assert e.outcome == .Some(.Cancelled { reason: .Some("first"), source: .None })
+        assert cancellation_text("x")? == "first - true false"
+
+        let written = try {
+            Heap.write_step(held, step("0", 0, true, "ok:"))?
+            true
+        } catch { LeaseLost {} => false, _ => ? }
+        assert !written
+        // It wakes who waits for it, and no longer waits itself.
+        assert is_due("joiner")?
+        Leases.acknowledge(claim_of("target")?.lease, .Completed("1"))?
+        Clock.Control.advance(1_000_000)
+        assert !is_due("x")?
+    }
+}
+
+test "an execution that has ended can't be cancelled, and an unknown one isn't there" {
+    provide { durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored } {
+        trigger_one("x")?
+        Leases.acknowledge(claim_of("x")?.lease, .Completed("1"))?
+        let before = seen("x")?
+        for force in [false, true] {
+            assert Executions.cancel("x", CancelOptions { force })? == .Some(before.clone())
+        }
+        assert Executions.cancel("y", .{})?.is_none()
+    }
+}
+
+test "a cancellation reaches the children and their children, but not the detached ones" {
+    for force in [false, true] {
+        provide { durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored } {
+            trigger_one("root")?
+            let root = claim_of("root")?.lease
+            let child = child_of(root, "0", false)?
+            let detached = child_of(root, "1", true)?
+            let done = child_of(root, "2", false)?
+            let grandchild = child_of(claim_of(child)?.lease, "0", false)?
+            let below_detached = child_of(claim_of(detached)?.lease, "0", false)?
+            let done_lease = claim_of(done)?.lease
+            let below_done = child_of(done_lease, "0", false)?
+            Leases.acknowledge(done_lease, .Completed("1"))?
+
+            let _ = Executions.cancel("root", CancelOptions { reason: .Some("why"), force })?
+            assert cancellation_text(child)? == "why root $force false"
+            assert cancellation_text(grandchild)? == "why root $force false"
+            assert seen(grandchild)?.status.is_terminal() == force
+            for id in [detached, below_detached, done, below_done] {
+                assert cancellation_text(id)? == "none"
+            }
+        }
+    }
+}
+
+test "a forced cancellation after a graceful one reaches the children too" {
+    provide { durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored } {
+        trigger_one("root")?
+        let child = child_of(claim_of("root")?.lease, "0", false)?
+        let _ = Executions.cancel(child, CancelOptions { reason: .Some("own") })?
+        let _ = Executions.cancel("root", CancelOptions { reason: .Some("why") })?
+        assert cancellation_text(child)? == "own - false false"
+        let _ = Executions.cancel("root", CancelOptions { force: true })?
+        assert cancellation_text(child)? == "own - true false"
+        assert seen(child)?.status == .Cancelled
+    }
+}
+
+test "a child is cancelled from its start only until its parent has the cancellation" {
+    provide { durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored } {
+        trigger_one("root")?
+        let first = claim_of("root")?.lease
+        let _ = Executions.cancel("root", CancelOptions { reason: .Some("why") })?
+        assert cancellation_text(child_of(first, "0", false)?)? == "why root false false"
+        assert cancellation_text(child_of(first, "1", true)?)? == "none"
+        Leases.acknowledge(first, .Suspended(.None))?
+        let second = claim_of("root")?.lease
+        let _ = Heap.write_step(second, cancelled_record("2", 0))?
+        assert cancellation_text(child_of(second, "3", false)?)? == "none"
+    }
+}
+
+test "a step starts one child, however often it asks" {
+    provide { durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored } {
+        let _ = Executions.trigger(Trigger { workflow_id: "order", execution_id: .Some("root"), context: "{\"user\":\"u1\"}" })?
+        let first = claim_of("root")?.lease
+        let id = child_of(first, "0", false)?
+        assert child_of(first, "0", false)? == id
+        let e = seen(id)?
+        assert e.workflow_id == "ship" && e.params == "{\"n\":1}" && e.context == "{\"user\":\"u1\"}"
+        assert e.parent == .Some(Parent { execution_id: "root", position: "0", detached: false })
+        assert seen("root")?.parent.is_none()
+
+        let other = try {
+            child_of(first, "0", true)?
+        } catch { StartMismatch { execution_id } => "not $execution_id", _ => ? }
+        assert other == "not $id"
+
+        Leases.release(first)?
+        Clock.Control.advance(1_000)
+        assert child_of(claim_of("root")?.lease, "0", false)? == id
+        let late = try {
+            child_of(first, "1", false)?
+        } catch { LeaseLost {} => "lost", _ => ? }
+        assert late == "lost"
+        assert Executions.list(.{})?.executions.len() == 2
+    }
+}
+
+test "a join sees how its target ended, and wakes when it ends" {
+    provide { durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored } {
+        for id in ["a", "b", "target"] {
+            trigger_one(id)?
+        }
+        let a = claim_of("a")?.lease
+        let b = claim_of("b")?.lease
+        assert Children.look(a, "0", join_of("nobody"))? is .Missing
+        assert Children.look(a, "0", join_of("target"))? is .Active
+        assert Children.look(b, "0", join_of("target"))? is .Active
+        Leases.acknowledge(a, .Suspended(.None))?
+
+        // `b` is still running, and gets its wake after that.
+        let target = claim_of("target")?.lease
+        Leases.acknowledge(target, .Suspended(.Some(10)))?
+        assert !is_due("a")?
+        Clock.Control.advance(10)
+        let failure = Failure { name: "Lost", value: "{}" }
+        Leases.acknowledge(claim_of("target")?.lease, .Failed(failure.clone()))?
+        Leases.acknowledge(b, .Suspended(.None))?
+        for id in ["a", "b"] {
+            assert Children.look(claim_of(id)?.lease, "0", join_of("target"))? is .Ended(outcome) && outcome == .Failed(failure.clone())
+        }
+    }
+}
