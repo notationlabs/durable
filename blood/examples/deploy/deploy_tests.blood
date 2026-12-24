@@ -93,7 +93,7 @@ test "a wait that has begun isn't started again after a crash" {
     // The writes are the start, the poll, the publication and the delay, and
     // then the end of the delay.
     let (played, world) = deploy(0, durable.History.dies_at(4))
-    assert played.outcome is .Completed("null") && played.ended_at == 5 * MINUTE
+    assert played.outcome is .Completed("") && played.ended_at == 5 * MINUTE
     assert played.deliveries == 3
     assert world.done == ["publish build of docs to docs", "purge docs"]
 }

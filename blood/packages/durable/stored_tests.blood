@@ -265,6 +265,12 @@ test "a step record is never replaced, and the latest attempt is read" {
         let _ = Heap.write_step(lease, step("1", 2, true, "one"))?
         assert Heap.read_steps("x")? == [step("1", 2, true, "one"), step("2", 1, true, "two")]
         assert Heap.read_steps("y")?.is_empty()
+        // A later attempt doesn't change the order in which the steps began.
+        let _ = Heap.write_step(lease, step("3", 1, false, "wait"))?
+        let _ = Heap.write_step(lease, step("4", 1, true, "four"))?
+        let _ = Heap.write_step(lease, step("3", 2, false, "wait"))?
+        let _ = Heap.write_step(lease, step("3", 3, true, "three"))?
+        assert [r.result.clone() for r in Heap.read_steps("x")?] == ["one", "two", "three", "four"]
         assert (Executions.poll("x")? ?? fail Infrastructure { message: "gone" }).workflow_version == .Some(3)
     }
 }

@@ -41,7 +41,7 @@ priv fn child_of(lease: Lease, position: str, detached: bool) -> str needs { Chi
     Children.start_child(lease, position, ChildRequest { workflow_id: "ship", params: "{\"n\":1}", detached })?
 }
 
-priv fn join_of(id: str) -> JoinRequest { JoinRequest { execution_id: id.clone(), workflow_id: "ship" } }
+priv fn join_of(id: str) -> JoinRequest { JoinRequest { execution_id: id.clone(), workflow_id: "order" } }
 
 test "a cancellation makes a suspended execution due, and keeps the first reason" {
     provide { durable_sqlite.Memory, Clock.Manual, Random.Sequence, Stored } {

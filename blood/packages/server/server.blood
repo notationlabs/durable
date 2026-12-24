@@ -110,8 +110,7 @@ priv fn request_of(c: durable.Cancellation) -> durable_http.Cancellation {
 
 priv fn state_of(e: durable.Execution) -> durable_http.State {
     match e.outcome {
-        // The runtime stores `null` for a workflow that returns nothing.
-        .Some(.Completed(result)) => .Completed { result: if result == "null" { .None } else { .Some(result.clone()) } },
+        .Some(.Completed(result)) => .Completed { result: if result.is_empty() { .None } else { .Some(result.clone()) } },
         .Some(.Failed(failure)) => .Failed { failure: failure.clone() },
         .Some(.Cancelled { reason, source }) => .Cancelled { reason: reason.clone(), source: source.clone() },
         _ => match e.status {

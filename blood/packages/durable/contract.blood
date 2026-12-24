@@ -52,6 +52,8 @@ pub struct Divergence {
 /// How a delivery ended.
 @derive(Eq)
 pub enum RunOutcome {
+    /// `result` is JSON, or empty for a workflow that returns nothing. `null` is a
+    /// value, such as `Option.None`.
     Completed { result: str }
     Failed { failure: Failure }
     /// `source` is the execution where the cancellation began, if that was another
@@ -103,9 +105,6 @@ pub struct Delivery {
     pub params: str = "{}"
     /// What the trigger attached to the execution, as a JSON object.
     pub context: str = "{}"
-    /// The time from which the delivery starts no more steps, so that another
-    /// delivery can continue. It always runs at least one.
-    pub hand_over_at: Option<u64> = .None
     /// The cancellation, as it was when the lease was claimed. The workflow
     /// receives it if it has no `delivered_at`.
     pub cancellation: Option<Cancellation> = .None

@@ -98,6 +98,8 @@ Put what the step needs from outside in a service. The runtime has a layer for i
 
 `drive.blood` explains how a delivery uses threads.
 
+`probes/branches` measures how long a delivery takes when `all_of` has many calls that do nothing, on steps in memory. In a release build on a busy computer, 3,200 branches take between 0.4 and 1.2 s. A graph with as many nodes takes 30 s, because a run for one call replays every node that has returned. The call can need their values.
+
 ### How branches affect the checker
 
 The checker tries each order in which the calls of branches can return. These are the points for `all_of` with one call in each branch, as the concurrency area measured them. They are without cancellations:
@@ -136,6 +138,8 @@ These defaults of `CheckOptions` limit the proof:
 - A `catch` arm cannot bind a whole failure and also check its type. `failure_patterns` in `build.blood` works around this in generated code.
 - An attribute can't be written on a function, or twice on the same operation, and its numbers can't contain `_`. This is why the version of a workflow is a call, and why an operation has only one retry policy.
 - A derive on a workflow only sees the name of a service in `needs`. It can't tell whether the service is an activity, so a service of the app that reads the clock is still accepted.
+- A record has only the short name of a failure, as in `Lost:{}`. The derives therefore refuse a function or an operation that can raise two failures with the same short name, such as `app.Lost` and `shipping.Lost`. All of them list failures with `recorded_failures`.
+- A closure that is passed on by a recursive function gets slower with each level, because the compiler wraps it again each time. `run_range` in `branches.blood` keeps the recursion shallow for this reason.
 - A closure type can only forward `fails E`, so a function can't catch a particular failure of a closure. The runtime calls workflows through the service `Router` for this reason.
 - A generated function infers its `fails` from its body, but only if the value after `fail` is written there as a struct or a variant.
 - Services that several threads use have to be `shareable`, and so does their state. All of the services in `durable` that a workflow can reach are, and so are the services of a workflow with branches.
@@ -149,6 +153,7 @@ These differences from TypeScript come from positions and typed calls:
 
 - A changed argument of a finished call diverges. In TypeScript only the key counts.
 - Finished steps that change places diverge. In TypeScript each step finds its record by its key.
+- A deploy can add a param of the type `Option`, which is then `.None` in the executions that are in progress. If the stored params don't fit in another way, an execution that has begun is parked with the code `PARAMS_SCHEMA_CHANGED`. One without steps fails with `InvalidParams`, because it was triggered with the wrong params. `durable.upgrade` reports both. It gives the params of the old workflow to the new one, and not the arguments in the closure.
 - A new duration for a delay doesn't affect a wait that has begun. This is the same as in TypeScript.
 - A retry that isn't due waits, even if the execution is delivered early after a crash. TypeScript makes the call at once outside a combinator.
 - A race raises `AllBranchesFailed` without the failures of the branches, because generic code can't read them. A branch can catch its own failure and return it. The compiler also asks the workflow to handle the failures of the branches, although a race never ends with one.
@@ -254,6 +259,7 @@ A cancellation in branches follows the TypeScript docs:
 - **A child has typed functions.** `@derive(durable.Workflow, durable.Child)` writes `ship_order.call(..)`, `.start(..)`, `.join(id)` and others. The parent gets the result and the failures of the child with their own types. Every other problem is a `durable.JoinError`.
 - The ID of a child is the name of its function with hyphens, `ship_order.id()`. The compiler doesn't check that the `Router` has a workflow with this ID. The child fails with `UnknownWorkflow` if it doesn't.
 - `durable.Child` is separate from `durable.Workflow`, because the results and failures of a child need `durable.Sample` for the checker of its parent.
+- A join of an execution of another workflow raises `JoinError.NotFound`, because its result could have another type. TypeScript returns the result.
 - `call` is a start and a join, and so it has two step records. TypeScript has one.
 - A deadline is a number of milliseconds from the first delivery that waits, as for `Step.delay`, because a workflow can't read the clock. `call_within` and `join_within` return `.None` when it has passed.
 - Adding a deadline to a join that waits, or removing one, is safe. A join that has already ended at its deadline diverges if the deadline is removed.
@@ -294,7 +300,7 @@ The routes, status codes, error codes and privacy rules are the same in both lan
 
 - Blood JSON has no undefined value, bigint, date, map, set or error. Blood reads a tagged bigint as a number, a date as ISO text, a set as a list, and a map as a list of pairs. It leaves out undefined members. A value that goes from TypeScript to Blood and back returns in that simpler form.
 - A Blood integer beyond ±(2^53 − 1) is sent as a tagged bigint, because JavaScript would round it. A `u64` field can therefore arrive in TypeScript as a `number` or a `bigint`, depending on its value.
-- A Blood `None` is sent as `null`. A completed workflow without a result is sent as undefined, as in TypeScript.
+- A Blood `None` is sent as `null`. A completed workflow that returns nothing is sent as undefined, as in TypeScript. The runtime stores an empty text for it, and `null` for a `None`.
 - A Blood failure is sent as a tagged error, so `registerErrorClass` works in the TypeScript client. The failure's name is also the message when it has no `message` field. A failure field called `name` replaces the error's name in TypeScript. Blood has no stack to send, and a TypeScript stack only reaches a Blood failure that has a `stack` field.
 - Blood refuses JSON that is nested deeper than 128 levels, and replaces a lone surrogate in text with U+FFFD.
 

@@ -1,0 +1,53 @@
+namespace branches_probe
+
+// How long a delivery takes when `all_of` has many branches whose calls do nothing.
+// The time is that of Durable alone.
+//
+//     blood build branches_probe.main -o probe && ./probe 400 800 1600 3200
+
+@derive(durable.Activity)
+priv shareable service Suppliers {
+    @durable.Activity(idempotent)
+    fn notify(item: u64) fails { durable.Stopped }
+}
+
+priv layer Suppliers.Idle: Suppliers {
+    fn notify(_item: u64) {}
+}
+
+@derive(durable.Workflow)
+priv fn notify_all(count: u64) needs { Suppliers, durable.Step, durable.Branches } fails { durable.Stopped } {
+    let items: Vec<u64> = [i for i in 0..count]
+    let _ = durable.Step.all_of(items) { item => Suppliers.notify(item)? }?
+}
+
+priv layer App: durable.Router needs { Suppliers, durable.Step, durable.Branches, std.tasks.Tasks } {
+    fn deliver(delivery: durable.Delivery) -> durable.RunOutcome fails { durable.LeaseLost, durable.Infrastructure } {
+        notify_all.deliver(delivery)?
+    }
+}
+
+priv fn deliver_all(count: u64) -> bool needs { std.tasks.Tasks } {
+    let store = std.sync.Shared.new_mutex<durable.History>(durable.History.new())
+    let played = provide {
+        durable.History.Store(store.share()),
+        durable.Step.Live,
+        durable.Branches.Live,
+        Suppliers.Idle,
+        Suppliers.Recorded,
+        App,
+    } { durable.History.play(store, "notify", notify_all.params(count)) }
+    std.sync.Shared.release_mutex(move store)
+    played.outcome is .Completed(_)
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    for arg in std.os.args() {
+        let count = std.num.parse_u64(arg) ?? 0
+        let started = std.sys.Clock.now()
+        let completed = provide { std.tasks.PoolTasks } { deliver_all(count) }
+        let ms = (std.sys.Clock.now() - started) / 1_000_000
+        std.sys.Stdio.eprintln("$count branches: $ms ms${if completed { "" } else { ", and it failed" }}")
+    }
+    0
+}

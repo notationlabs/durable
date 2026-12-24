@@ -133,20 +133,10 @@ priv fn activity_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
     check_strict(ops)?
     for op in ops {
         let name = op.sig.name.clone()
-        let failures: Vec<std.meta.Def> = []
-        let stops = false
-        for f in op.sig.fails {
-            if std.meta.def_info(s, f).path == "durable.Stopped" { stops = true } else { failures.push(f) }
-        }
-        // The compiler doesn't keep the order in the source. A fixed order keeps
-        // the path that the checker reports the same from build to build.
-        failures.sort_by { a, b => std.meta.def_info(s, a).path.cmp(std.meta.def_info(s, b).path) }
-        if !stops {
+        let failures = recorded_failures(s, name, op.sig.fails)?
+        if !fails_with(s, op, "durable.Stopped") {
             fail std.meta.Refused { field: name, reason: "add `durable.Stopped` to its `fails`, so that Durable can stop the workflow at this call" }
         }
-        // The order in `fails` depends on what else is in the workspace, and the
-        // checker tries the failures in this order.
-        failures.sort_by { x, y => std.meta.def_info(s, x).path.cmp(std.meta.def_info(s, y).path) }
         let call_name = "${info.name}.$name"
         let ret = op.sig.return_type
         let is_unit = std.meta.ty_node(s, ret) is .Unit
@@ -241,7 +231,7 @@ priv fn activity_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
             let failure_name = std.meta.str_lit(mut b, std.meta.def_info(s, f).name)
             outcomes = generic_call(s, mut b, "durable.failed_outcomes", [failure_ty], [failure_name, outcomes])?
         }
-        let idempotent = std.meta.bool_lit(mut b, op_is_idempotent(op)?)
+        let idempotent = std.meta.bool_lit(mut b, op_flag(op, "idempotent")?)
         let asked = propagate(mut b, generic_call(s, mut b, "durable.ask_call", [], [call, idempotent, outcomes, retries])?)
         let chosen = propagate(mut b, generic_call(s, mut b, "durable.keep", [], [begun, asked, retries])?)
         let settled = some_or(s, mut b, replayed, chosen)?
@@ -296,15 +286,6 @@ priv fn answer(
     }
     let str_ty = std.meta.push_ty(mut b, .Str)
     std.meta.let_expr(mut b, "record", str_ty, record, out)
-}
-
-priv fn op_is_idempotent(op: std.meta.OpSig) -> bool fails { std.meta.Refused } {
-    for a in op.attrs {
-        if std.meta.has_attr(a.args, "idempotent")? {
-            return std.meta.attr_bool(a.args, "idempotent")?
-        }
-    }
-    false
 }
 
 priv fn op_retries(
