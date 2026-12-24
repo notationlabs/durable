@@ -48,7 +48,7 @@ priv fn cleans_up(order: str) -> str needs { Orders, durable.Step, durable.Child
 
 /// Goes on after a cancellation.
 @derive(durable.Workflow)
-priv fn shrugs(_order: str) -> str needs { durable.Step } fails { durable.Stopped } {
+priv fn shrugs() -> str needs { durable.Step } fails { durable.Stopped } {
     durable.Step.delay(1_000) catch {
         durable.Stopped.Cancelled => return "anyway",
         _ => ?,
@@ -57,7 +57,7 @@ priv fn shrugs(_order: str) -> str needs { durable.Step } fails { durable.Stoppe
 }
 
 @derive(durable.Workflow)
-priv fn joins_itself(_order: str) -> str needs { durable.Step, durable.Children } fails { Lost, Refused, durable.JoinError, durable.Stopped } {
+priv fn joins_itself() -> str needs { durable.Step, durable.Children } fails { Lost, Refused, durable.JoinError, durable.Stopped } {
     let id = durable.Step.event().execution_id
     ship_order.join(id)?
 }
@@ -94,7 +94,7 @@ priv struct Ran {
 priv fn one(text: str) -> Vec<str> { [text.clone()] }
 
 /// What `run_for` needs from the test.
-priv bundle Quiet = { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null }
+priv bundle Quiet = { std.sys.Clock.Fixed, durable.Random.Sequence, std.Log.Null }
 
 /// Runs a workflow and its children for `ms`, one second after another.
 priv fn run_for(
@@ -184,7 +184,8 @@ test "a cancellation reaches the child, and lets the parent clean up over severa
     let event = Event { at: 5_000, options: .{ reason: .Some("rain") } }
     let ran = provide { Quiet } { run_for(10_000, "cleans-up", "7", false, .Some(event)) }
     assert ran.executions == ["cleans-up cancelled rain -", "ship-order cancelled rain x", "audit-order null"]
-    assert ran.calls == ["buy 7", "receipt after rain", "cancel 7"]
+    // The parent doesn't wait for the child that its cleanup starts.
+    assert ran.calls == ["buy 7", "cancel 7", "receipt after rain"]
 }
 
 test "a detached child goes on when its parent is cancelled" {

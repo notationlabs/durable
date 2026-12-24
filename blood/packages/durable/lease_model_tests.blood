@@ -105,6 +105,8 @@ priv enum LeaseBug {
     ReusesToken
     /// A cancellation doesn't make the execution due.
     CancelsQuietly
+    /// The workflow ends after a cancellation without its cleanup.
+    SkipsCleanup
     /// A forced cancellation leaves the lease to its holder.
     ForceKeepsLease
 }
@@ -222,7 +224,7 @@ priv fn do_work(m: LeaseProtocol, mut s: LeaseWorld, w: u64) {
             let _ = s.db.deliver_cancellation(now)
             s.waiter = false
             s.db.stored_step(model_step("3", true))
-            s.jobs[w] = .Cleanup { lease }
+            s.jobs[w] = if m.bug is .SkipsCleanup { .Finish { lease, end: .Cancelled } } else { .Cleanup { lease } }
         },
         .Cleanup { lease } => {
             if !fenced(m, mut s, w, lease) { return }
@@ -490,6 +492,10 @@ test "a cancelled execution cleans up or ends at once, whatever two workers do" 
 
 test "the model finds a cancellation that wakes nobody" {
     broken_by(LeaseProtocol { cancels: true, bug: .CancelsQuietly }, "nothing will wake it").assert_caught()
+}
+
+test "the model finds a cancellation without its cleanup" {
+    broken_by(LeaseProtocol { cancels: true, bug: .SkipsCleanup }, "ended without its cleanup").assert_caught()
 }
 
 test "the model finds a forced cancellation that leaves the lease" {

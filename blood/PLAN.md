@@ -169,6 +169,7 @@ What the combinators of area G have to do:
 - There is no `call` with `detached`. Use `start_detached` and `join`.
 - A `linear` handle for a child was an idea in SCOPE.md. We don't have one, because a parent can leave a child that isn't detached without a join, as in `holdSeats` in the docs.
 - `JOIN_TARGET_PRUNED` belongs to area H.
+- `std.sys.Random.Fixed` gives the same bytes to each call, so two executions without an ID get the same one. A test that starts children needs `durable.Random.Sequence`.
 
 ### HTTP
 
