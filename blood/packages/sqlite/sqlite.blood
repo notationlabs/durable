@@ -18,6 +18,7 @@ priv linear struct Conn {
     db: bsqlite.Database
     /// The transaction that is open, or 0.
     tx: u64
+    ready: Vec<Prepared>
 }
 
 priv struct Pool {
@@ -82,7 +83,7 @@ priv fn open_file_pool(path: str, options: Options) -> Pool needs { std.sys.Fs, 
 priv fn open_pool(path: Option<str>, busy_ms: u64) -> Pool needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let db = open_database(path, busy_ms)?
     let idle: std.sync.Channel<Option<Conn>> = std.sync.Channel.new(1)
-    put(idle, .Some(Conn { db: move db, tx: 0 }))
+    put(idle, .Some(Conn { db: move db, tx: 0, ready: Vec.new_linear() }))
     Pool {
         path: path.clone(),
         busy_ms,
@@ -105,7 +106,8 @@ priv fn close_pool(move pool: Pool) needs { std.sys.Fs } {
 }
 
 priv fn close_conn(move conn: Conn) needs { std.sys.Fs } {
-    let Conn { db, .. } = move conn
+    let Conn { db, ready, .. } = move conn
+    finish_all(move ready, mut db)
     bsqlite.Database.close(move db)
 }
 
@@ -131,7 +133,11 @@ priv fn open_database(path: Option<str>, busy_ms: u64) -> bsqlite.Database needs
 }
 
 priv fn open_file(path: str, busy_ms: u64) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
+    // `open_rw` checks the whole file. A connection that is opened with it repeats the
+    // check whenever another connection has written, so with several processes each
+    // write would take longer as the file grows. A trusted connection doesn't check.
+    bsqlite.Database.close(bsqlite.Database.open_rw(path)?)
+    let db = bsqlite.Database.open_rw_trusted(path)?
     errdefer bsqlite.Database.close(move db)
     db.set_busy_timeout(std.time.millis(std.num.min(busy_ms, 2_147_483_647).to_i64()))
     let _ = db.exec("PRAGMA journal_mode = WAL")?
@@ -170,7 +176,7 @@ priv fn take_idle(pool: Pool) -> Conn needs { std.sys.Fs, std.sys.Clock } fails 
                 fail .Connection
             }
             match move (try open_database(pool.path, pool.busy_ms)) {
-                .Ok(db) => Conn { db: move db, tx: 0 },
+                .Ok(db) => Conn { db: move db, tx: 0, ready: Vec.new_linear() },
                 .Err(e) => {
                     put(pool.idle, .None)
                     fail e
@@ -220,13 +226,13 @@ priv fn run_in_pool(
     match tx {
         .Auto => {
             let conn = take_idle(pool)?
-            let out = try run_on(mut conn, kind, s, params)
+            let out = try run_prepared(mut conn.db, mut conn.ready, s, params, kind)
             put_idle(pool, move conn)
             out?
         },
         .In(id) => {
             let conn = take_tx(pool, id)?
-            let out = try run_on(mut conn, kind, s, params)
+            let out = try run_prepared(mut conn.db, mut conn.ready, s, params, kind)
             put(pool.in_tx, move conn)
             out?
         },
@@ -270,56 +276,6 @@ priv fn rollback_in_pool(pool: Pool, tx: u64) needs { std.sys.Fs } fails { sql.E
 
 priv fn exec_on(mut conn: Conn, s: str) needs { std.sys.Fs } fails { sql.Error } {
     let _ = conn.db.exec(s) catch { e => fail sql_error(e, conn.db.last_constraint_kind()) }
-}
-
-priv fn run_on(mut conn: Conn, kind: sql.BatchKind, s: str, params: [sql.Val]) -> sql.BatchOut needs { std.sys.Fs } fails { sql.Error } {
-    let values: Vec<bsqlite.OwnedVal> = Vec.with_capacity(params.len())
-    for i in 0..params.len() {
-        values.push(to_sqlite(params[i])?)
-    }
-    if kind is .Exec {
-        let changes = conn.db.exec_params(s, values.view_of()) catch { e => fail sql_error(e, conn.db.last_constraint_kind()) }
-        return .Exec { changes }
-    }
-    let set = try {
-        if kind is .Query {
-            conn.db.query_params(s, values.view_of())?
-        } else {
-            conn.db.returning_params(s, values.view_of())?
-        }
-    } catch { e => fail sql_error(e, conn.db.last_constraint_kind()) }
-    .Rows { rows: from_sqlite(set)? }
-}
-
-priv fn to_sqlite(v: sql.Val) -> bsqlite.OwnedVal fails { sql.Error } {
-    match v {
-        .Null => .Null,
-        .Bool(b) => bsqlite.OwnedVal.bool(b),
-        .Int(i) => .Int(i),
-        .Real(f) => .Real(f),
-        .Text(s) => bsqlite.OwnedVal.text(s),
-        .Bytes(b) => bsqlite.OwnedVal.blob(b.view_of()),
-        .Ext { .. } => fail .Usage,
-    }
-}
-
-priv fn from_sqlite(set: bsqlite.RowSet) -> sql.Rows fails { sql.Error } {
-    let columns: Vec<str> = [c.name.clone() for c in set.columns]
-    let items: Vec<sql.Record> = Vec.with_capacity(set.rows.len())
-    for row in set.rows {
-        let vals: Vec<sql.Val> = Vec.with_capacity(row.vals.len())
-        for v in row.vals {
-            vals.push(match v {
-                .Null => .Null,
-                .Int(i) => .Int(i),
-                .Real(f) => .Real(f),
-                .Text(b) => .Text(std.bytes.to_str(b.view_of()) catch { std.Malformed { .. } => fail .Decode }),
-                .Blob(b) => .Bytes(b.clone()),
-            })
-        }
-        items.push(sql.Record { vals: move vals })
-    }
-    sql.Rows { columns: move columns, items: move items }
 }
 
 priv fn sql_error(e: bsqlite.Error, kind: Option<bsqlite.ConstraintKind>) -> sql.Error {
