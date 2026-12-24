@@ -4,7 +4,10 @@ priv fn count() -> i64 needs { sql.Db } fails { sql.Error } {
     sql.scalar<i64>("SELECT count(*) FROM t", [])?
 }
 
+@derive(Copy)
 priv struct Refused {}
+
+priv fn refuse() fails { Refused } { fail Refused {} }
 
 test "a transaction commits, or leaves nothing" {
     provide { Memory } {
@@ -12,11 +15,17 @@ test "a transaction commits, or leaves nothing" {
         sql.tx_write { tx => tx.exec(sql"INSERT INTO t VALUES (1)")? }?
         assert count()? == 1
 
-        let undone = try sql.tx_write<()> { tx =>
-            let _ = tx.exec(sql"INSERT INTO t VALUES (2)")?
-            fail Refused {}
+        let refused = try {
+            sql.tx_write { tx =>
+                let _ = tx.exec(sql"INSERT INTO t VALUES (2)")?
+                refuse()?
+            }?
+            false
+        } catch {
+            Refused {} => true,
+            _ => ?,
         }
-        assert undone.is_err()
+        assert refused
         assert count()? == 1
 
         // The transaction before this one ended, so its connection is free.

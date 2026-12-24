@@ -127,7 +127,7 @@ priv fn serve_tasks(
     false
 }
 
-priv fn trigger_and_follow(path: str, ids: [str]) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn trigger_and_follow(path: str, ids: [str]) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
     try {
         provide { durable_sqlite.File(path, .{}), Clock.System, Stored } {
             trigger_all(ids)?
@@ -139,7 +139,11 @@ priv fn trigger_and_follow(path: str, ids: [str]) -> bool needs { std.tasks.Task
             }
             true
         }
-    } catch { _ => false }
+    } catch {
+        // `all_ended` is false then, which fails the test.
+        TriggerError { .. } | Infrastructure { .. } | std.tasks.Cancelled {} => false,
+        e => { std.Log.error(storage_failed(e).message); false },
+    }
 }
 
 test "a dispatcher runs its deliveries at the same time" {
