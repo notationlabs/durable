@@ -1,0 +1,358 @@
+namespace durable
+
+// Stores in SQLite, and the workflows that use them.
+
+@derive(Store, std.Json, Eq)
+priv struct Queue {
+    items: Vec<str> = []
+    is_open: bool = true
+}
+
+priv fn Queue.pop(mut q: Queue) -> Option<str> {
+    (try q.items.remove(0)).ok()
+}
+
+@derive(Workflow)
+priv fn takes_item(queue: str) -> str needs { Step, StoreSteps } fails { Stopped } {
+    Step.store<Queue>(queue).take { mut q => q.pop() }?
+}
+
+@derive(Workflow)
+priv fn sees_item(queue: str, wait: u64) -> Option<str> needs { Step, StoreSteps } fails { Stopped } {
+    Step.store<Queue>(queue).when_some_by(.After(wait)) { q => q.items.get_cloned(0) }?
+}
+
+@derive(Workflow)
+priv fn waits_for_close(queue: str) needs { Step, StoreSteps } fails { Stopped } {
+    Step.store<Queue>(queue).when { q => !q.is_open }?
+}
+
+/// Uses each operation that doesn't wait, with a wait in the middle, so that the
+/// second delivery replays the steps before it.
+@derive(Workflow)
+priv fn uses_all() -> str needs { Step, StoreSteps } fails { Stopped } {
+    let queue = Step.own_store<Queue>()
+    let first = queue.get()?
+    queue.update { mut q => q.items.push("a") }?
+    let old = try {
+        queue.update_from(first) { mut q => q.items.push("lost") }?
+        "no conflict"
+    } catch {
+        StoreChanged { expected_version, actual_version, .. } => "$expected_version not $actual_version",
+        _ => ?,
+    }
+    let second = queue.get()?
+    queue.update_from(second, { mut q => q.items.push("b") }) catch { StoreChanged { .. } => (), _ => ? }
+    let n = queue.update_returning { mut q =>
+        q.items.push("c")
+        q.items.len()
+    }?
+    Step.delay(100)?
+    let items = queue.select { q => std.text.join(q.items, "") }?
+    let kept = try {
+        queue.delete_from(second)?
+        "deleted"
+    } catch { StoreChanged { .. } => "kept", _ => ? }
+    let last = queue.get()?
+    queue.delete_from(last) catch { StoreChanged { .. } => (), _ => ? }
+    let again = queue.get()?
+    "$old, $n, $items, $kept, ${last.version}, ${again.version} ${again.state.items.len()} ${again.instance != last.instance}"
+}
+
+priv layer QueueWorkflows: Router needs { Step, StoreSteps } {
+    fn deliver(delivery: Delivery) -> RunOutcome fails { LeaseLost, Infrastructure } {
+        match delivery.workflow_id {
+            "takes" => takes_item.deliver(delivery)?,
+            "sees" => sees_item.deliver(delivery)?,
+            "waits" => waits_for_close.deliver(delivery)?,
+            "uses" => uses_all.deliver(delivery)?,
+            _ => unknown_workflow(delivery),
+        }
+    }
+}
+
+/// A worker on a database in memory, with a clock that the test moves.
+priv bundle StoreWorker = {
+    std.sys.Clock.Fixed,
+    std.sys.Random.Live,
+    std.Log.Null,
+    durable_sqlite.Memory,
+    Clock.Manual,
+    Stored,
+    Stores.Stored,
+    StoreSteps.Stored,
+    Step.Live,
+    QueueWorkflows,
+}
+
+priv fn start_workflow(id: str, workflow_id: str, params: str) needs { Executions } fails { TriggerError, Infrastructure } {
+    let _ = Executions.trigger(Trigger { workflow_id: workflow_id.clone(), params: params.clone(), execution_id: .Some(id.clone()) })?
+}
+
+/// What the execution returned, or its status if it hasn't completed.
+priv fn answer_of(id: str) -> str needs { Executions } fails { Infrastructure } {
+    let e = Executions.poll(id)? ?? return "missing"
+    if e.outcome is .Some(.Completed(result)) { result.clone() } else { e.status.as_str() }
+}
+
+priv fn put_item(queue: str, item: str) needs { Stores } fails { Infrastructure } {
+    Stores.store<Queue>(queue).update { mut q => q.items.push(item.clone()) }?
+}
+
+test "each operation takes effect once, and a replay doesn't repeat it" {
+    provide { StoreWorker } {
+        start_workflow("x", "uses", "{}")?
+        assert dispatch_due(.{})? == 1
+        assert Stores.store<Queue>("x").get()?.state.items == ["a", "b", "c"]
+        Clock.Control.advance(100)
+        assert dispatch_due(.{})? == 1
+        assert answer_of("x")? == "\"0 not 1, 3, abc, kept, 3, 0 0 true\""
+    }
+}
+
+test "an update wakes the workflow that waits for it" {
+    provide { StoreWorker } {
+        start_workflow("x", "waits", waits_for_close.params("q"))?
+        assert dispatch_due(.{})? == 1
+        assert answer_of("x")? == "suspended"
+        assert dispatch_due(.{})? == 0
+
+        // Another store doesn't wake it, and neither does a change that isn't one.
+        put_item("other", "a")?
+        Stores.store<Queue>("q").update { mut q => q.is_open = true }?
+        assert dispatch_due(.{})? == 0
+
+        // Any change wakes it, and it waits again.
+        put_item("q", "a")?
+        assert dispatch_due(.{})? == 1
+        assert answer_of("x")? == "suspended"
+
+        Stores.store<Queue>("q").update { mut q => q.is_open = false }?
+        assert dispatch_due(.{})? == 1
+        assert answer_of("x")? == "null"
+        put_item("q", "b")?
+        assert dispatch_due(.{})? == 0
+    }
+}
+
+test "several changes before a delivery wake a workflow once" {
+    provide { StoreWorker } {
+        start_workflow("x", "waits", waits_for_close.params("q"))?
+        assert dispatch_due(.{})? == 1
+        put_item("q", "a")?
+        put_item("q", "b")?
+        Stores.store<Queue>("q").update { mut q => q.is_open = false }?
+        assert dispatch_due(.{})? == 1
+        assert answer_of("x")? == "null"
+    }
+}
+
+test "the state counts more than the deadline, and a timeout is final" {
+    provide { StoreWorker } {
+        for id in ["late", "never", "early"] {
+            start_workflow(id, "sees", sees_item.params(id, 100))?
+        }
+        assert dispatch_due(.{})? == 3
+        put_item("early", "a")?
+        assert dispatch_due(.{})? == 1
+        assert answer_of("early")? == "\"a\""
+
+        // Another change doesn't move the deadline.
+        Clock.Control.advance(60)
+        Stores.store<Queue>("never").update { mut q => q.is_open = false }?
+        assert dispatch_due(.{})? == 1
+        Clock.Control.advance(39)
+        assert dispatch_due(.{})? == 0
+
+        // The deadline passes, and a message arrives before the delivery.
+        Clock.Control.advance(1)
+        put_item("late", "b")?
+        assert dispatch_due(.{})? == 2
+        assert answer_of("late")? == "\"b\""
+        assert answer_of("never")? == "null"
+
+        put_item("never", "c")?
+        assert dispatch_due(.{})? == 0
+        assert answer_of("never")? == "null"
+    }
+}
+
+test "a wait with a deadline of no time answers at once" {
+    provide { StoreWorker } {
+        start_workflow("x", "sees", sees_item.params("q", 0))?
+        assert dispatch_due(.{})? == 1
+        assert answer_of("x")? == "null"
+    }
+}
+
+test "each item goes to one of the workflows that wait for it" {
+    provide { StoreWorker } {
+        for id in ["x", "y", "z"] {
+            start_workflow(id, "takes", takes_item.params("q"))?
+        }
+        assert dispatch_due(.{})? == 3
+        put_item("q", "a")?
+        put_item("q", "b")?
+        assert dispatch_due(.{})? == 3
+        let got = [answer_of("x")?, answer_of("y")?, answer_of("z")?]
+        got.sort()
+        assert got == ["\"a\"", "\"b\"", "suspended"]
+        assert Stores.store<Queue>("q").get()?.state.items.is_empty()
+    }
+}
+
+test "deleting a store wakes the workflows that wait for it" {
+    provide { StoreWorker } {
+        start_workflow("x", "waits", waits_for_close.params("q"))?
+        assert dispatch_due(.{})? == 1
+        Stores.delete<Queue>("q")?
+        assert dispatch_due(.{})? == 1
+        assert answer_of("x")? == "suspended"
+        // The waiting workflow made the store again, and still waits for it.
+        assert Stores.list<Queue>()? == ["q"]
+        Stores.store<Queue>("q").update { mut q => q.is_open = false }?
+        assert dispatch_due(.{})? == 1
+        assert answer_of("x")? == "null"
+    }
+}
+
+@derive(Copy, Eq)
+priv struct QueueClosed {}
+
+test "code outside a workflow reads and changes stores" {
+    provide { StoreWorker } {
+        let queue = Stores.store<Queue>("b")
+        let first = queue.get()?
+        assert first.version == 0 && first.state == Queue {}
+        assert queue.update { mut q =>
+            q.items.push("a")
+            q.items.len()
+        }? == 1
+
+        // A failure leaves the state as it was.
+        let refused = try {
+            queue.update { mut q =>
+                q.items.push("b")
+                if q.items.len() > 1 { fail QueueClosed {} }
+            }?
+            false
+        } catch { QueueClosed {} => true, _ => ? }
+        assert refused
+        let second = queue.get()?
+        assert second.version == 1 && second.state.items == ["a"] && second.instance == first.instance
+
+        let conflict = try {
+            queue.update_from(first) { mut q => q.items.clear() }?
+            "none"
+        } catch { StoreChanged { expected_version, actual_version, .. } => "$expected_version $actual_version", _ => ? }
+        assert conflict == "0 1"
+        queue.update_from(second) { mut q => q.is_open = false }?
+
+        assert (try queue.delete_from(second)).is_err()
+        queue.delete_from(queue.get()?)?
+        assert Stores.list<Queue>()?.is_empty()
+        // Deleting doesn't make a store.
+        Stores.delete<Queue>("b")?
+        assert Stores.list<Queue>()?.is_empty()
+        // A store that was made again isn't the one in an old snapshot.
+        assert (try queue.update_from(first) { mut q => q.items.clear() }).is_err()
+
+        put_item("a", "x")?
+        assert Stores.list<Queue>()? == ["a", "b"]
+    }
+}
+
+test "a worker that lost its lease can't change a store" {
+    provide { StoreWorker } {
+        start_workflow("x", "takes", takes_item.params("q"))?
+        put_item("q", "a")?
+        let key = store_key<Queue>("q")
+        let seen = Stores.read(key)? ?? fail Infrastructure { message: "no store" }
+        let record = StepRecord { position: "0", kind: "store", request: "", attempt: 0, done: true, result: "ok:", wake_at: .None }
+        let stale = Leases.claim_due(ClaimRequest { lease_ms: 10 })?.deliveries[0].lease.clone()
+        Clock.Control.advance(100_000)
+        let current = Leases.claim_due(ClaimRequest { lease_ms: 10 })?.deliveries[0].lease.clone()
+
+        let refused = try {
+            StoreSteps.write(Attempt { lease: stale, record: record.clone() }, key, seen, .Replace("{}"))?
+            false
+        } catch { LeaseLost {} => true, _ => ? }
+        assert refused
+        assert Stores.store<Queue>("q").get()?.state.items == ["a"]
+
+        // A change of the store in the meantime refuses the step record too.
+        put_item("q", "b")?
+        assert !StoreSteps.write(Attempt { lease: current, record }, key, seen, .Replace("{}"))?
+        assert Heap.read_steps("x")?.is_empty()
+    }
+}
+
+test "a state that doesn't fit its type any more parks the workflow" {
+    provide { StoreWorker } {
+        let key = store_key<Queue>("q")
+        let _ = Stores.create(key, "{\"items\":7}")?
+        start_workflow("x", "takes", takes_item.params("q"))?
+        assert dispatch_due(.{})? == 1
+        let e = Executions.poll("x")? ?? fail Infrastructure { message: "gone" }
+        assert e.divergence is .Some(d) && d.code == STORE_SCHEMA_CHANGED
+        assert (try Stores.store<Queue>("q").get()).is_err()
+    }
+}
+
+/// One task of a dispatcher on the file `path`.
+priv fn work_on_queue(
+    path: str,
+    dispatcher: Dispatcher,
+    task: u64,
+) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { Infrastructure } {
+    try {
+        provide { durable_sqlite.File(path, .{}), Clock.System, Stored, StoreSteps.Stored, Step.Live, QueueWorkflows } { dispatcher.run(task) }
+    } catch {
+        Infrastructure { message } => fail Infrastructure { message },
+        e => fail storage_failed(e),
+    }
+}
+
+priv fn work_all_on_queue(
+    path: str,
+    dispatcher: Dispatcher,
+) -> Vec<str> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    let _ = std.tasks.all_n(dispatcher.tasks(), dispatcher.tasks()) { task => try work_on_queue(path, dispatcher, task) }
+    ["the dispatcher stopped"]
+}
+
+/// Starts `count` workflows that each take an item, puts in as many items at the same
+/// time, and returns what the workflows took.
+priv fn feed_takers(path: str, count: u64) -> Vec<str> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        provide { durable_sqlite.File(path, .{}), Clock.System, Stored, Stores.Stored } {
+            for i in 0..count {
+                start_workflow("x$i", "takes", takes_item.params("q"))?
+                put_item("q", "item $i")?
+            }
+            let got: Vec<str> = []
+            for i in 0..count {
+                let ended = wait("x$i", .Some(60_000))? ?? return ["gone"]
+                got.push(if ended.outcome is .Some(.Completed(item)) { item.clone() } else { "still ${ended.status.as_str()}" })
+            }
+            got.sort()
+            got
+        }
+    } catch {
+        TriggerError { message, .. } | Infrastructure { message } => [message.clone()],
+        std.tasks.Cancelled {} => ["cancelled"],
+        e => [storage_failed(e).message.clone()],
+    }
+}
+
+test "no item is lost between workers and a writer on their own threads" {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        let path = std.path.join(dir.path(), "test.db")
+        let dispatcher = Dispatcher.new(.{ concurrency: 3 })
+        let got = race { feed_takers(path, 9), work_all_on_queue(path, dispatcher) }
+        Dispatcher.close(move dispatcher)
+        std.r#test.TempDir.close(move dir)?
+        assert got == [std.json.encode("item $i") for i in 0..9]
+    }
+}

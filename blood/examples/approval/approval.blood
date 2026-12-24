@@ -1,0 +1,37 @@
+namespace approval
+
+// The expense from the TypeScript docs. The workflow waits for a manager, who decides
+// in another program.
+
+pub const DAY: u64 = 86_400_000
+
+@derive(durable.Store, std.Json)
+pub struct Approval {
+    pub approved: bool = false
+}
+
+@derive(durable.Activity)
+pub service Email {
+    @durable.Activity(idempotent)
+    fn send(to: str, subject: str) fails { durable.Stopped }
+}
+
+/// Tells the employee about the decision. Returns `false` if there is none within two
+/// days.
+@derive(durable.Workflow)
+pub fn expense(
+    id: str,
+    email: str,
+) -> bool needs { Email, durable.Step, durable.StoreSteps } fails { durable.Stopped } {
+    let approval = durable.Step.store<Approval>(id)
+    let approved = approval.when_by(.After(2 * DAY)) { a => a.approved }?
+    if approved {
+        Email.send(email, "Expense approved")?
+    }
+    approved
+}
+
+/// The manager approves the expense, for an HTTP handler.
+pub fn approve(id: str) needs { durable.Stores } fails { durable.Infrastructure } {
+    durable.Stores.store<Approval>(id).update { mut a => a.approved = true }?
+}

@@ -15,6 +15,9 @@ The code in this folder is a prototype on Blood 0.0.19. [What we tested](#what-w
 | `examples/expense` | A claim with a manager's decision |
 | `examples/charge` | The Blood version of `chargeOrder`, which looks up a payment before it makes it again |
 | `examples/contact` | The Blood version of `syncContact` from the TypeScript docs, with its retry |
+| `examples/approval` | An expense that waits for a manager until a deadline |
+| `examples/conversation` | A conversation whose messages are taken from a store |
+| `examples/server` | A program with the HTTP routes and the workflows on one file |
 | `examples/deploy` | The Blood version of `deploySite`, with a poll and a delay |
 | `examples/checkout` | The branches in the TypeScript docs: calls that run together, races and deadlines |
 | `examples/cloud` | The step graphs in the TypeScript docs |
@@ -135,6 +138,35 @@ If a rule is broken, the test prints the shortest path that breaks it:
 kept the money
   Payments.charge "42" 1200 -> "example"
   Courier.book "42" -> Lost:{}
+```
+
+### Stores
+
+A store is a type whose state outlives a workflow. Workflows and other code share it by its ID:
+
+```blood
+@derive(durable.Store, std.Json)
+pub struct Approval {
+    pub approved: bool = false
+}
+
+let approval = durable.Step.store<Approval>(id)
+let approved = approval.when_by(.After(2 * DAY)) { a => a.approved }?
+```
+
+An HTTP handler changes the same store, and this wakes the workflow:
+
+```blood
+durable.Stores.store<Approval>(id).update { mut a => a.approved = true }?
+```
+
+In a test, a layer says what can happen outside the workflow. The checker tries it at every point, such as just before the deadline, with it, and never:
+
+```blood
+layer Manager: durable.Outside needs { durable.Stores } {
+    fn events() -> Vec<str> { ["the manager approves"] }
+    fn happen(_event: str) fails { durable.Infrastructure } { approve("7")? }
+}
 ```
 
 ### New versions
@@ -260,6 +292,7 @@ We checked the messages of the derives by hand, because code that does not compi
 
 **Not tested:** stores, child workflows, SQLite, leases, and more than one worker.
 **Not tested:** calls in parallel and stores.
+**Not tested:** calls in parallel, child workflows, SQLite, leases, and more than one worker.
 
 **A limit of Blood that we found:** a clone of a generic value counts as a borrow of it. The transition function form needs a `snapshot` method in each workflow because of this. The main form does not, because its journal is not generic.
 

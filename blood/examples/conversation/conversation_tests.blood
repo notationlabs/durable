@@ -1,0 +1,78 @@
+namespace conversation
+
+/// The customer writes these messages.
+priv layer Customer(messages: view Vec<str>): durable.Outside needs { durable.Stores } {
+    fn events() -> Vec<str> { ["the customer writes \"$text\"" for text in messages] }
+
+    fn happen(event: str) fails { durable.Infrastructure } {
+        for text in messages {
+            if event.contains(text) {
+                let _ = post_message("7", Message { id: text.clone(), text: text.clone() })?
+            }
+        }
+    }
+}
+
+priv fn unread(path: durable.Path) -> u64 {
+    let c = path.store<Conversation>("7") ?? return 0
+    c.inbox.len()
+}
+
+/// Checks what happens when these messages arrive, at any time and in any order.
+priv fn answers(messages: Vec<str>, crashes: u64) -> durable.Report {
+    provide { durable.Checker, durable.CheckedStores, Customer(messages), Replies.Checked } {
+        durable.explore(.{ crashes }, { => answer_messages.run("7") }, { path, end =>
+            if end is .Done(_) && unread(path) > 0 {
+                .Some("closed with an unread message")
+            } else if end is .Done(n) && n != Replies.send_count(path) {
+                .Some("counted wrong")
+            } else if durable.count(path, "Replies.send \"7\" \"hello\"") > 1 {
+                .Some("answered twice")
+            } else {
+                .None
+            }
+        })
+    }
+}
+
+test "every message is answered once" {
+    let report = answers(["hello", "help"], 0)
+    assert report is .Proved { .. }
+}
+
+test "a worker that dies doesn't answer again" {
+    let report = answers(["hello"], 1)
+    assert report is .Proved { .. }
+}
+
+test "a message that is sent twice is answered once" {
+    let report = answers(["hello", "hello"], 0)
+    assert report is .Proved { .. }
+}
+
+/// Closes without looking at the inbox again.
+@derive(durable.Workflow)
+priv fn closes_at_once(
+    id: str,
+) needs { Replies, durable.Step, durable.StoreSteps } fails { durable.Stopped } {
+    let conversation = durable.Step.store<Conversation>(id)
+    while conversation.when_by(.After(30 * MINUTE), { c => !c.inbox.is_empty() })? {
+        let message = conversation.take { mut c => c.next_message() }?
+        Replies.send(id, message.text)?
+    }
+    conversation.update { mut c => c.is_open = false }?
+}
+
+test "the checker finds a message that arrives as the conversation closes" {
+    let messages: Vec<str> = ["hello"]
+    let report = provide { durable.Checker, durable.CheckedStores, Customer(messages), Replies.Checked } {
+        durable.explore(.{}, { => closes_at_once.run("7") }, { path, end =>
+            if end is .Done(_) && unread(path) > 0 { .Some("closed with an unread message") } else { .None }
+        })
+    }
+    assert report.text() == """
+        closed with an unread message
+          1800000 ms pass
+          the customer writes "hello"
+        """
+}

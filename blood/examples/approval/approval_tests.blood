@@ -1,0 +1,34 @@
+namespace approval
+
+priv layer Manager: durable.Outside needs { durable.Stores } {
+    fn events() -> Vec<str> { ["the manager approves"] }
+    fn happen(_event: str) fails { durable.Infrastructure } { approve("7")? }
+}
+
+test "the employee gets an email exactly when the expense is approved" {
+    provide { durable.Checker, durable.CheckedStores, Manager, Email.Checked } {
+        durable.check(.{}, { => expense.run("7", "ada@example.com") }, { path, end =>
+            if end is .Done(approved) && approved != (Email.send_count(path) == 1) {
+                .Some("the email doesn't fit the decision")
+            } else if end is .Done(false) && path.now < 2 * DAY {
+                .Some("gave up early")
+            } else {
+                .None
+            }
+        })
+    }
+}
+
+test "an approval that comes with the deadline counts" {
+    let report = provide { durable.Checker, durable.CheckedStores, Manager, Email.Checked } {
+        durable.explore(.{}, { => expense.run("7", "ada@example.com") }, { path, end =>
+            if end is .Done(true) && path.now == 2 * DAY { .Some("approved") } else { .None }
+        })
+    }
+    assert report.text() == """
+        approved
+          172800000 ms pass
+          the manager approves
+          Email.send "ada@example.com" "Expense approved" -> ok
+        """
+}
