@@ -16,8 +16,13 @@ priv const MODEL_NOW: u64 = 1_000_000
 
 priv const MODEL_TICK: u64 = 1_000
 
-/// Times that are longer ago than the longest delay in the model are equal.
-priv const MODEL_OLDEST: u64 = 984_000
+/// A lease that expired longer ago than the longest redelivery delay of the model
+/// can be claimed, however old it is.
+priv const MODEL_OLDEST: u64 = 991_000
+
+/// The token of the latest lease. Only equality of tokens matters, so the model
+/// renumbers them after each move.
+priv const MODEL_TOKEN: u64 = 10
 
 @derive(Copy, Eq, Hash)
 priv enum WaitPhase {
@@ -86,12 +91,16 @@ priv enum LeaseBug {
 @derive(Copy)
 priv struct LeaseProtocol {
     bug: LeaseBug = .None
-    max_faults: u64 = 2
+    /// Crashes and releases. With 2, the rules hold too, but the proof takes too
+    /// long for a test without `--release`.
+    max_faults: u64 = 1
     /// How often a worker can claim an execution whose lease has expired.
     max_takeovers: u64 = 2
     max_expired: Option<u64> = .None
     /// How far the clock of the second worker is ahead.
     skew: u64 = 0
+    /// To show that the model gets to a status, a test says that it can't.
+    never: Option<Status> = .None
 }
 
 priv fn LeaseProtocol.clock(m: LeaseProtocol, w: u64) -> u64 { if w == 1 { MODEL_NOW + m.skew } else { MODEL_NOW } }
@@ -117,8 +126,40 @@ priv fn fenced(m: LeaseProtocol, mut s: LeaseWorld, w: u64, lease: Lease) -> boo
     true
 }
 
-priv fn tick_back(t: Option<u64>) -> Option<u64> {
-    if t is .Some(at) { .Some(std.num.max(at - MODEL_TICK, MODEL_OLDEST)) } else { .None }
+priv fn tick_back(t: Option<u64>, oldest: u64) -> Option<u64> {
+    if t is .Some(at) { .Some(std.num.max(at - MODEL_TICK, oldest)) } else { .None }
+}
+
+/// Makes states equal that differ in ways that decide nothing.
+priv fn normalise(mut s: LeaseWorld) {
+    s.db.updated_at = MODEL_NOW
+    s.calls = std.num.min(s.calls, 2)
+    let latest = s.db.lease_token
+    let first = job_lease(s.jobs[0])
+    let second = job_lease(s.jobs[1])
+    let same = first is .Some(a) && second is .Some(b) && a.token == b.token
+    for w in 0..2 {
+        if job_lease(s.jobs[w]) is .Some(lease) {
+            let stale = if same { MODEL_TOKEN - 1 } else { MODEL_TOKEN - 1 - w }
+            s.jobs[w] = with_token(s.jobs[w], if lease.token == latest { MODEL_TOKEN } else { stale })
+        }
+    }
+    s.db.lease_token = MODEL_TOKEN
+}
+
+/// The same job with another token. `expires_at` of a worker's copy of its lease is
+/// never read.
+priv fn with_token(job: WorkerJob, token: u64) -> WorkerJob {
+    let lease = Lease { execution_id: "x", token, expires_at: 0 }
+    match job {
+        .Idle => .Idle,
+        .Read { .. } => .Read { lease },
+        .Call { .. } => .Call { lease },
+        .WriteCall { .. } => .WriteCall { lease },
+        .Wait { .. } => .Wait { lease },
+        .Register { .. } => .Register { lease },
+        .Finish { completed, .. } => .Finish { lease, completed },
+    }
 }
 
 priv fn do_work(m: LeaseProtocol, mut s: LeaseWorld, w: u64) {
@@ -272,23 +313,22 @@ impl verify.Model<LeaseWorld, LeaseMove> for LeaseProtocol {
                 }
             },
             .Tick => {
-                s.db.due_at = tick_back(s.db.due_at)
-                s.db.claimed_due_at = tick_back(s.db.claimed_due_at)
-                s.db.lease_expires_at = tick_back(s.db.lease_expires_at)
-                s.db.redeliver_at = tick_back(s.db.redeliver_at)
+                s.db.due_at = tick_back(s.db.due_at, MODEL_NOW - MODEL_TICK)
+                s.db.claimed_due_at = tick_back(s.db.claimed_due_at, MODEL_NOW - MODEL_TICK)
+                s.db.lease_expires_at = tick_back(s.db.lease_expires_at, MODEL_OLDEST)
+                s.db.redeliver_at = tick_back(s.db.redeliver_at, MODEL_NOW - MODEL_TICK)
             },
         }
-        // These don't decide anything, and would make equal states different.
-        s.db.updated_at = MODEL_NOW
-        for w in 0..2 {
-            s.jobs[w] = undated(s.jobs[w])
-        }
+        normalise(mut s)
         .Some(s)
     }
 
-    fn check(_m: Self, s: LeaseWorld, mut broken: Vec<verify.FailureId>) {
+    fn check(m: Self, s: LeaseWorld, mut broken: Vec<verify.FailureId>) {
         if s.broken is .Some(rule) {
             broken.push(verify.FailureId.invariant("lease", .Custom(rule.clone())))
+        }
+        if m.never is .Some(status) && s.db.status == status {
+            broken.push(verify.FailureId.invariant("lease", .Custom("got there")))
         }
         if s.endings > 1 {
             broken.push(verify.FailureId.invariant("lease", .Custom("ended twice")))
@@ -304,21 +344,8 @@ impl verify.Model<LeaseWorld, LeaseMove> for LeaseProtocol {
     }
 }
 
-/// `expires_at` of a worker's copy of its lease is never read.
-priv fn undated(job: WorkerJob) -> WorkerJob {
-    match job {
-        .Idle => .Idle,
-        .Read { lease } => .Read { lease: Lease { expires_at: 0, ..lease.clone() } },
-        .Call { lease } => .Call { lease: Lease { expires_at: 0, ..lease.clone() } },
-        .WriteCall { lease } => .WriteCall { lease: Lease { expires_at: 0, ..lease.clone() } },
-        .Wait { lease } => .Wait { lease: Lease { expires_at: 0, ..lease.clone() } },
-        .Register { lease } => .Register { lease: Lease { expires_at: 0, ..lease.clone() } },
-        .Finish { lease, completed } => .Finish { lease: Lease { expires_at: 0, ..lease.clone() }, completed },
-    }
-}
-
 priv fn prove_leases(m: LeaseProtocol) -> verify.Proof<LeaseMove> {
-    verify.spec<LeaseProtocol, LeaseWorld, LeaseMove>(m).try_explore(.{ name: "leases" }).verdict
+    verify.spec<LeaseProtocol, LeaseWorld, LeaseMove>(m).try_explore(.{ name: "leases", max_states: .Some(300_000) }).verdict
 }
 
 priv fn broken_by(m: LeaseProtocol, rule: str) -> verify.BreakVerdict {
@@ -351,4 +378,9 @@ test "the model finds a wake that is lost at the end of a delivery" {
 
 test "the model finds a wait that is registered too late" {
     broken_by(LeaseProtocol { bug: .LateRegistration }, "nothing will wake it").assert_caught()
+}
+
+test "the model gets to both ends of an execution" {
+    broken_by(LeaseProtocol { never: .Some(.Completed) }, "got there").assert_caught()
+    broken_by(LeaseProtocol { never: .Some(.Failed), max_expired: .Some(2) }, "got there").assert_caught()
 }
