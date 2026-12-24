@@ -1,0 +1,380 @@
+namespace durable_http
+
+// The cases follow test/observation-routes.test.ts, test/cancel-routes.test.ts,
+// test/clear-divergence.test.ts and test/idempotent-trigger.test.ts.
+
+priv struct Res {
+    status: u16
+    body: str
+}
+
+/// The value of a text member in the response.
+priv fn Res.text(r: Res, key: str) -> str {
+    let value = std.json.Value.parse(r.body) ?? return "not JSON"
+    let found = value.get_view(key) ?? return "missing"
+    found.as_str() ?? found.encode()
+}
+
+/// The status and code of an error, such as `404 EXECUTION_NOT_FOUND`.
+priv fn Res.error(r: Res) -> str {
+    let value = std.json.Value.parse(r.body) ?? return "not JSON"
+    if value.len() != 2 || value.get_view("message") is .None { return "not an error" }
+    "${r.status} ${r.text("code")}"
+}
+
+priv fn post(route: str, body: str) -> Res needs { http.Exchange } {
+    post_as("", route, body)
+}
+
+/// Sends a request with a bearer token.
+priv fn post_as(user: str, route: str, body: str) -> Res needs { http.Exchange } {
+    let server = http.TestServer.new() catch { _ => return Res { status: 0, body: "no routes" } }
+    let request = http.TestReq.post("/$route").body_json(body)
+    if !user.is_empty() { request = request.bearer(user) }
+    let got = server.call(request)
+    Res { status: got.status, body: std.bytes.to_str(got.body) ?? "not UTF-8" }
+}
+
+priv fn admit(id: str) needs { Executions } fails { Rejected, durable.Infrastructure } {
+    let context = Context.new()
+    context.set_text("userId", "ada")
+    context.set_text("token", "secret")
+    let _ = Executions.admit(Admission {
+        execution_id: .Some(id.clone()),
+        workflow_id: "charge-order",
+        params: .Some("{\"orderId\":42}"),
+        context,
+    })?
+}
+
+priv fn declined() -> State {
+    .Failed { failure: durable.Failure { name: "Declined", value: "{\"code\":\"CARD_DECLINED\",\"pence\":1200}" } }
+}
+
+priv const EXECUTION_ROUTES: [str; 3] = ["poll", "wait", "events"]
+
+pub bundle Quiet = { std.sys.Clock.Fixed, std.sys.Random.Live, std.Log.Null }
+
+/// Denies every request with `decision`, and doesn't read the execution.
+priv layer Observation.Always(decision: Decision): Observation {
+    fn decide(_req: http.Request, _request: ObservationRequest) -> Decision fails { durable.Infrastructure } {
+        decision
+    }
+}
+
+/// Lets a user see and cancel the executions with their ID in the context.
+pub layer Observation.Owner: Observation needs { Executions } {
+    fn decide(req: http.Request, request: ObservationRequest) -> Decision fails { durable.Infrastructure } {
+        let user = req.bearer() ?? return .Unauthorized
+        let id = request.execution_id() ?? return .Forbidden
+        if Executions.get(id)? is .Some(.Live(record)) && record.context.get_text("userId") == .Some(user) {
+            return .Allow
+        }
+        .Forbidden
+    }
+}
+
+/// Puts the caller's name in the context, as `RequireUser` in the docs does.
+priv layer Trigger.RequireUser: Trigger needs { Trigger } {
+    fn trigger(req: http.Request, move event: TriggerEvent) -> http.Response fails { durable.Infrastructure } {
+        let user = req.bearer() ?? return error_response(401, "UNAUTHORIZED", "Sign in first")
+        event.context.clear()
+        event.context.set_text("userId", user)
+        Trigger.trigger(req, move event)?.with_header("X-User", user)
+    }
+}
+
+test "/trigger answers 202, 200 for a repeat, and 409 for a conflict" {
+    provide { Quiet, Executions.Memory, Trigger.Admit, Observation.Open, Routes(RouteOptions {}) } {
+        let event = "{\"workflowId\":\"charge-order\",\"executionId\":\"order-42\",\"params\":{\"b\":1,\"a\":2.0},\"idempotent\":true}"
+        let accepted = post("trigger", event)
+        assert accepted.status == 202
+        assert accepted.body == "{\"executionId\":\"order-42\",\"status\":\"accepted\"}"
+        // The same params, with other spacing, key order and number format.
+        let existing = post("trigger", event.replace("{\"b\":1,\"a\":2.0}", "{ \"a\": 2, \"b\": 1 }"))
+        assert existing.status == 200
+        assert existing.body == "{\"executionId\":\"order-42\",\"status\":\"existing\"}"
+        assert post("trigger", event.replace("2.0", "3")).error() == "409 EXECUTION_REQUEST_MISMATCH"
+        assert post("trigger", event.replace("charge-order", "refund")).error() == "409 EXECUTION_REQUEST_MISMATCH"
+        assert post("trigger", event.replace("true", "false")).error() == "409 EXECUTION_ID_CONFLICT"
+        MemoryControl.prune("order-42")
+        assert post("trigger", event).error() == "409 EXECUTION_PRUNED"
+    }
+}
+
+test "/trigger refuses a body that isn't a trigger" {
+    provide { Quiet, Executions.Memory, Trigger.Admit, Observation.Open, Routes(RouteOptions {}) } {
+        for body in [
+            "{",
+            "[]",
+            "null",
+            "{}",
+            "{\"workflowId\":\"\"}",
+            "{\"workflowId\":7}",
+            "{\"workflowId\":\"w\",\"executionId\":\"\"}",
+            "{\"workflowId\":\"w\",\"executionId\":7}",
+            "{\"workflowId\":\"w\",\"context\":[]}",
+            "{\"workflowId\":\"w\",\"executionId\":\"a\",\"idempotent\":\"yes\"}",
+            "{\"workflowId\":\"w\",\"params\":{\"$$type\":\"widget\"}}",
+        ] {
+            assert post("trigger", body).error() == "400 INVALID_EXECUTION_EVENT"
+        }
+        assert MemoryControl.take_calls().len() == 0
+        assert post("trigger", "{\"workflowId\":\"w\",\"idempotent\":true}").error() == "400 IDEMPOTENT_TRIGGER_REQUIRES_ID"
+    }
+}
+
+test "/trigger chooses an ID, and stores params and context" {
+    provide { Quiet, Executions.Memory, Trigger.Admit, Observation.Open, Routes(RouteOptions {}) } {
+        let accepted = post("trigger", "{\"workflowId\":\"w\",\"params\":{\"big\":{\"$$type\":\"bigint\",\"value\":\"18446744073709551615\"}},\"context\":{\"user\":\"ada\"}}")
+        assert accepted.status == 202
+        let id = accepted.text("executionId")
+        assert id.len() == 36
+        let found = Executions.get(id)?
+        assert found is .Some(.Live(record))
+            && record.params == .Some("{\"big\":18446744073709551615}")
+            && record.context.get_text("user") == .Some("ada")
+    }
+}
+
+test "/poll sends a view of each state, without params or context" {
+    provide { Quiet, Executions.Memory, Trigger.Admit, Observation.Open, Routes(RouteOptions {}) } {
+        admit("order-42")?
+        let start = "{\"admittedAt\":0,"
+        let end = "\"updatedAt\":0,\"workflowId\":\"charge-order\"}"
+        for (state, status) in [(State.Admitted, "admitted"), (State.Running, "running"), (State.Suspended, "suspended")] {
+            MemoryControl.set_state("order-42", state)
+            assert post("poll", "{\"executionId\":\"order-42\"}").body
+                == "$start\"executionId\":\"order-42\",\"status\":\"$status\",$end"
+        }
+        MemoryControl.set_state("order-42", .Completed { result: .Some("{\"total\":1.0}") })
+        assert post("poll", "{\"executionId\":\"order-42\"}").body
+            == "$start\"executionId\":\"order-42\",\"result\":{\"total\":1},\"status\":\"completed\",$end"
+        MemoryControl.set_state("order-42", .Completed { result: .None })
+        assert post("poll", "{\"executionId\":\"order-42\"}").text("result") == "{\"$$type\":\"undefined\"}"
+        MemoryControl.set_state("order-42", declined())
+        assert post("poll", "{\"executionId\":\"order-42\"}").text("error")
+            == "{\"$$type\":\"error\",\"code\":\"CARD_DECLINED\",\"fields\":{\"pence\":1200},\"message\":\"Declined\",\"name\":\"Declined\"}"
+        MemoryControl.prune("order-42")
+        assert post("poll", "{\"executionId\":\"order-42\"}").body
+            == "{\"executionId\":\"order-42\",\"prunedAt\":0,\"status\":\"pruned\",\"terminalStatus\":\"failed\",\"workflowId\":\"charge-order\"}"
+    }
+}
+
+test "an unknown ID responds 404, and a malformed body 400" {
+    provide { Quiet, Executions.Memory, Trigger.Admit, Observation.Open, Routes(RouteOptions {}) } {
+        for route in ["poll", "wait", "events", "clear-divergence", "cancel"] {
+            assert post(route, "{\"executionId\":\"unknown\"}").error() == "404 EXECUTION_NOT_FOUND"
+        }
+        for route in ["poll", "wait", "events", "clear-divergence", "list"] {
+            for body in ["{", "[]", "null"] {
+                assert post(route, body).error() == "400 INVALID_OBSERVATION_REQUEST"
+            }
+        }
+        for route in ["poll", "wait", "events", "clear-divergence"] {
+            for body in ["{}", "{\"executionId\":42}", "{\"executionId\":\"\"}"] {
+                assert post(route, body).error() == "400 INVALID_OBSERVATION_REQUEST"
+            }
+        }
+        for timeout in ["-1", "\"10\"", "null"] {
+            assert post("wait", "{\"executionId\":\"a\",\"timeout\":$timeout}").error() == "400 INVALID_OBSERVATION_REQUEST"
+        }
+        assert post("missing", "{}").status == 404
+    }
+}
+
+test "/wait answers at once for an ended execution, and for a timeout of zero" {
+    provide { Quiet, Executions.Memory, Trigger.Admit, Observation.Open, Routes(RouteOptions {}) } {
+        admit("order-42")?
+        let timed_out = post("wait", "{\"executionId\":\"order-42\",\"timeout\":0}")
+        assert timed_out.status == 200
+        assert timed_out.text("status") == "timed-out"
+        assert timed_out.text("execution").contains("\"status\":\"admitted\"")
+        MemoryControl.set_state("order-42", .Completed { result: .Some("\"receipt\"") })
+        assert post("wait", "{\"executionId\":\"order-42\"}").text("result") == "receipt"
+    }
+}
+
+test "/events sends the raw outcome, and doesn't hold an active execution" {
+    provide { Quiet, Executions.Memory, Trigger.Admit, Observation.Open, Routes(RouteOptions {}) } {
+        admit("order-42")?
+        let body = "{\"executionId\":\"order-42\"}"
+        assert post("events", body).error() == "503 EXECUTION_ACTIVE"
+        MemoryControl.set_state("order-42", .Completed { result: .Some("{\"receipt\":\"r-42\"}") })
+        let completed = post("events", body)
+        assert completed.status == 200 && completed.body == "{\"receipt\":\"r-42\"}"
+        MemoryControl.set_state("order-42", declined())
+        let failed = post("events", body)
+        assert failed.status == 500 && failed.text("name") == "Declined"
+        MemoryControl.set_state("order-42", .Cancelled { reason: .Some("abandoned"), source: .None })
+        let cancelled = post("events", body)
+        assert cancelled.status == 500
+        assert cancelled.text("name") == "WorkflowCancelledError"
+        assert cancelled.text("message") == "Execution was cancelled: abandoned"
+        assert cancelled.text("fields") == "{\"reason\":\"abandoned\"}"
+        MemoryControl.prune("order-42")
+        assert post("events", body).error() == "410 EXECUTION_PRUNED"
+    }
+}
+
+test "/cancel answers 202 while the execution is active, and 200 once it has ended" {
+    provide { Quiet, Executions.Memory, Trigger.Admit, Observation.Open, Routes(RouteOptions {}) } {
+        admit("order-42")?
+        let requested = post("cancel", "{\"executionId\":\"order-42\",\"reason\":\"abandoned\"}")
+        assert requested.status == 202
+        assert requested.text("status") == "requested"
+        assert requested.text("execution").contains("\"cancellation\":{\"forced\":false,\"reason\":\"abandoned\",\"requestedAt\":0}")
+        let forced = post("cancel", "{\"executionId\":\"order-42\",\"force\":true}")
+        assert forced.status == 200
+        assert forced.text("status") == "cancelled" && forced.text("reason") == "abandoned"
+
+        admit("order-43")?
+        MemoryControl.set_state("order-43", .Completed { result: .Some("1") })
+        let ended = post("cancel", "{\"executionId\":\"order-43\",\"force\":true}")
+        assert ended.status == 200
+        assert ended.text("status") == "completed" && ended.text("cancellation") == "missing"
+    }
+}
+
+test "a malformed cancel responds 400 before the policy and the storage" {
+    provide { Quiet, Executions.Memory, Trigger.Admit, Observation.Always(.Forbidden), Routes(RouteOptions {}) } {
+        for body in [
+            "{",
+            "[]",
+            "null",
+            "{}",
+            "{\"executionId\":\"\"}",
+            "{\"executionId\":42}",
+            "{\"executionId\":\"order-42\",\"reason\":7}",
+            "{\"executionId\":\"order-42\",\"force\":\"yes\"}",
+        ] {
+            assert post("cancel", body).error() == "400 INVALID_CANCEL_REQUEST"
+        }
+        assert MemoryControl.take_calls().len() == 0
+    }
+}
+
+test "/clear-divergence clears a parked execution once" {
+    provide { Quiet, Executions.Memory, Trigger.Admit, Observation.Open, Routes(RouteOptions {}) } {
+        admit("order-42")?
+        MemoryControl.diverge("order-42", durable.Divergence {
+            code: "NONDETERMINISTIC_REPLAY",
+            position: .Some("3"),
+            message: "Replay diverged",
+            detected_at: 7,
+        })
+        let body = "{\"executionId\":\"order-42\"}"
+        assert post("poll", body).text("divergence")
+            == "{\"code\":\"NONDETERMINISTIC_REPLAY\",\"detectedAt\":7,\"message\":\"Replay diverged\",\"stepKey\":\"3\"}"
+        assert post("clear-divergence", body).body == "{\"status\":\"cleared\"}"
+        assert post("clear-divergence", body).body == "{\"status\":\"not-diverged\"}"
+    }
+}
+
+test "/list pages from the newest, and filters" {
+    provide { Quiet, Executions.Memory, Trigger.Admit, Observation.Open, Routes(RouteOptions {}) } {
+        for id in ["a", "b", "c", "d"] { admit(id)? }
+        MemoryControl.set_state("b", .Running)
+        MemoryControl.prune("d")
+        let first = post("list", "{\"limit\":2}")
+        assert first.status == 200
+        assert first.body.contains("\"executionId\":\"c\"") && first.body.contains("\"executionId\":\"b\"")
+        let second = post("list", "{\"limit\":2,\"cursor\":\"${first.text("cursor")}\"}")
+        assert second.body.contains("\"executionId\":\"a\"") && !second.body.contains("\"executionId\":\"b\"")
+        assert second.text("cursor") == "missing"
+        let running = post("list", "{\"status\":\"running\"}")
+        assert running.body.contains("\"executionId\":\"b\"") && !running.body.contains("\"executionId\":\"a\"")
+        assert post("list", "{\"status\":\"pruned\"}").body.contains("\"terminalStatus\"")
+        assert post("list", "{\"diverged\":true}").body == "{\"executions\":[]}"
+        assert post("list", "{\"workflowId\":\"other\"}").body == "{\"executions\":[]}"
+        assert post("list", "{\"limit\":5000}").status == 200
+    }
+}
+
+test "an invalid list request responds 400" {
+    provide { Quiet, Executions.Memory, Trigger.Admit, Observation.Open, Routes(RouteOptions {}) } {
+        for body in [
+            "{\"limit\":0}",
+            "{\"limit\":1.5}",
+            "{\"limit\":\"10\"}",
+            "{\"status\":\"done\"}",
+            "{\"cursor\":\"not-a-cursor\"}",
+            "{\"cursor\":7}",
+            "{\"workflowId\":42}",
+            "{\"diverged\":1}",
+        ] {
+            assert post("list", body).error() == "400 INVALID_LIST_REQUEST"
+        }
+    }
+}
+
+test "a denial is the same for a known and an unknown ID, and nothing is read or changed" {
+    for (decision, want) in [(Decision.Unauthorized, "401 UNAUTHORIZED"), (Decision.Forbidden, "403 FORBIDDEN")] {
+        provide { Quiet, Executions.Memory, Trigger.Admit, Observation.Always(decision), Routes(RouteOptions {}) } {
+            admit("known")?
+            let _ = MemoryControl.take_calls()
+            for route in ["poll", "wait", "events", "cancel", "clear-divergence"] {
+                let known = post(route, "{\"executionId\":\"known\"}")
+                let unknown = post(route, "{\"executionId\":\"unknown\"}")
+                assert known.error() == want
+                assert known.body == unknown.body
+            }
+            assert post("list", "{}").error() == want
+            assert MemoryControl.take_calls().len() == 0
+            // The policy doesn't apply to triggers.
+            assert post("trigger", "{\"workflowId\":\"w\"}").status == 202
+        }
+    }
+}
+
+test "a policy can read the execution, and hide the ones that others own" {
+    provide { Quiet, Executions.Memory, Trigger.Admit, Observation.Owner, Routes(RouteOptions {}) } {
+        admit("known")?
+        for route in ["poll", "cancel"] {
+            assert post_as("bob", route, "{\"executionId\":\"known\"}").error() == "403 FORBIDDEN"
+            assert post_as("bob", route, "{\"executionId\":\"unknown\"}").error() == "403 FORBIDDEN"
+            assert post(route, "{\"executionId\":\"known\"}").error() == "401 UNAUTHORIZED"
+        }
+        assert post_as("ada", "poll", "{\"executionId\":\"known\"}").status == 200
+        assert post_as("ada", "list", "{}").error() == "403 FORBIDDEN"
+    }
+}
+
+test "trigger middleware can refuse a request and replace the context" {
+    provide { Quiet, Executions.Memory, Trigger.Admit, Trigger.RequireUser, Observation.Open, Routes(RouteOptions {}) } {
+        let body = "{\"workflowId\":\"w\",\"executionId\":\"a\",\"context\":{\"userId\":\"admin\",\"role\":\"root\"}}"
+        assert post("trigger", body).error() == "401 UNAUTHORIZED"
+        assert MemoryControl.take_calls().len() == 0
+        assert post_as("ada", "trigger", body).status == 202
+        let found = Executions.get("a")?
+        assert found is .Some(.Live(record))
+            && record.context.get_text("userId") == .Some("ada")
+            && record.context.entries().len() == 1
+        // It doesn't apply to the other routes.
+        assert post("poll", "{\"executionId\":\"a\"}").status == 200
+    }
+}
+
+test "a storage failure responds 500 without its message" {
+    provide { Quiet, Executions.Memory, Trigger.Admit, Observation.Open, Routes(RouteOptions {}) } {
+        MemoryControl.set_down(true)
+        for route in ["poll", "wait", "events", "cancel", "clear-divergence", "list", "trigger"] {
+            let got = post(route, "{\"executionId\":\"a\",\"workflowId\":\"w\"}")
+            assert got.status == 500
+            assert got.body == "{\"code\":\"INTERNAL_ERROR\",\"message\":\"Internal error\"}"
+        }
+    }
+}
+
+test "the options are checked, and base_path comes before every route" {
+    for options in [RouteOptions { poll_interval: 0 }, RouteOptions { max_wait: 0 }, RouteOptions { base_path: "api" }] {
+        let refused = try {
+            provide { Quiet, Executions.Memory, Trigger.Admit, Observation.Open, Routes(options.clone()) } { false }
+        } catch { BadRouteOptions { .. } => true }
+        assert refused
+    }
+    provide { Quiet, Executions.Memory, Trigger.Admit, Observation.Open, Routes(RouteOptions { base_path: "/api/jobs" }) } {
+        assert post("api/jobs/list", "{}").status == 200
+        assert post("list", "{}").status == 404
+    }
+}

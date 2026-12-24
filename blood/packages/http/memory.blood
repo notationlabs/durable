@@ -1,0 +1,266 @@
+namespace durable_http
+
+// Executions in memory, for tests of the routes and of programs that call them.
+// No workflow runs. A test decides each outcome through `MemoryControl`.
+
+priv struct MemoryState {
+    records: Vec<Found> = []
+    down: bool = false
+    calls: Vec<str> = []
+}
+
+/// Changes executions as a dispatcher would.
+pub shareable service MemoryControl {
+    /// Replaces the state of an execution. It ignores an unknown ID.
+    fn set_state(execution_id: str, state: State)
+    fn diverge(execution_id: str, divergence: durable.Divergence)
+    fn prune(execution_id: str)
+    /// Makes every operation fail, until it is called with `false`.
+    fn set_down(down: bool)
+    /// The operations since the last call to `take_calls`, such as `get order-42`.
+    fn take_calls() -> Vec<str>
+}
+
+pub layer Executions.Memory: Executions, MemoryControl needs { std.sys.Clock, std.sys.Random } {
+    let store: std.sync.Shared<std.sync.Mutex<MemoryState>> = std.sync.Shared.new_mutex(MemoryState {})
+
+    fn admit(request: Admission) -> Admitted fails { Rejected, durable.Infrastructure } {
+        let now = wall_ms()
+        let id = std.Uuid.v4() catch {
+            std.os.Errno { .. } => fail durable.Infrastructure { message: "no randomness" },
+        }
+        let chosen = "$id"
+        std.sync.Shared.with_mutex(store) { mut s =>
+            enter(mut s, "admit ${request.workflow_id}")?
+            admit_in(mut s, request, chosen, now)?
+        }
+    }
+
+    fn get(execution_id: str) -> Option<Found> fails { durable.Infrastructure } {
+        std.sync.Shared.with_mutex(store) { mut s =>
+            enter(mut s, "get $execution_id")?
+            let at = index_of(s, execution_id)
+            if at is .Some(i) { .Some(s.records[i].clone()) } else { .None }
+        }
+    }
+
+    fn list(workflow_id: Option<str>, query: ListQuery) -> Page fails { durable.Infrastructure } {
+        std.sync.Shared.with_mutex(store) { mut s =>
+            enter(mut s, "list")?
+            list_in(s, workflow_id, query)
+        }
+    }
+
+    fn cancel(execution_id: str, reason: Option<str>, force: bool) fails { UnknownExecution, durable.Infrastructure } {
+        let now = wall_ms()
+        std.sync.Shared.with_mutex(store) { mut s =>
+            enter(mut s, "cancel $execution_id")?
+            let i = index_of(s, execution_id) ?? fail UnknownExecution {}
+            if s.records[i] is .Live(record) {
+                let execution = record.execution.clone()
+                if !execution.state.is_terminal() {
+                    cancel_execution(mut execution, reason, force, now)
+                    put_execution(mut s, i, move execution)
+                }
+            }
+        }
+    }
+
+    fn clear_divergence(execution_id: str) -> bool fails { UnknownExecution, durable.Infrastructure } {
+        std.sync.Shared.with_mutex(store) { mut s =>
+            enter(mut s, "clear_divergence $execution_id")?
+            let i = index_of(s, execution_id) ?? fail UnknownExecution {}
+            let cleared = false
+            if s.records[i] is .Live(record) {
+                let execution = record.execution.clone()
+                cleared = execution.divergence is .Some(_)
+                execution.divergence = .None
+                put_execution(mut s, i, move execution)
+            }
+            cleared
+        }
+    }
+
+    fn set_state(execution_id: str, state: State) {
+        let now = wall_ms()
+        std.sync.Shared.with_mutex(store) { mut s =>
+            if index_of(s, execution_id) is .Some(i) {
+                if s.records[i] is .Live(record) {
+                    let execution = record.execution.clone()
+                    execution.state = state.clone()
+                    execution.updated_at = now
+                    put_execution(mut s, i, move execution)
+                }
+            }
+        }
+    }
+
+    fn diverge(execution_id: str, divergence: durable.Divergence) {
+        std.sync.Shared.with_mutex(store) { mut s =>
+            if index_of(s, execution_id) is .Some(i) {
+                if s.records[i] is .Live(record) {
+                    let execution = record.execution.clone()
+                    execution.divergence = .Some(divergence.clone())
+                    put_execution(mut s, i, move execution)
+                }
+            }
+        }
+    }
+
+    fn prune(execution_id: str) {
+        let now = wall_ms()
+        std.sync.Shared.with_mutex(store) { mut s =>
+            if index_of(s, execution_id) is .Some(i) {
+                if s.records[i] is .Live(record) {
+                    let tombstone = Tombstone {
+                        execution_id: execution_id.clone(),
+                        workflow_id: record.execution.workflow_id.clone(),
+                        terminal_status: record.execution.state.status(),
+                        pruned_at: now,
+                    }
+                    s.records[i] = .Pruned(move tombstone)
+                }
+            }
+        }
+    }
+
+    fn set_down(down: bool) {
+        std.sync.Shared.with_mutex(store) { mut s => s.down = down }
+    }
+
+    fn take_calls() -> Vec<str> {
+        std.sync.Shared.with_mutex(store) { mut s => std.mem.take(mut s.calls) }
+    }
+}
+
+priv fn wall_ms() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+}
+
+priv fn enter(mut s: MemoryState, call: str) fails { durable.Infrastructure } {
+    if s.down {
+        fail durable.Infrastructure { message: "disk I/O error at /var/lib/app/executions.db" }
+    }
+    s.calls.push(call.clone())
+}
+
+priv fn id_of(found: Found) -> view str from { found } {
+    match found {
+        .Live(record) => record.execution.execution_id[..],
+        .Pruned(tombstone) => tombstone.execution_id[..],
+    }
+}
+
+priv fn index_of(s: MemoryState, execution_id: str) -> Option<u64> {
+    for i in 0..s.records.len() {
+        if id_of(s.records[i]) == execution_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn put_execution(mut s: MemoryState, i: u64, move execution: Execution) {
+    if s.records[i] is .Live(record) {
+        let changed = Record { execution, params: record.params.clone(), context: record.context.clone() }
+        s.records[i] = .Live(move changed)
+    }
+}
+
+priv fn admit_in(
+    mut s: MemoryState,
+    request: Admission,
+    chosen: str,
+    now: u64,
+) -> Admitted fails { Rejected } {
+    let execution_id = request.execution_id.clone() ?? chosen.clone()
+    if index_of(s, execution_id) is .Some(i) {
+        if !request.idempotent {
+            fail Rejected { code: .IdConflict, message: "Execution \"$execution_id\" already exists" }
+        }
+        match s.records[i] {
+            .Pruned(_) => fail Rejected {
+                code: .Pruned,
+                message: "Execution \"$execution_id\" was pruned, so the request cannot be compared with it",
+            },
+            .Live(record) => {
+                if record.execution.workflow_id == request.workflow_id && record.params == request.params {
+                    return .Existing { execution_id }
+                }
+                fail Rejected {
+                    code: .RequestMismatch,
+                    message: "Execution \"$execution_id\" was admitted with a different workflow ID or params",
+                }
+            },
+        }
+    }
+    let execution = Execution {
+        execution_id: execution_id.clone(),
+        workflow_id: request.workflow_id.clone(),
+        state: .Admitted,
+        admitted_at: now,
+        updated_at: now,
+    }
+    s.records.push(.Live(Record {
+        execution,
+        params: request.params.clone(),
+        context: request.context.clone(),
+    }))
+    .Accepted { execution_id }
+}
+
+priv fn cancel_execution(mut execution: Execution, reason: Option<str>, force: bool, now: u64) {
+    execution.updated_at = now
+    let first = execution.cancellation.clone() ?? Cancellation {
+        reason: reason.clone(),
+        source: .None,
+        forced: false,
+        requested_at: now,
+        delivered_at: .None,
+    }
+    first.forced = first.forced || force
+    if force {
+        execution.state = .Cancelled { reason: first.reason.clone(), source: first.source.clone() }
+        execution.divergence = .None
+    }
+    execution.cancellation = .Some(move first)
+}
+
+priv fn matches(found: Found, workflow_id: Option<str>, query: ListQuery) -> bool {
+    match found {
+        .Live(record) => {
+            if workflow_id is .Some(id) && record.execution.workflow_id != id { return false }
+            if query.diverged is .Some(d) && (record.execution.divergence is .Some(_)) != d { return false }
+            match query.status {
+                .None => true,
+                .Some(filter) => match filter {
+                    .Is(status) => record.execution.state.status() == status,
+                    .Pruned => false,
+                },
+            }
+        },
+        .Pruned(tombstone) => {
+            if workflow_id is .Some(id) && tombstone.workflow_id != id { return false }
+            if query.diverged is .Some(d) && d { return false }
+            query.status == .Some(.Pruned)
+        },
+    }
+}
+
+priv fn list_in(s: MemoryState, workflow_id: Option<str>, query: ListQuery) -> Page {
+    let executions: Vec<Found> = []
+    let next: Option<u64> = .None
+    // The admission sequence of a record is its place in `records`.
+    let at = std.num.min(query.before ?? s.records.len(), s.records.len())
+    let last = at
+    while at > 0 {
+        at -= 1
+        if matches(s.records[at], workflow_id, query) {
+            if executions.len() == query.limit {
+                next = .Some(last)
+                break
+            }
+            executions.push(s.records[at].clone())
+            last = at
+        }
+    }
+    Page { executions, next }
+}
