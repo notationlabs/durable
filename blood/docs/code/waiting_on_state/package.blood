@@ -1,0 +1,4 @@
+Package {
+    name: "waiting_on_state"
+    deps: [Dep { name: "durable", caps: [.Clock] }]
+}

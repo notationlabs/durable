@@ -1,0 +1,9 @@
+namespace replay_stability
+
+pub fn diverged_orders() -> Vec<durable.Execution> needs { durable.Executions } fails { durable.ListRequestError, durable.Infrastructure } {
+    durable.Executions.list(.{ workflow_id: .Some("place-order"), diverged: .Some(true) })?.executions
+}
+
+pub fn clear_order(execution_id: str) -> Option<bool> needs { durable.Executions } fails { durable.Infrastructure } {
+    durable.Executions.clear_divergence(execution_id)?
+}

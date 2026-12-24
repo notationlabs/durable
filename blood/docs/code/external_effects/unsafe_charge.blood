@@ -1,0 +1,12 @@
+namespace external_effects
+
+@derive(durable.Activity)
+pub service Payments {
+    /// Returns the ID of the payment.
+    fn charge(order: str, pence: u64) -> str fails { durable.Stopped }
+}
+
+@derive(durable.Workflow)
+pub fn unsafe_checkout(order: str, pence: u64) -> str needs { Payments } fails { durable.Stopped } {
+    Payments.charge(order, pence)?
+}

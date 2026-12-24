@@ -1,0 +1,27 @@
+namespace concurrent_steps
+
+@derive(durable.Workflow)
+pub fn parallel_fulfilment(
+    order_id: str,
+) needs { Warehouse, Courier, durable.Step, durable.Branches } fails { durable.Stopped } {
+    let _ = durable.Step.all2(
+        { =>
+            durable.Step.delay(10 * MINUTE) catch {
+                durable.Stopped.Cancelled => {
+                    Warehouse.release(order_id)?
+                    fail durable.Stopped.Cancelled
+                },
+                _ => ?,
+            }
+        },
+        { =>
+            durable.Step.delay(10 * MINUTE) catch {
+                durable.Stopped.Cancelled => {
+                    Courier.cancel(order_id)?
+                    fail durable.Stopped.Cancelled
+                },
+                _ => ?,
+            }
+        },
+    )?
+}

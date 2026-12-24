@@ -1,0 +1,31 @@
+namespace refused
+
+@derive(durable.Activity)
+shareable service Warehouse {
+    fn reserve(order_id: str) fails { durable.Stopped }
+}
+
+@derive(durable.Activity)
+shareable service Courier {
+    fn label(order_id: str) fails { durable.Stopped }
+    fn ship(order_id: str) fails { durable.Stopped }
+}
+
+@derive(durable.Workflow)
+fn reads_too_early(
+    order_id: str,
+) needs { Warehouse, Courier, durable.Step, durable.Branches } fails { durable.Stopped } {
+    let reserved = false
+    let _ = durable.Step.all2(
+        { =>
+            Warehouse.reserve(order_id)?
+            reserved = true
+        },
+        { =>
+            Courier.label(order_id)?
+            if reserved {
+                Courier.ship(order_id)?
+            }
+        },
+    )?
+}

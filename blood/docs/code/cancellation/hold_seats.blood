@@ -1,0 +1,42 @@
+namespace cancellation
+
+@derive(durable.Store, std.Json)
+@durable.Store(name: "booking")
+pub struct Booking {
+    pub paid_at: Option<u64> = .None
+}
+
+@derive(durable.Activity)
+pub service Venue {
+    @durable.Activity(idempotent)
+    fn hold(booking_id: str, seats: u64) fails { durable.Stopped }
+
+    /// Gives back the seats of a booking. It does nothing if there are none.
+    @durable.Activity(idempotent)
+    fn release(booking_id: str) fails { durable.Stopped }
+}
+
+@derive(durable.Workflow)
+pub fn hold_seats(
+    booking_id: str,
+    seats: u64,
+) needs { Venue, durable.Step, durable.StoreSteps, durable.Children } fails { durable.Stopped } {
+    wait_for_payment(booking_id, seats) catch {
+        durable.Stopped.Cancelled => {
+            Venue.release(booking_id)?
+            fail durable.Stopped.Cancelled
+        },
+        _ => ?,
+    }
+}
+
+priv fn wait_for_payment(
+    booking_id: str,
+    seats: u64,
+) needs { Venue, durable.Step, durable.StoreSteps, durable.Children } fails { durable.Stopped } {
+    Venue.hold(booking_id, seats)?
+    let _ = send_payment_reminders.start(booking_id)?
+
+    let booking = durable.Step.store<Booking>(booking_id)
+    let _ = booking.when_some { state => state.paid_at }?
+}

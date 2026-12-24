@@ -1,0 +1,12 @@
+namespace step_values
+
+impl durable.Sample for Reservation {
+    fn sample(i: u64) -> Option<Self> {
+        if i > 0 {
+            return .None
+        }
+        let lines: Map<str, u64> = Map.new()
+        lines.insert("tea", 2)
+        .Some(Reservation { id: "res-42", expires_at: 900_000, lines, tags: ["priority"], note: .None })
+    }
+}

@@ -1,0 +1,116 @@
+namespace cancellation
+
+/// The customer pays at some time, or never.
+priv layer Customer: durable.Outside needs { durable.Stores } {
+    fn events() -> Vec<str> { ["the customer pays"] }
+    fn happen(_event: str) fails { durable.Infrastructure } {
+        durable.Stores.store<Booking>("42").update { mut state => state.paid_at = .Some(1) }?
+    }
+}
+
+test "a cancelled booking gives its seats back" {
+    provide { durable.Checker, durable.CheckedStores, Customer, Venue.Checked } {
+        durable.check(.{}, { => hold_seats.run("42", 2) }, { path, end =>
+            if end is .Cancelled && Venue.hold_count(path) > 0 && Venue.release_count(path) == 0 {
+                .Some("kept the seats")
+            } else {
+                .None
+            }
+        })
+    }
+}
+
+priv struct Seen {
+    priv held: u64 = 0
+    priv released: u64 = 0
+    priv receipts: u64 = 0
+}
+
+priv layer Venue.Fake(move seen: std.sync.Shared<std.sync.Mutex<Seen>>): Venue {
+    fn hold(_booking_id: str, _seats: u64) { std.sync.Shared.with_mutex(seen) { mut s => s.held += 1 } }
+    fn release(_booking_id: str) { std.sync.Shared.with_mutex(seen) { mut s => s.released += 1 } }
+}
+
+priv layer Mailer.Fake(move seen: std.sync.Shared<std.sync.Mutex<Seen>>): Mailer {
+    fn remind(_booking_id: str) {}
+    fn send_receipt(_booking_id: str) { std.sync.Shared.with_mutex(seen) { mut s => s.receipts += 1 } }
+}
+
+priv layer Workflows: durable.Router needs { Venue, Mailer, durable.Step, durable.StoreSteps, durable.Children } {
+    fn deliver(delivery: durable.Delivery) -> durable.RunOutcome fails { durable.LeaseLost, durable.Infrastructure } {
+        match delivery.workflow_id {
+            "hold-seats" => hold_seats.deliver(delivery)?,
+            "with-receipt" => hold_seats_with_receipt.deliver(delivery)?,
+            "send-payment-reminders" => send_payment_reminders.deliver(delivery)?,
+            "send-receipt" => send_receipt.deliver(delivery)?,
+            _ => durable.unknown_workflow(delivery),
+        }
+    }
+}
+
+priv bundle Runtime = {
+    std.sys.Clock.Fixed,
+    durable.Random.Sequence,
+    std.Log.Null,
+    durable_sqlite.Memory,
+    durable.Clock.Manual,
+    durable.Stored,
+    durable.StoreSteps.Stored,
+    durable.Step.Live,
+}
+
+/// The status of each execution, the oldest first.
+priv fn statuses() -> Vec<str> needs { durable.Executions } fails { durable.ListRequestError, durable.Infrastructure } {
+    let found = ["${e.workflow_id} ${e.status.as_str()}" for e in durable.Executions.list(.{})?.executions]
+    found.reverse()
+    found
+}
+
+test "a cancellation reaches the workflow and its child" {
+    let seen = std.sync.Shared.new_mutex<Seen>(Seen {})
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { Runtime, Venue.Fake(seen.share()), Venue.Recorded, Mailer.Fake(seen.share()), Mailer.Recorded, Workflows } {
+        let _ = durable.Executions.trigger(durable.Trigger {
+            workflow_id: "hold-seats",
+            execution_id: .Some("booking-42"),
+            params: hold_seats.params("42", 2),
+        })?
+        let _ = durable.dispatch_due(.{})?
+        assert cancel_booking("booking-42")? == "requested"
+        assert cancel_booking("nobody")? == "no such booking"
+        let _ = durable.dispatch_due(.{})?
+        assert statuses()? == ["hold-seats cancelled", "send-payment-reminders cancelled"]
+        assert cancel_booking("booking-42")? == "ended before"
+
+        let child = durable.Executions.list(.{ workflow_id: .Some("send-payment-reminders") })?.executions[0].clone()
+        assert child.cancellation is .Some(c) && c.source is .Some("booking-42") && c.reason is .Some("abandoned")
+    }
+    let after = std.sync.Shared.with_mutex(seen) { mut s => s.clone() }
+    assert after.held == 1 && after.released == 1
+}
+
+test "a forced cancellation runs no cleanup, and a detached child goes on" {
+    let seen = std.sync.Shared.new_mutex<Seen>(Seen {})
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { Runtime, Venue.Fake(seen.share()), Venue.Recorded, Mailer.Fake(seen.share()), Mailer.Recorded, Workflows } {
+        let _ = durable.Executions.trigger(durable.Trigger {
+            workflow_id: "hold-seats",
+            execution_id: .Some("a"),
+            params: hold_seats.params("1", 2),
+        })?
+        let _ = durable.Executions.trigger(durable.Trigger {
+            workflow_id: "with-receipt",
+            execution_id: .Some("b"),
+            params: hold_seats_with_receipt.params("2"),
+        })?
+        let _ = durable.dispatch_due(.{})?
+        assert abort_booking("a")? is .Some(a) && a.status == .Cancelled && a.cancellation is .Some(c) && c.delivered_at.is_none()
+        let _ = abort_booking("b")?
+        durable.Clock.Control.advance(1_000)
+        let _ = durable.dispatch_due(.{})?
+        let found = statuses()?
+        assert found.contains("send-payment-reminders cancelled") && found.contains("send-receipt completed")
+    }
+    let after = std.sync.Shared.with_mutex(seen) { mut s => s.clone() }
+    assert after.released == 0 && after.receipts == 1
+}

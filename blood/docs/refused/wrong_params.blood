@@ -1,0 +1,13 @@
+namespace refused
+
+@derive(durable.Workflow)
+fn welcome(email: str) needs { durable.Step } fails { durable.Stopped } {
+    durable.Step.delay(1_000)?
+}
+
+fn start() needs { durable.Executions } fails { durable.TriggerError, durable.Infrastructure } {
+    let _ = durable.Executions.trigger(durable.Trigger {
+        workflow_id: "welcome",
+        params: welcome.params(42),
+    })?
+}

@@ -1,0 +1,35 @@
+namespace http_sdk
+
+pub fn client_for_user(url: str, session_token: str) -> durable_http.Client {
+    durable_http.Client.new(url).with_bearer(session_token)
+}
+
+pub fn start_export(
+    client: durable_http.Client,
+    account_id: str,
+    month: str,
+) -> str needs { http.Client } fails {
+    durable_http.Rejected,
+    durable_http.RouteError,
+    durable_http.BadResponse,
+    durable_http.Unreachable,
+} {
+    let ack = client.trigger(.{
+        workflow_id: "export-report",
+        execution_id: .Some("export:$account_id:$month"),
+        idempotent: true,
+        params: .Some(executions.export_report.params(account_id, month)),
+    })?
+    ack.execution_id()
+}
+
+pub fn cancel_export(
+    client: durable_http.Client,
+    execution_id: str,
+) -> Option<durable_http.CancelResult> needs { http.Client } fails {
+    durable_http.RouteError,
+    durable_http.BadResponse,
+    durable_http.Unreachable,
+} {
+    client.cancel(execution_id, .Some("cancelled by user"))?
+}
