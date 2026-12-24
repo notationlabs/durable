@@ -239,6 +239,7 @@ durable.work(.{ concurrency: 2 }) { worker => try serve(worker) }?
 - So each activity declares `fn is_recorded() -> bool { false }`, and `Recorded` and `Checked` answer `true`. The workflow asks before its first line. `durable.work` and `dispatch_due` ask before they claim anything, and fail with the name of the missing layer. A derive can't add an operation to a service, so the author has to write the line. The derive refuses a service without it.
 - A layer of the app that implements `is_recorded` with `true` isn't found.
 - A service without `is_recorded` doesn't compile in a workflow. This closes the gap that a workflow could use the app's own service for the clock. The derive has a list of Durable's own services that a workflow can use, `STEP_SERVICES`. Add a new one there.
+- One layer can't implement two activities any more, because Blood refuses a layer whose services have an operation with the same name. Write a layer for each service.
 - A service that isn't an activity, and declares `is_recorded` itself, is accepted by the compiler. It is refused when the worker starts if it answers `false`.
 
 **The layers of a thread have to be in a named function.** Blood refuses to provide `durable_sqlite.File` in the closure that runs on another thread (`cannot provide layer inside a parallel task closure`). A bundle can stand in `needs`, which keeps this function short. `durable_host.Live` is such a bundle.
@@ -252,8 +253,8 @@ durable.work(.{ concurrency: 2 }) { worker => try serve(worker) }?
 - `Step.HandsOver` suspends the execution before its next call, and makes it due at once. The call in progress is recorded first. An execution that is handed over doesn't wait for a lease or for the delay of a released delivery.
 - A workflow with a long part without calls, such as many updates of a store, isn't interrupted. It ends its delivery, or `stop_ms` passes.
 - A thread can't be stopped from outside. After `stop_ms` the worker therefore releases the leases that are left and calls `exit(1)`. The call in progress may be made twice, as after a crash.
-- `Shutdown.Signals` would need a `SignalWatcher`, which has to be opened before other threads start on Linux. `durable_host.Live` in `main` does this.
-- The signals were tested on macOS only.
+- On Linux the signals have to be watched before other threads start. A program therefore provides `durable_host.Live` in `main`, outside `durable.work`.
+- The signals were tested on macOS only, with `examples/worker/stop.sh` and `examples/server/check.sh`.
 
 **The router is a chain of layers for the same service.** Each `<fn>.Route` answers for its own workflow and calls the `Router` below it. A duplicate ID and a missing `Recorded` are found through the same chain. A router that the app writes with a `match` still works. It doesn't report a missing `Recorded` at the start, but its workflows end their deliveries with an error before they make a call.
 
