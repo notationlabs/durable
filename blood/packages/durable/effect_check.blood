@@ -1,0 +1,178 @@
+namespace durable
+
+// How the checker plays the other system of an effect. A payment that was made
+// stays made on the rest of the path, whether or not Durable got to know it.
+
+/// The part of a question that is only for effects.
+@derive(Eq)
+pub struct EffectQuestion {
+    /// The operation, such as `Payments.charge "42" 1200`, also in a lookup.
+    pub call: str
+    pub looks: bool
+    /// Whether the lookup sees every operation that was made.
+    pub is_strict: bool
+    /// How many attempts of the step are recorded.
+    pub attempt: u64
+    /// The limit on attempts, or 0 for no limit.
+    pub attempts: u64
+}
+
+/// `others`, and an attempt that says nothing for certain.
+pub fn or_unknown(others: Vec<Outcome>) -> Vec<Outcome> {
+    let out = others.clone()
+    out.push(Outcome { name: "not known", record: UNKNOWN })
+    out
+}
+
+pub fn no_outcomes() -> Vec<Outcome> { [] }
+
+/// Asks the checker how the operation of an effect turns out.
+pub fn ask_perform(call: str, reached: ReachedEffect, idempotent: bool, attempts: u64, outcomes: Vec<Outcome>) -> str needs { Explorer, Step } fails { Stopped } {
+    let effect = EffectQuestion { call: call.clone(), looks: false, is_strict: false, attempt: earlier_attempts(reached), attempts }
+    ask(Question { call: call.clone(), takes_effect: true, idempotent, outcomes: outcomes.clone(), effect: .Some(effect) })?
+}
+
+/// Asks the checker what the lookup of an effect answers.
+pub fn ask_lookup(lookup: str, call: str, reached: ReachedEffect, is_strict: bool, attempts: u64, outcomes: Vec<Outcome>) -> str needs { Explorer, Step } fails { Stopped } {
+    let effect = EffectQuestion { call: call.clone(), looks: true, is_strict, attempt: earlier_attempts(reached), attempts }
+    ask(Question { call: "$lookup ${std.json.encode(reached.effect_id)}", takes_effect: false, idempotent: true, outcomes: outcomes.clone(), effect: .Some(effect) })?
+}
+
+/// One way in which a question about an effect can turn out.
+priv struct Turn {
+    /// What the worker is told.
+    priv record: str
+    priv story: str
+    /// What happens in the other system.
+    priv effects: Vec<Effect> = []
+}
+
+/// What the other system did for `call`, or `.None`. A payment that was made
+/// matters more than one that was declined.
+priv fn done_outside(path: Path, call: str) -> Option<Outcome> {
+    let failed: Option<Outcome> = .None
+    for e in path.effects {
+        if e.call == call {
+            if failed_as(e.outcome.record, "ok") {
+                return .Some(e.outcome.clone())
+            }
+            failed = .Some(e.outcome.clone())
+        }
+    }
+    failed
+}
+
+priv fn turns(node: Node, q: Question, e: EffectQuestion, unknowns: u64) -> Vec<Turn> {
+    let done = done_outside(node.path, e.call)
+    // Without a limit on attempts, another unknown answer leads back to the same
+    // state. Leaving it out after a while keeps the number of paths finite.
+    let can_be_unknown = e.attempts > 0 || e.attempt < unknowns
+    let out: Vec<Turn> = []
+    if e.looks {
+        let was_made = done is .Some(d) && failed_as(d.record, "ok")
+        if done is .Some(d) && was_made {
+            out.push(Turn { record: d.record.clone(), story: "${q.call} -> ${d.name}" })
+        }
+        for o in q.outcomes {
+            if o.record == UNKNOWN {
+                if can_be_unknown {
+                    out.push(Turn { record: o.record.clone(), story: "${q.call} -> not known" })
+                }
+            } else if failed_as(o.record, "NotMade") {
+                if !was_made {
+                    out.push(Turn { record: o.record.clone(), story: "${q.call} -> not made" })
+                } else if !e.is_strict {
+                    out.push(Turn { record: o.record.clone(), story: "${q.call} -> not made, because it can't see it yet" })
+                }
+            } else if done is .Some(d) && d.record == o.record {
+                out.push(Turn { record: o.record.clone(), story: "${q.call} -> ${o.name}" })
+            }
+        }
+        return out
+    }
+    let repeats = q.idempotent && done.is_some()
+    for o in q.outcomes {
+        if o.record != UNKNOWN {
+            if !repeats {
+                let turn = Turn { record: o.record.clone(), story: "${q.call} -> ${o.name}", effects: [Effect { call: e.call.clone(), outcome: o.clone() }] }
+                if node.overtaken is .Some(late) && late == e.call && failed_as(o.record, "ok") {
+                    turn.story.push(", and the worker that lost its lease makes it too")
+                    turn.effects.push(Effect { call: e.call.clone(), outcome: o.clone() })
+                }
+                out.push(move turn)
+            } else if done is .Some(d) && d.record == o.record {
+                out.push(Turn { record: o.record.clone(), story: "${q.call} -> ${o.name} again" })
+            }
+        } else if can_be_unknown {
+            out.push(Turn { record: o.record.clone(), story: "${q.call} -> not known" })
+            if !repeats {
+                for real in q.outcomes {
+                    if real.record != UNKNOWN {
+                        out.push(Turn {
+                            record: o.record.clone(),
+                            story: "${q.call} -> not known, but it was ${real.name}",
+                            effects: [Effect { call: e.call.clone(), outcome: real.clone() }],
+                        })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The nodes that follow a question about an effect. `after` is the execution as
+/// another delivery finds it, and `going_on` is the one in which this delivery
+/// gets an answer.
+priv fn effect_nodes(node: Node, after: Node, going_on: Node, q: Question, e: EffectQuestion, options: CheckOptions) -> Vec<Node> {
+    let out: Vec<Node> = []
+    for turn in turns(node, q, e, options.unknowns) {
+        let next = going_on.clone()
+        for happened in turn.effects {
+            next.path.effects.push(happened.clone())
+        }
+        next.answers.push(turn.record.clone())
+        next.path.story.push(turn.story.clone())
+        // To the next worker, an unknown answer is the same as a crash.
+        if !e.looks && turn.record != UNKNOWN && node.crashes < options.crashes {
+            let died = after.clone()
+            died.crashes += 1
+            died.path.effects = next.path.effects.clone()
+            died.path.story.push("${turn.story}, then the worker dies")
+            out.push(move died)
+        }
+        out.push(move next)
+    }
+    if !e.looks {
+        if node.crashes < options.crashes {
+            let died = after.clone()
+            died.crashes += 1
+            died.path.story.push("the worker dies before ${q.call}")
+            out.push(move died)
+        }
+        // The other system recognises the late call of an idempotent operation.
+        if !q.idempotent && node.overtaken.is_none() && options.overtakes {
+            let overtaken = after.clone()
+            overtaken.overtaken = .Some(q.call.clone())
+            overtaken.path.story.push("the worker loses its lease before ${q.call}")
+            out.push(move overtaken)
+        }
+    }
+    out
+}
+
+/// Everything that decides what can follow. Two nodes with the same text have the
+/// same future, if the rule doesn't look at the story.
+priv fn state_of(n: Node) -> str {
+    let effects: Vec<str> = ["${std.json.encode(e.call)}${std.json.encode(e.outcome.record)}" for e in n.path.effects]
+    let settled = if n.settled is .Some(e) { "${e.call} ${e.outcome.record}" } else { "" }
+    std.text.join([
+        "${n.path.now} ${n.crashes} ${n.upgraded}",
+        std.json.encode(n.path.records),
+        std.json.encode(n.effects),
+        std.json.encode(n.answers),
+        std.text.join(effects, ","),
+        std.json.encode(settled),
+        std.json.encode(n.overtaken),
+    ], "\n")
+}

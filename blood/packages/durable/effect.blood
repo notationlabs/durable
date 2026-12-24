@@ -1,0 +1,224 @@
+namespace durable
+
+// Operations that must not happen twice, such as a payment. The author declares
+// one on a service with `@durable.Activity(effect: ..)`, and the generated layers
+// call the functions in this file.
+
+/// The lookup of an effect raises it when the operation wasn't made. That means
+/// that the other system accepted none, runs none, and can't complete one later.
+/// Raise `OutcomeUnknown` if any of this is in doubt, because Durable makes the
+/// operation again after `NotMade`.
+@derive(Copy, Eq, std.Json, Sample)
+pub struct NotMade {}
+
+/// Nobody can say whether an operation was made. A workflow gets it when an
+/// effect has used up its `attempts`. The real layer of a service can raise it
+/// too, for example after a timeout, and can leave the fields empty.
+@derive(Eq, std.Json, Sample)
+pub struct OutcomeUnknown {
+    pub effect_id: str = ""
+    pub attempts: u64 = 0
+}
+
+/// The effect ID was used before, for another operation or with other arguments.
+/// Nothing was called.
+@derive(Eq, std.Json, Sample)
+pub struct RequestMismatch {
+    pub effect_id: str
+    pub message: str
+}
+
+/// A result that arrived after the effect had a different one.
+@derive(Eq, std.Json)
+pub struct EffectConflict {
+    pub outcome: str
+    pub reported_at: u64
+}
+
+/// What Durable knows about an effect ID. It is never deleted.
+@derive(Eq, std.Json)
+pub struct EffectRecord {
+    pub effect_id: str
+    pub operation: str
+    /// The arguments, as a JSON object with sorted keys.
+    pub input: str
+    /// `ok:` or the name of the failure and `:`, and then the value as JSON.
+    /// `.None` while the result isn't known.
+    pub outcome: Option<str> = .None
+    pub conflicts: Vec<EffectConflict> = []
+}
+
+pub enum EffectBegun {
+    /// The effect ID wasn't used before.
+    New
+    /// An earlier attempt didn't record a result.
+    Pending
+    /// The recorded outcome, which is permanent.
+    Ended(str)
+    Mismatch
+}
+
+/// The records of effects, which all executions share.
+///
+/// A worker that lost its lease can still call these operations. That is safe,
+/// because each of them can be repeated.
+pub service Effects {
+    /// Records a pending effect, or answers with what an earlier one has become.
+    fn begin_effect(effect_id: str, operation: str, input: str) -> EffectBegun fails { Infrastructure }
+    /// Records the outcome, and wakes the executions that watch the effect. The
+    /// first outcome stays, and is returned.
+    fn settle_effect(effect_id: str, outcome: str) -> str fails { Infrastructure }
+    /// Wakes the execution when the effect has an outcome, until the step at
+    /// `position` is done.
+    fn watch_effect(effect_id: str, execution_id: str, position: str) fails { Infrastructure }
+    /// For operators, who have to look at conflicts and at unknown outcomes.
+    fn read_effect(effect_id: str) -> Option<EffectRecord> fails { Infrastructure }
+}
+
+/// The answer to a request for an effect that is recorded already.
+pub fn EffectRecord.begin_again(e: EffectRecord, operation: str, input: str) -> EffectBegun {
+    if e.operation != operation || e.input != input {
+        return .Mismatch
+    }
+    if e.outcome is .Some(outcome) { .Ended(outcome.clone()) } else { .Pending }
+}
+
+pub enum Settling {
+    First
+    /// The effect has an equal outcome, or both are failures.
+    Repeated
+    Conflicting
+}
+
+/// Keeps the first outcome, and reports each different one once.
+pub fn EffectRecord.settle(mut e: EffectRecord, outcome: str, now: u64) -> Settling {
+    let .Some(first) = e.outcome.clone() else {
+        e.outcome = .Some(outcome.clone())
+        return .First
+    }
+    let both_failed = !failed_as(first, "ok") && !failed_as(outcome, "ok")
+    if first == outcome || both_failed {
+        return .Repeated
+    }
+    for c in e.conflicts {
+        if c.outcome == outcome {
+            return .Conflicting
+        }
+    }
+    e.conflicts.push(EffectConflict { outcome: outcome.clone(), reported_at: now })
+    .Conflicting
+}
+
+/// Stands for the outcome of an attempt that says nothing for certain. It is never
+/// recorded.
+priv const UNKNOWN: str = "?"
+
+pub fn unknown_outcome() -> str { UNKNOWN }
+
+/// `id` and one more part. Text is added as it is, and other values as JSON.
+pub fn with_id_part<T: std.Json>(id: str, part: T) -> str {
+    let json = std.json.encode(part)
+    let text = if json.starts_with("\"") { std.json.decode<str>(json) ?? json } else { json }
+    "$id$text"
+}
+
+/// What to do about an effect in this delivery.
+priv enum Stage {
+    /// The step has this record.
+    Replayed(str)
+    /// The outcome is known, but not recorded for the step.
+    Known(str)
+    Look
+    Perform
+}
+
+/// A step that has reached its effect.
+pub struct ReachedEffect {
+    priv effect_id: str
+    priv step: Option<OpenStep> = .None
+    priv stage: Stage
+}
+
+/// Begins the step, and asks what is known about the effect. Ends the delivery if
+/// the next attempt isn't due.
+pub fn reach_effect(call: str, effect_id: str, operation: str, input: str) -> ReachedEffect needs { Step, Effects } fails { Stopped } {
+    // The ID is part of the request. A deploy that changes it would otherwise make
+    // an unfinished payment again under another ID.
+    let step = match Step.begin("effect", "$call as $effect_id")? {
+        .Settled(record) => return ReachedEffect { effect_id: effect_id.clone(), stage: .Replayed(record.clone()) },
+        .Open(step) => step.clone(),
+    }
+    let begun = try { Effects.begin_effect(effect_id, operation, canonical_object(input) ?? input)? } catch {
+        Infrastructure { message } => {
+            Step.abort(message)?
+            fail Stopped {}
+        },
+    }
+    let stage: Stage = match begun {
+        .New => .Perform,
+        .Ended(outcome) => .Known(outcome.clone()),
+        .Mismatch => .Known(failed_record("RequestMismatch", RequestMismatch {
+            effect_id: effect_id.clone(),
+            message: "\"$effect_id\" is recorded for another operation than `$call`, or with other arguments",
+        })),
+        .Pending => {
+            if !step.is_due() {
+                Step.suspend(step.wake_at)?
+            }
+            .Look
+        },
+    }
+    ReachedEffect { effect_id: effect_id.clone(), step: .Some(step), stage: move stage }
+}
+
+/// Whether to call the lookup.
+pub fn has_to_look(reached: ReachedEffect) -> bool { reached.stage is .Look }
+
+/// Whether to make the operation, after a lookup that answered `found`.
+pub fn has_to_perform(reached: ReachedEffect, found: str) -> bool {
+    match reached.stage {
+        .Perform => true,
+        .Look => failed_as(found, "NotMade"),
+        _ => false,
+    }
+}
+
+/// How many attempts of the step are recorded.
+pub fn earlier_attempts(reached: ReachedEffect) -> u64 {
+    if reached.step is .Some(step) { step.attempt } else { 0 }
+}
+
+/// Records how the attempt ended, and returns the record of the step. Ends the
+/// delivery if the outcome isn't known and there are attempts left. An `attempts`
+/// of 0 is no limit.
+pub fn end_effect(reached: ReachedEffect, found: str, interval: u64, attempts: u64) -> str needs { Step, Effects } fails { Stopped } {
+    if reached.stage is .Replayed(record) {
+        return record.clone()
+    }
+    let .Some(step) = reached.step else { return found.clone() }
+    let record = if reached.stage is .Known(outcome) {
+        outcome.clone()
+    } else if found == UNKNOWN {
+        if attempts == 0 || step.attempt + 1 < attempts {
+            watch_and_wait(reached.effect_id, step, interval)?
+        }
+        failed_record("OutcomeUnknown", OutcomeUnknown { effect_id: reached.effect_id.clone(), attempts: step.attempt + 1 })
+    } else {
+        try { Effects.settle_effect(reached.effect_id, found)? } catch {
+            Infrastructure { message } => {
+                Step.abort(message)?
+                fail Stopped {}
+            },
+        }
+    }
+    Step.settle(step, record)?
+    record
+}
+
+/// Always ends the delivery.
+priv fn watch_and_wait(effect_id: str, step: OpenStep, interval: u64) needs { Step, Effects } fails { Stopped } {
+    try { Effects.watch_effect(effect_id, Step.event().execution_id, step.position)? } catch {
+        Infrastructure { message } => Step.abort(message)?,
+    }
+    Step.hold(step, "", .After(interval))?
+}

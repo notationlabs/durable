@@ -15,10 +15,35 @@ namespace durable
 /// makes the call again when it fails with `Unavailable`, up to 5 times in all
 /// and a minute apart. The workflow sees the failure of the last attempt.
 /// `retry: "Unavailable, Busy"` does the same for both failures.
+///
+/// An operation that must not happen twice, such as a payment, is an effect:
+///
+/// ```blood
+/// @durable.Activity(idempotent, effect: "acme:charge:{order}", lookup: "find_charge", fails_on: "Declined", interval: 60000)
+/// fn charge(order: str, pence: u64) -> str fails { Declined, durable.OutcomeUnknown, durable.RequestMismatch, durable.Stopped }
+///
+/// @durable.Activity(strict)
+/// fn find_charge(effect_id: str) -> str fails { Declined, durable.NotMade, durable.OutcomeUnknown, durable.Stopped }
+/// ```
+///
+/// - The effect ID names the payment in all executions and in the other system.
+///   The derive writes `<Service>.<op>_id`, which takes the same arguments and
+///   returns it. The real layer sends it as the idempotency key.
+/// - After a crash, or an attempt without a clear answer, Durable calls the
+///   lookup. It makes the payment again only if the lookup raises `NotMade`.
+/// - The failures in `fails_on` prove that the payment won't happen. After any
+///   other failure Durable waits for `interval`, and then calls the lookup.
+/// - After `attempts` without an answer the workflow gets `OutcomeUnknown`.
+///   Without `attempts` there is no limit.
+/// - Durable saves the arguments, and raises `RequestMismatch` if the same effect ID
+///   comes with others. It also saves the name of the operation. Set `operation` to
+///   the old name, such as `"Payments.charge"`, when you rename it.
+/// - `strict` says that the lookup sees each payment from the moment that it is
+///   accepted. Without it, the checker tries a lookup that is behind.
 @deriver(
     derive_activity,
     attrs: ActivityAttrs,
-    outputs: ["layer {T}.Recorded", "layer {T}.Checked", "fn {T}.{op}_count"],
+    outputs: ["layer {T}.Recorded", "layer {T}.Checked", "fn {T}.{op}_count", "fn {T}.{op}_id"],
     uses: [
         std.Option,
         Step,
@@ -46,6 +71,19 @@ namespace durable
         unit_outcomes,
         failed_outcomes,
         count,
+        with_param,
+        Effects,
+        ReachedEffect,
+        with_id_part,
+        reach_effect,
+        has_to_look,
+        has_to_perform,
+        end_effect,
+        unknown_outcome,
+        no_outcomes,
+        or_unknown,
+        ask_perform,
+        ask_lookup,
     ],
 )
 pub trait Activity {}
@@ -58,6 +96,17 @@ pub struct ActivityAttrs {
     pub attempts: i64 = 0
     /// Milliseconds between the attempts.
     pub interval: i64 = -1
+    /// The ID of the effect, with arguments in braces.
+    pub effect: str = ""
+    /// The operation that finds an earlier attempt by its effect ID.
+    pub lookup: str = ""
+    /// The names of the failures after which the effect can't happen any more, with
+    /// commas between them.
+    pub fails_on: str = ""
+    /// The name under which the effect is saved.
+    pub operation: str = ""
+    /// Whether a lookup sees every accepted operation at once.
+    pub strict: bool = false
 }
 
 pub fn derive_activity(s: std.meta.Schema) -> std.meta.DerivePlan {
@@ -80,6 +129,8 @@ priv fn activity_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
     let recorded: Vec<std.meta.ImplFn> = []
     let checked: Vec<std.meta.ImplFn> = []
     let items: Vec<std.meta.Item> = []
+    let has_effects = false
+    check_strict(ops)?
     for op in ops {
         let name = op.sig.name.clone()
         let failures: Vec<std.meta.Def> = []
@@ -105,6 +156,41 @@ priv fn activity_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
             call = generic_call(s, mut b, "durable.with_arg", [p.ty], [call, value])?
             args.push(std.meta.CallArg { convention: p.convention, value })
         }
+        let path = std.meta.param(mut b, 0)
+        let counted_name = std.meta.str_lit(mut b, call_name)
+        items.push(.Fn {
+            name: "${info.name}.${name}_count",
+            params: [read_param("path", path_ty)],
+            return_type: std.meta.u64_ty(mut b),
+            needs: [],
+            overflow: .Default,
+            body: generic_call(s, mut b, "durable.count", [], [path, counted_name])?,
+        })
+        if effect_plan(s, mut b, ops, op, info.name)? is .Some(plan) {
+            has_effects = true
+            let (recorded_body, checked_body) = effect_bodies(s, mut b, plan, info.name, op, call, args, failures)?
+            recorded.push(std.meta.ImplFn { name: name.clone(), overflow: .Default, body: recorded_body })
+            checked.push(std.meta.ImplFn { name: name.clone(), overflow: .Default, body: checked_body })
+            items.push(.Fn {
+                name: "${info.name}.${name}_id",
+                params: [read_param(p.name, p.ty) for p in op.sig.params],
+                return_type: std.meta.push_ty(mut b, .Str),
+                needs: [],
+                overflow: .Default,
+                body: plan.id,
+            })
+            continue
+        }
+        // Blood wants each output of the derive for every operation. This one
+        // returns nothing, so that it can't be mistaken for an ID.
+        items.push(.Fn {
+            name: "${info.name}.${name}_id",
+            params: [],
+            return_type: std.meta.push_ty(mut b, .Unit),
+            needs: [],
+            overflow: .Default,
+            body: std.meta.unit(mut b),
+        })
         let begin = propagate(mut b, generic_call(s, mut b, "durable.begin_call", [], [call])?)
         let begun = std.meta.local(mut b, "begun")
         let replayed = generic_call(s, mut b, "durable.recorded", [], [begun])?
@@ -159,28 +245,24 @@ priv fn activity_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         let checked_body = answer(s, mut b, settled, failures, ret, is_unit)?
         checked_body = std.meta.let_expr(mut b, "begun", begun_ty, begin, checked_body)
         checked.push(std.meta.ImplFn { name: name.clone(), overflow: .Default, body: checked_body })
-
-        let path = std.meta.param(mut b, 0)
-        let counted_name = std.meta.str_lit(mut b, call_name)
-        items.push(.Fn {
-            name: "${info.name}.${name}_count",
-            params: [read_param("path", path_ty)],
-            return_type: std.meta.u64_ty(mut b),
-            needs: [],
-            overflow: .Default,
-            body: generic_call(s, mut b, "durable.count", [], [path, counted_name])?,
-        })
+    }
+    let recorded_needs: Vec<std.meta.Ty> = [service_ty, step_ty]
+    let checked_needs: Vec<std.meta.Ty> = [step_ty, explorer_ty]
+    if has_effects {
+        let effects_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.Effects")?)
+        recorded_needs.push(effects_ty)
+        checked_needs.push(effects_ty)
     }
     items.push(.Layer {
         name: "${info.name}.Recorded",
         params: [],
-        needs: [service_ty, step_ty],
+        needs: recorded_needs,
         ops: recorded,
     })
     items.push(.Layer {
         name: "${info.name}.Checked",
         params: [],
-        needs: [step_ty, explorer_ty],
+        needs: checked_needs,
         ops: checked,
     })
     std.meta.items(b, items)

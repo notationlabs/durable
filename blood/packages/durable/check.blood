@@ -45,6 +45,8 @@ pub struct Question {
     /// Whether the other system recognises a repeated call.
     pub idempotent: bool
     pub outcomes: Vec<Outcome>
+    /// Set when the answer depends on what happened outside earlier.
+    pub effect: Option<EffectQuestion> = .None
 }
 
 pub service Explorer {
@@ -83,6 +85,8 @@ pub fn ask_call(
 /// Starts and ends the deliveries of the checker.
 pub service Trials {
     fn begin(records: Vec<StepRecord>, now: u64, answers: Vec<str>)
+    /// Sets the records of effects, after `begin`.
+    fn have_effects(effects: Vec<EffectRecord>)
     fn end() -> Seen
 }
 
@@ -92,6 +96,10 @@ pub struct Seen {
     pub records: Vec<StepRecord>
     /// Whether the last answer led to a record.
     pub kept: bool
+    pub effects: Vec<EffectRecord>
+    /// The records of effects at the time of the last step record, or at the
+    /// start of the delivery.
+    pub kept_effects: Vec<EffectRecord>
 }
 
 priv struct Trial {
@@ -100,10 +108,22 @@ priv struct Trial {
     priv used: u64 = 0
     priv kept: bool = true
     priv asked: Option<Question> = .None
+    priv effects: Vec<EffectRecord> = []
+    priv kept_effects: Vec<EffectRecord> = []
+}
+
+/// Where the effect is in the records, or their number if it isn't there.
+priv fn Trial.find_effect(t: Trial, effect_id: str) -> u64 {
+    for i in 0..t.effects.len() {
+        if t.effects[i].effect_id == effect_id {
+            return i
+        }
+    }
+    t.effects.len()
 }
 
 /// A runtime for the checker. The steps run on it as they do in production.
-pub layer Checker.Trial: Heap, Clock, Explorer, Trials {
+pub layer Checker.Trial: Heap, Clock, Explorer, Trials, Effects {
     let trial: std.sync.Shared<std.sync.Mutex<Trial>> = std.sync.Shared.new_mutex<Trial>(Trial {})
 
     fn read_steps(_execution_id: str) -> Vec<StepRecord> {
@@ -113,8 +133,36 @@ pub layer Checker.Trial: Heap, Clock, Explorer, Trials {
     fn write_step(_lease: Lease, record: StepRecord) -> StepRecord fails { LeaseLost, Infrastructure } {
         std.sync.Shared.with_mutex(trial) { mut t =>
             t.kept = true
+            t.kept_effects = t.effects.clone()
             t.history.write(record)?
         }
+    }
+
+    fn begin_effect(effect_id: str, operation: str, input: str) -> EffectBegun {
+        std.sync.Shared.with_mutex(trial) { mut t =>
+            let i = t.find_effect(effect_id)
+            if i < t.effects.len() {
+                t.effects[i].begin_again(operation, input)
+            } else {
+                t.effects.push(EffectRecord { effect_id: effect_id.clone(), operation: operation.clone(), input: input.clone() })
+                EffectBegun.New
+            }
+        }
+    }
+
+    fn settle_effect(effect_id: str, outcome: str) -> str {
+        std.sync.Shared.with_mutex(trial) { mut t =>
+            let i = t.find_effect(effect_id)
+            let _ = t.effects[i].settle(outcome, t.history.now)
+            t.effects[i].outcome.clone() ?? outcome.clone()
+        }
+    }
+
+    // Only one execution is checked, so nobody else can settle its effects.
+    fn watch_effect(_effect_id: str, _execution_id: str, _position: str) {}
+
+    fn read_effect(effect_id: str) -> Option<EffectRecord> {
+        std.sync.Shared.with_mutex(trial) { mut t => t.effects.get_cloned(t.find_effect(effect_id)) }
     }
 
     fn now() -> u64 {
@@ -141,12 +189,27 @@ pub layer Checker.Trial: Heap, Clock, Explorer, Trials {
             t.used = 0
             t.kept = true
             t.asked = .None
+            t.effects = []
+            t.kept_effects = []
+        }
+    }
+
+    fn have_effects(effects: Vec<EffectRecord>) {
+        std.sync.Shared.with_mutex(trial) { mut t =>
+            t.effects = effects.clone()
+            t.kept_effects = effects.clone()
         }
     }
 
     fn end() -> Seen {
         std.sync.Shared.with_mutex(trial) { mut t =>
-            Seen { asked: t.asked.clone(), records: t.history.records.clone(), kept: t.kept }
+            Seen {
+                asked: t.asked.clone(),
+                records: t.history.records.clone(),
+                kept: t.kept,
+                effects: t.effects.clone(),
+                kept_effects: t.kept_effects.clone(),
+            }
         }
     }
 }
@@ -190,6 +253,13 @@ pub struct CheckOptions {
     pub max_points: u64 = 100_000
     /// What the trigger attached to the execution, as a JSON object.
     pub context: str = "{}"
+    /// Whether a worker can lose its lease just before the call of an effect, and
+    /// make the call after another worker has taken over. Only a call that isn't
+    /// `idempotent` can happen twice because of this.
+    pub overtakes: bool = true
+    /// How often an effect without `attempts` can end an attempt without an
+    /// answer. Raise it if a branch waits for something else in the meantime.
+    pub unknowns: u64 = 1
 }
 
 pub enum Report {
@@ -217,6 +287,10 @@ priv struct Node {
     priv settled: Option<Effect> = .None
     /// Whether the new code has been deployed.
     priv upgraded: bool = false
+    /// What Durable has recorded about effects.
+    priv effects: Vec<EffectRecord> = []
+    /// The call that a worker without its lease can still make.
+    priv overtaken: Option<str> = .None
 }
 
 /// Tries every path through a workflow, shortest first. `run` makes one delivery
@@ -249,11 +323,13 @@ priv fn walk<R>(
 ) -> Report needs { Trials, Step } {
     let nodes: Vec<Node> = [Node { path: Path {} }]
     let bounded = false
+    let waits: Set<str> = Set.new()
     let i: u64 = 0
     while i < nodes.len() {
         let node = nodes[i].clone()
         i += 1
         Trials.begin(node.path.records, node.path.now, node.answers)
+        Trials.have_effects(node.effects)
         Step.start(Delivery {
             workflow_id: "workflow",
             lease: Lease { execution_id: "execution", token: 1, expires_at: std.u64.MAX },
@@ -273,6 +349,7 @@ priv fn walk<R>(
         let after = node.clone()
         after.path.records = seen.records.clone()
         after.answers = []
+        after.effects = seen.effects.clone()
         let waited = false
         if ending is .Waiting(.Some(at)) {
             waited = true
@@ -282,6 +359,10 @@ priv fn walk<R>(
             }
         }
         if !waited && seen.asked.is_none() {
+            continue
+        }
+        // The attempts of an effect reach the same state in many ways.
+        if waited && !after.effects.is_empty() && !waits.insert(state_of(after)) {
             continue
         }
         if node.path.story.len() >= options.max_calls || nodes.len() >= options.max_points {
@@ -298,6 +379,22 @@ priv fn walk<R>(
             nodes.push(move after)
             continue
         }
+        // The execution when this delivery gets an answer.
+        let going_on = after.clone()
+        going_on.settled = .None
+        going_on.effects = seen.kept_effects.clone()
+        if !seen.kept {
+            // The last answer isn't in the records, so the next delivery starts
+            // where this one did.
+            going_on.path.records = node.path.records.clone()
+            going_on.answers = node.answers.clone()
+        }
+        if q.effect is .Some(e) {
+            for next in effect_nodes(node, after, going_on, q, e, options) {
+                nodes.push(next.clone())
+            }
+            continue
+        }
         // An idempotent call that is repeated after a crash has the same result.
         let before: Option<Outcome> = if node.settled is .Some(e) && q.idempotent && e.call == q.call {
             .Some(e.outcome.clone())
@@ -308,24 +405,18 @@ priv fn walk<R>(
             if before is .Some(b) && b.is_final && b != o {
                 continue
             }
-            let next = after.clone()
+            let next = going_on.clone()
             let repeats = before is .Some(b) && b == o
             if q.takes_effect && !repeats {
                 next.path.effects.push(Effect { call: q.call.clone(), outcome: o.clone() })
             }
             if q.takes_effect && node.crashes < options.crashes {
-                let died = next.clone()
+                let died = after.clone()
+                died.path.effects = next.path.effects.clone()
                 died.crashes += 1
                 died.settled = .Some(Effect { call: q.call.clone(), outcome: o.clone() })
                 died.path.story.push("${q.call} -> ${o.name}, then the worker dies")
                 nodes.push(move died)
-            }
-            next.settled = .None
-            if !seen.kept {
-                // The last answer isn't in the records, so the next delivery
-                // starts where this one did.
-                next.path.records = node.path.records.clone()
-                next.answers = node.answers.clone()
             }
             next.answers.push(o.record.clone())
             next.path.story.push("${q.call} -> ${o.name}")

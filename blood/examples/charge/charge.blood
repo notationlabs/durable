@@ -1,0 +1,37 @@
+namespace charge
+
+// The Blood version of `chargeOrder` in docs/core/external-effects.md.
+
+@derive(Eq, std.Json, durable.Sample)
+pub struct Declined {
+    pub reason: str
+}
+
+/// A payment provider that takes an idempotency key, and can find a payment by it.
+@derive(durable.Activity)
+pub service Payments {
+    @durable.Activity(idempotent, effect: "acme:charge:order-{order}", lookup: "find_charge", fails_on: "Declined", interval: 60000, attempts: 5)
+    fn charge(order: str, pence: u64) -> str fails { Declined, durable.OutcomeUnknown, durable.RequestMismatch, durable.Stopped }
+
+    /// The provider lists a payment as soon as it accepts it.
+    @durable.Activity(strict)
+    fn find_charge(effect_id: str) -> str fails { Declined, durable.NotMade, durable.OutcomeUnknown, durable.Stopped }
+}
+
+@derive(Eq, std.Json)
+pub enum Receipt {
+    Paid(str)
+    Declined
+    /// The customer may have been charged, so a person has to look.
+    NeedsReview
+}
+
+@derive(durable.Workflow)
+pub fn charge_order(order: str, pence: u64) -> Receipt needs { Payments } fails { durable.RequestMismatch, durable.Stopped } {
+    let charge = Payments.charge(order, pence) catch {
+        Declined { .. } => return .Declined,
+        durable.OutcomeUnknown { .. } => return .NeedsReview,
+        _ => ?,
+    }
+    .Paid(charge)
+}
