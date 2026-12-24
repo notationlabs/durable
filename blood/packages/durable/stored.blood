@@ -302,13 +302,17 @@ priv fn one_of(ids: Vec<str>) -> sql.Query {
 
 priv fn due_executions(request: ClaimRequest, now: u64) -> sql.Query {
     let filters: Vec<sql.Query> = [sql"next_claim_at <= $now"]
+    // `bsqlite` only stops at the limit if it doesn't have to sort. The index has the
+    // executions of the same time in the order of their IDs.
+    let order = sql"next_claim_at"
     if request.filter.execution_ids is .Some(ids) {
         filters.push(sql"execution_id ${one_of(ids)}")
+        order = sql"next_claim_at, execution_id"
     }
     if request.filter.workflow_ids is .Some(ids) {
         filters.push(sql"workflow_id ${one_of(ids)}")
     }
-    sql"SELECT execution_id FROM executions ${sql.where_all(filters.view_of())} ORDER BY next_claim_at, execution_id LIMIT ${request.limit}"
+    sql"SELECT execution_id FROM executions ${sql.where_all(filters.view_of())} ORDER BY $order LIMIT ${request.limit}"
 }
 
 priv fn store_claims(request: ClaimRequest) -> Claimed needs { sql.Db, Clock } fails { Infrastructure } {

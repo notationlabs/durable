@@ -70,6 +70,8 @@ priv layer App: durable.Router needs { Cloud, durable.Step, durable.Branches, st
         match delivery.workflow_id {
             "deploy" => deploy.deliver(delivery)?,
             "one" => one_by_one.deliver(delivery)?,
+            "early" => reads_early.deliver(delivery)?,
+            "nested" => nested.deliver(delivery)?,
             _ => deploy_all.deliver(delivery)?,
         }
     }
@@ -162,6 +164,67 @@ test "a graph with a limit makes every call" {
             let (played, calls) = play("one", one_by_one.params(["a", "b", "c", "d"]), 0)
             one_by_one.result(played.outcome)?
             assert calls.len() == 4
+        }
+    }
+}
+
+/// Gets the value of a node before it declares the next ones, which don't say that they
+/// need it.
+@derive(durable.Workflow)
+priv fn reads_early(
+    app: str,
+) -> str needs { Cloud, durable.Step, durable.Branches } fails { durable.Stopped } {
+    durable.Step.graph { g =>
+        let first = g.node { => Cloud.create(app)? }?
+        let other = g.node { => Cloud.create("other")? }?
+        let name = first.get()?
+        let second = g.node { => Cloud.create("$name 2")? }?
+        let third = g.after(second) { _ => Cloud.create("$name 3 ${other.get()?}")? }?
+        third.get()?
+    }?
+}
+
+test "a node can use a value that it doesn't declare" {
+    provide { std.tasks.PoolTasks } {
+        for _ in 0..50 {
+            let (played, calls) = play("early", reads_early.params("shop"), 0)
+            assert reads_early.result(played.outcome)? == "shop 3 other"
+            assert calls.len() == 4 && calls[3] == "shop 3 other" && played.deliveries == 1
+        }
+    }
+}
+
+/// Has a graph and an `all_of` in the nodes of a graph.
+@derive(durable.Workflow)
+priv fn nested(
+    app: str,
+) -> str needs { Cloud, durable.Step, durable.Branches } fails { durable.Stopped } {
+    durable.Step.graph { g =>
+        let a = g.node { => Cloud.create("$app a")? }?
+        let _ = g.node { => Cloud.create("unused")? }?
+        let b = g.after(a) { a =>
+            durable.Step.graph { h =>
+                let x = h.node { => Cloud.create("$a x")? }?
+                let _ = h.node { => Cloud.create("unused too")? }?
+                let y = h.after(x) { x => Cloud.create("$x y")? }?
+                y.get()?
+            }?
+        }?
+        let c = g.after2(a, b) { a, b =>
+            let names: Vec<str> = [a.clone(), b.clone()]
+            let made = durable.Step.all_of(names) { name => Cloud.create("$name c")? }?
+            std.text.join(made, "+")
+        }?
+        c.get()?
+    }?
+}
+
+test "a call in a nested graph gets the values that it depends on" {
+    provide { std.tasks.PoolTasks } {
+        for _ in 0..50 {
+            let (played, calls) = play("nested", nested.params("s"), 0)
+            assert nested.result(played.outcome)? == "s a c+s a x y c"
+            assert calls.len() == 7
         }
     }
 }

@@ -178,6 +178,7 @@ pub fn Step.race_of<T, R>(
 /// What a node of a graph returned, if it has.
 pub struct Node<T> {
     priv value: Option<T>
+    priv index: u64
 }
 
 /// Runs nodes that can depend on each other. `build` declares them with
@@ -215,10 +216,19 @@ pub fn Group.node<T>(
     mut g: Group,
     run: () -> T from {} fails E,
 ) -> Node<T> needs { Step } fails { E, Stopped } {
-    let node: Node<T> = Node { value: .None }
+    g.start([], run)?
+}
+
+priv fn Group.start<T>(
+    mut g: Group,
+    move deps: Vec<u64>,
+    run: () -> T from {} fails E,
+) -> Node<T> needs { Step } fails { E, Stopped } {
     let index = g.size
+    let node: Node<T> = Node { value: .None, index }
     g.size += 1
-    if Step.enter_branch(mut g, index) {
+    g.depends_on = move deps
+    if g.wants(index) && Step.enter_branch(mut g, index) {
         {
             errdefer Step.branch_raised(mut g, index)
             node.value = .Some(run()?)
@@ -237,7 +247,7 @@ pub fn Group.after<D, T>(
     run: D -> T from {} fails E,
 ) -> Node<T> needs { Step } fails { E, Stopped } {
     let .Some(value) = dep.value else { return g.not_yet() }
-    g.node { => run(value)? }?
+    g.start([dep.index]) { => run(value)? }?
 }
 
 /// `g.after` for a node that depends on two others.
@@ -249,7 +259,7 @@ pub fn Group.after2<D, F, T>(
 ) -> Node<T> needs { Step } fails { E, Stopped } {
     let .Some(x) = first.value else { return g.not_yet() }
     let .Some(y) = second.value else { return g.not_yet() }
-    g.node { => run(x, y)? }?
+    g.start([first.index, second.index]) { => run(x, y)? }?
 }
 
 /// `g.after` for a node that depends on any number of others.
@@ -267,7 +277,7 @@ pub fn Group.after_all<D: std.Clone, T>(
     if values.len() < deps.len() {
         return g.not_yet()
     }
-    g.node { => run(values)? }?
+    g.start([dep.index for dep in deps]) { => run(values)? }?
 }
 
 /// The value of a node. `build` ends with it, after it has declared every node,
@@ -278,8 +288,9 @@ pub fn Node.get<T: std.Clone>(node: Node<T>) -> T fails { Stopped } {
 
 /// Counts a node that can't start yet.
 priv fn Group.not_yet<T>(mut g: Group) -> Node<T> {
+    let index = g.size
     g.size += 1
-    Node { value: .None }
+    Node { value: .None, index }
 }
 
 priv fn open(combinator: Combinator, size: u64, at_once: u64) -> Group needs { Step, Branches } fails { Stopped } {
