@@ -37,9 +37,9 @@ priv fn sleep_ms(ms: i64) needs { std.sys.Clock } {
     std.sys.Clock.sleep(std.time.millis(ms))
 }
 
-priv fn complete_later(id: str, ms: i64) needs { durable.Leases, std.sys.Clock, std.Log } {
+priv fn end_later(id: str, ms: i64, outcome: durable.RunOutcome) needs { durable.Leases, std.sys.Clock, std.Log } {
     sleep_ms(ms)
-    deliver(id, .Completed("{\"total\":7}")) catch {
+    deliver(id, outcome) catch {
         durable.LeaseLost {} => std.Log.error("the lease was lost"),
         durable.Infrastructure { message } => std.Log.error(message),
     }
@@ -178,7 +178,7 @@ test "a wait outlasts max_wait, and other requests are answered meanwhile" {
             let waited = (std.sys.Clock.now() - started) / 1_000_000
             assert waited >= 150
             scope {
-                let task = fork { complete_later("later", 200) }
+                let task = fork { end_later("later", 200, .Completed("{\"total\":7}")) }
                 defer std.tasks.Task.cancel(move task)
                 assert client.wait_for_result<Receipt>("later")? == Receipt { total: 7 }
             }
@@ -200,11 +200,11 @@ test "a storage failure during a wait ends the wait, and the repeated request re
             scope {
                 let task = fork { fail_later(100) }
                 defer std.tasks.Task.cancel(move task)
-                let error: Option<(u16, Option<str>)> = try { client.wait("later", .None)?; .None } catch {
-                    RouteError { status, code, .. } => .Some((status, code.clone())),
+                let error: Option<(Option<u16>, Option<str>)> = try { client.wait("later", .None)?; .None } catch {
+                    RequestError { status, code, .. } => .Some((status, code.clone())),
                     _ => ?,
                 }
-                assert error == .Some((500u16, Option.Some("INTERNAL_ERROR")))
+                assert error == .Some((Option.Some(500u16), Option.Some("INTERNAL_ERROR")))
             }
         }
     }
@@ -252,19 +252,19 @@ test "a denial and a wrong address are failures, and not a missing execution" {
             let client = client_of(port, options)
             client.trigger(.{ workflow_id: "w", execution_id: .Some("a") })?
             let denied: Option<u16> = try { client.poll("a")?; .None } catch {
-                RouteError { status, .. } => .Some(status),
+                RequestError { status, .. } => status,
                 _ => ?,
             }
             assert denied == .Some(401u16)
             let bob = Client.new(client.url).with_bearer("bob")
             let hidden: Option<u16> = try { bob.poll("a")?; .None } catch {
-                RouteError { status, .. } => .Some(status),
+                RequestError { status, .. } => status,
                 _ => ?,
             }
             assert hidden == .Some(403u16)
             let astray = Client.new("${client.url}/v2")
             let missed: Option<u16> = try { astray.poll("a")?; .None } catch {
-                RouteError { status, .. } => .Some(status),
+                RequestError { status, .. } => status,
                 _ => ?,
             }
             assert missed == .Some(404u16)
@@ -357,4 +357,27 @@ pub layer Counted: http.Client needs { http.Client, Requests } {
         http.Client.open(req)?
     }
     ..
+}
+
+test "a result can be larger than the usual limit of the HTTP client" {
+    provide { Net, http.ClientFetch(fetch_config()), Storage, Trigger.Admit, Observation.Open } {
+        let options = RouteOptions {}
+        let ready: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move ready)
+        scope {
+            let server = fork { run_server(options, ready) }
+            defer std.tasks.Task.cancel(move server)
+            let client = client_of(ready.recv()?, options)
+            admit("export")?
+            let size = http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES + 1
+            deliver("export", .Completed(std.json.encode(std.text.repeat("x", size))))?
+            assert client.wait_for_result<str>("export")?.len() == size
+
+            // The server has begun the response when this execution ends.
+            admit("late")?
+            let task = fork { end_later("late", 200, .Completed(std.json.encode(std.text.repeat("x", size)))) }
+            defer std.tasks.Task.cancel(move task)
+            assert client.wait_for_result<str>("late")?.len() == size
+        }
+    }
 }
