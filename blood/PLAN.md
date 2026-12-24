@@ -283,7 +283,7 @@ These differences from TypeScript come from the language:
 - A struct field that is new needs a default, and the states that are stored already then get it.
 - The derive uses the path of the type as the name of the store. Renaming the type starts new stores, unless the attribute gives a name.
 - A workflow lists `durable.StoreSteps` in `needs`, and other code lists `durable.Stores`. The derive for workflows refuses `durable.Stores`, because its calls aren't recorded.
-- An operation on a missing store makes it in a write of its own. If the operation then fails, the store stays, in its first state.
+- An `update` of a missing store makes it in the same write, so an update that fails makes none. Other operations of a workflow make it in a write of its own. If the worker dies between the two writes, the store stays in its first state, as after a read.
 - A change that leaves the state equal doesn't wake anything, but counts as a version.
 
 ### HTTP
@@ -316,7 +316,10 @@ The package is `packages/conformance`. `conformance_tests.blood` runs it on the 
 
 - **The test has the loop over the cases.** A layer lives as long as its `provide`, and a closure can't be passed on twice, so the suite can't create a storage itself. `Suite.next` asks for a storage, and the test opens it. To test a restart, `next` asks for the same storage again.
 - **`Contest` tests connections that work at the same moment.** TypeScript only interleaves calls in one thread.
-- `Wakes` is a service of the suite, because the runtime has no public call that wakes an execution. The cases for stores and children should use the real calls instead.
+- `Wakes` is a service of the suite, because the runtime has no public call that wakes an execution. The cases for stores, effects and children use the real calls.
+- `StateContest` is the `Contest` for stores, effects and children. It covers the TypeScript cases that make two calls at the same moment. The cases of a `Suite` try both orders of the two calls.
+- `Faults` makes a part of a write fail, so that a case can check that the rest is undone. For SQLite it is a trigger in the database. It replaces `failStartCommits`, `failEffectWatches` and `failExecutionWrites`.
+- The bundle `SharedState` has the services that these four areas need besides `Runtime`. `Peer.Outer` needs a layer for stores, effects and children too.
 - `broken_tests.blood` runs the suite on storages with planted mistakes, and checks that it finds them.
 
 To add the cases of another area:
@@ -325,16 +328,17 @@ To add the cases of another area:
 2. Add the area to `Area`, and the calls that several cases use to `calls.blood`.
 3. Add the calls that a second connection makes to `Peer`.
 
-These TypeScript cases are missing. Those of D, E and F can be written now that the areas are merged:
-
-- **D:** the waiters of stores, and the store update of a stale lease.
-- **F:** `start`, joins, `recordCancellation`, a cancellation of a diverged execution, and lists of cancelled executions.
-- **D, E, F and H:** the suites for stores, effects, joins, cancellation and retention.
+The cases for retention belong to area H. All other suites of TypeScript have cases here.
 
 The suite found these mistakes in the runtime, which are fixed:
 
 - A claim with an empty list of IDs or workflows claimed every execution. It now claims none, as in TypeScript. `ClaimFilter` has `Option` fields for this, and a dispatcher refuses an empty list.
 - An idempotent trigger was refused if its params had the same number in another form, such as `1.0` for `1`. Params and context are now stored with one form for equal numbers. All digits are kept, which TypeScript doesn't do for a number that isn't a safe integer.
+- An `update` outside a workflow left a store behind if its closure failed and there was no store before.
+- A step that was stored a second time, with the same attempt, changed the store a second time. `StoreSteps.write` now looks for the attempt first. We know of no workflow that reached this, because a delivery ends when the answer to a write is lost.
+- An effect that settled twice with equal results was reported as a conflict if the keys of a `Map` in the result were in another order.
+- `Effects.begin_effect` took an equal input in another form for a mismatch, and accepted an empty ID, an empty operation and an input that isn't an object. The steps never send these, because the derive refuses them. The service is public, so it checks them now.
+- `Children.start_child` accepted an empty workflow ID, which the generated functions never send.
 
 These cases don't apply, because of the types in Blood:
 
@@ -345,3 +349,10 @@ These cases don't apply, because of the types in Blood:
 - A step record without a kind or a workflow version. Both are required.
 - `onDeliveryLimit`. A claim returns the executions that reached the limit in `Claimed.exhausted`.
 - A lease that doesn't have the event. In Blood a delivery has the params and the context, so the worker doesn't read them again.
+- Receipts of store operations that are separate from the step record. Blood stores the change and the record in one write. The cases check the same promise with the step record.
+- Calls of a stale lease that TypeScript lets through: a store update, `start`, and a join. Blood refuses them, and the cases check that. So a force-cancelled execution can't start a child, and a stale join can't cause an extra delivery.
+- The read paths of a waiter. Each change of the state wakes, so the cases check that a wake comes, and not that an unrelated change is ignored.
+- Deleting a store removes its waiters in TypeScript, and a delivery registers them again. In Blood a wait belongs to the ID of the store. It stays until the step is done, and sees the next store with that ID.
+- Asynchronous updaters, tracking proxies, copies of a state or a record that a caller changes, and how often `initial` runs. Blood has values and synchronous closures.
+- The operation in a settlement. `settle_effect` takes only the effect ID and the outcome.
+- `recordCancellation` with several steps in one write. Each step receives the cancellation in a write of its own, and the first one sets `delivered_at`.

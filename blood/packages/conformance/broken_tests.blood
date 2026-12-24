@@ -96,3 +96,148 @@ test "a contest finds a storage that leases an execution twice" {
         }
     }
 }
+
+/// Changes a store and waits for it without a look at what the caller has seen.
+priv layer Careless: durable.StoreSteps needs { durable.StoreSteps } {
+    fn write(attempt: durable.Attempt, key: durable.StoreKey, seen: durable.StoredState, change: durable.StoreChange) -> bool fails { durable.Stopped, durable.LeaseLost, durable.Infrastructure } {
+        let latest = durable.StoreSteps.read(key)? ?? seen.clone()
+        durable.StoreSteps.write(attempt, key, latest, change)?
+    }
+    ..
+}
+
+/// Answers a settlement with the outcome of the caller, and forgets who watches.
+priv layer Forgetful: durable.Effects needs { durable.Effects } {
+    fn settle_effect(effect_id: str, outcome: str) -> str fails { durable.Infrastructure } {
+        let _ = durable.Effects.settle_effect(effect_id, outcome)?
+        outcome.clone()
+    }
+    fn watch_effect(_effect_id: str, _execution_id: str, _position: str) {}
+    ..
+}
+
+/// Registers each join for the same step, so that it doesn't end with its own.
+priv layer Muddled: durable.Children needs { durable.Children } {
+    fn look(lease: durable.Lease, _position: str, join: durable.JoinRequest) -> durable.JoinTarget fails { durable.Stopped, durable.LeaseLost, durable.Infrastructure } {
+        durable.Children.look(lease, "99", join)?
+    }
+    ..
+}
+
+/// Treats a forced cancellation as a request.
+priv layer Gentle: durable.Executions needs { durable.Executions } {
+    fn cancel(execution_id: str, options: durable.CancelOptions) -> Option<durable.Execution> fails { durable.Infrastructure } {
+        durable.Executions.cancel(execution_id, durable.CancelOptions { reason: options.reason.clone(), force: false })?
+    }
+    ..
+}
+
+/// Plants no faults, so that each write succeeds.
+priv layer Faultless: Faults {
+    fn inject(_fault: Fault) {}
+    fn repair() {}
+}
+
+test "the suite finds a storage that changes a store that the caller hasn't seen" {
+    provide { std.sys.Host } {
+        let suite = stores(.{ restarts: false })
+        while suite.next() is .Some(_) {
+            provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything, Careless } {
+                provide { Peer.Outer } { suite.run_stores() }
+            }
+        }
+        assert titles(suite) == [
+            "steps: two steps can't take the same item",
+            "waits: a wait for a store that has changed is refused",
+            "deadlines: a wait is due at its deadline, and the result ends it",
+        ]
+    }
+}
+
+test "the suite finds a storage that forgets who watches an effect" {
+    provide { std.sys.Host } {
+        let suite = effects(.{ restarts: false })
+        while suite.next() is .Some(_) {
+            provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything, Forgetful } {
+                provide { Peer.Outer } { suite.run_effects() }
+            }
+        }
+        assert titles(suite) == [
+            "settle: an equal outcome in another form is no conflict",
+            "settle: another outcome is reported once, and the first one stays",
+            "settle: each different outcome has its own report",
+            "settle: a second failure is no conflict",
+            "settle: a result and a failure are a conflict, whichever is first",
+            "settle: an effect that was never begun is refused, and isn't made",
+            "watch: a settlement wakes each execution that watches",
+            "watch: a failure wakes too",
+            "watch: a watch of an effect that has ended wakes at once, each time",
+            "watch: a settlement between the look at an effect and the watch still wakes",
+            "watch: a settlement during the delivery that watches is kept",
+            "watch: only the first outcome wakes",
+            "watch: the result of a step ends its watch, and no other",
+            "watch: a combinator that is decided ends the watches of its branches",
+            "watch: a result from a stale lease doesn't end the watch",
+            "whole writes: a watch that fails registers nothing, and can be repeated",
+            "whole writes: an outcome is stored with its wakes, or not at all",
+            "durability: effects, conflicts and watches stay after a restart",
+        ]
+    }
+}
+
+test "the suite finds a storage that keeps a join after its step" {
+    provide { std.sys.Host } {
+        let suite = children(.{ restarts: false })
+        while suite.next() is .Some(_) {
+            provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything, Muddled } {
+                provide { Peer.Outer } { suite.run_children() }
+            }
+        }
+        assert titles(suite) == [
+            "waits: the result of a step ends its join, and no other",
+            "waits: a combinator that is decided ends the joins of its branches",
+        ]
+    }
+}
+
+test "the suite finds a storage that doesn't force a cancellation, and one that plants no faults" {
+    provide { std.sys.Host } {
+        let suite = cancellation(.{ restarts: false })
+        while suite.next() is .Some(_) {
+            provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, durable.Stored, durable.Stores.Stored, durable.StoreSteps.Stored, durable.Effects.Stored, SqlWakes, Faultless, Gentle } {
+                provide { Peer.Outer } { suite.run_cancellation() }
+            }
+        }
+        assert titles(suite) == [
+            "requests: a cancelled execution doesn't change",
+            "force: a forced cancellation ends the execution, and its lease",
+            "force: a forced cancellation clears the wakes",
+            "force: a forced cancellation after a request keeps the first reason",
+            "force: a forced cancellation ends a diverged execution",
+            "force: a forced cancellation wakes who waits for the end",
+            "force: a forced cancellation ends all waits of the execution",
+            "force: the outcome is stored with the wakes of joiners, or not at all",
+            "children: a forced cancellation ends all descendants",
+            "children: descendants are forced when a request becomes forced",
+            "children: a detached child and its children go on",
+            "children: a descendant keeps its first reason and source, and can become forced",
+            "children: a child that has ended doesn't change or pass the cancellation on",
+            "children: a worker of a forced execution can't start a child",
+            "children: a child that starts after the cancellation is delivered doesn't get it",
+            "children: all descendants get the cancellation, or none",
+            "delivery: the step and the time are stored together, or not at all",
+            "delivery: after a forced cancellation nothing is delivered",
+            "list: a list can be limited to cancelled executions",
+        ]
+    }
+}
+
+test "a contest finds a storage that forgets who watches an effect" {
+    provide { std.sys.Host } {
+        provide { durable_sqlite.Memory, durable.Clock.System, std.Log.Null, Everything, Forgetful } {
+            let contest = StateContest.new(1)
+            contest.enter()
+            assert !StateContest.broken(move contest).is_empty()
+        }
+    }
+}
