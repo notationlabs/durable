@@ -74,7 +74,7 @@ priv fn count_waits() -> u64 needs { durable_db.Connection } fails { sql.Error }
 priv fn one(text: str) -> Vec<str> { [text.clone()] }
 
 /// Runs the order "42", one minute after another.
-priv fn play(plan: Plan) -> Ran needs { std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.Log } {
+priv fn play(plan: Plan) -> Ran needs { std.tasks.Tasks, std.sys.Random, std.Log } {
     let records = std.sync.Shared.new_mutex<Records>(Records { silent: plan.silent })
     let waits: Vec<u64> = []
     let executions: Vec<str> = try {
@@ -132,7 +132,7 @@ priv fn play(plan: Plan) -> Ran needs { std.tasks.Tasks, std.sys.Clock, std.sys.
 }
 
 /// What `play` needs from the test.
-priv bundle Machine = { std.sys.Clock.Live, std.tasks.PoolTasks, durable.Random.Sequence, std.Log.Null }
+priv bundle Machine = { std.tasks.PoolTasks, durable.Random.Sequence, std.Log.Null }
 
 test "a paid order is delivered and insured at the same time" {
     let ran = provide { Machine } { play(Plan { minutes: 90, pays_at: .Some(10) }) }

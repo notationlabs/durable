@@ -113,7 +113,7 @@ priv fn no_longer_fits(result: str) -> bool {
         let read = try {
             revive_ok<u64>(result)?
             true
-        } catch { _ => false }
+        } catch { Stopped.Waiting | Stopped.Cancelled => false }
         let ending = Step.finish(.None)
         !read && ending is .Diverged(d) && d.code == STEP_SCHEMA_CHANGED
     }

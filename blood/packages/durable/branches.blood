@@ -201,7 +201,7 @@ pub fn Step.graph<R>(
     out
 }
 
-priv fn build_graph<R>(mut group: Group, build: (mut Group) -> R from {} fails E) -> R needs { Step } fails { E, Stopped } {
+priv fn build_graph<R>(mut group: Group, build: (mut Group) -> R from {} fails E) -> R fails { E, Stopped } {
     if group.is_cancelled() {
         // What is raised first counts, whatever the nodes raise.
         defer { let _ = build(mut group)? }

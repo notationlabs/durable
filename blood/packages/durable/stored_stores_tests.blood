@@ -30,7 +30,7 @@ priv fn waits_for_close(queue: str) needs { Step, StoreSteps } fails { Stopped }
 /// Uses each operation that doesn't wait, with a wait in the middle, so that the
 /// second delivery replays the steps before it.
 @derive(Workflow)
-priv fn uses_all() -> str needs { Step, StoreSteps } fails { Stopped } {
+priv fn uses_all() -> str needs { Step, StoreSteps } fails { StoreChanged, Stopped } {
     let queue = Step.own_store<Queue>()
     let first = queue.get()?
     queue.update { mut q => q.items.push("a") }?
@@ -42,7 +42,7 @@ priv fn uses_all() -> str needs { Step, StoreSteps } fails { Stopped } {
         _ => ?,
     }
     let second = queue.get()?
-    queue.update_from(second, { mut q => q.items.push("b") }) catch { StoreChanged { .. } => (), _ => ? }
+    queue.update_from(second, { mut q => q.items.push("b") })?
     let n = queue.update_returning { mut q =>
         q.items.push("c")
         q.items.len()
@@ -54,7 +54,7 @@ priv fn uses_all() -> str needs { Step, StoreSteps } fails { Stopped } {
         "deleted"
     } catch { StoreChanged { .. } => "kept", _ => ? }
     let last = queue.get()?
-    queue.delete_from(last) catch { StoreChanged { .. } => (), _ => ? }
+    queue.delete_from(last)?
     let again = queue.get()?
     "$old, $n, $items, $kept, ${last.version}, ${again.version} ${again.state.items.len()} ${again.instance != last.instance}"
 }

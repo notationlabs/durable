@@ -78,9 +78,15 @@ test "every branch cleans up after a cancellation, also when a worker dies" {
 
 /// The first branch catches the cancellation, and the second one fails after it.
 priv fn swallows(fails_later: bool) -> End<str> needs { Step, Branches, Explorer } {
+    let caught = false
     try {
         let _ = Step.all2(
-            { => Step.delay(10) catch { Stopped.Cancelled => (), _ => ? } },
+            { =>
+                Step.delay(10) catch {
+                    Stopped.Cancelled => { caught = true },
+                    _ => ?,
+                }
+            },
             { =>
                 Step.delay(10) catch {
                     Stopped.Cancelled => {
@@ -93,7 +99,7 @@ priv fn swallows(fails_later: bool) -> End<str> needs { Step, Branches, Explorer
                 }
             },
         )?
-        .Done("went on")
+        .Done(if caught { "went on" } else { "in time" })
     } catch {
         Declined {} => .Failed("Declined"),
         Stopped.Waiting => .Stopped,
@@ -105,7 +111,7 @@ test "a combinator raises the cancellation, whatever its branches make of it" {
     provide { Checker } {
         for fails_later in [false, true] {
             check(.{}, { => swallows(fails_later) }, { path, end =>
-                if end is .Failed(_) || (end is .Done(_) && path.now < 10) { .Some("the cancellation was lost") } else { .None }
+                if end is .Failed(_) || end is .Done("went on") { .Some("the cancellation was lost") } else { .None }
             })
             assert reaches(.{}, { => swallows(fails_later) }, { path, end => end is .Cancelled && count(path, "undo") == 1 })
         }
