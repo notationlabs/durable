@@ -13,6 +13,7 @@ pub service Courier {
 
     @durable.Activity(idempotent)
     fn collect(label: str) fails { Lost, durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 
 @derive(durable.Activity)
@@ -25,6 +26,7 @@ pub service Orders {
 
     @durable.Activity(idempotent)
     fn send_delay_notice(order: str) fails { durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 
 /// Ships an order, and returns its tracking number.

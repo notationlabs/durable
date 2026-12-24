@@ -30,7 +30,7 @@ priv fn run_script(script: str) needs { durable_db.Connection } fails { durable.
 /// All that the runtime keeps in one database.
 priv bundle Everything = { durable.Stored, durable.Stores.Stored, durable.StoreSteps.Stored, durable.Effects.Stored, SqlWakes, SqlFaults }
 
-priv fn check_executions_on_file(part: u64) needs { std.sys.Host, std.r#test.Asserts } fails { std.sys.IoError, sql.Error, durable.Infrastructure } {
+priv fn check_executions_on_file(part: u64) needs { std.sys.Host, std.r#test.Asserts } fails { std.sys.IoError, durable.Infrastructure } {
     let dir = std.r#test.TempDir.with_prefix("durable-conformance")?
     defer std.r#test.TempDir.close_quiet(move dir)
     let suite = executions(.{ part, parts: 4 })
@@ -150,7 +150,7 @@ test "the runtime on a file keeps the guarantees for cancellation" {
 }
 
 /// Returns how many cases it skipped.
-priv fn check_executions_in_memory(part: u64) -> u64 needs { std.sys.Host, std.r#test.Asserts } fails { sql.Error, durable.Infrastructure } {
+priv fn check_executions_in_memory(part: u64) -> u64 needs { std.sys.Host, std.r#test.Asserts } fails { durable.Infrastructure } {
     let suite = executions(.{ restarts: false, part, parts: 2 })
     while suite.next() is .Some(_) {
         provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything } {
@@ -250,12 +250,7 @@ test "the runtime in memory keeps the guarantees for retention" {
 priv const TASKS: u64 = 4
 
 priv fn enter_on_file(path: str, contest: Contest) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { durable.Infrastructure } {
-    try {
-        provide { durable_sqlite.File(path, .{}), durable.Clock.System, durable.Stored } { contest.enter() }
-    } catch {
-        durable.Infrastructure { message } => fail durable.Infrastructure { message },
-        e => fail durable.storage_failed(e),
-    }
+    provide { durable_sqlite.File(path, .{}), durable.Clock.System, durable.Stored } { contest.enter() }
 }
 
 test "several connections to a file share out the work" {
@@ -270,12 +265,7 @@ test "several connections to a file share out the work" {
 }
 
 priv fn enter_state_on_file(path: str, contest: StateContest) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { durable.Infrastructure } {
-    try {
-        provide { durable_sqlite.File(path, .{}), durable.Clock.System, std.Log.Null, durable.Stored, durable.Stores.Stored, durable.StoreSteps.Stored, durable.Effects.Stored } { contest.enter() }
-    } catch {
-        durable.Infrastructure { message } => fail durable.Infrastructure { message },
-        e => fail durable.storage_failed(e),
-    }
+    provide { durable_sqlite.File(path, .{}), durable.Clock.System, std.Log.Null, durable.Stored, durable.Stores.Stored, durable.StoreSteps.Stored, durable.Effects.Stored } { contest.enter() }
 }
 
 test "several connections to a file share stores, effects and children" {

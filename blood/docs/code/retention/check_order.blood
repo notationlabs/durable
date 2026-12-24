@@ -1,0 +1,10 @@
+namespace retention
+
+pub fn check_order(order_id: str) -> str needs { durable.Executions } fails { durable.Infrastructure } {
+    let found = durable.Executions.poll(order_id) catch {
+        durable.ExecutionPruned { tombstone } => return "${tombstone.terminal_status.as_str()}, and pruned",
+        _ => ?,
+    }
+    let execution = found ?? return "unknown"
+    execution.status.as_str()
+}

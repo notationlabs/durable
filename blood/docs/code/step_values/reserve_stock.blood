@@ -14,6 +14,7 @@ pub struct Reservation {
 pub service Stock {
     @durable.Activity(idempotent)
     fn reserve(order: str, sku: str, quantity: u64) -> Reservation fails { durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 
 @derive(Eq, std.Json)

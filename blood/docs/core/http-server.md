@@ -2,31 +2,29 @@
 
 `durable_http` serves the operations on [executions]{term} as HTTP routes. The [HTTP SDK](./http-sdk.md), the TypeScript SDK and plain JSON clients can use them to start, read, list, wait for and cancel executions.
 
-The routes only read and write executions. Run a `Dispatcher` on the same database, in this process or another one, so that the executions run.
+The routes only read and write executions. Run a [worker](../environments/running-a-program.md) on the same database, in this process or another one, so that the executions run.
 
 This server lets users start executions, and see only their own:
 
 ::code-group
 
 ```blood [serve.blood]
-/// Serves the routes until something shuts the server down.
+/// Serves the routes until the program has to stop.
 pub fn serve(port: u16) needs {
     Sessions,
     durable.Executions,
+    durable.Shutdown,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
-    std.sys.Stdio,
     std.Log,
-} fails { durable_http.BadRouteOptions, std.sys.IoError } {
+} fails { durable.Infrastructure } {
     provide {
         durable_http.Trigger.Admit,
         RequireUser,
         OwnExecutionsOnly,
     } {
-        durable_http.serve(.{ base_path: "/durable" }, http.ServerConfig { port }) { handle =>
-            std.sys.Stdio.eprintln("listening on port ${handle.port()}")
-        }?
+        durable_http.serve(.{ base_path: "/durable" }, http.ServerConfig { port })?
     }
 }
 ```
@@ -77,7 +75,9 @@ pub layer OwnExecutionsOnly: durable_http.Observation needs { durable.Executions
 
 ::
 
-`serve` needs `durable.Executions`, so the program provides the database around it. The example [`blood/examples/server`](../../examples/server/main.blood) is a complete program, with a dispatcher in the same process.
+`serve` needs `durable.Executions`, so the program provides the database around it. The example [`blood/examples/server`](../../examples/server/main.blood) is a complete program, with a worker in the same process.
+
+`durable_http.serve` returns when the program is [told to stop](../environments/running-a-program.md#stopping-a-program), after it has answered the requests that have begun. `durable_http.serve_with_handle` gives you the handle of the server instead, to stop it yourself.
 
 ## The layers
 
@@ -112,7 +112,7 @@ The routes, bodies and error codes are the same as in TypeScript, so a client in
 | `max_wait` | `8000` | The longest wait, in milliseconds. Keep it below the idle timeout of a proxy or load balancer |
 | `poll_interval` | `25` | How often an open wait reads the execution, in milliseconds |
 
-`serve` raises `durable_http.BadRouteOptions` if one of them is zero, or if `base_path` isn't a path that starts with `/`. There is no option like `invoker`, so an outcome is seen after `poll_interval` at the latest.
+`durable_http.serve` raises `durable.Infrastructure` if one of them is zero. There is no option like `invoker`, so an outcome is seen after `poll_interval` at the latest.
 
 ## Plain JSON clients
 
@@ -162,7 +162,7 @@ A program that provides no `Observation` layer doesn't compile. In TypeScript, t
 
 ```blood [refused/no_policy.blood]
 provide { durable_http.Trigger.Admit } {
-    durable_http.serve(.{ base_path: "/durable" }, http.ServerConfig { port: 8080 }) { _ => {} }?
+    durable_http.serve_with_handle(.{ base_path: "/durable" }, http.ServerConfig { port: 8080 }) { _ => {} }?
 }
 ```
 

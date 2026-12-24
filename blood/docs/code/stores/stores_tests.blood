@@ -1,16 +1,5 @@
 namespace stores
 
-priv layer Workflows: durable.Router needs { durable.Step, durable.StoreSteps, Assistant } {
-    fn deliver(delivery: durable.Delivery) -> durable.RunOutcome fails { durable.LeaseLost, durable.Infrastructure } {
-        match delivery.workflow_id {
-            "append" => append_message.deliver(delivery)?,
-            "record" => record_entry.deliver(delivery)?,
-            "close" => close_conversation.deliver(delivery)?,
-            _ => durable.unknown_workflow(delivery),
-        }
-    }
-}
-
 /// Somebody opens the conversation "busy" again while it is summarized.
 priv layer Assistant.Fake: Assistant needs { durable.Stores } {
     fn summarize(messages: Vec<Message>) -> str {
@@ -26,22 +15,17 @@ priv fn open_again() needs { durable.Stores } fails { durable.Infrastructure } {
 }
 
 priv bundle Runtime = {
-    std.sys.Clock.Fixed,
-    durable.Random.Sequence,
-    std.Log.Null,
     durable_sqlite.Memory,
-    durable.Clock.Manual,
-    durable.Stored,
-    durable.Stores.Stored,
-    durable.StoreSteps.Stored,
-    durable.Step.Live,
+    durable.TestWorker,
     Assistant.Fake,
     Assistant.Recorded,
-    Workflows,
+    append_message.Route,
+    record_entry.Route,
+    close_conversation.Route,
 }
 
-priv fn run(workflow_id: str, params: str) -> durable.RunOutcome needs { durable.Executions, durable.Leases, durable.Router, std.Log } fails { durable.TriggerError, durable.ExecutionPruned, durable.Infrastructure } {
-    let ack = durable.Executions.trigger(durable.Trigger { workflow_id: workflow_id.clone(), params: params.clone() })?
+priv fn run(trigger: durable.Trigger) -> durable.RunOutcome needs { durable.Executions, durable.Leases, durable.Router, std.Log } fails { durable.TriggerError, durable.ExecutionPruned, durable.Infrastructure } {
+    let ack = durable.Executions.trigger(trigger)?
     let _ = durable.dispatch_due(.{})?
     let execution = durable.Executions.poll(ack.execution_id)? ?? fail durable.Infrastructure { message: "gone" }
     execution.outcome.clone() ?? fail durable.Infrastructure { message: "not ended" }
@@ -49,29 +33,29 @@ priv fn run(workflow_id: str, params: str) -> durable.RunOutcome needs { durable
 
 test "executions share a conversation" {
     provide { Runtime } {
-        assert append_message.result(run("append", append_message.params("7", "hello"))?)? == 1
-        assert append_message.result(run("append", append_message.params("7", "again"))?)? == 2
+        assert append_message.result(run(append_message.trigger("7", "hello"))?)? == 1
+        assert append_message.result(run(append_message.trigger("7", "again"))?)? == 2
         assert durable.Stores.store<Conversation>("7").get()?.state.messages[0].text == "hello"
     }
 }
 
 test "an entry counts once" {
     provide { Runtime } {
-        assert record_entry.result(run("record", record_entry.params("e1", "tea", 250))?)? == 250
-        assert record_entry.result(run("record", record_entry.params("e1", "tea", 250))?)? == 250
-        assert record_entry.result(run("record", record_entry.params("e2", "tea", -50))?)? == 200
+        assert record_entry.result(run(record_entry.trigger("e1", "tea", 250))?)? == 250
+        assert record_entry.result(run(record_entry.trigger("e1", "tea", 250))?)? == 250
+        assert record_entry.result(run(record_entry.trigger("e2", "tea", -50))?)? == 200
     }
 }
 
 test "a conversation is closed only if nobody has written since the snapshot" {
     provide { Runtime } {
-        let _ = run("append", append_message.params("7", "hello"))?
-        assert close_conversation.result(run("close", close_conversation.params("7"))?)?
+        let _ = run(append_message.trigger("7", "hello"))?
+        assert close_conversation.result(run(close_conversation.trigger("7"))?)?
         let closed = durable.Stores.store<Conversation>("7").get()?
         assert !closed.state.is_open && closed.state.messages[1].text == "1 messages"
 
-        let _ = run("append", append_message.params("busy", "busy"))?
-        assert !close_conversation.result(run("close", close_conversation.params("busy"))?)?
+        let _ = run(append_message.trigger("busy", "busy"))?
+        assert !close_conversation.result(run(close_conversation.trigger("busy"))?)?
         assert durable.Stores.store<Conversation>("busy").get()?.state.is_open
     }
 }

@@ -40,7 +40,7 @@ priv fn answer(route: str, body: str) -> str needs { http.Exchange } {
 }
 
 /// Delivers what is due, over another connection to the file.
-priv fn work(file: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { sql.Error, durable.Infrastructure } {
+priv fn work(file: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { durable.Infrastructure } {
     provide { durable_sqlite.File(file, .{}), durable.Clock.System, durable.Stored, durable.Step.Live, Workflows } {
         durable.dispatch_due(.{})?
     }
@@ -105,7 +105,7 @@ test "the routes serve the executions that a worker runs from the same file" {
 }
 
 /// Prunes everything that has ended, over another connection to the file.
-priv fn prune(file: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, durable.Infrastructure } {
+priv fn prune(file: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { durable.Infrastructure } {
     let retain = durable.Retention { default: .{ completed: .Some(0), cancelled: .Some(0) } }
     provide { durable_sqlite.File(file, .{}), durable.Clock.System, durable.Stored } { durable.Pruning.prune(retain, 100)?.pruned }
 }

@@ -9,6 +9,7 @@ namespace branches_probe
 priv shareable service Suppliers {
     @durable.Activity(idempotent)
     fn notify(item: u64) fails { durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 
 priv layer Suppliers.Idle: Suppliers {

@@ -1,0 +1,6 @@
+namespace refused
+
+@derive(durable.Activity)
+service Printer {
+    fn print(page: str) fails { durable.Stopped }
+}

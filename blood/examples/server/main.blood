@@ -17,15 +17,6 @@ priv layer Email.Printed: approval.Email needs { std.sys.Stdio } {
     }
 }
 
-priv layer Workflows: durable.Router needs { durable.Step, durable.StoreSteps, approval.Email } {
-    fn deliver(delivery: durable.Delivery) -> durable.RunOutcome fails { durable.LeaseLost, durable.Infrastructure } {
-        match delivery.workflow_id {
-            "expense" => approval.expense.deliver(delivery)?,
-            _ => durable.unknown_workflow(delivery),
-        }
-    }
-}
-
 /// Lets everybody see every execution. A real program checks who asks.
 priv layer Everybody: durable_http.Observation {
     fn decide(_req: http.Request, _request: durable_http.ObservationRequest) -> durable_http.Decision { .Allow }
@@ -33,112 +24,45 @@ priv layer Everybody: durable_http.Observation {
 
 priv const DAY: u64 = 86_400_000
 
-/// Runs one task of the dispatcher, with a database connection of its own.
-priv fn work(
-    file: str,
-    dispatcher: durable.Dispatcher,
-    task: u64,
-) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.Log } fails { durable.Infrastructure } {
-    try {
-        provide {
-            durable_sqlite.File(file, .{}),
-            durable.Clock.System,
-            durable.Stored,
-            durable.StoreSteps.Stored,
-            durable.Step.Live,
-            Email.Printed,
-            approval.Email.Recorded,
-            Workflows,
-        } {
-            dispatcher.run(task)
-        }
-    } catch {
-        durable.Infrastructure { message } => fail durable.Infrastructure { message },
-        e => fail durable.storage_failed(e),
+/// Runs workflows on one thread, with a database connection of its own.
+priv fn work(worker: durable.Dispatcher, file: str) needs { durable_host.Live } fails { durable.Infrastructure } {
+    provide { durable_sqlite.File(file, .{}), durable.Worker, Email.Printed, approval.Email.Recorded, approval.expense.Route } {
+        worker.run()?
     }
 }
 
-/// Runs the workflows until it is cancelled, so it only returns the message of an
-/// error.
-priv fn work_all(
-    file: str,
-    dispatcher: durable.Dispatcher,
-) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.Log } {
-    let ended = std.tasks.all_n(dispatcher.tasks(), dispatcher.tasks()) { task => try work(file, dispatcher, task) }
-    match move ended {
-        .Ok(_) => "the dispatcher stopped",
-        .Err(e) => e.message.clone(),
+/// Serves the routes until the program has to stop.
+priv fn listen(file: str, port: u16) needs { durable_host.Live } fails { durable.Infrastructure } {
+    provide { durable_sqlite.File(file, .{}), durable.Client, durable_http.Trigger.Admit, Everybody } {
+        durable_http.serve(.{ base_path: "/durable" }, http.ServerConfig { port })?
     }
 }
 
-/// Serves the routes until the server stops, and says why it did.
-priv fn listen(
-    file: str,
-    port: u16,
-) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.Log } {
-    try {
-        provide {
-            durable_sqlite.File(file, .{}),
-            durable.Clock.System,
-            durable.Stored,
-            durable_http.Trigger.Admit,
-            Everybody,
-        } {
-            let served = try {
-                durable_http.serve(.{ base_path: "/durable" }, http.ServerConfig { port }) { handle =>
-                    std.sys.Stdio.eprintln("listening on port ${handle.port()}")
-                }?
-                ""
-            } catch {
-                durable_http.BadRouteOptions { message } => message.clone(),
-                std.sys.IoError { path, .. } => "I/O error: $path",
-            }
-            if !served.is_empty() {
-                return served
-            }
-        }
-        "the server stopped"
-    } catch {
-        durable.Infrastructure { message } => message.clone(),
-        e => durable.storage_failed(e).message.clone(),
-    }
+priv fn approve(file: str, id: str) needs { durable_host.Live } fails { durable.Infrastructure } {
+    provide { durable_sqlite.File(file, .{}), durable.Client } { approval.approve(id)? }
 }
 
-priv fn approve(file: str, id: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { durable.Infrastructure } {
-    try {
-        provide { durable_sqlite.File(file, .{}), durable.Clock.System, durable.Stores.Stored } { approval.approve(id)? }
-    } catch {
-        durable.Infrastructure { message } => fail durable.Infrastructure { message },
-        e => fail durable.storage_failed(e),
-    }
-}
-
-pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, log.Stderr(.{}) } {
+pub fn main() fails { durable.Infrastructure } {
+    provide { std.sys.SystemEnv, durable_host.Live } {
         let args = std.os.args()
         if args.len() == 3 && args[1] == "approve" {
-            approve(args[0], args[2]) catch {
-                durable.Infrastructure { message } => {
-                    std.sys.Stdio.eprintln(message)
-                    return 1
-                },
-            }
-            return 0
+            approve(args[0], args[2])?
+            return
         }
         if args.len() != 3 || args[1] != "serve" {
-            std.sys.Stdio.eprintln("usage: server FILE serve PORT | server FILE approve ID")
-            return 2
+            fail durable.Infrastructure { message: "usage: server FILE serve PORT | server FILE approve ID" }
         }
         let port = std.num.parse_u64(args[2]) ?? 0
-        // The lease is short, so that a restart doesn't wait long for it to expire.
-        let dispatcher = durable.Dispatcher.new(.{
+        let options = durable.DispatcherOptions {
             concurrency: 2,
+            // The lease is short, so that a restart doesn't wait long for it after a crash.
             lease_ms: 2_000,
             retain: .Some(.{ default: .{ completed: .Some(7 * DAY), failed: .Some(30 * DAY), cancelled: .Some(7 * DAY) } }),
-        })
-        let said = race { listen(args[0], port.to_u16()), work_all(args[0], dispatcher) }
-        durable.Dispatcher.close(move dispatcher)
-        std.sys.Stdio.eprintln(said)
-        1
+        }
+        // Both end when the program has to stop. If one of them fails, the other one stops too.
+        let _ = all {
+            listen(args[0], port.to_u16())?,
+            durable.work(options) { worker => try work(worker, args[0]) }?,
+        }
     }
 }

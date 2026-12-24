@@ -1,22 +1,20 @@
 namespace http_server
 
-/// Serves the routes until something shuts the server down.
+/// Serves the routes until the program has to stop.
 pub fn serve(port: u16) needs {
     Sessions,
     durable.Executions,
+    durable.Shutdown,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
-    std.sys.Stdio,
     std.Log,
-} fails { durable_http.BadRouteOptions, std.sys.IoError } {
+} fails { durable.Infrastructure } {
     provide {
         durable_http.Trigger.Admit,
         RequireUser,
         OwnExecutionsOnly,
     } {
-        durable_http.serve(.{ base_path: "/durable" }, http.ServerConfig { port }) { handle =>
-            std.sys.Stdio.eprintln("listening on port ${handle.port()}")
-        }?
+        durable_http.serve(.{ base_path: "/durable" }, http.ServerConfig { port })?
     }
 }

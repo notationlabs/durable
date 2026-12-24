@@ -43,7 +43,7 @@ The derive `durable.Child` on `ship_order` writes the functions with which a par
 
 `ship_order.call(order)` starts the child, waits until it ends, and returns its result. The compiler checks the arguments and the result, because `call` is a function of `ship_order`.
 
-The ID of the child in the [router]{term="workflow router"} is the name of the function with hyphens, here `ship-order`. The compiler doesn't check that the router has this ID. If it doesn't, the child fails with `UnknownWorkflow`.
+The ID of the child in the [router]{term="workflow router"} is the name of the function with hyphens, here `ship-order`. The worker needs the layer `ship_order.Route`, and the compiler doesn't check this. Without it, the child fails with `UnknownWorkflow`.
 
 Durable identifies the child by the parent and the position of the step. If a [delivery]{term} ends after the child was started but before the step was recorded, the next delivery gets the same child and doesn't start a second one.
 

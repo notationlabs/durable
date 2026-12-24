@@ -301,26 +301,14 @@ test "a state that doesn't fit its type any more parks the workflow" {
     }
 }
 
-/// One task of a dispatcher on the file `path`.
-priv fn work_on_queue(
-    path: str,
-    dispatcher: Dispatcher,
-    task: u64,
-) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { Infrastructure } {
-    try {
-        provide { durable_sqlite.File(path, .{}), Clock.System, Stored, StoreSteps.Stored, Step.Live, QueueWorkflows } { dispatcher.run(task) }
-    } catch {
-        Infrastructure { message } => fail Infrastructure { message },
-        e => fail storage_failed(e),
-    }
+/// Works until it is cancelled.
+priv fn work_on_queue(path: str) -> Vec<str> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log, Shutdown } {
+    let ended = try work(.{ concurrency: 3 }) { worker => try serve_queue(worker, path) }
+    [if ended is .Err(e) { e.message.clone() } else { "the worker stopped" }]
 }
 
-priv fn work_all_on_queue(
-    path: str,
-    dispatcher: Dispatcher,
-) -> Vec<str> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
-    let _ = std.tasks.all_n(dispatcher.tasks(), dispatcher.tasks()) { task => try work_on_queue(path, dispatcher, task) }
-    ["the dispatcher stopped"]
+priv fn serve_queue(worker: Dispatcher, path: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log, Shutdown } fails { Infrastructure } {
+    provide { durable_sqlite.File(path, .{}), Clock.System, Stored, StoreSteps.Stored, Step.Live, QueueWorkflows } { worker.run()? }
 }
 
 /// Starts `count` workflows that each take an item, puts in as many items at the same
@@ -344,17 +332,14 @@ priv fn feed_takers(path: str, count: u64) -> Vec<str> needs { std.tasks.Tasks, 
         TriggerError { message, .. } | Infrastructure { message } => [message.clone()],
         ExecutionPruned { .. } => ["pruned"],
         std.tasks.Cancelled {} => ["cancelled"],
-        e => [storage_failed(e).message.clone()],
     }
 }
 
 test "no item is lost between workers and a writer on their own threads" {
-    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, Shutdown.Never } {
         let dir = std.r#test.TempDir.new()?
         let path = std.path.join(dir.path(), "test.db")
-        let dispatcher = Dispatcher.new(.{ concurrency: 3 })
-        let got = race { feed_takers(path, 9), work_all_on_queue(path, dispatcher) }
-        Dispatcher.close(move dispatcher)
+        let got = race { feed_takers(path, 9), work_on_queue(path) }
         std.r#test.TempDir.close(move dir)?
         assert got == [std.json.encode("item $i") for i in 0..9]
     }

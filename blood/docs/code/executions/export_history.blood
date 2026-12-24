@@ -5,7 +5,7 @@ pub fn list_exports() -> Vec<durable.Execution> needs { durable.Executions } fai
     let cursor: Option<str> = .None
     loop {
         let page = durable.Executions.list(.{
-            workflow_id: .Some("export-report"),
+            workflow_id: .Some(export_report.id()),
             limit: 100,
             cursor: cursor.clone(),
         })?
@@ -20,5 +20,5 @@ pub fn list_exports() -> Vec<durable.Execution> needs { durable.Executions } fai
 }
 
 pub fn failed_exports() -> Vec<durable.Execution> needs { durable.Executions } fails { durable.ListRequestError, durable.Infrastructure } {
-    durable.Executions.list(.{ workflow_id: .Some("export-report"), status: .Some(.Failed), limit: 20 })?.executions
+    durable.Executions.list(.{ workflow_id: .Some(export_report.id()), status: .Some(.Failed), limit: 20 })?.executions
 }

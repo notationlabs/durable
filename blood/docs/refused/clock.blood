@@ -3,6 +3,7 @@ namespace refused
 @derive(durable.Activity)
 service Codes {
     fn send(email: str, code: str) fails { durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 
 @derive(durable.Workflow)

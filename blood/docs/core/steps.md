@@ -38,18 +38,21 @@ pub service Builds {
     /// workflow polls.
     @durable.Activity(idempotent, retry: "Building", attempts: 30, interval: 10000)
     fn wait_for(build: str) fails { Building, durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 
 @derive(durable.Activity)
 pub service Hosting {
     @durable.Activity(idempotent)
     fn publish(site: str, build: str) fails { durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 
 @derive(durable.Activity)
 pub service Cdn {
     @durable.Activity(idempotent)
     fn purge(site: str) fails { durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 ```
 
@@ -91,8 +94,11 @@ Builds.Fake(world),
 Builds.Recorded,
 ```
 
-> [!CAUTION]
-> A program without `Builds.Recorded` compiles, but it calls the operations again in every delivery.
+The operation `is_recorded` is for this layer. Your own layers leave it out, and `Builds.Recorded` answers it with `true`. A program that provides `Builds.Fake` without `Builds.Recorded` compiles, but its workflows don't run. The worker stops at the start with this message:
+
+```text [output]
+The calls of `deploy.Builds` aren't recorded, so a replay would repeat them. Provide `deploy.Builds.Recorded` next to your own layer
+```
 
 ## `durable.Step.delay`
 
@@ -202,22 +208,25 @@ A loop therefore needs nothing special:
 @derive(durable.Workflow)
 pub fn reminders(customer_id: str) needs { Invoices } fails { durable.Stopped } {
     let overdue = Invoices.overdue(customer_id)?
-    for invoice in overdue.invoices {
+    for invoice in overdue {
         Invoices.send_reminder(invoice)?
     }
 }
 ```
 
 ```blood [reminders.blood (types)]
-@derive(Eq, std.Json, durable.Sample)
+@derive(Eq, std.Json)
 pub struct Invoice {
     pub id: str
     pub email: str
 }
 
-@derive(Eq, std.Json)
-pub struct Overdue {
-    pub invoices: Vec<Invoice>
+// ...
+@derive(durable.Activity)
+pub service Invoices {
+    fn overdue(customer_id: str) -> Vec<Invoice> fails { durable.Stopped }
+    fn send_reminder(invoice: Invoice) fails { durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 ```
 

@@ -1,8 +1,9 @@
 namespace durable
 
 /// The values that the checker tries for a type. For an enum it is every
-/// variant, and for text and numbers it is one example. Implement it by hand to
-/// choose other values.
+/// variant, and for text and numbers it is one example. For a `Vec` or a `Map` it is an
+/// empty one and those with one entry, and a `Vec` also has one with all samples of its
+/// type. Implement it by hand to choose other values.
 @deriver(derive_sample, uses: [sample_at, sample_count, sample_some, sample_none])
 pub trait Sample {
     /// Sample number `i`, or `.None` after the last one.
@@ -39,6 +40,49 @@ impl<T: Sample> Sample for Option<T> {
         let inside: Option<T> = Sample.sample(i - 1)
         match move inside {
             .Some(v) => .Some(.Some(move v)),
+            .None => .None,
+        }
+    }
+}
+
+/// An empty list, a list of one for each sample of `T`, and a list with all of them.
+impl<T: Sample> Sample for Vec<T> {
+    fn sample(i: u64) -> Option<Self> {
+        let count = sample_count<T>()
+        let list: Vec<T> = []
+        if i > count && !(i == count + 1 && count > 1) {
+            return .None
+        }
+        for n in 0..count {
+            if i == n + 1 || i > count {
+                let next: Option<T> = Sample.sample(n)
+                match move next {
+                    .Some(v) => list.push(move v),
+                    .None => (),
+                }
+            }
+        }
+        .Some(move list)
+    }
+}
+
+/// An empty map, and a map of one for each sample of `V`, under the first sample of `K`.
+impl<K: Sample + std.Eq + std.Hash, V: Sample> Sample for Map<K, V> {
+    fn sample(i: u64) -> Option<Self> {
+        if i == 0 {
+            return .Some(Map.new())
+        }
+        let key: Option<K> = Sample.sample(0)
+        let inside: Option<V> = Sample.sample(i - 1)
+        match move inside {
+            .Some(v) => match move key {
+                .Some(k) => {
+                    let map: Map<K, V> = Map.new()
+                    map.insert(move k, move v)
+                    .Some(move map)
+                },
+                .None => .None,
+            },
             .None => .None,
         }
     }

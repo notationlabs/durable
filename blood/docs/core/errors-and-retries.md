@@ -37,11 +37,13 @@ pub struct Unavailable {}
 pub service Crm {
     @durable.Activity(idempotent, retry: "Unavailable", attempts: 5, interval: 60000)
     fn upsert_contact(customer: str) fails { InvalidContact, Unavailable, durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 
 @derive(durable.Activity)
 pub service Mailer {
     fn send_invalid_contact(customer: str, field: str) fails { durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 ```
 

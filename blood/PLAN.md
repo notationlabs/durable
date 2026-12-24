@@ -48,7 +48,7 @@ Workflows don't compile to WebAssembly yet, so Cloudflare support is blocked.
 
 ### Docs: how the pages are checked
 
-The pages are in `docs`, with the same names as in `/docs`. The page for retention is missing until area H is done.
+The pages are in `docs`, with the same names as in `/docs`.
 
 - Each page's examples are in `docs/code/<page>` or `examples`, and `blood test` runs them.
 - `bun docs/check.ts` checks that every code block on a page is still in the file that its title names. Run it after each change of an example.
@@ -149,6 +149,7 @@ These defaults of `CheckOptions` limit the proof:
 - A record has only the short name of a failure, as in `Lost:{}`. The derives therefore refuse a function or an operation that can raise two failures with the same short name, such as `app.Lost` and `shipping.Lost`. All of them list failures with `recorded_failures`.
 - A closure that is passed on by a recursive function gets slower with each level, because the compiler wraps it again each time. `run_range` in `branches.blood` keeps the recursion shallow for this reason.
 - A closure type can only forward `fails E`, so a function can't catch a particular failure of a closure. The runtime calls workflows through the service `Router` for this reason.
+- `durable.Sample` for a `Vec` tries an empty list, each sample alone, and all samples together. A loop is therefore only tested with several items if the type of the item has several samples.
 - A generated function infers its `fails` from its body, but only if the value after `fail` is written there as a struct or a variant.
 - Services that several threads use have to be `shareable`, and so does their state. All of the services in `durable` that a workflow can reach are, and so are the services of a workflow with branches.
 - A closure that can fail can't run on another thread, and generic code can't catch its failure. So the closures of branches run one after another. Each thread that makes a call runs the whole workflow up to that call, and a failure is raised only in the main run.
@@ -199,7 +200,6 @@ These differences from TypeScript come from the service:
 - **The lease protocol keeps its rules in the model**, and so in TypeScript too, as far as `execution.blood` makes the same transitions. The model has two workers, and up to two crashes or releases and two takeovers of an expired lease. The tests allow only one crash or release, to stay fast. Larger models didn't finish in five minutes.
 - **The storage is shared through `durable_db.Connection`.** `sql.Db` isn't `shareable`, so a layer that needs it can't be used by a workflow with branches. The layers of `durable` need a `Connection`, and each operation provides `durable_db.Over`, which makes a `sql.Db` of it. A transaction has the connection to itself.
 - `durable_db` is a package of its own, because `durable` needs the service and `durable_sqlite` is one way to implement it.
-- Each task of the dispatcher still provides its own layers, because `Step.Live` has the state of one delivery. The app starts the tasks itself, because a function can't pass a closure on to other threads inside a closure of its own.
 - `Connection` is the interface to the storage. The runtime in memory is the same code on a SQLite database in memory, and not a separate runtime.
 
 How another area changes an execution together with its own tables:
@@ -217,6 +217,49 @@ These differences from TypeScript come from the runtime:
 - The dispatcher always polls every 10 ms, and has no wakes within a process.
 - The cursor of a list stays valid after `VACUUM`, because the order of admission has a column of its own.
 - Pages of a list have no filter for a parent.
+
+### The worker and its API
+
+A program with a worker looks like this. `docs/core/quickstart.md` has the whole program:
+
+```blood
+fn serve(worker: durable.Dispatcher) needs { durable_host.Live } fails { durable.Infrastructure } {
+    provide { durable_sqlite.File(FILE, .{}), durable.Worker, Email.Printed, Email.Recorded, onboarding.Route } {
+        worker.run()?
+    }
+}
+
+durable.work(.{ concurrency: 2 }) { worker => try serve(worker) }?
+```
+
+**A missing `Recorded` layer is found when the program runs, and not when it compiles.**
+
+- Generated code can't provide `Email.Recorded`. A derive on the workflow only sees the name `app.Email`. In 0.0.19 a plan can name a service, a local or an emitted layer, but not the layer of another service. We tried a member call, a field, a `ProvideItem.Service` and a local with the layer's name, and each was refused (`unsupported construct: provide`, `plan unbound local`).
+- The type of a service is the same with and without `Recorded`, so the compiler can't see the difference either.
+- So each activity declares `fn is_recorded() -> bool { false }`, and `Recorded` and `Checked` answer `true`. The workflow asks before its first line. `durable.work` and `dispatch_due` ask before they claim anything, and fail with the name of the missing layer. A derive can't add an operation to a service, so the author has to write the line. The derive refuses a service without it.
+- A layer of the app that implements `is_recorded` with `true` isn't found.
+- A service without `is_recorded` doesn't compile in a workflow. This closes the gap that a workflow could use the app's own service for the clock. The derive has a list of Durable's own services that a workflow can use, `STEP_SERVICES`. Add a new one there.
+- One layer can't implement two activities any more, because Blood refuses a layer whose services have an operation with the same name. Write a layer for each service.
+- A service that isn't an activity, and declares `is_recorded` itself, is accepted by the compiler. It is refused when the worker starts if it answers `false`.
+
+**The layers of a thread have to be in a named function.** Blood refuses to provide `durable_sqlite.File` in the closure that runs on another thread (`cannot provide layer inside a parallel task closure`). A bundle can stand in `needs`, which keeps this function short. `durable_host.Live` is such a bundle.
+
+- `durable_host` is a package of its own, so that packages with only workflows don't have to grant `durable` access to processes, files and threads.
+- `durable_sqlite` depends on `durable`, so that opening a file fails with `durable.Infrastructure`. An app needs no `catch` for `sql.Error`.
+- `durable.work` returns the error of the thread that failed first in the order of the threads, and stops the others.
+
+**A worker that has to stop hands its executions over.** `durable.Shutdown` says when.
+
+- `Step.HandsOver` suspends the execution before its next call, and makes it due at once. The call in progress is recorded first. An execution that is handed over doesn't wait for a lease or for the delay of a released delivery.
+- A workflow with a long part without calls, such as many updates of a store, isn't interrupted. It ends its delivery, or `stop_ms` passes.
+- A thread can't be stopped from outside. After `stop_ms` the worker therefore releases the leases that are left and calls `exit(1)`. The call in progress may be made twice, as after a crash.
+- On Linux the signals have to be watched before other threads start. A program therefore provides `durable_host.Live` in `main`, outside `durable.work`.
+- The signals were tested on macOS only, with `examples/worker/stop.sh` and `examples/server/check.sh`.
+
+**The router is a chain of layers for the same service.** Each `<fn>.Route` answers for its own workflow and calls the `Router` below it. A duplicate ID and a missing `Recorded` are found through the same chain. A router that the app writes with a `match` still works. It doesn't report a missing `Recorded` at the start, but its workflows end their deliveries with an error before they make a call.
+
+- The ID in a route is always the name of the function with hyphens. `Router.Renamed(old, new)` keeps the executions of a renamed function.
+- `trigger_and_wait` of a workflow has no failure for each reason, only `durable.NotCompleted` with a message. Otherwise each caller would list five failures. `durable.trigger_and_wait` still has them.
 
 ### Retention
 
@@ -320,7 +363,7 @@ A cancellation in branches follows the TypeScript docs:
 ### Children
 
 - **A child has typed functions.** `@derive(durable.Workflow, durable.Child)` writes `ship_order.call(..)`, `.start(..)`, `.join(id)` and others. The parent gets the result and the failures of the child with their own types. Every other problem is a `durable.JoinError`.
-- The ID of a child is the name of its function with hyphens, `ship_order.id()`. The compiler doesn't check that the `Router` has a workflow with this ID. The child fails with `UnknownWorkflow` if it doesn't.
+- The ID of a child is the name of its function with hyphens, `ship_order.id()`. The compiler doesn't check that the worker has `ship_order.Route`. The child fails with `UnknownWorkflow` if it doesn't.
 - `durable.Child` is separate from `durable.Workflow`, because the results and failures of a child need `durable.Sample` for the checker of its parent.
 - A join of an execution of another workflow raises `JoinError.NotFound`, because its result could have another type. TypeScript returns the result.
 - `call` is a start and a join, and so it has two step records. TypeScript has one.
