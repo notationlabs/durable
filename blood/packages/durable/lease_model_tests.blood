@@ -326,9 +326,7 @@ priv fn broken_by(m: LeaseProtocol, rule: str) -> verify.BreakVerdict {
 }
 
 test "the lease protocol keeps its rules, whatever two workers do" {
-    let proof = prove_leases(LeaseProtocol {})
-    dbg(proof)
-    proof.assert_proved()
+    prove_leases(LeaseProtocol {}).assert_proved()
 }
 
 test "the lease protocol keeps its rules with a delivery limit" {

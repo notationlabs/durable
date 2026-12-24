@@ -138,7 +138,6 @@ pub struct Exhausted {
     pub deliveries: u64
 }
 
-@derive(Eq)
 pub struct Claimed {
     /// What to deliver. The execution that was due first is first.
     pub deliveries: Vec<Delivery>
