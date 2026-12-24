@@ -13,7 +13,7 @@
 | `event.executionId`, `workflowId`, `workflowVersion` | `durable.Step.event()` | Works |
 | `event.context` | `durable.Step.event().text(name)` | Works for text. Other values are in `context`, as JSON |
 | `event.params` | The arguments of the function | Works |
-| `logger` | The service `durable.Log` | Works, but has no test |
+| `logger` | The service `durable.Log` | Works |
 | `createWorkflowRouter` | A layer for `durable.Router`, with a `match` on the workflow ID | Works |
 | Typed params of a trigger | `sync_contact.params(..)` | Works |
 | The result or error that a caller receives | `sync_contact.result(outcome)?` | Works |
@@ -84,7 +84,7 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 | `RuntimeStore.get`, `update`, `updateFrom`, `deleteFrom` | `get`, `update`, `update_from`, `delete_from` | Works. A closure can raise a failure |
 | `listStores`, `deleteStore` | `durable.Stores.list<T>()`, `durable.Stores.delete<T>(id)` | Works |
 | `StoreValidationError`, `WorkflowValueError` | The type of the state | Not needed |
-| `Date`, `Map` and `Set` in a state | `u64` for a time, and the types that have `std.Json` | See the findings |
+| `Date`, `Map` and `Set` in a state | `u64` for a time, `Map`, and a `Vec` instead of a `Set` | Different. `Set` has no `std.Json` |
 | `deleteExecutionData` | None | Area H |
 
 ## Checking

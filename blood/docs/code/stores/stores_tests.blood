@@ -15,7 +15,7 @@ priv layer Workflows: durable.Router needs { durable.Step, durable.StoreSteps, A
 priv layer Assistant.Fake: Assistant needs { durable.Stores } {
     fn summarize(messages: Vec<Message>) -> str {
         if messages[0].text == "busy" {
-            open_again() catch { durable.Infrastructure { .. } => () }
+            open_again() catch { durable.Infrastructure { message } => return message }
         }
         "${messages.len()} messages"
     }
