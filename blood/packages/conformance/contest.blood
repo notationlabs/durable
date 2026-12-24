@@ -1,7 +1,7 @@
 namespace durable_conformance
 
-/// Uses a storage from several connections at the same moment, which the cases of a
-/// `Suite` don't do. They all trigger the same executions, and share out the deliveries.
+/// Uses a storage from several tasks at the same moment, which the cases of a `Suite`
+/// don't do. They all trigger the same executions, and share out the deliveries.
 ///
 /// ```blood
 /// let contest = durable_conformance.Contest.new(4)
@@ -13,8 +13,9 @@ namespace durable_conformance
 /// }
 /// ```
 ///
-/// All tasks open the same storage, which is empty at first. They need the real clock,
-/// because `durable.Clock.Manual` belongs to one task.
+/// All tasks use the same storage, which is empty at first. If the storage supports it,
+/// test both a connection for each task and a connection that all of them share. The tasks
+/// need the real clock, because `durable.Clock.Manual` belongs to one task.
 pub linear struct Contest {
     priv tasks: u64
     priv seen: std.sync.Mutex<Seen>
@@ -37,7 +38,7 @@ pub fn Contest.new(tasks: u64) -> Contest {
     Contest { tasks, seen: std.sync.Mutex.new(Seen {}) }
 }
 
-/// Takes part, in a task that has its own connection.
+/// Takes part, in a task of its own.
 pub fn Contest.enter(c: Contest) needs { durable.Executions, durable.Leases, durable.Heap } {
     let done = try contend(c)
     c.seen.with { mut seen =>
@@ -76,9 +77,9 @@ pub fn Contest.check(move c: Contest) needs { std.r#test.Asserts, std.sys.Stdio 
     let broken = Contest.broken(move c)
     if !broken.is_empty() {
         for what in broken {
-            std.sys.Stdio.eprintln("broken with several connections: $what")
+            std.sys.Stdio.eprintln("broken with several tasks: $what")
         }
-        std.r#test.fail_msg("The storage broke ${broken.len()} guarantees with several connections")
+        std.r#test.fail_msg("The storage broke ${broken.len()} guarantees with several tasks")
     }
 }
 

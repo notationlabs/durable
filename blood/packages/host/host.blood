@@ -1,12 +1,11 @@
 namespace durable_host
 
-/// What a program with a worker needs from the computer: threads, the signals that stop
-/// it, and lines on stderr for problems. Provide it once in `main`, and name it in the
-/// `needs` of functions that open a database or run a worker:
+/// What a program with Durable needs from the computer: threads, files, the network, the
+/// clock, and lines on stderr for problems. Provide it once in `main`, and name it in the
+/// `needs` of functions that open a database.
 ///
-/// ```blood
-/// fn serve(worker: durable.Dispatcher) needs { durable_host.Live } fails { durable.Infrastructure } { .. }
-/// ```
+/// A program that calls `durable.work` or `durable_http.serve` provides `Serving` instead.
+/// With `Live`, the compiler says that these calls need `durable.Shutdown`.
 ///
 /// It doesn't have `std.sys.Env`, because threads can't share it. A `main` that reads its
 /// arguments provides `std.sys.SystemEnv` too.
@@ -20,8 +19,17 @@ pub bundle Live = {
     std.sys.Poll.Live,
     std.tasks.PoolTasks,
     Stderr,
-    Signals,
 }
+
+/// `Live` for a program that runs until somebody stops it with `SIGTERM` or Ctrl-C:
+///
+/// ```blood
+/// fn serve(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Serving } fails { durable.Infrastructure } { .. }
+/// ```
+///
+/// The signals then don't end the program. They only end `durable.work` and
+/// `durable_http.serve`, so a program without these calls provides `Live`.
+pub bundle Serving = { Live, Signals }
 
 /// Prints log events from the level `Info` as lines on stderr. The package `log` of Blood
 /// has layers with more options.
@@ -55,7 +63,8 @@ priv fn line_of(level: std.log.Level, msg: str, fields: [std.log.Field]) -> str 
 /// Stops the program in an orderly way after `SIGTERM` or Ctrl-C (`SIGINT`). A second
 /// signal ends it at once.
 ///
-/// Provide it outside `durable.work`, as `Live` does, so that the signals are held before a thread starts.
+/// Provide it outside `durable.work`, so that the signals are held before a thread starts.
+/// While it is provided, nothing but `is_requested` reacts to the first signal.
 pub layer Signals: durable.Shutdown needs { std.sys.Process } fails { durable.Infrastructure } {
     let requested: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
     let watcher: std.sync.Mutex<Option<std.sys.SignalWatcher>> = hold_signals()?
