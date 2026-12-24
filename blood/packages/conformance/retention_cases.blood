@@ -1,0 +1,650 @@
+namespace durable_conformance
+
+// The cases of packages/runtime-conformance/src/retention.ts, in about the same order.
+// Those about a pass that stops between a tombstone and its cleanup are missing, because
+// a storage of Blood does both in one write.
+
+@derive(Copy, std.Enum)
+priv enum RetentionCase {
+    @std.Name(text: "pruning: an execution is pruned when its period has passed, and its tombstone stays")
+    PeriodPasses
+    @std.Name(text: "pruning: the steps are deleted, and a late delivery can't read or write any")
+    StepsAreDeleted
+    @std.Name(text: "pruning: a late delivery can't change a store or start a child")
+    LateDeliveryIsRefused
+    @std.Name(text: "pruning: every call answers with the tombstone")
+    TombstoneAnswers
+    @std.Name(text: "pruning: tombstones are listed in pages")
+    TombstonesAreListed
+    @std.Name(text: "pruning: the period starts when the outcome is stored")
+    PeriodStartsAtOutcome
+    @std.Name(text: "pruning: an execution that hasn't ended is never pruned")
+    ActiveIsKept
+    @std.Name(text: "pruning: an outcome without a period is kept")
+    NoPeriodKeeps
+    @std.Name(text: "pruning: a workflow's policy replaces the default")
+    WorkflowPolicy
+    @std.Name(text: "pruning: a shorter period applies to executions that have ended already")
+    ShorterPeriod
+    @std.Name(text: "pruning: a limit takes the executions that ended first")
+    LimitTakesOldest
+    @std.Name(text: "pruning: executions that are kept don't use up the limit")
+    KeptDontCount
+    @std.Name(text: "keeping: the children of a pruned parent stay as they are")
+    ChildrenStay
+    @std.Name(text: "keeping: shared stores, own stores and effects stay")
+    SharedStateStays
+    @std.Name(text: "keeping: a policy can delete the execution's own stores")
+    OwnStoresAreDeleted
+    @std.Name(text: "keeping: an execution that waits for a deleted store wakes")
+    StoreWaiterWakes
+    @std.Name(text: "keeping: a child stays until its parent has recorded the start")
+    StartIsRecorded
+    @std.Name(text: "joins: a target stays until the join is recorded")
+    TargetIsKept
+    @std.Name(text: "joins: a target stays while a diverged execution waits for it")
+    DivergedJoinerKeeps
+    @std.Name(text: "joins: a target doesn't stay for an execution that has ended")
+    EndedJoinerDoesNotKeep
+    @std.Name(text: "joins: a join of a pruned execution says so, and waits for nothing")
+    PrunedTarget
+    @std.Name(text: "durability: tombstones stay after a restart")
+    TombstoneAfterRestart
+}
+
+/// What is deleted after an execution has ended, and what other executions still need.
+pub fn retention(options: Options) -> Suite {
+    new_suite(.Retention, [std.Name.name(c) for c in std.Variants.values<RetentionCase>()], options)
+}
+
+/// What the cases for retention use of a storage, besides `Runtime`.
+pub bundle Retained = {
+    durable.Pruning,
+    durable.Children,
+    durable.Stores,
+    durable.StoreSteps,
+    durable.Effects,
+}
+
+/// Runs a case of `retention` on the storage that `next` asked for.
+pub fn Suite.run_retention(mut s: Suite) needs { Runtime, Retained } {
+    let case = RetentionCase.at(case_in(s, .Retention)) ?? return
+    let restart = begin_part(s)
+    let done = try run_retention_case(case, mut restart)
+    end_part(mut s, restart, if done is .Err(e) { .Some(e.detail.clone()) } else { .None })
+}
+
+priv fn run_retention_case(case: RetentionCase, mut restart: Restart) needs { Runtime, Retained } fails { Broken } {
+    match case {
+        .PeriodPasses => period_passes()?,
+        .StepsAreDeleted => steps_are_deleted()?,
+        .LateDeliveryIsRefused => late_delivery_is_refused()?,
+        .TombstoneAnswers => tombstone_answers()?,
+        .TombstonesAreListed => tombstones_are_listed()?,
+        .PeriodStartsAtOutcome => period_starts_at_outcome()?,
+        .ActiveIsKept => active_is_kept()?,
+        .NoPeriodKeeps => no_period_keeps()?,
+        .WorkflowPolicy => workflow_policy()?,
+        .ShorterPeriod => shorter_period()?,
+        .LimitTakesOldest => limit_takes_oldest()?,
+        .KeptDontCount => kept_dont_count()?,
+        .ChildrenStay => children_stay()?,
+        .SharedStateStays => shared_state_stays()?,
+        .OwnStoresAreDeleted => own_stores_are_deleted()?,
+        .StoreWaiterWakes => store_waiter_wakes()?,
+        .StartIsRecorded => start_is_recorded()?,
+        .TargetIsKept => target_is_kept()?,
+        .DivergedJoinerKeeps => diverged_joiner_keeps()?,
+        .EndedJoinerDoesNotKeep => ended_joiner_does_not_keep()?,
+        .PrunedTarget => pruned_target()?,
+        .TombstoneAfterRestart => tombstone_after_restart(mut restart)?,
+    }
+}
+
+priv const DAY: u64 = 86_400_000
+
+/// Keeps completed executions for `completed` ms, and the others for 30 days.
+priv fn keep(completed: u64) -> durable.Retention {
+    durable.Retention { default: .{ completed: .Some(completed), failed: .Some(30 * DAY), cancelled: .Some(30 * DAY) } }
+}
+
+/// Prunes every execution that has ended, at once.
+priv fn keep_nothing() -> durable.Retention {
+    durable.Retention { default: .{ completed: .Some(0), failed: .Some(0), cancelled: .Some(0) } }
+}
+
+priv fn expect_pruned_by(retain: durable.Retention, limit: u64, want: u64) needs { durable.Pruning } fails { Broken } {
+    let result = durable.Pruning.prune(retain, limit) catch { e => fail failed(e) }
+    for f in result.failed {
+        fail Broken { detail: "`${f.execution_id}` couldn't be pruned: ${f.message}" }
+    }
+    expect_number(result.pruned, want, "the number of pruned executions")?
+}
+
+priv fn expect_pruned(retain: durable.Retention, want: u64) needs { durable.Pruning } fails { Broken } {
+    expect_pruned_by(retain, 100, want)?
+}
+
+priv fn tombstone_text(t: durable.Tombstone) -> str {
+    "${t.execution_id} of ${t.workflow_id}, ${t.terminal_status.as_str()}, pruned at ${t.pruned_at}"
+}
+
+/// The tombstone of an execution, as text.
+priv fn tombstone(id: str) -> str needs { durable.Executions } fails { Broken } {
+    let found = try { durable.Executions.poll(id)? } catch {
+        durable.ExecutionPruned { tombstone } => return tombstone_text(tombstone),
+        durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
+    }
+    if found.is_some() { "live" } else { "missing" }
+}
+
+priv fn expect_tombstone(id: str, want: str) needs { durable.Executions } fails { Broken } {
+    expect_text(tombstone(id)?, want, "the tombstone of `$id`")?
+}
+
+/// Checks each of the IDs, which are separated by spaces.
+priv fn expect_all_pruned(ids: str) needs { durable.Executions } fails { Broken } {
+    for id in ids.split(" ") {
+        expect(tombstone(id)?.starts_with("$id of "), "`$id` wasn't pruned")?
+    }
+}
+
+priv fn expect_all_live(ids: str) needs { durable.Executions } fails { Broken } {
+    for id in ids.split(" ") {
+        let _ = look(id)?
+    }
+}
+
+/// Triggers an execution and completes it.
+priv fn complete(id: str, workflow_id: str) -> durable.Lease needs { durable.Executions, durable.Leases } fails { Broken } {
+    admit_to(id, workflow_id)?
+    let lease = claim_one(id)?
+    settle(lease, .Completed("1"))?
+    lease
+}
+
+/// Claims `id`, also if others are due.
+priv fn claim_id(id: str) -> durable.Lease needs { durable.Leases } fails { Broken } {
+    let leases = leases_of(claim_with(.{ limit: 1, filter: .{ execution_ids: .Some([id.clone()]) } })?)
+    leases.get_cloned(0) ?? fail Broken { detail: "`$id` isn't due" }
+}
+
+priv fn is_due(id: str) -> bool needs { durable.Leases } fails { Broken } {
+    !claim_with(.{ limit: 1, filter: .{ execution_ids: .Some([id.clone()]) } })?.deliveries.is_empty()
+}
+
+/// The ID of the child that the step at `position` started, or `.None` if the lease was
+/// lost.
+priv fn start(lease: durable.Lease, position: str) -> Option<str> needs { durable.Children } fails { Broken } {
+    try { .Some(durable.Children.start_child(lease, position, .{ workflow_id: "ship-order", params: "{\"n\":1}" })?) } catch {
+        durable.LeaseLost {} => .None,
+        durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
+        _ => fail Broken { detail: "the start of a child was refused" },
+    }
+}
+
+/// What a step that joins `target` sees.
+priv fn join(lease: durable.Lease, target: str) -> str needs { durable.Children } fails { Broken } {
+    let request = durable.JoinRequest { execution_id: target.clone(), workflow_id: "ship-order" }
+    let seen = try { durable.Children.look(lease, "1", request)? } catch {
+        durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
+        _ => fail Broken { detail: "a join was refused" },
+    }
+    match seen {
+        .Ended(.Completed(result)) => "completed $result",
+        .Ended(_) => "ended",
+        .Active => "active",
+        .Pruned => "pruned",
+        .Missing => "missing",
+    }
+}
+
+priv fn expect_joined(lease: durable.Lease, target: str, want: str) needs { durable.Children } fails { Broken } {
+    expect_text(join(lease, target)?, want, "what a join of `$target` sees")?
+}
+
+/// Suspends `joiner` while it waits for `target`, which is then completed.
+priv fn wait_for_target(joiner: str, target: str) needs { Runtime, durable.Children } fails { Broken } {
+    admit_suspended(target)?
+    admit(joiner)?
+    let lease = claim_one(joiner)?
+    expect_joined(lease, target, "active")?
+    suspend(lease)?
+    settle(deliver_again(target)?, .Completed("1"))?
+}
+
+priv fn order_store(id: str) -> durable.StoreKey { durable.StoreKey { name: "orders", id: id.clone() } }
+
+priv fn make_store(key: durable.StoreKey) -> durable.StoredState needs { durable.Stores } fails { Broken } {
+    durable.Stores.create(key, "{}") catch { e => fail failed(e) }
+}
+
+priv fn store_text(key: durable.StoreKey) -> str needs { durable.Stores } fails { Broken } {
+    let found = durable.Stores.read(key) catch { e => fail failed(e) }
+    if found is .Some(s) { s.state.clone() } else { "missing" }
+}
+
+/// Changes a store from the step at `position`. Answers `false` if the lease was lost.
+priv fn write_from_step(
+    lease: durable.Lease,
+    record: durable.StepRecord,
+    key: durable.StoreKey,
+    change: durable.StoreChange,
+) -> bool needs { durable.Stores, durable.StoreSteps } fails { Broken } {
+    let seen = make_store(key)?
+    let written = try { durable.StoreSteps.write(durable.Attempt { lease: lease.clone(), record: record.clone() }, key, seen, change)? } catch {
+        durable.LeaseLost {} => return false,
+        durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
+        _ => fail Broken { detail: "a step couldn't change a store" },
+    }
+    expect(written, "a step found another state than the one that it read")?
+    true
+}
+
+priv fn period_passes() needs { Runtime, Retained } fails { Broken } {
+    let _ = complete("a", "order")?
+    advance(7 * DAY - 1)
+    expect_pruned(keep(7 * DAY), 0)?
+    expect_status("a", "completed")?
+    advance(1)
+    let at = durable.Clock.now()
+    expect_pruned(keep(7 * DAY), 1)?
+    expect_tombstone("a", "a of order, completed, pruned at $at")?
+    advance(1_000 * DAY)
+    expect_pruned(keep(7 * DAY), 0)?
+    expect_tombstone("a", "a of order, completed, pruned at $at")?
+}
+
+priv fn steps_are_deleted() needs { Runtime, Retained } fails { Broken } {
+    admit("a")?
+    admit("b")?
+    let kept = claim_id("b")?
+    store(kept, step("1", "ok:1"))?
+    let lease = claim_id("a")?
+    store(lease, durable.StepRecord { done: false, ..step("1", "Busy:{}") })?
+    store(lease, durable.StepRecord { attempt: 2, ..step("1", "ok:1") })?
+    store(lease, durable.StepRecord { kind: "all", ..step("2", "ok:") })?
+    store(lease, durable.StepRecord { kind: "patch", ..step("2.0.1", "ok:true") })?
+    settle(lease, .Completed("1"))?
+    expect_pruned(keep_nothing(), 1)?
+    // With an empty answer, the delivery would take the execution for a new one.
+    expect((try durable.Heap.read_steps("a")) is .Err(_), "a late delivery read the steps of a pruned execution as if it had none")?
+    expect_lost(lease)?
+    expect_steps("b", [step("1", "ok:1")])?
+    expect_all_pruned("a")?
+}
+
+priv fn late_delivery_is_refused() needs { Runtime, Retained } fails { Broken } {
+    admit("a")?
+    let lease = claim_one("a")?
+    let change = durable.StoreChange.Replace { state: "{\"total\":1}" }
+    expect(write_from_step(lease, step("1", "ok:"), order_store("shared"), change)?, "a step lost its lease")?
+    let child = start(lease, "2")? ?? fail Broken { detail: "a step lost its lease" }
+    settle(lease, .Completed("1"))?
+    expect_pruned(keep_nothing(), 1)?
+    let again = durable.StoreChange.Replace { state: "{\"total\":2}" }
+    expect(!write_from_step(lease, step("1", "ok:"), order_store("shared"), again)?, "a store was changed by a pruned execution")?
+    expect_text(store_text(order_store("shared"))?, "{\"total\":1}", "the store")?
+    expect(start(lease, "2")?.is_none(), "a pruned execution repeated the start of its child")?
+    expect(start(lease, "3")?.is_none(), "a pruned execution started a child")?
+    expect_all_live(child)?
+    expect_listed(.{}, child)?
+}
+
+priv fn tombstone_answers() needs { Runtime, Retained } fails { Broken } {
+    let _ = complete("a", "workflow")?
+    admit_suspended("b")?
+    let at = durable.Clock.now()
+    expect_pruned(keep_nothing(), 1)?
+    let want = "a of workflow, completed, pruned at $at"
+
+    let on_peer = try { Peer.poll("a")? } catch {
+        durable.ExecutionPruned { tombstone } => {
+            expect_text(tombstone_text(tombstone), want, "the tombstone for the peer")?
+            .None
+        },
+        durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
+    }
+    expect(on_peer.is_none(), "the peer sees a pruned execution as a live one")?
+    expect_listed(.{}, "b")?
+    expect_listed(.{ status: .Some(.Completed) }, "")?
+    expect_listed(.{ diverged: .Some(false) }, "b")?
+
+    expect_answer(event("a", "workflow"), "EXECUTION_ID_CONFLICT", "a trigger with the ID of a pruned execution")?
+    let repeated = durable.Trigger { idempotent: true, ..event("a", "workflow") }
+    expect_answer(repeated, "EXECUTION_PRUNED", "an idempotent trigger with the ID of a pruned execution")?
+    expect_text(answer_on_peer(repeated)?, "EXECUTION_PRUNED", "the answer of the peer")?
+
+    for force in [false, true] {
+        let cancelled = try { "${durable.Executions.cancel("a", .{ force })?.is_some()}" } catch {
+            durable.ExecutionPruned { tombstone } => tombstone_text(tombstone),
+            durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
+        }
+        expect_text(cancelled, want, "the answer to a cancellation")?
+    }
+    let cleared = durable.Executions.clear_divergence("a") catch { e => fail failed(e) }
+    expect(cleared == .Some(false), "a pruned execution had a divergence")?
+    expect(!wake("a", 0)?, "a pruned execution took a wake")?
+    advance(LONG_AFTER)
+    expect_nothing_due()?
+    expect_tombstone("a", want)?
+}
+
+priv fn pruned_page(request: durable.PrunedRequest) -> durable.PrunedPage needs { durable.Executions } fails { Broken } {
+    try { durable.Executions.list_pruned(request)? } catch {
+        durable.ListRequestError { message } => fail Broken { detail: "a list was refused: $message" },
+        durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
+    }
+}
+
+priv fn pruned_ids(page: durable.PrunedPage) -> str {
+    std.text.join([t.execution_id.clone() for t in page.executions], " ")
+}
+
+priv fn tombstones_are_listed() needs { Runtime, Retained } fails { Broken } {
+    for id in ["a", "b", "c"] {
+        let _ = complete(id, if id == "b" { "other" } else { "workflow" })?
+    }
+    admit("d")?
+    expect_pruned(keep_nothing(), 3)?
+    let all = pruned_page(.{})?
+    expect_text(pruned_ids(all), "c b a", "the list of tombstones")?
+    expect(all.cursor.is_none(), "the only page of a list has a cursor")?
+    expect_text(tombstone_text(all.executions[2]), tombstone("a")?, "the tombstone in a list")?
+    expect_text(pruned_ids(pruned_page(.{ workflow_id: .Some("workflow") })?), "c a", "the list for a workflow")?
+    let first = pruned_page(.{ limit: 2 })?
+    expect_text(pruned_ids(first), "c b", "the first page")?
+    expect(first.cursor.is_some(), "the first page has no cursor")?
+    let last = pruned_page(.{ limit: 2, cursor: first.cursor.clone() })?
+    expect_text(pruned_ids(last), "a", "the last page")?
+    expect(last.cursor.is_none(), "the last page has a cursor")?
+    for bad in [durable.PrunedRequest { limit: 0 }, .{ cursor: .Some("x") }] {
+        let refused = try { durable.Executions.list_pruned(bad)?; false } catch {
+            durable.ListRequestError { .. } => true,
+            durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
+        }
+        expect(refused, "a bad request for a list was taken")?
+    }
+}
+
+priv fn cancel_by_force(id: str) needs { durable.Executions } fails { Broken } {
+    let _ = durable.Executions.cancel(id, .{ force: true }) catch {
+        durable.ExecutionPruned { .. } => fail Broken { detail: "`$id` is pruned" },
+        durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
+    }
+}
+
+priv fn period_starts_at_outcome() needs { Runtime, Retained } fails { Broken } {
+    for id in ["cancelled", "completed", "failed"] {
+        admit(id)?
+    }
+    advance(60 * DAY)
+    settle(claim_id("completed")?, .Completed("1"))?
+    settle(claim_id("failed")?, boom())?
+    cancel_by_force("cancelled")?
+
+    // Requests that change nothing don't start the period again.
+    advance(DAY)
+    for id in ["cancelled", "completed", "failed"] {
+        cancel_by_force(id)?
+        expect(!wake(id, 0)?, "an execution that had ended took a wake")?
+        let _ = durable.Executions.clear_divergence(id) catch { e => fail failed(e) }
+    }
+
+    advance(6 * DAY - 1)
+    expect_pruned(keep(7 * DAY), 0)?
+    advance(1)
+    expect_pruned(keep(7 * DAY), 1)?
+    expect_all_pruned("completed")?
+    expect_all_live("cancelled failed")?
+    advance(23 * DAY - 1)
+    expect_pruned(keep(7 * DAY), 0)?
+    advance(1)
+    let at = durable.Clock.now()
+    expect_pruned(keep(7 * DAY), 2)?
+    expect_tombstone("failed", "failed of workflow, failed, pruned at $at")?
+    expect_tombstone("cancelled", "cancelled of workflow, cancelled, pruned at $at")?
+}
+
+priv fn active_is_kept() needs { Runtime, Retained } fails { Broken } {
+    admit_suspended("suspended")?
+    admit_suspended("diverged")?
+    settle(deliver_again("diverged")?, diverged("NONDETERMINISTIC_REPLAY", .Some("1")))?
+    admit_suspended("cancelling")?
+    let _ = durable.Executions.cancel("cancelling", .{}) catch { _ => fail Broken { detail: "a cancellation was refused" } }
+    admit("running")?
+    let _ = claim_id("running")?
+    admit("admitted")?
+    advance(1_000 * DAY)
+    expect_pruned(keep_nothing(), 0)?
+    expect_all_live("suspended diverged cancelling running admitted")?
+    expect(look("diverged")?.divergence.is_some(), "a diverged execution lost its divergence")?
+}
+
+priv fn no_period_keeps() needs { Runtime, Retained } fails { Broken } {
+    let _ = complete("a", "workflow")?
+    advance(1_000 * DAY)
+    expect_pruned(.{}, 0)?
+    expect_pruned(.{ default: .{ failed: .Some(0), cancelled: .Some(0) } }, 0)?
+    expect_status("a", "completed")?
+}
+
+priv fn workflow_policy() needs { Runtime, Retained } fails { Broken } {
+    let retain = durable.Retention {
+        default: .{ completed: .Some(0), failed: .Some(0) },
+        workflows: [
+            .{ workflow_id: "charge", policy: .{ failed: .Some(0) } },
+            .{ workflow_id: "audit", policy: .{ completed: .Some(365 * DAY) } },
+        ],
+    }
+    let _ = complete("place", "place")?
+    let _ = complete("charged", "charge")?
+    admit_to("declined", "charge")?
+    settle(claim_one("declined")?, boom())?
+    let _ = complete("audited", "audit")?
+    advance(7 * DAY)
+    expect_pruned(retain, 2)?
+    expect_all_pruned("place declined")?
+    advance(358 * DAY)
+    expect_pruned(retain, 1)?
+    expect_all_pruned("audited")?
+    expect_all_live("charged")?
+}
+
+priv fn shorter_period() needs { Runtime, Retained } fails { Broken } {
+    let _ = complete("a", "workflow")?
+    advance(DAY)
+    expect_pruned(keep(7 * DAY), 0)?
+    expect_pruned(keep(DAY), 1)?
+}
+
+priv fn limit_takes_oldest() needs { Runtime, Retained } fails { Broken } {
+    for id in ["c", "a", "b"] {
+        let _ = complete(id, id)?
+        advance(1)
+    }
+    // Policies for some of the workflows don't change the order.
+    let retain = durable.Retention {
+        default: .{ completed: .Some(0) },
+        workflows: [.{ workflow_id: "a", policy: .{ completed: .Some(1) } }],
+    }
+    expect_pruned_by(retain, 2, 2)?
+    expect_all_pruned("c a")?
+    expect_all_live("b")?
+    expect_pruned_by(retain, 2, 1)?
+    expect_pruned_by(retain, 2, 0)?
+}
+
+priv fn kept_dont_count() needs { Runtime, Retained } fails { Broken } {
+    let _ = complete("audited", "audit")?
+    wait_for_target("joiner", "target")?
+    advance(1)
+    let _ = complete_beside("a")?
+    let retain = durable.Retention { workflows: [.{ workflow_id: "audit", policy: .{} }], ..keep_nothing() }
+    expect_pruned_by(retain, 1, 1)?
+    expect_all_pruned("a")?
+    expect_all_live("audited target joiner")?
+}
+
+/// Like `complete`, while other executions are due.
+priv fn complete_beside(id: str) needs { durable.Executions, durable.Leases } fails { Broken } {
+    admit(id)?
+    settle(claim_id(id)?, .Completed("1"))?
+}
+
+priv fn children_stay() needs { Runtime, Retained } fails { Broken } {
+    admit("a")?
+    let lease = claim_one("a")?
+    let child = start(lease, "1")? ?? fail Broken { detail: "a step lost its lease" }
+    store(lease, durable.StepRecord { kind: "start", ..step("1", child) })?
+    let _ = durable.Executions.cancel("a", .{ reason: .Some("rain") }) catch { _ => fail Broken { detail: "a cancellation was refused" } }
+    settle(lease, .Cancelled { reason: .Some("rain"), source: .None })?
+    let before = look(child)?
+    let retain = durable.Retention { workflows: [.{ workflow_id: "ship-order", policy: .{} }], ..keep_nothing() }
+    expect_pruned(retain, 1)?
+    let after = look(child)?
+    expect(after == before, "pruning a parent changed its child")?
+    expect(after.parent is .Some(p) && p.execution_id == "a", "a child lost the link to its pruned parent")?
+    expect(after.cancellation is .Some(c) && c.reason == .Some("rain"), "a child lost the cancellation of its pruned parent")?
+    settle(claim_id(child)?, .Completed("1"))?
+    advance(1_000 * DAY)
+    expect_pruned(retain, 0)?
+    expect_status(child, "completed")?
+}
+
+priv fn shared_state_stays() needs { Runtime, Retained } fails { Broken } {
+    admit("a")?
+    let lease = claim_one("a")?
+    for id in ["a", "shared"] {
+        let _ = make_store(order_store(id))?
+    }
+    let begun = try {
+        let _ = durable.Effects.begin_effect("e", "charge", "{}")?
+        durable.Effects.watch_effect("e", "a", "1")?
+    }
+    if begun is .Err(e) { fail failed(e) }
+    settle(lease, .Completed("1"))?
+    expect_pruned(keep_nothing(), 1)?
+    for id in ["a", "shared"] {
+        expect_text(store_text(order_store(id))?, "{}", "the store `$id`")?
+    }
+    let _ = durable.Effects.settle_effect("e", "ok:1") catch { e => fail failed(e) }
+    let effect = durable.Effects.read_effect("e") catch { e => fail failed(e) }
+    expect(effect is .Some(found) && found.outcome == .Some("ok:1"), "an effect was deleted with its execution")?
+    expect_nothing_due()?
+}
+
+priv fn own_stores_are_deleted() needs { Runtime, Retained } fails { Broken } {
+    let _ = complete("a", "workflow")?
+    let _ = complete("b", "keeps")?
+    for id in ["a", "b", "shared"] {
+        let _ = make_store(order_store(id))?
+    }
+    let invoice = durable.StoreKey { name: "invoices", id: "a" }
+    let _ = make_store(invoice)?
+    let retain = durable.Retention {
+        default: .{ completed: .Some(0), prune_own_stores: true },
+        workflows: [.{ workflow_id: "keeps", policy: .{ completed: .Some(0) } }],
+    }
+    expect_pruned(retain, 2)?
+    expect_text(store_text(order_store("a"))?, "missing", "the store of a pruned execution")?
+    expect_text(store_text(invoice)?, "missing", "the other store of a pruned execution")?
+    expect_text(store_text(order_store("b"))?, "{}", "a store that the policy keeps")?
+    expect_text(store_text(order_store("shared"))?, "{}", "a shared store")?
+}
+
+priv fn store_waiter_wakes() needs { Runtime, Retained } fails { Broken } {
+    let _ = complete("a", "workflow")?
+    admit("b")?
+    let lease = claim_one("b")?
+    let wait = durable.StepRecord { kind: "when", done: false, ..step("1", "") }
+    expect(write_from_step(lease, wait, order_store("a"), .Watch)?, "a step lost its lease")?
+    suspend(lease)?
+    expect_nothing_due()?
+    expect_pruned(.{ default: .{ completed: .Some(0), prune_own_stores: true } }, 1)?
+    // It doesn't record its wait again, so the next change has to wake it too.
+    suspend(claim_one("b")?)?
+    let made = make_store(order_store("a"))?
+    let _ = durable.Stores.write(order_store("a"), made, .Replace { state: "{\"paid\":true}" }) catch { e => fail failed(e) }
+    let _ = claim_one("b")?
+}
+
+priv fn start_is_recorded() needs { Runtime, Retained } fails { Broken } {
+    admit("a")?
+    let stale = claim_one("a")?
+    let child = start(stale, "1")? ?? fail Broken { detail: "a step lost its lease" }
+    // The worker dies before it records the start, and the child ends.
+    settle(claim_id(child)?, .Completed("1"))?
+    advance(REDELIVER_AFTER)
+    expect_pruned(keep_nothing(), 0)?
+    let lease = claim_one("a")?
+    expect(start(lease, "1")? == .Some(child.clone()), "a repeated start made another child")?
+    store(lease, durable.StepRecord { kind: "start", ..step("1", child) })?
+    expect_pruned(keep_nothing(), 1)?
+    expect_all_pruned(child)?
+}
+
+priv fn target_is_kept() needs { Runtime, Retained } fails { Broken } {
+    wait_for_target("joiner", "target")?
+    advance(30 * DAY)
+    expect_pruned(keep(7 * DAY), 0)?
+    let lease = claim_one("joiner")?
+    expect_joined(lease, "target", "completed 1")?
+    expect_pruned(keep(7 * DAY), 0)?
+    store(lease, durable.StepRecord { kind: "join", ..step("1", "ok:1") })?
+    suspend(lease)?
+    expect_pruned(keep(7 * DAY), 1)?
+    expect_all_pruned("target")?
+    expect_all_live("joiner")?
+}
+
+priv fn diverged_joiner_keeps() needs { Runtime, Retained } fails { Broken } {
+    wait_for_target("joiner", "target")?
+    settle(claim_one("joiner")?, diverged("NONDETERMINISTIC_REPLAY", .Some("1")))?
+    advance(1_000 * DAY)
+    expect_pruned(keep_nothing(), 0)?
+    let _ = durable.Executions.clear_divergence("joiner") catch { e => fail failed(e) }
+    let lease = claim_one("joiner")?
+    expect_joined(lease, "target", "completed 1")?
+    store(lease, durable.StepRecord { kind: "join", ..step("1", "ok:1") })?
+    expect_pruned(keep_nothing(), 1)?
+}
+
+priv fn ended_joiner_does_not_keep() needs { Runtime, Retained } fails { Broken } {
+    admit_suspended("target")?
+    admit("joiner")?
+    let lease = claim_one("joiner")?
+    expect_joined(lease, "target", "active")?
+    settle(lease, boom())?
+    // The joiner is pruned first, and then its target ends.
+    expect_pruned(keep_nothing(), 1)?
+    settle(deliver_again("target")?, .Completed("1"))?
+    expect_nothing_due()?
+    expect_pruned(keep_nothing(), 1)?
+    expect_all_pruned("joiner target")?
+}
+
+priv fn pruned_target() needs { Runtime, Retained } fails { Broken } {
+    let _ = complete("target", "ship-order")?
+    expect_pruned(keep_nothing(), 1)?
+    admit("joiner")?
+    let lease = claim_one("joiner")?
+    expect_joined(lease, "target", "pruned")?
+    expect_joined(lease, "nobody", "missing")?
+    suspend(lease)?
+    expect_nothing_due()?
+}
+
+priv fn tombstone_after_restart(mut restart: Restart) needs { Runtime, Retained } fails { Broken } {
+    if restart.before is .Some(notes) {
+        expect_tombstone("a", notes[0])?
+        expect((try durable.Heap.read_steps("a")) is .Err(_), "a restart brought back the steps of a pruned execution")?
+        expect_answer(event("a", "workflow"), "EXECUTION_ID_CONFLICT", "a trigger with the ID of a pruned execution")?
+        expect_status("b", "suspended")?
+        return
+    }
+    let _ = complete("a", "workflow")?
+    admit_suspended("b")?
+    expect_pruned(keep_nothing(), 1)?
+    restart.wanted = .Some([tombstone("a")?])
+}

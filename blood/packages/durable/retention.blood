@@ -1,0 +1,148 @@
+namespace durable
+
+// How long executions are kept after they have ended. `pruned.blood` has the storage.
+
+/// How long to keep the executions of a workflow, in milliseconds from the moment when
+/// their outcome was stored. Executions with an outcome that has no period are kept.
+@derive(Eq)
+pub struct RetentionPolicy {
+    pub completed: Option<u64> = .None
+    pub failed: Option<u64> = .None
+    pub cancelled: Option<u64> = .None
+    /// Also deletes the stores whose ID is the ID of the execution, such as those of
+    /// `Step.own_store`. Other executions and other code can use such a store too, so
+    /// set it only if they don't after the execution has ended.
+    pub prune_own_stores: bool = false
+}
+
+@derive(Eq)
+pub struct WorkflowRetention {
+    pub workflow_id: str
+    pub policy: RetentionPolicy
+}
+
+/// Which executions are pruned, and when. An execution that hasn't ended is never
+/// pruned.
+///
+/// ```blood
+/// durable.Retention {
+///     default: .{ completed: .Some(7 * DAY), failed: .Some(30 * DAY) },
+///     workflows: [.{ workflow_id: "charge-order", policy: .{ completed: .Some(365 * DAY) } }],
+/// }
+/// ```
+@derive(Eq)
+pub struct Retention {
+    pub default: RetentionPolicy = RetentionPolicy {}
+    /// A policy here replaces the whole default for its workflow. In the example, a
+    /// failed `charge-order` is kept for good. The first entry for a workflow counts.
+    pub workflows: Vec<WorkflowRetention> = []
+}
+
+pub fn Retention.policy_for(r: Retention, workflow_id: str) -> RetentionPolicy {
+    for entry in r.workflows {
+        if entry.workflow_id == workflow_id {
+            return entry.policy.clone()
+        }
+    }
+    r.default.clone()
+}
+
+/// The time at which an execution must have ended to be pruned at `now`, or `.None` if
+/// there is none.
+pub fn RetentionPolicy.cutoff(p: RetentionPolicy, status: Status, now: u64) -> Option<u64> {
+    let period: Option<u64> = match status {
+        .Completed => p.completed,
+        .Failed => p.failed,
+        .Cancelled => p.cancelled,
+        _ => .None,
+    }
+    if period is .Some(ms) && ms <= now { .Some(now - ms) } else { .None }
+}
+
+/// Whether the retention period of an execution is over. An execution doesn't change
+/// after it has ended, so `updated_at` is the time of its outcome.
+pub fn ExecutionState.is_expired(e: ExecutionState, retain: Retention, now: u64) -> bool {
+    if e.pruned_at.is_some() {
+        return false
+    }
+    if retain.policy_for(e.workflow_id).cutoff(e.status, now) is .Some(at) { e.updated_at <= at } else { false }
+}
+
+/// Turns an execution that has ended into its tombstone, which keeps the IDs, the
+/// status and the lease token.
+pub fn ExecutionState.prune(mut e: ExecutionState, now: u64) requires e.status.is_terminal() && e.pruned_at.is_none() {
+    e.pruned_at = .Some(now)
+    e.params = ""
+    e.context = ""
+    e.result = .None
+    e.failure = .None
+    e.workflow_version = .None
+    e.cancellation = .None
+    e.parent_id = .None
+    e.parent_position = .None
+    e.detached = false
+}
+
+/// What is left of an execution after its retention period. It is never deleted, so its
+/// ID can't be used again.
+@derive(Eq)
+pub struct Tombstone {
+    pub execution_id: str
+    pub workflow_id: str
+    /// Completed, failed or cancelled.
+    pub terminal_status: Status
+    pub pruned_at: u64
+}
+
+/// The execution has ended, and its outcome isn't kept any more.
+@derive(Eq)
+pub struct ExecutionPruned {
+    pub tombstone: Tombstone
+}
+
+/// Which tombstones to list.
+@derive(Eq)
+pub struct PrunedRequest {
+    pub workflow_id: Option<str> = .None
+    /// The cursor of the page before.
+    pub cursor: Option<str> = .None
+    /// A limit above 1000 counts as 1000.
+    pub limit: u64 = 50
+}
+
+@derive(Eq)
+pub struct PrunedPage {
+    /// The execution that was triggered last is first.
+    pub executions: Vec<Tombstone>
+    /// Set when there are more.
+    pub cursor: Option<str>
+}
+
+@derive(Eq)
+pub struct FailedPrune {
+    pub execution_id: str
+    pub message: str
+}
+
+@derive(Eq)
+pub struct PruneResult {
+    pub pruned: u64
+    /// The executions that couldn't be pruned. They haven't changed, and the next call
+    /// tries them again.
+    pub failed: Vec<FailedPrune>
+}
+
+/// Deletes what executions stored, once their retention period is over. A `Dispatcher`
+/// does this when it has the option `retain`. Call it yourself to choose the time.
+pub shareable service Pruning {
+    /// Prunes up to `limit` executions, starting with the one that ended first. Several
+    /// processes can do this at once.
+    ///
+    /// Each execution is replaced with its tombstone, and its steps and waits are
+    /// deleted, in one write. Its children, its effects and shared stores stay.
+    ///
+    /// An execution stays after its period while another one still needs it. That is the
+    /// case for one that waits for its end and hasn't recorded the outcome, and for a
+    /// parent that hasn't recorded that it started the execution.
+    fn prune(retain: Retention, limit: u64) -> PruneResult fails { Infrastructure }
+}

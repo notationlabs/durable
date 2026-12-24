@@ -124,6 +124,7 @@ priv fn play(plan: Plan) -> Ran needs { std.tasks.Tasks, std.sys.Random, std.Log
         durable.Infrastructure { message } => one(message),
         durable.TriggerError { message, .. } => one(message),
         durable.ListRequestError { message } => one(message),
+        durable.ExecutionPruned { .. } => one("pruned"),
         e => one(durable.storage_failed(e).message),
     }
     let calls = std.sync.Shared.with_mutex(records) { mut r => r.calls.clone() }

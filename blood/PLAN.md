@@ -205,6 +205,34 @@ These differences from TypeScript come from the runtime:
 - The cursor of a list stays valid after `VACUUM`, because the order of admission has a column of its own.
 - Pages of a list have no filter for a parent.
 
+### Retention
+
+The files are `retention.blood` (the policy and the services), `pruned.blood` (SQLite) and, in the conformance suite, `retention_cases.blood`.
+
+```blood
+let dispatcher = durable.Dispatcher.new(.{
+    retain: .Some(.{
+        default: .{ completed: .Some(7 * DAY), failed: .Some(30 * DAY), cancelled: .Some(7 * DAY) },
+        workflows: [.{ workflow_id: "charge-order", policy: .{ completed: .Some(365 * DAY) } }],
+    }),
+})
+```
+
+- **The policy is an option of the dispatcher**, because the storage is a layer and has no constructor. `durable.Pruning.prune(retain, limit)` takes it too, for a job that prunes at a time of its own.
+- **A pruned execution is a typed failure.** `poll`, `cancel`, `wait` and `trigger_and_wait` raise `durable.ExecutionPruned`, which has the tombstone. TypeScript returns the tombstone from the first three. In Blood the compiler asks each caller to handle it, and an `Execution` always has params. The HTTP routes answer as in TypeScript.
+- **`Executions.list_pruned` lists the tombstones.** `list` never returns them, so its pages have only one type.
+- **An execution is pruned in one write**, with its steps and waits. TypeScript writes the tombstone first and deletes the rest later. So Blood has no tombstones with a pending cleanup, and `PruneResult` has no `cleaned`. An execution that can't be pruned is in `failed`, doesn't change, and is tried again.
+- **A child stays until its parent has recorded the start.** If a worker dies between the two, the next delivery repeats the start and has to find the child. TypeScript keeps the start requests of the parent for this. In Blood the link to the parent is in the child, and pruning deletes it. The start therefore registers a waiter with `started_topic`, which nothing wakes.
+- **`Heap.read_steps` fails for a pruned execution.** With an empty answer, a worker that was away for a long time would take the execution for a new one, and repeat its calls. TypeScript answers with an empty history.
+- The waits for a store that `prune_own_stores` deletes stay registered. The executions wake, find a new store, and don't record their waits again.
+- **`waiters` also says which executions are needed.** A join registers its wait under its lease, and the wait goes when the join is recorded or the joiner ends. So an execution can be pruned if it has no waiters.
+- `bsqlite` refuses a correlated subquery that is nested, is part of an `OR`, or has a `||`, with `Error.Usage` or `Error.NotFound`. `sql` refuses `PRAGMA` and `EXPLAIN` in a query.
+- There are no receipts of store updates to delete. The step record is the receipt, and a store write checks the lease, so a late delivery can't change a store.
+- **`bsqlite` scans the whole table for an `UPDATE`, unless its condition is a rowid.** Storing the state of an execution took about 10 ms in a table with 4,000 executions, and more with each one that was added. `save_execution` now looks up the rowid first, and pruning 100 executions in a table of 2,200 went from 4.7 s to 0.2 s. An update of a store still has this problem.
+- A tombstone has the same row as its execution. SQLite uses the freed pages again, but the file doesn't get smaller without `VACUUM`.
+- `Stored` also creates the table of the stores, because pruning can delete from it.
+- A file from an earlier version gets the new column when it is opened. All processes that share the file need the new version before one of them prunes.
+
 ### Cancellation
 
 A workflow sees a cancellation as `durable.Stopped.Cancelled`. `Stopped` is an enum now, and its other variant is `Stopped.Waiting`, which a workflow still never catches.
@@ -261,7 +289,7 @@ A cancellation in branches follows the TypeScript docs:
 - A start checks the lease, so a worker that lost the execution can't start a child. TypeScript doesn't check this.
 - There is no `call` with `detached`. Use `start_detached` and `join`.
 - A `linear` handle for a child was an idea in SCOPE.md. We don't have one, because a parent can leave a child that isn't detached without a join, as in `holdSeats` in the docs.
-- `JOIN_TARGET_PRUNED` belongs to area H.
+- The checker prunes a target only before the first wait for it, because a wait keeps the target.
 - `std.sys.Random.Fixed` gives the same bytes to each call, so two executions without an ID get the same one. A test that starts children needs `durable.Random.Sequence`.
 
 ### Stores
@@ -329,7 +357,9 @@ These TypeScript cases are missing. Those of D, E and F can be written now that 
 
 - **D:** the waiters of stores, and the store update of a stale lease.
 - **F:** `start`, joins, `recordCancellation`, a cancellation of a diverged execution, and lists of cancelled executions.
-- **D, E, F and H:** the suites for stores, effects, joins, cancellation and retention.
+- **D, E and F:** the suites for stores, effects, joins and cancellation.
+
+The suite for retention has no cases for a pass that stops between a tombstone and its cleanup, because both are one write.
 
 The suite found these mistakes in the runtime, which are fixed:
 

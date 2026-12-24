@@ -7,15 +7,24 @@ pub layer Runtime: durable_http.Executions needs { durable.Executions } {
         admit_to_runtime(request)?
     }
     fn get(execution_id: str) -> Option<durable_http.Found> fails { durable.Infrastructure } {
-        let found = durable.Executions.poll(execution_id)? ?? return .None
-        .Some(found_of(found))
+        let found = durable.Executions.poll(execution_id) catch {
+            durable.ExecutionPruned { tombstone } => return .Some(.Pruned(tombstone_of(tombstone))),
+            _ => ?,
+        }
+        let e = found ?? return .None
+        .Some(found_of(e))
     }
     fn list(workflow_id: Option<str>, query: durable_http.ListQuery) -> durable_http.Page fails { durable.Infrastructure } {
         list_runtime(workflow_id, query)?
     }
     fn cancel(execution_id: str, reason: Option<str>, force: bool) fails { durable_http.UnknownExecution, durable.Infrastructure } {
         let options = durable.CancelOptions { reason: reason.clone(), force }
-        let _ = durable.Executions.cancel(execution_id, options)? ?? fail durable_http.UnknownExecution {}
+        let found = durable.Executions.cancel(execution_id, options) catch {
+            // The routes read the tombstone next.
+            durable.ExecutionPruned { .. } => return,
+            _ => ?,
+        }
+        let _ = found ?? fail durable_http.UnknownExecution {}
     }
     fn clear_divergence(execution_id: str) -> bool fails { durable_http.UnknownExecution, durable.Infrastructure } {
         durable.Executions.clear_divergence(execution_id)? ?? fail durable_http.UnknownExecution {}
@@ -48,6 +57,7 @@ priv fn admit_to_runtime(request: durable_http.Admission) -> durable_http.Admitt
 priv fn rejection_of(code: durable.TriggerErrorCode) -> durable_http.RejectionCode {
     match code {
         .ExecutionIdConflict => .IdConflict,
+        .ExecutionPruned => .Pruned,
         .ExecutionRequestMismatch => .RequestMismatch,
         .IdempotentTriggerRequiresId => .IdRequired,
         .InvalidExecutionEvent => .InvalidEvent,
@@ -58,22 +68,49 @@ priv fn list_runtime(workflow_id: Option<str>, query: durable_http.ListQuery) ->
     let status: Option<durable.Status> = match query.status {
         .None => .None,
         .Some(.Is(status)) => .Some(status),
-        // The runtime doesn't prune executions yet.
-        .Some(.Pruned) => return durable_http.Page { executions: [], next: .None },
+        .Some(.Pruned) => return list_tombstones(workflow_id, query)?,
     }
     let page = durable.Executions.list(.{
         workflow_id: workflow_id.clone(),
         status,
         diverged: query.diverged,
-        cursor: if query.before is .Some(sequence) { .Some("$sequence") } else { .None },
+        cursor: cursor_of(query),
         limit: query.limit,
     }) catch {
         // A sequence that is too large to store. No execution comes after it.
         durable.ListRequestError { .. } => return durable_http.Page { executions: [], next: .None },
         _ => ?,
     }
-    let next: Option<u64> = if page.cursor is .Some(text) { try std.num.parse_u64(text) } else { .None }
-    durable_http.Page { executions: [found_of(e) for e in page.executions], next }
+    durable_http.Page { executions: [found_of(e) for e in page.executions], next: sequence_of(page.cursor) }
+}
+
+priv fn cursor_of(query: durable_http.ListQuery) -> Option<str> {
+    if query.before is .Some(sequence) { .Some("$sequence") } else { .None }
+}
+
+priv fn sequence_of(cursor: Option<str>) -> Option<u64> {
+    if cursor is .Some(text) { try std.num.parse_u64(text) } else { .None }
+}
+
+priv fn list_tombstones(workflow_id: Option<str>, query: durable_http.ListQuery) -> durable_http.Page needs { durable.Executions } fails { durable.Infrastructure } {
+    // A diverged execution hasn't ended, so it is never pruned.
+    if query.diverged == .Some(true) {
+        return durable_http.Page { executions: [], next: .None }
+    }
+    let page = durable.Executions.list_pruned(.{ workflow_id: workflow_id.clone(), cursor: cursor_of(query), limit: query.limit }) catch {
+        durable.ListRequestError { .. } => return durable_http.Page { executions: [], next: .None },
+        _ => ?,
+    }
+    durable_http.Page { executions: [durable_http.Found.Pruned(tombstone_of(t)) for t in page.executions], next: sequence_of(page.cursor) }
+}
+
+priv fn tombstone_of(t: durable.Tombstone) -> durable_http.Tombstone {
+    durable_http.Tombstone {
+        execution_id: t.execution_id.clone(),
+        workflow_id: t.workflow_id.clone(),
+        terminal_status: t.terminal_status,
+        pruned_at: t.pruned_at,
+    }
 }
 
 priv fn found_of(e: durable.Execution) -> durable_http.Found {

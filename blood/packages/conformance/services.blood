@@ -22,7 +22,7 @@ pub service Wakes {
 /// The same data, seen through another connection.
 pub service Peer {
     fn trigger(trigger: durable.Trigger) -> durable.TriggerAck fails { durable.TriggerError, durable.Infrastructure }
-    fn poll(execution_id: str) -> Option<durable.Execution> fails { durable.Infrastructure }
+    fn poll(execution_id: str) -> Option<durable.Execution> fails { durable.ExecutionPruned, durable.Infrastructure }
     fn list(request: durable.ListRequest) -> durable.ExecutionPage fails { durable.ListRequestError, durable.Infrastructure }
     fn clear_divergence(execution_id: str) -> Option<bool> fails { durable.Infrastructure }
     fn claim_due(request: durable.ClaimRequest) -> durable.Claimed fails { durable.Infrastructure }
@@ -33,7 +33,7 @@ pub service Peer {
 /// Makes the storage around it the peer of a storage that is provided further inside.
 pub layer Peer.Outer: Peer needs { durable.Executions, durable.Leases, durable.Heap } {
     fn trigger(trigger: durable.Trigger) -> durable.TriggerAck fails { durable.TriggerError, durable.Infrastructure } { durable.Executions.trigger(trigger)? }
-    fn poll(execution_id: str) -> Option<durable.Execution> fails { durable.Infrastructure } { durable.Executions.poll(execution_id)? }
+    fn poll(execution_id: str) -> Option<durable.Execution> fails { durable.ExecutionPruned, durable.Infrastructure } { durable.Executions.poll(execution_id)? }
     fn list(request: durable.ListRequest) -> durable.ExecutionPage fails { durable.ListRequestError, durable.Infrastructure } { durable.Executions.list(request)? }
     fn clear_divergence(execution_id: str) -> Option<bool> fails { durable.Infrastructure } { durable.Executions.clear_divergence(execution_id)? }
     fn claim_due(request: durable.ClaimRequest) -> durable.Claimed fails { durable.Infrastructure } { durable.Leases.claim_due(request)? }

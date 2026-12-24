@@ -43,6 +43,7 @@ pub struct Suite {
 pub enum Area {
     Executions
     Replay
+    Retention
 }
 
 @derive(Copy, Eq)
