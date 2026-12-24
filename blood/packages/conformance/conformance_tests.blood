@@ -1,6 +1,6 @@
 namespace durable_conformance
 
-priv layer Wakes.InSql: Wakes needs { sql.Db, durable.Clock } {
+priv layer SqlWakes: Wakes needs { sql.Db, durable.Clock } {
     fn request_wake(execution_id: str, at: u64) -> bool fails { durable.Infrastructure } {
         let now = durable.Clock.now()
         try { sql.tx_write { tx => durable.wake_execution(tx, execution_id, at, now)? }? } catch { e => fail durable.storage_failed(e) }
@@ -15,22 +15,68 @@ test "the runtime on a file keeps the guarantees for executions" {
         while suite.next() is .Some(n) {
             let file = std.path.join(dir.path(), "$n.db")
             provide { durable_sqlite.File(file, .{}), durable.Clock.Manual, durable.Stored, Peer.Outer } {
-                provide { durable_sqlite.File(file, .{}), durable.Stored, Wakes.InSql } { suite.run_executions() }
+                provide { durable_sqlite.File(file, .{}), durable.Stored, SqlWakes } { suite.run_executions() }
             }
         }
         suite.check()
     }
 }
 
-test "the runtime in memory keeps the guarantees for executions" {
+test "the runtime on a file keeps the guarantees for replay" {
     provide { std.sys.Host } {
-        let suite = executions(.{ restarts: false })
-        while suite.next() is .Some(_) {
-            provide { durable_sqlite.Memory, durable.Clock.Manual, durable.Stored, Wakes.InSql } {
-                provide { Peer.Outer } { suite.run_executions() }
+        let dir = std.r#test.TempDir.with_prefix("durable-conformance")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let suite = replay(.{})
+        while suite.next() is .Some(n) {
+            let file = std.path.join(dir.path(), "$n.db")
+            provide { durable_sqlite.File(file, .{}), durable.Clock.Manual, durable.Stored, Peer.Outer } {
+                provide { durable_sqlite.File(file, .{}), durable.Stored, SqlWakes } { suite.run_replay() }
             }
         }
         suite.check()
-        assert suite.skipped().len() == 4
+    }
+}
+
+test "the runtime in memory keeps the guarantees" {
+    provide { std.sys.Host } {
+        let first = executions(.{ restarts: false })
+        while first.next() is .Some(_) {
+            provide { durable_sqlite.Memory, durable.Clock.Manual, durable.Stored, SqlWakes } {
+                provide { Peer.Outer } { first.run_executions() }
+            }
+        }
+        first.check()
+        assert first.skipped().len() == 4
+
+        let second = replay(.{ restarts: false })
+        while second.next() is .Some(_) {
+            provide { durable_sqlite.Memory, durable.Clock.Manual, durable.Stored, SqlWakes } {
+                provide { Peer.Outer } { second.run_replay() }
+            }
+        }
+        second.check()
+        assert second.skipped().len() == 1
+    }
+}
+
+priv const TASKS: u64 = 4
+
+priv fn enter_on_file(path: str, contest: Contest) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { durable.Infrastructure } {
+    try {
+        provide { durable_sqlite.File(path, .{}), durable.Clock.System, durable.Stored } { contest.enter() }
+    } catch {
+        durable.Infrastructure { message } => fail durable.Infrastructure { message },
+        e => fail durable.storage_failed(e),
+    }
+}
+
+test "several connections to a file share out the work" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("durable-conformance")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "contest.db")
+        let contest = Contest.new(TASKS)
+        let _ = std.tasks.all_n(TASKS, TASKS) { _ => try enter_on_file(path, contest) }
+        Contest.check(move contest)
     }
 }
