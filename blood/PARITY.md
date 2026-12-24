@@ -168,11 +168,15 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 
 | TypeScript | Blood | Status |
 |---|---|---|
-| `registerExecutionClientConformance` | `durable_conformance.executions(.{})` | Works. The cases for stores and child workflows are missing |
-| `registerReplayStabilityClientConformance` | `durable_conformance.replay(.{})` | Works. The cases for cancellation are missing |
-| `registerStoreClientConformance`, `registerEffectClientConformance`, `registerJoinClientConformance`, `registerCancellationClientConformance`, `registerRetentionClientConformance` | None | Missing. All but retention can be written now |
+| `registerExecutionClientConformance` | `durable_conformance.executions(.{})` | Works. The cases for the waiters of stores are in `stores`, and those for `start` are in `children` |
+| `registerReplayStabilityClientConformance` | `durable_conformance.replay(.{})` | Works. The cases for cancellation are in `cancellation` |
+| `registerStoreClientConformance` | `durable_conformance.stores(.{})` | Works |
+| `registerEffectClientConformance` | `durable_conformance.effects(.{})` | Works |
+| `registerJoinClientConformance` | `durable_conformance.children(.{})` | Works |
+| `registerCancellationClientConformance` | `durable_conformance.cancellation(.{})` | Works |
+| `registerRetentionClientConformance` | None | Missing |
 | `create` | A loop in the test that opens the storage that `Suite.next` asks for | Works |
 | `createPeer` | The layer `Peer.Outer` | Works |
 | `restart` | `Suite.next` asks for the same storage again | Works. `Options.restarts` turns it off |
-| `failStartCommits`, `failEffectWatches`, `failExecutionWrites` | None | Missing. They belong to the cases that are missing |
-| No equivalent | `durable_conformance.Contest`, for connections that work at the same moment | Works |
+| `failStartCommits`, `failEffectWatches`, `failExecutionWrites` | A layer for the service `durable_conformance.Faults` | Works |
+| No equivalent | `durable_conformance.Contest` and `StateContest`, for connections that work at the same moment | Works |
