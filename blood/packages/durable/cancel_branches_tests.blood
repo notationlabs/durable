@@ -110,7 +110,7 @@ priv fn swallows(fails_later: bool) -> End<str> needs { Step, Branches, Explorer
 test "a combinator raises the cancellation, whatever its branches make of it" {
     provide { Checker } {
         for fails_later in [false, true] {
-            check(.{}, { => swallows(fails_later) }, { path, end =>
+            check(.{}, { => swallows(fails_later) }, { _path, end =>
                 if end is .Failed(_) || end is .Done("went on") { .Some("the cancellation was lost") } else { .None }
             })
             assert reaches(.{}, { => swallows(fails_later) }, { path, end => end is .Cancelled && count(path, "undo") == 1 })
@@ -272,5 +272,54 @@ test "the reason is known in the branch and after it, on every replay" {
                 _ => .None,
             }
         })
+    }
+}
+
+/// The cleanup of a branch and the cleanup after the combinator both have branches.
+priv fn cleans_up_in_parallel() -> End<()> needs { Step, Branches, Explorer } {
+    try {
+        let _ = Step.all2(
+            { =>
+                Step.delay(10) catch {
+                    Stopped.Cancelled => {
+                        let _ = Step.all2({ => guarded("x", 5)? }, { => act("undo inside")? })?
+                        fail Stopped.Cancelled
+                    },
+                    _ => ?,
+                }
+            },
+            { => Step.delay(20)? },
+        ) catch {
+            Stopped.Cancelled => {
+                let won = Step.race2({ => Step.delay(1)? }, { => Step.delay(50)? })?
+                if won is .First(_) {
+                    act("undo outside")?
+                }
+                fail Stopped.Cancelled
+            },
+            _ => ?,
+        }
+        .Done(())
+    } catch {
+        AllBranchesFailed {} => .Failed("AllBranchesFailed"),
+        Stopped.Waiting => .Stopped,
+        Stopped.Cancelled => .Cancelled,
+    }
+}
+
+test "a cleanup can have branches, which aren't cancelled again" {
+    provide { Checker } {
+        check(.{}, { => cleans_up_in_parallel() }, { path, end =>
+            if count(path, "undo x") > 0 {
+                .Some("the cleanup was cancelled")
+            } else if end is .Cancelled && count(path, "undo outside") != 1 {
+                .Some("the cleanup didn't finish")
+            } else if end is .Failed(_) {
+                .Some("the race of the cleanup was lost")
+            } else {
+                .None
+            }
+        })
+        assert reaches(.{}, { => cleans_up_in_parallel() }, { path, end => end is .Cancelled && count(path, "undo") == 2 && count(path, "do x") == 1 })
     }
 }
