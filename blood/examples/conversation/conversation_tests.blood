@@ -65,7 +65,7 @@ priv fn closes_at_once(
 
 test "the checker finds a message that arrives as the conversation closes" {
     let messages: Vec<str> = ["hello"]
-    let report = provide { durable.Checker, durable.CheckedStores, Customer(messages.clone()), Replies.Checked } {
+    let report = provide { durable.Checker, durable.CheckedStores, Customer(messages), Replies.Checked } {
         durable.explore(.{}, { => closes_at_once.run("7") }, { path, end =>
             if end is .Done(_) && unread(path) > 0 { .Some("closed with an unread message") } else { .None }
         })

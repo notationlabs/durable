@@ -39,11 +39,11 @@
 | `WorkflowRaceError`, `ALL_BRANCHES_FAILED` | `durable.AllBranchesFailed` | Works, but without the errors of the branches |
 | `step.dag` with `node(id, deps, run)` | `durable.Step.graph() { g => .. }?` with `g.node`, `g.after`, `g.after2` and `g.after_all` | Works. Nodes have positions and no IDs |
 | A wait wins against an elapsed delay | The same | Works for each kind of step |
-| Abandoned branches | The same | Works. Their waiters are cleaned up by the areas that add waits |
+| Abandoned branches | The same | Works. Their waits are removed when the step is decided |
 | Unique step keys in branches | Positions such as `3.0.1` | Not needed |
-| Cancellation in branches | | Missing. It needs area F |
 
-A workflow with branches lists `durable.Branches` in `needs`, and its services are `shareable`.
+A workflow with branches lists `durable.Branches` in `needs`, and its services are `shareable`. `examples/fulfilment` uses a store, a child, an effect and a cancellation in branches.
+
 ## Effects
 
 The Blood version of `chargeOrder` is in `examples/charge`.
@@ -64,6 +64,7 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 | `getEffect`, conflict reports | `durable.Effects.read_effect(id)` | Works |
 | No lookup or payment after a lost lease | None | Missing. See the findings in PLAN.md |
 | No equivalent | `durable.check` tries crashes, unknown outcomes, a lookup that is behind, and a worker that is overtaken | Works |
+
 ## Stores
 
 | TypeScript | Blood | Status |
@@ -91,9 +92,8 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 | TypeScript | Blood | Status |
 |---|---|---|
 | No equivalent | A layer for `durable.Outside` says what changes the stores, and `durable.check` tries it at every point | Works |
-| No equivalent | `durable.check` tries every path | Works for calls, retries, delays, patches and versions |
 | No equivalent | `durable.check` with branches tries each order in which calls can return | Works. See `lost_calls` and `merge_orders` in `CheckOptions` for its limits |
-| No equivalent | `durable.check` tries every path | Works for calls, retries, delays, patches, versions, children and cancellation |
+| No equivalent | `durable.check` tries every path | Works for each kind of step, also in branches, and for cancellations |
 | No equivalent | `durable.upgrade` tries a deploy at every point | Works for the same steps |
 
 ## Runtime
@@ -101,7 +101,7 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 | TypeScript | Blood | Status |
 |---|---|---|
 | `SqliteRuntime` | The layers `durable_sqlite.File(path, .{})` and `durable.Stored` | Works, also with several processes on the same file |
-| `MemoryRuntime` | The layers `durable_sqlite.Memory` and `durable.Stored` | Works. The database belongs to one task |
+| `MemoryRuntime` | The layers `durable_sqlite.Memory` and `durable.Stored` | Works. Threads can share it |
 | `ExecutionDispatcher` | `durable.Dispatcher`, and `durable.dispatch_due` for tests | Works. It polls, and has no wakes |
 | `concurrency`, `pollInterval`, `leaseDuration`, `renewInterval`, `maxExpiredDeliveries`, `filter` | The same options in `DispatcherOptions` | Works. A filter can also name workflows |
 | `abortGracePeriod`, worker processes | No equivalent | Missing. Blood waits for its tasks |
@@ -144,7 +144,7 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 | Propagation to children, `source` | The same | Works |
 | `execution.cancellation` | The same | Works |
 | `WorkflowCancelledError` from a wait helper | `RunOutcome.Cancelled` and `NoResult.Cancelled`, with the reason and the source | Works |
-| Cancellation inside `step.all`, `step.race`, `step.dag` | None | Area G. See the plan |
+| Cancellation inside `step.all`, `step.race`, `step.dag` | The same | Works. Each branch cleans up, and then the combinator raises the cancellation |
 | No equivalent | The checker cancels at every step, also after a call that wasn't recorded | Works |
 | No equivalent | The model of the lease protocol also cancels, with and without force | Works |
 

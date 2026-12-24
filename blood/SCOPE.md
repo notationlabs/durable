@@ -10,7 +10,9 @@ The code in this folder is a prototype on Blood 0.0.19. [What we tested](#what-w
 
 | Folder | Contents |
 |---|---|
-| `packages/durable` | The derives, the journal and the checker |
+| `packages/durable` | The derives, the steps, the runtime and the checker |
+| `packages/db`, `packages/sqlite` | The connection that threads share, and SQLite behind it |
+| `packages/http`, `packages/server` | The HTTP routes and client, and the routes over the runtime |
 | `examples/orders` | An order with a refund, planted mistakes, and new versions of the workflow |
 | `examples/expense` | A claim with a manager's decision |
 | `examples/charge` | The Blood version of `chargeOrder`, which looks up a payment before it makes it again |
@@ -21,6 +23,7 @@ The code in this folder is a prototype on Blood 0.0.19. [What we tested](#what-w
 | `examples/deploy` | The Blood version of `deploySite`, with a poll and a delay |
 | `examples/checkout` | The branches in the TypeScript docs: calls that run together, races and deadlines |
 | `examples/cloud` | The step graphs in the TypeScript docs |
+| `examples/fulfilment` | An order with a store, a child, an effect and a cancellation in branches |
 | `examples/seats` | The Blood version of `holdSeats`, with its cleanup after a cancellation |
 | `examples/shipping` | Orders that start a shipment as a child, and wait for it |
 | `examples/stability` | The versions and patches of `placeOrder` from the TypeScript docs |
@@ -260,15 +263,13 @@ These parts of Durable carry over as designs. The code is new.
 
 | Part | Plan in Blood |
 |---|---|
-| Heap | `Journal`, a service with SQLite and in-memory layers |
-| Leases and fencing tokens | The same protocol |
+| Heap | Done. `Heap`, a service over SQLite in a file or in memory |
+| Leases and fencing tokens | Done, with the same protocol |
 | Dispatcher | `std.tasks`, with `Tasks.Deterministic` in tests |
-| `step.delay`, `when`, `take` | Operations on a `Time` service and on store services |
-| `step.effect` | A derive for services that can look up an earlier call |
+| `step.delay`, `when`, `take` | Done. `Step.delay`, and the operations of a store |
 | `step.all`, `step.race`, `step.dag` | Done, in `branches.blood`. Each branch has its own positions, below that of the combinator |
 | `step.effect` | Done. `effect:` and `lookup:` on an operation of a service |
-| `step.all`, `step.race` | A Durable combinator. Position is not a stable identity when calls run in parallel, so each branch needs its own part of the journal |
-| Child workflows | A service. A `linear` handle could make the compiler reject a parent that neither joins nor detaches a child |
+| Child workflows | Done, with typed functions from `durable.Child` |
 | Conformance suite | A `pkg/verify` model that each runtime is tested against |
 
 The lease protocol is a good use of the model checker in Durable itself. It is small, it has real races, and the result also helps the TypeScript version. If the model finds a bad interleaving, we can add it to `packages/runtime-conformance`.
@@ -287,28 +288,19 @@ Run `blood test` in this folder. All of the tests pass.
 We checked the messages of the derives by hand, because code that does not compile cannot be a test here.
 
 - Delays, retries, versions and patches work in deliveries on an in-memory heap, and in the checker.
-
 - Calls in branches overlap in real time, and a delivery after a crash repeats only the calls without a record.
 
-**Not tested:** stores, child workflows, SQLite, leases, and more than one worker.
-**Not tested:** calls in parallel and stores.
-**Not tested:** calls in parallel, child workflows, SQLite, leases, and more than one worker.
+- Stores, effects, child workflows and cancellations work in branches, in the checker and on SQLite with the calls on threads.
+- Workers that are killed at random moments finish their orders, with four processes on one file.
+- An execution can be started, observed and cancelled over HTTP while a worker in the same program runs it.
+
+**Not tested:** retention, and any storage except SQLite.
 
 **A limit of Blood that we found:** a clone of a generic value counts as a borrow of it. The transition function form needs a `snapshot` method in each workflow because of this. The main form does not, because its journal is not generic.
 
 ## Plan
 
-First we finish the programming model:
-
-1. **Waits.** Delays, deadlines, and messages from outside, with the checker trying each order in which they can arrive.
-2. **Safe changes.** A way to keep old behaviour for executions in progress, checked by `durable.upgrade`.
-3. **Exactly-once calls.** Durable supplies the idempotency key, and a service can look up an earlier call.
-4. **Branches and child workflows.** Each branch needs its own part of the journal.
-
-Then we build the runtime:
-
-5. **Model the lease protocol**, and check that a worker with an old token cannot change an execution.
-6. **Build the in-memory and SQLite runtimes.** First test whether `sql.sqlite` is safe with several worker processes.
+[PLAN.md](PLAN.md) lists the areas of work and what each one found. [PARITY.md](PARITY.md) compares each part with TypeScript. Retention, a conformance suite, the Blood version of the docs, and Cloudflare are left.
 
 ## Open questions
 

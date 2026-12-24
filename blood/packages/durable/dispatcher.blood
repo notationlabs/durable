@@ -39,7 +39,7 @@ priv fn DispatcherOptions.is_valid(o: DispatcherOptions) -> bool {
 /// let _ = std.tasks.all_n(dispatcher.tasks(), dispatcher.tasks()) { task => try serve(path, dispatcher, task) }?
 ///
 /// fn serve(path: str, dispatcher: durable.Dispatcher, task: u64) needs { .. } fails { .. } {
-///     provide { durable_sqlite.File(path), durable.Stored, durable.Step.Live, App } { dispatcher.run(task) }
+///     provide { durable_sqlite.File(path, .{}), durable.Clock.System, durable.Stored, durable.Step.Live, App } { dispatcher.run(task) }
 /// }
 /// ```
 ///

@@ -76,8 +76,9 @@ Put what the step needs from outside in a service. The runtime has a layer for i
 
 - The checker's layer calls `durable.ask(Question { .. })?` with every way in which the service can answer. The checker continues once for each of them.
 - `takes_effect: true` also makes the checker try a worker that dies after the call and before the record.
-- The checker cancels the execution before each step, and after each record.
-- A delivery that waits with `Wake.Never` is made again after it has recorded something, because something else can wake it.
+- The checker cancels the execution at the start, after each record and after each crash. If a combinator receives the cancellation, it also tries a worker that dies before every branch has its record.
+- A delivery that waits with `Wake.Never` is made again after it has recorded something, because something else can wake it. So is one that changed the `World`, because a branch can change what another one waits for.
+- A question about a wait has `looks: true`. An elapsed delay in another branch then lets the wait answer first.
 - `Checker.Trial` has a clock. When a delivery waits, the checker moves the clock to the end of the wait.
 - A layer that has a state of its own keeps it as text in the service `World`. The checker goes back to the right state on each path, and gives it to the rules in `path.world`.
 - Add the layer to the bundle `durable.Checker` if every test needs it.
@@ -88,7 +89,10 @@ Put what the step needs from outside in a service. The runtime has a layer for i
 
 - Services that a workflow with branches uses have to be `shareable`, and so do their layers. A layer can't keep a `view` of its state. It takes a `move` parameter, and the caller passes `store.share()`.
 - Call `Step.before_call(step)?` before you make a call that can be slow. In a branch it raises `Stopped`, and the call is then made on a thread of its own. Without it, the step works, but the other branches wait for it.
-- Call `Step.give_way(step)?` if the step would only win a race because time has passed, as `delay.blood` does.
+- Call `Step.give_way(step)?` if the step would only win a race because time has passed, as `delay.blood` does. The deadlines of joins and store waits do this too.
+- A layer of the checker that calls `durable.ask` has to pass `Stopped` on. In a branch it ends only that branch, so it must not become an `Infrastructure` failure.
+- A layer of the checker that decides not to ask, because of what another branch did, calls `Step.drop_claim()`.
+- The runtime removes a wait when its step is done, or when a combinator around it is. A kind of step needs no code for this.
 - `durable.ask` works in a branch. The checker then has open questions from several branches, and tries each order in which they can be answered.
 - A delivery can run the workflow several times. A step that has waited isn't asked again until the next delivery.
 
@@ -96,7 +100,7 @@ Put what the step needs from outside in a service. The runtime has a layer for i
 
 ### How branches affect the checker
 
-The checker tries each order in which the calls of branches can return. These are the points for `all_of` with one call in each branch, in a release build on a busy computer:
+The checker tries each order in which the calls of branches can return. These are the points for `all_of` with one call in each branch, as the concurrency area measured them. They are without cancellations:
 
 | Branches | One result, no crash | One result, one crash | Two results, no crash | Two results, one crash | Two results, one crash, `merge_orders: false` |
 |---|---|---|---|---|---|
@@ -107,7 +111,20 @@ The checker tries each order in which the calls of branches can return. These ar
 | 5 | 81 | 476 | 1,101 | 5,553 (2 s) | 22,437 (6 s) |
 | 6 | 193 | 1,243 | 4,245 | 22,207 (5 s) | Over the limit of 100,000 |
 
-A branch multiplies the points by about 2.5 if its call has one result, and by about 4 if it has two. A test of a workflow with a list should use two or three items. These defaults of `CheckOptions` limit the proof:
+A branch multiplies the points by about 2.5 if its call has one result, and by about 4 if it has two. A test of a workflow with a list should use two or three items.
+
+The checker with all of the areas has these points for calls with two results, in a release build:
+
+| Branches | No crash | One crash | No crash, with cancellations | One crash, with cancellations |
+|---|---|---|---|---|
+| 2 | 13 | 49 | 28 | 113 |
+| 3 | 61 | 285 | 101 | 546 |
+| 4 | 269 | 1,413 | 370 | 2,379 |
+| 5 | 1,101 | 6,245 (0.13 s) | 1,347 | 9,644 (0.22 s) |
+
+`fulfil` in `examples/fulfilment` has a race and an `all` with a store, a child, an effect and cleanup. It has 5,514 points with the default options (0.9 s), and 14,225 with two crashes (2.7 s).
+
+These defaults of `CheckOptions` limit the proof:
 
 - `merge_orders: true` treats two points as the same if they differ only in the order of earlier calls. The rule still sees each point once, but not each path that continues from it. Set it to `false` for a rule about the order of calls in different branches.
 - `lost_calls: 1` lets a crash lose the record of one call that took effect. With `2`, six branches take 39,575 points and 32 s.
@@ -121,7 +138,7 @@ A branch multiplies the points by about 2.5 if its call has one result, and by a
 - A derive on a workflow only sees the name of a service in `needs`. It can't tell whether the service is an activity, so a service of the app that reads the clock is still accepted.
 - A closure type can only forward `fails E`, so a function can't catch a particular failure of a closure. The runtime calls workflows through the service `Router` for this reason.
 - A generated function infers its `fails` from its body, but only if the value after `fail` is written there as a struct or a variant.
-- Services that several threads use have to be `shareable`, and so does their state. `Step`, `Heap`, `Clock` and `Log` are, and so are the services of a workflow with branches.
+- Services that several threads use have to be `shareable`, and so does their state. All of the services in `durable` that a workflow can reach are, and so are the services of a workflow with branches.
 - A closure that can fail can't run on another thread, and generic code can't catch its failure. So the closures of branches run one after another. Each thread that makes a call runs the whole workflow up to that call, and a failure is raised only in the main run.
 - A derive can't write a closure in 0.0.19 (`not yet: plan expression Closure`). `durable.Workflow` writes a layer for the service `durable.Turns` instead. A derive also has to write each output that it declares, so a workflow without branches gets a `Turns` layer that isn't used.
 - The `fails` row that a derive reads isn't in source order. `durable.Activity` sorts it by name, so that the checker reports the same path in each build.
@@ -153,7 +170,7 @@ An effect is an operation with `effect:` in its `@durable.Activity`. The doc com
 - The checker doesn't test the other guarantees in the docs, which are that a result never changes and that a failure in `fails_on` is permanent. It takes them as given.
 - The checker has one execution. It doesn't try another one that uses the same effect ID.
 - Without `attempts`, the checker lets an effect end one attempt without an answer, because more of them lead to the same state. If something else can happen in the meantime, such as a deadline in another branch, raise `CheckOptions.unknowns`.
-- `explore` skips a point that it reached before in another way, if the execution has effects. A rule must depend on the state in `Path` and not on its `story`.
+- `explore` skips a point that it reached before in another way. A rule must depend on the state in `Path` and not on its `story`.
 
 These differences from TypeScript come from the service:
 
@@ -167,15 +184,17 @@ These differences from TypeScript come from the service:
 - **Several processes can use the same SQLite file safely.** We killed workers at random moments while others wrote to the same file. Every write that a worker saw commit was in the file afterwards. `probes/sqlite/stress.sh` repeats this.
 - **`sql.sqlite` fails when processes open a file at the same moment.** Its busy timeout starts only after the file is open. It also sets `synchronous` to `NORMAL`, so a power failure can undo the last commits. `packages/sqlite` replaces it with a layer that retries the opening and uses `FULL`.
 - **The lease protocol keeps its rules in the model**, and so in TypeScript too, as far as `execution.blood` makes the same transitions. The model has two workers, and up to two crashes or releases and two takeovers of an expired lease. The tests allow only one crash or release, to stay fast. Larger models didn't finish in five minutes.
-- A service that isn't `shareable` can't be used in a task that didn't provide it, and `sql.Db` isn't. So each task of the dispatcher provides its own layers and has its own connection. The app starts the tasks itself, because a function can't pass a closure on to other threads inside a closure of its own.
-- `sql.Db` is the interface to the storage. The runtime in memory is the same code on a SQLite database in memory, and not a separate runtime.
+- **The storage is shared through `durable_db.Connection`.** `sql.Db` isn't `shareable`, so a layer that needs it can't be used by a workflow with branches. The layers of `durable` need a `Connection`, and each operation provides `durable_db.Over`, which makes a `sql.Db` of it. A transaction has the connection to itself.
+- `durable_db` is a package of its own, because `durable` needs the service and `durable_sqlite` is one way to implement it.
+- Each task of the dispatcher still provides its own layers, because `Step.Live` has the state of one delivery. The app starts the tasks itself, because a function can't pass a closure on to other threads inside a closure of its own.
+- `Connection` is the interface to the storage. The runtime in memory is the same code on a SQLite database in memory, and not a separate runtime.
 
 How another area changes an execution together with its own tables:
 
 - Functions in `schema.blood` that take a `sql.Tx` run in the caller's transaction. Open it with `sql.tx_write`, and call them next to your own statements. Call `write_step` or `load_held` first, because they check the lease.
 - `add_waiter(tx, topic, execution_id, position)` registers a wait, and `wake_waiters(tx, topic, now)` wakes everything that waits for the topic. Choose a topic such as `store:<id>`. The topic `ended_topic(id)` is woken when an execution ends. TypeScript has a table for each kind of waiter instead.
 - Register the wait in the same transaction that looks at what it waits for. The lease model shows that a wake is lost otherwise.
-- `create_tables_from` creates the tables of an area.
+- `prepare_tables_from` creates the tables of an area.
 
 These differences from TypeScript come from the runtime:
 
@@ -211,10 +230,23 @@ Payments.received(booking) catch {
 - `cancel` answers with the execution, or `.None` if there is no such execution. TypeScript also says `requested`, which is the same as a status that isn't terminal.
 - A diverged execution keeps the request, and receives it after the divergence is cleared. A forced cancellation ends it at once. This is the same as in TypeScript.
 
-What the combinators of area G have to do:
+A cancellation in branches follows the TypeScript docs:
 
-- The step of a combinator must not receive the cancellation itself, so `Replay.is_cancelled_at` has to answer `false` for it.
-- `delivered_at` is set by the first branch that receives the cancellation. If the worker dies before the next branch has its record, the next delivery wouldn't cancel that branch. One way to solve this is an attempt at the combinator's step that has `cancelled` and isn't `done`. While it is the latest attempt, each branch without a cancelled record receives the cancellation at its next step.
+- Each branch that isn't finished receives the cancellation at its own next step. When all of them have ended, the combinator raises `Stopped.Cancelled`, whatever the branches returned or raised. A combinator that was decided before replays as usual, and the step after it receives the cancellation.
+- **The first branch also marks the outermost combinator**, with an attempt that has `cancelled` and isn't `done`. `delivered_at` is set only once, so after a crash the mark is what tells the next delivery to cancel the other branches.
+- The decision of the combinator is recorded as `Cancelled`. A replay raises the cancellation and runs the branches again, so that the code after it can use the variables that they set.
+- A graph starts no node after a dependency that received the cancellation, also if the dependency caught it and returned.
+- `Step.cancellation()` is about the branch that asks. It is `.None` in a branch that hasn't received the cancellation yet.
+- A cancellation ends the wait for the outcome of an effect, and not the operation. The cleanup has to work without knowing the outcome, as `Insurer.revoke` does in `examples/fulfilment`.
+
+### Where the areas meet
+
+- An effect notes in the delivery that it has begun. A workflow with branches runs several times in a delivery, and a later run would otherwise take the effect for one that a dead worker had begun, and look it up.
+- An effect isn't a wait that wins against an elapsed delay. A race between an effect and a delay ends when the delay does, and the operation can still happen.
+- An answer to an effect can come after its race is decided. The wait that the call then records is removed in the same write, so it wakes nothing.
+- A deadline and a wait in two branches look at the store one after the other. Something that happens between the two looks is missed, as in TypeScript. A wait that is over when the delivery starts wins.
+- `path.records` has the records from before the last delivery, and `path.world` has the state after it.
+- A cancellation counts as one more way to go on, so the checker visits more points than before. `examples/expense` has 6 points without cancellations. With them it has 12, because the execution can be cancelled at the start and after each of the 5 records.
 
 ### Children
 
@@ -271,8 +303,7 @@ The server differs from `createRoutes` in these ways:
 - If storage fails while a `/wait` is open, the response is `timed-out` with the last known view, and the error is logged. The status `200` was sent before the wait. The client repeats the request, and gets the `500` if storage still fails.
 - An open wait only sees an outcome when it next reads the execution, after `poll_interval` at most. The equivalent of passing `invoker` needs a signal from the runtime.
 - Middleware is a layer that wraps `Trigger` or `Observation`. A program that doesn't choose an `Observation` layer doesn't compile, so the startup warning isn't needed. A policy calls `Executions.get` instead of `load()`.
-- `packages/server` connects the routes to the runtime. `durable_sqlite.Connection` is a shareable service with one connection, and the layer `Over` makes a `sql.Db` of it wherever one is needed. Each operation of `durable_server.Runtime` provides `Over` and `durable.OpenStored`, which do nothing when they are provided. It is a package of its own, so that a program with only the HTTP client doesn't depend on SQLite.
-- `/cancel` answers `500` for an active execution of the runtime. `cancel_in_runtime` in `packages/server` is the place for area F.
+- `packages/server` connects the routes to the runtime, over any layer for `durable.Executions`.
 - The params of an execution have to be an object in the runtime. A trigger without params gets `{}`, and one with a list or a number gets `400`.
 - Policies and storage calls run on the server's only thread, so a slow call delays all requests.
 - The server closes the connection after each wait that it held open. It refuses a body larger than 1 MiB with `413`, unless `ServerConfig` says otherwise.
