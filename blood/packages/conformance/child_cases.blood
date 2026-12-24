@@ -1,0 +1,566 @@
+namespace durable_conformance
+
+// The cases of packages/runtime-conformance/src/join.ts, and those for `start` in
+// execution.ts.
+
+@derive(Copy, std.Enum)
+priv enum ChildCase {
+    @std.Name(text: "start: a repeated start answers with the same child")
+    StartIsRepeated
+    @std.Name(text: "start: each step of each parent starts a child of its own")
+    EachStepStarts
+    @std.Name(text: "start: a child is due at once, and has its parent and the context of it")
+    ChildIsAdmitted
+    @std.Name(text: "start: a repeat can have its params in another form")
+    ParamsInOtherForm
+    @std.Name(text: "start: another workflow, other params or another detached option is refused")
+    OtherChild
+    @std.Name(text: "start: a child without a workflow or without an object as its params is refused")
+    InvalidChild
+    @std.Name(text: "start: a repeat finds a child that has ended")
+    StartAfterEnd
+    @std.Name(text: "start: a stale lease can't start a child")
+    StaleStart
+    @std.Name(text: "start: a start that fails leaves nothing behind")
+    StartIsWhole
+    @std.Name(text: "start: a list has the children too")
+    ChildIsListed
+    @std.Name(text: "start: starts and parents stay after a restart")
+    StartAfterRestart
+    @std.Name(text: "join: a join of an execution that has ended has its outcome, and waits for nothing")
+    JoinEnded
+    @std.Name(text: "join: a join of an unknown execution says so, and waits for nothing")
+    JoinMissing
+    @std.Name(text: "join: a join of an execution that has not ended waits, whatever its status")
+    JoinActive
+    @std.Name(text: "join: a repeated join wakes once")
+    RepeatedJoin
+    @std.Name(text: "join: the end of an execution wakes all who wait for it")
+    EveryJoinerWakes
+    @std.Name(text: "join: a failure wakes too")
+    FailureWakesJoiner
+    @std.Name(text: "join: the delivery limit wakes too")
+    LimitWakesJoiner
+    @std.Name(text: "join: an execution that only suspends wakes nobody")
+    SuspensionWakesNobody
+    @std.Name(text: "join: an end during the delivery that joins is kept")
+    EndDuringDelivery
+    @std.Name(text: "join: a join and an end at the same time lose no wake")
+    JoinInAnyOrder
+    @std.Name(text: "join: a joiner that has ended isn't woken")
+    EndedJoinerIsNotWoken
+    @std.Name(text: "join: an outcome is stored with the wakes of all joiners, or not at all")
+    EndIsWhole
+    @std.Name(text: "waits: the result of a step ends its join, and no other")
+    ResultEndsJoin
+    @std.Name(text: "waits: a combinator that is decided ends the joins of its branches")
+    CombinatorEndsJoin
+    @std.Name(text: "waits: a result from a stale lease doesn't end the join")
+    StaleResultKeepsJoin
+    @std.Name(text: "waits: a stale lease can't join")
+    StaleJoin
+    @std.Name(text: "durability: a wake from an end stays after a restart")
+    JoinWakeAfterRestart
+    @std.Name(text: "durability: a join stays after a restart")
+    JoinAfterRestart
+}
+
+/// Executions that a workflow starts, and those that it waits for.
+pub fn children(options: Options) -> Suite {
+    new_suite(.Children, [std.Name.name(c) for c in std.Variants.values<ChildCase>()], options)
+}
+
+/// Runs a case of `children` on the storage that `next` asked for.
+pub fn Suite.run_children(mut s: Suite) needs { Runtime, SharedState } {
+    let case = ChildCase.at(case_in(s, .Children)) ?? return
+    let restart = begin_part(s)
+    let done = try run_children_case(case, mut restart)
+    end_part(mut s, restart, if done is .Err(e) { .Some(e.detail.clone()) } else { .None })
+}
+
+priv fn run_children_case(case: ChildCase, mut restart: Restart) needs { Runtime, SharedState } fails { Broken } {
+    match case {
+        .StartIsRepeated => start_is_repeated()?,
+        .EachStepStarts => each_step_starts()?,
+        .ChildIsAdmitted => child_is_admitted()?,
+        .ParamsInOtherForm => params_in_other_form()?,
+        .OtherChild => other_child()?,
+        .InvalidChild => invalid_child()?,
+        .StartAfterEnd => start_after_end()?,
+        .StaleStart => stale_start()?,
+        .StartIsWhole => start_is_whole()?,
+        .ChildIsListed => child_is_listed()?,
+        .StartAfterRestart => start_after_restart(mut restart)?,
+        .JoinEnded => join_ended()?,
+        .JoinMissing => join_missing()?,
+        .JoinActive => join_active()?,
+        .RepeatedJoin => repeated_join()?,
+        .EveryJoinerWakes => every_joiner_wakes()?,
+        .FailureWakesJoiner => failure_wakes_joiner()?,
+        .LimitWakesJoiner => limit_wakes_joiner()?,
+        .SuspensionWakesNobody => suspension_wakes_nobody()?,
+        .EndDuringDelivery => end_during_delivery()?,
+        .JoinInAnyOrder => join_in_any_order()?,
+        .EndedJoinerIsNotWoken => ended_joiner_is_not_woken()?,
+        .EndIsWhole => end_is_whole()?,
+        .ResultEndsJoin => result_ends_join()?,
+        .CombinatorEndsJoin => combinator_ends_join()?,
+        .StaleResultKeepsJoin => stale_result_keeps_join()?,
+        .StaleJoin => stale_join()?,
+        .JoinWakeAfterRestart => join_wake_after_restart(mut restart)?,
+        .JoinAfterRestart => join_after_restart(mut restart)?,
+    }
+}
+
+priv fn ship(params: str) -> durable.ChildRequest {
+    durable.ChildRequest { workflow_id: "ship-order", params: params.clone() }
+}
+
+/// The ID of the child, or `mismatch`, `lost` or `failed`.
+priv fn start(lease: durable.Lease, position: str, child: durable.ChildRequest) -> str needs { durable.Children } fails { Broken } {
+    try { durable.Children.start_child(lease, position, child)? } catch {
+        durable.StartMismatch { .. } => "mismatch",
+        durable.LeaseLost {} => "lost",
+        durable.Infrastructure { .. } => "failed",
+        durable.Stopped.Waiting | durable.Stopped.Cancelled => fail Broken { detail: "a start stopped the workflow" },
+    }
+}
+
+/// Starts a child that wasn't there before, and answers with its ID.
+priv fn start_new(lease: durable.Lease, position: str, child: durable.ChildRequest) -> str needs { durable.Children } fails { Broken } {
+    let id = start(lease, position, child)?
+    if id == "mismatch" || id == "lost" || id == "failed" || id.is_empty() {
+        fail Broken { detail: "the start of a child was answered with `$id`" }
+    }
+    id
+}
+
+priv fn start_on_peer(lease: durable.Lease, position: str, child: durable.ChildRequest) -> str needs { Peer } fails { Broken } {
+    Peer.start_child(lease, position, child) catch { _ => fail Broken { detail: "the peer couldn't start a child" } }
+}
+
+priv fn joined_text(target: durable.JoinTarget) -> str {
+    match target {
+        .Active => "active",
+        .Missing => "missing",
+        .Ended(outcome) => match outcome {
+            .Completed(result) => "completed $result",
+            .Failed(failure) => "failed ${failure.name} ${failure.value}",
+            .Cancelled { reason, source } => "cancelled because of ${reason ?? "nothing"} by ${source ?? "itself"}",
+            _ => "other",
+        },
+    }
+}
+
+priv fn request_to_join(target: str) -> durable.JoinRequest {
+    durable.JoinRequest { execution_id: target.clone(), workflow_id: "workflow" }
+}
+
+/// What the holder of the lease finds when it joins `target`, or `lost`.
+priv fn join(lease: durable.Lease, position: str, target: str) -> str needs { durable.Children } fails { Broken } {
+    let found = try { durable.Children.look(lease, position, request_to_join(target))? } catch {
+        durable.LeaseLost {} => return "lost",
+        durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
+        durable.Stopped.Waiting | durable.Stopped.Cancelled => fail Broken { detail: "a join stopped the workflow" },
+    }
+    joined_text(found)
+}
+
+priv fn join_on_peer(lease: durable.Lease, position: str, target: str) -> str needs { Peer } fails { Broken } {
+    let found = Peer.look(lease, position, request_to_join(target)) catch { _ => fail Broken { detail: "the peer couldn't join" } }
+    joined_text(found)
+}
+
+priv fn expect_join(lease: durable.Lease, target: str, want: str) needs { durable.Children, Peer } fails { Broken } {
+    expect_text(join(lease, "1", target)?, want, "the join of `$target`")?
+    expect_text(join_on_peer(lease, "1", target)?, want, "the join of `$target` for the peer")?
+}
+
+/// Triggers an execution that waits at `position` for the end of `target`.
+priv fn admit_joiner(id: str, position: str, target: str) needs { Runtime, durable.Children } fails { Broken } {
+    admit(id)?
+    let lease = claim_one(id)?
+    expect_text(join(lease, position, target)?, "active", "the join of `$target`")?
+    store(lease, waiting_step(position))?
+    suspend(lease)?
+}
+
+priv fn start_is_repeated() needs { Runtime, SharedState } fails { Broken } {
+    admit("a")?
+    let lease = claim_one("a")?
+    let child = start_new(lease, "1", ship("{\"order\":42}"))?
+    expect_text(start_on_peer(lease, "1", ship("{\"order\":42}"))?, child, "the child when the peer starts it again")?
+    expect_text(start(lease, "1", ship("{\"order\":42}"))?, child, "the child when it is started again")?
+    // The worker died before it recorded the step.
+    give_back(lease)?
+    expect_due(child)?
+    let next = expect_due_in(durable.redelivery_delay(1), "a")?
+    expect_text(start(next, "1", ship("{\"order\":42}"))?, child, "the child in the next delivery")?
+    expect_nothing_due()?
+}
+
+priv fn each_step_starts() needs { Runtime, SharedState } fails { Broken } {
+    admit("a")?
+    admit("b")?
+    let (a, b) = (claim_only("a")?, claim_only("b")?)
+    let ids = ["a", "b", start_new(a, "1", ship("{}"))?, start_new(a, "2", ship("{}"))?, start_new(a, "2.0.1", ship("{}"))?, start_new(b, "1", ship("{}"))?]
+    let different: std.Set<str> = std.Set.new()
+    for id in ids {
+        expect(different.insert(id.clone()), "two executions have the ID `$id`")?
+    }
+    expect_number(claim(100)?.len(), 4, "the number of children that are due")?
+}
+
+priv fn child_is_admitted() needs { Runtime, SharedState } fails { Broken } {
+    expect_answer(durable.Trigger { context: "{\"tenant\":\"acme\"}", ..event("a", "charge-order") }, "accepted", "a trigger")?
+    let lease = claim_one("a")?
+    advance(10)
+    let id = start_new(lease, "3.0.1", ship("{\"order\":42,\"items\":[{\"sku\":\"a\"}]}"))?
+    let child = look_on_peer(id)?
+    expect_text(child.workflow_id, "ship-order", "the workflow of the child")?
+    expect_text(child.params, "{\"items\":[{\"sku\":\"a\"}],\"order\":42}", "the params of the child")?
+    expect_text(child.context, "{\"tenant\":\"acme\"}", "the context of the child")?
+    expect_text(child.status.as_str(), "admitted", "the status of the child")?
+    expect_number(child.admitted_at, durable.Clock.now(), "the time when the child was admitted")?
+    expect(child.parent == .Some(durable.Parent { execution_id: "a", position: "3.0.1", detached: false }), "the child has another parent")?
+    expect(look("a")?.parent.is_none(), "an execution that was triggered has a parent")?
+    let detached = start_new(lease, "4", durable.ChildRequest { detached: true, ..ship("{}") })?
+    expect(look(detached)?.parent is .Some(p) && p.detached, "a detached child isn't marked as one")?
+    let delivered = claim_with(.{ filter: .{ execution_ids: .Some([id.clone()]) } })?
+    expect_text(delivered.deliveries[0].params, child.params, "the params of the delivery")?
+}
+
+priv fn params_in_other_form() needs { Runtime, SharedState } fails { Broken } {
+    admit("a")?
+    let lease = claim_one("a")?
+    let id = start_new(lease, "1", ship("{\"order\":42,\"address\":{\"line\":\"1 High St\",\"city\":\"Leeds\"},\"zero\":0}"))?
+    let again = start(lease, "1", ship("{\"zero\":0.0, \"address\":{\"city\":\"Leeds\",\"line\":\"1 High St\"},\"order\":4.2e1}"))?
+    expect_text(again, id, "the child when its params are in another form")?
+    expect_due(id)?
+}
+
+priv fn other_child() needs { Runtime, SharedState } fails { Broken } {
+    admit("a")?
+    let lease = claim_one("a")?
+    let request = ship("{\"order\":42}")
+    let id = start_new(lease, "1", request)?
+    let receipt = start_new(lease, "2", durable.ChildRequest { detached: true, ..request.clone() })?
+    let before = look(id)?
+    advance(10)
+    for other in [
+        durable.ChildRequest { workflow_id: "ship-express", ..request.clone() },
+        ship("{\"order\":43}"),
+        ship("{\"order\":42,\"express\":null}"),
+        ship("{}"),
+        durable.ChildRequest { detached: true, ..request.clone() },
+    ] {
+        expect_text(start(lease, "1", other)?, "mismatch", "the start of another child")?
+    }
+    expect_text(start(lease, "2", request)?, "mismatch", "the start of a child that isn't detached any more")?
+    expect_unchanged(before)?
+    expect_text(start(lease, "1", request)?, id, "the child of the first request")?
+    expect_text(start(lease, "2", durable.ChildRequest { detached: true, ..request.clone() })?, receipt, "the detached child")?
+    expect_number(claim(100)?.len(), 2, "the number of children that are due")?
+}
+
+priv fn invalid_child() needs { Runtime, SharedState } fails { Broken } {
+    admit("a")?
+    let lease = claim_one("a")?
+    for other in [ship("[1,2]"), ship("null"), ship("\"params\""), ship("{"), durable.ChildRequest { workflow_id: "", params: "{}" }] {
+        expect_text(start(lease, "1", other)?, "failed", "the start of `${other.workflow_id}` with the params ${other.params}")?
+    }
+    expect_nothing_due()?
+    // The step isn't used up.
+    let id = start_new(lease, "1", ship("{}"))?
+    expect_due(id)?
+}
+
+priv fn start_after_end() needs { Runtime, SharedState } fails { Broken } {
+    admit("a")?
+    let lease = claim_one("a")?
+    let id = start_new(lease, "1", ship("{}"))?
+    settle(claim_one(id)?, .Completed("\"shipped\""))?
+    expect_text(start(lease, "1", ship("{}"))?, id, "a child that has ended")?
+    expect_text(start(lease, "1", ship("{\"order\":1}"))?, "mismatch", "the start of another child")?
+    expect_status(id, "completed")?
+    expect_nothing_due()?
+}
+
+priv fn stale_start() needs { Runtime, SharedState } fails { Broken } {
+    admit("a")?
+    let (stale, current) = take_over("a")?
+    expect_text(start(stale, "1", ship("{}"))?, "lost", "the start with a stale lease")?
+    expect_nothing_due()?
+    let id = start_new(current, "1", ship("{}"))?
+    expect_text(start(stale, "1", ship("{}"))?, "lost", "a repeated start with a stale lease")?
+    expect_due(id)?
+}
+
+priv fn start_is_whole() needs { Runtime, SharedState } fails { Broken } {
+    admit("a")?
+    let lease = claim_one("a")?
+    inject(.NewExecution)?
+    let answer = start(lease, "1", ship("{}"))?
+    repair()?
+    expect_text(answer, "failed", "a start whose write failed")?
+    expect_nothing_due()?
+    expect_listed(.{}, "a")?
+    // Another request for the step is no mismatch, because the first left nothing.
+    let id = start_new(lease, "1", ship("{\"order\":1}"))?
+    expect_due(id)?
+}
+
+priv fn child_is_listed() needs { Runtime, SharedState } fails { Broken } {
+    admit("a")?
+    let id = start_new(claim_one("a")?, "1", ship("{}"))?
+    expect_listed(.{}, "$id a")?
+    expect_listed(.{ workflow_id: .Some("ship-order") }, id)?
+}
+
+priv fn start_after_restart(mut restart: Restart) needs { Runtime, SharedState } fails { Broken } {
+    let .Some(before) = restart.before else {
+        admit("a")?
+        let lease = claim_one("a")?
+        let id = start_new(lease, "1", ship("{\"order\":1}"))?
+        restart.wanted = .Some([id.clone(), shown(look(id)?), "${lease.token}"])
+        return
+    }
+    let id = before[0].clone()
+    let lease = durable.Lease { execution_id: "a", token: std.num.parse_u64(before[2]) ?? 0, expires_at: durable.Clock.now() + LEASE_MS }
+    expect_text(shown(look(id)?), before[1], "the child after a restart")?
+    expect_text(start(lease, "1", ship("{\"order\":1}"))?, id, "the child when it is started again after a restart")?
+    expect_text(start(lease, "1", ship("{\"order\":2}"))?, "mismatch", "the start of another child after a restart")?
+    expect_due(id)?
+}
+
+priv fn join_ended() needs { Runtime, SharedState } fails { Broken } {
+    let _ = admit_ended("completed", .Completed("{\"tracking\":\"TRK-1\"}"))?
+    let _ = admit_ended("failed", .Failed(durable.Failure { name: "Rejected", value: "{\"code\":7}" }))?
+    admit("a")?
+    let lease = claim_one("a")?
+    expect_join(lease, "completed", "completed {\"tracking\":\"TRK-1\"}")?
+    expect_join(lease, "failed", "failed Rejected {\"code\":7}")?
+    suspend(lease)?
+    expect_nothing_due()?
+}
+
+priv fn join_missing() needs { Runtime, SharedState } fails { Broken } {
+    admit("a")?
+    let lease = claim_one("a")?
+    expect_join(lease, "unknown", "missing")?
+    suspend(lease)?
+    // An execution that gets the ID later doesn't wake the joiner.
+    let _ = admit_ended("unknown", .Completed("null"))?
+    expect_nothing_due()?
+}
+
+priv fn join_active() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("suspended")?
+    admit_suspended("running")?
+    let running = deliver_again("running")?
+    for id in ["joins-admitted", "joins-running", "joins-suspended"] {
+        admit(id)?
+    }
+    let joiners = [claim_only("joins-admitted")?, claim_only("joins-running")?, claim_only("joins-suspended")?]
+    admit("admitted")?
+    for (i, target) in [(0u64, "admitted"), (1, "running"), (2, "suspended")] {
+        expect_join(joiners[i], target, "active")?
+        suspend(joiners[i])?
+    }
+    let admitted = claim_one("admitted")?
+    end_with("suspended", .Completed("null"))?
+    expect_due("joins-suspended")?
+    settle(admitted, .Completed("null"))?
+    settle(running, .Completed("null"))?
+    expect_due("joins-admitted joins-running")?
+}
+
+priv fn repeated_join() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("target")?
+    admit_joiner("a", "1", "target")?
+    let lease = deliver_again("a")?
+    expect_join(lease, "target", "active")?
+    suspend(lease)?
+    end_with("target", .Completed("null"))?
+    expect_woken("a")?
+    expect_nothing_due()?
+}
+
+priv fn every_joiner_wakes() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("target")?
+    admit_joiner("a", "1", "target")?
+    admit_joiner("b", "4.1.2", "target")?
+    end_with("target", .Completed("7"))?
+    let leases = claim(100)?
+    expect_text(sorted_ids_of(leases), "a b", "what was woken")?
+    for lease in leases {
+        expect_join(lease, "target", "completed 7")?
+    }
+}
+
+priv fn failure_wakes_joiner() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("target")?
+    admit_joiner("a", "1", "target")?
+    end_with("target", boom())?
+    expect_join(claim_one("a")?, "target", "failed Boom {}")?
+}
+
+priv fn limit_wakes_joiner() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("target")?
+    admit_joiner("a", "1", "target")?
+    let _ = deliver_again("target")?
+    advance(REDELIVER_AFTER)
+    let claimed = claim_with(.{ limit: 100, max_expired_deliveries: .Some(1) })?
+    expect_number(claimed.exhausted.len(), 1, "the number of executions that reached the limit")?
+    let lease = claimed.deliveries.get_cloned(0)
+    let next = if lease is .Some(d) { d.lease.clone() } else { claim_one("a")? }
+    expect_text(next.execution_id, "a", "the execution that was woken")?
+    expect(join(next, "1", "target")?.starts_with("failed DeliveryLimitError "), "the join doesn't show the delivery limit")?
+}
+
+priv fn suspension_wakes_nobody() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("target")?
+    admit_joiner("a", "1", "target")?
+    suspend(deliver_again("target")?)?
+    expect_nothing_due()?
+    settle(deliver_again("target")?, diverged(REPLAY, .None))?
+    expect_nothing_due()?
+}
+
+priv fn end_during_delivery() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("target")?
+    admit("a")?
+    let joiner = claim_one("a")?
+    expect_join(joiner, "target", "active")?
+    store(joiner, waiting_step("1"))?
+    end_with("target", .Completed("null"))?
+    expect_nothing_due()?
+    suspend(joiner)?
+    expect_due("a")?
+}
+
+priv fn join_in_any_order() needs { Runtime, SharedState } fails { Broken } {
+    for i in 0u64..4 {
+        let (target, id) = ("target-$i", "joiner-$i")
+        admit_suspended(target)?
+        let ending = deliver_again(target)?
+        admit(id)?
+        let joiner = claim_one(id)?
+        if i < 2 {
+            let found = if i == 0 { join(joiner, "1", target)? } else { join_on_peer(joiner, "1", target)? }
+            expect_text(found, "active", "a join before the end")?
+            settle(ending, .Completed("$i"))?
+            suspend(joiner)?
+            expect_due(id)?
+        } else {
+            settle(ending, .Completed("$i"))?
+            let found = if i == 2 { join(joiner, "1", target)? } else { join_on_peer(joiner, "1", target)? }
+            expect_text(found, "completed $i", "a join after the end")?
+            suspend(joiner)?
+            expect_nothing_due()?
+        }
+    }
+}
+
+priv fn ended_joiner_is_not_woken() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("target")?
+    admit_joiner("a", "1", "target")?
+    end_with("a", .Completed("null"))?
+    end_with("target", .Completed("null"))?
+    expect_nothing_due()?
+    expect_status("a", "completed")?
+}
+
+priv fn end_is_whole() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("target")?
+    admit_joiner("a", "1", "target")?
+    admit_joiner("b", "1", "target")?
+    let lease = deliver_again("target")?
+    inject(.Execution("b"))?
+    let ended = try { durable.Leases.acknowledge(lease, .Completed("null"))?; true } catch { _ => false }
+    repair()?
+    expect(!ended, "an execution ended, although a part of the write failed")?
+    expect_status("target", "running")?
+    expect_nothing_due()?
+    settle(lease, .Completed("null"))?
+    expect_due("a b")?
+}
+
+priv fn result_ends_join() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("one")?
+    admit_suspended("two")?
+    admit("a")?
+    let lease = claim_one("a")?
+    for (position, target) in [("1", "one"), ("2", "two")] {
+        expect_text(join(lease, position, target)?, "active", "the join of `$target`")?
+    }
+    store(lease, waiting_step("2"))?
+    suspend(lease)?
+    admit_joiner("b", "1", "one")?
+    deliver_step("a", step("1", "ok:"))?
+    end_with("one", .Completed("null"))?
+    expect_woken("b")?
+    end_with("two", .Completed("null"))?
+    expect_woken("a")?
+}
+
+priv fn combinator_ends_join() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("one")?
+    admit_suspended("two")?
+    admit("a")?
+    let lease = claim_one("a")?
+    for (position, target) in [("3.0.1", "one"), ("30.0.1", "two")] {
+        expect_text(join(lease, position, target)?, "active", "the join of `$target`")?
+    }
+    suspend(lease)?
+    deliver_step("a", step("3", "ok:"))?
+    end_with("one", .Completed("null"))?
+    expect_nothing_due()?
+    end_with("two", .Completed("null"))?
+    expect_due("a")?
+}
+
+priv fn stale_result_keeps_join() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("target")?
+    admit_joiner("a", "1", "target")?
+    wake_now("a")?
+    let (stale, current) = take_over("a")?
+    expect(write(stale, step("1", "ok:"))?.is_none(), "a step was stored with a stale lease")?
+    suspend(current)?
+    end_with("target", .Completed("null"))?
+    expect_due("a")?
+}
+
+priv fn stale_join() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("target")?
+    admit("a")?
+    let (stale, current) = take_over("a")?
+    store(current, step("1", "timed-out:"))?
+    suspend(current)?
+    expect_text(join(stale, "1", "target")?, "lost", "a join with a stale lease")?
+    end_with("target", .Completed("null"))?
+    expect_nothing_due()?
+}
+
+priv fn join_wake_after_restart(mut restart: Restart) needs { Runtime, SharedState } fails { Broken } {
+    if restart.before.is_none() {
+        admit_suspended("target")?
+        admit_joiner("a", "1", "target")?
+        end_with("target", .Completed("1"))?
+        restart.wanted = .Some([])
+        return
+    }
+    expect_join(claim_one("a")?, "target", "completed 1")?
+}
+
+priv fn join_after_restart(mut restart: Restart) needs { Runtime, SharedState } fails { Broken } {
+    if restart.before.is_none() {
+        admit_suspended("target")?
+        admit_joiner("a", "1", "target")?
+        restart.wanted = .Some([])
+        return
+    }
+    expect_nothing_due()?
+    end_with("target", .Completed("null"))?
+    expect_due("a")?
+}

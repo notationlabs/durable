@@ -64,6 +64,9 @@ pub enum EffectBegun {
 /// because each of them can be repeated.
 pub shareable service Effects {
     /// Records a pending effect, or answers with what an earlier one has become.
+    ///
+    /// `input` is a JSON object. Equal inputs match, also if their keys are in another
+    /// order. Neither the ID nor the operation can be empty.
     fn begin_effect(effect_id: str, operation: str, input: str) -> EffectBegun fails { Infrastructure }
     /// Records the outcome, and wakes the executions that watch the effect. The
     /// first outcome stays, and is returned.
@@ -97,16 +100,27 @@ pub fn EffectRecord.settle(mut e: EffectRecord, outcome: str, now: u64) -> Settl
         return .First
     }
     let both_failed = !failed_as(first, "ok") && !failed_as(outcome, "ok")
-    if first == outcome || both_failed {
+    if both_failed || is_same_outcome(first, outcome) {
         return .Repeated
     }
     for c in e.conflicts {
-        if c.outcome == outcome {
+        if is_same_outcome(c.outcome, outcome) {
             return .Conflicting
         }
     }
     e.conflicts.push(EffectConflict { outcome: outcome.clone(), reported_at: now })
     .Conflicting
+}
+
+/// Whether two outcomes have equal values. The text can differ, because a `Map` keeps
+/// its keys in the order in which they were added.
+priv fn is_same_outcome(a: str, b: str) -> bool {
+    a == b || comparable_outcome(a) == comparable_outcome(b)
+}
+
+priv fn comparable_outcome(outcome: str) -> str {
+    let (name, value) = split_record(outcome)
+    "$name:${canonical_json(value) ?? value}"
 }
 
 /// Stands for the outcome of an attempt that says nothing for certain. It is never

@@ -87,12 +87,16 @@ priv fn store_settlement(effect_id: str, outcome: str) -> str needs { sql.Db, Cl
 }
 
 priv fn store_begun_effect(effect_id: str, operation: str, input: str) -> EffectBegun needs { sql.Db } fails { Infrastructure } {
+    if effect_id.is_empty() || operation.is_empty() {
+        fail Infrastructure { message: "an effect needs an ID and an operation" }
+    }
+    let sorted_input = canonical_object(input) ?? return fail Infrastructure { message: "the input of an effect must be a JSON object" }
     try {
         sql.tx_write { tx =>
             if load_effect(tx, effect_id)? is .Some(e) {
-                e.begin_again(operation, input)
+                e.begin_again(operation, sorted_input)
             } else {
-                let _ = tx.exec(sql"INSERT INTO effects (effect_id, operation, input, conflicts) VALUES ($effect_id, $operation, $input, '[]')")?
+                let _ = tx.exec(sql"INSERT INTO effects (effect_id, operation, input, conflicts) VALUES ($effect_id, $operation, $sorted_input, '[]')")?
                 EffectBegun.New
             }
         }?

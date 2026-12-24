@@ -234,6 +234,9 @@ priv fn store_child(
     child: ChildRequest,
 ) -> str needs { sql.Db, Clock, std.sys.Random } fails { StartMismatch, LeaseLost, Infrastructure } {
     let params = canonical_object(child.params) ?? return fail Infrastructure { message: "the params of a child must be a JSON object" }
+    if child.workflow_id.is_empty() {
+        fail Infrastructure { message: "the workflow ID of a child must not be empty" }
+    }
     let id = random_id()?
     try {
         sql.tx_write { tx =>

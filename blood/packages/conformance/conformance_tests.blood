@@ -115,3 +115,39 @@ test "the runtime in memory keeps the guarantees for stores" {
         suite.check()
     }
 }
+
+test "the runtime in memory keeps the guarantees for effects" {
+    provide { std.sys.Host } {
+        let suite = effects(.{ restarts: false })
+        while suite.next() is .Some(_) {
+            provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything } {
+                provide { Peer.Outer } { suite.run_effects() }
+            }
+        }
+        suite.check()
+    }
+}
+
+test "the runtime in memory keeps the guarantees for children" {
+    provide { std.sys.Host } {
+        let suite = children(.{ restarts: false })
+        while suite.next() is .Some(_) {
+            provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything } {
+                provide { Peer.Outer } { suite.run_children() }
+            }
+        }
+        suite.check()
+    }
+}
+
+test "the runtime in memory keeps the guarantees for cancellation" {
+    provide { std.sys.Host } {
+        let suite = cancellation(.{ restarts: false })
+        while suite.next() is .Some(_) {
+            provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything } {
+                provide { Peer.Outer } { suite.run_cancellation() }
+            }
+        }
+        suite.check()
+    }
+}

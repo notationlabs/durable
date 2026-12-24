@@ -1,0 +1,530 @@
+namespace durable_conformance
+
+// The cases of packages/runtime-conformance/src/effect.ts.
+
+@derive(Copy, std.Enum)
+priv enum EffectCase {
+    @std.Name(text: "begin: an effect is new once, and each repeat gets its state")
+    BegunOnce
+    @std.Name(text: "begin: a repeat can have its input in another order, and numbers in another form")
+    InputInOtherForm
+    @std.Name(text: "begin: another operation or input is a mismatch, and changes nothing")
+    OtherEffectRequest
+    @std.Name(text: "begin: an effect without an ID, an operation or an object as its input is refused")
+    InvalidEffect
+    @std.Name(text: "settle: the outcome is stored as it was given")
+    OutcomeIsKept
+    @std.Name(text: "settle: an equal outcome in another form is no conflict")
+    EqualOutcome
+    @std.Name(text: "settle: another outcome is reported once, and the first one stays")
+    OtherOutcome
+    @std.Name(text: "settle: each different outcome has its own report")
+    EachConflict
+    @std.Name(text: "settle: a failure is an outcome too")
+    FailureIsPermanent
+    @std.Name(text: "settle: a second failure is no conflict")
+    SecondFailure
+    @std.Name(text: "settle: a result and a failure are a conflict, whichever is first")
+    ResultAndFailure
+    @std.Name(text: "settle: an effect that was never begun is refused, and isn't made")
+    UnknownEffect
+    @std.Name(text: "watch: a settlement wakes each execution that watches")
+    SettlementWakes
+    @std.Name(text: "watch: a failure wakes too")
+    FailureWakes
+    @std.Name(text: "watch: a watch of an effect that has ended wakes at once, each time")
+    LateWatch
+    @std.Name(text: "watch: a repeated watch is registered once")
+    RepeatedWatch
+    @std.Name(text: "watch: a settlement between the look at an effect and the watch still wakes")
+    WatchInAnyOrder
+    @std.Name(text: "watch: a settlement during the delivery that watches is kept")
+    SettledDuringDelivery
+    @std.Name(text: "watch: only the first outcome wakes")
+    RepeatedOutcomeWakesNobody
+    @std.Name(text: "watch: the result of a step ends its watch, and no other")
+    ResultEndsWatch
+    @std.Name(text: "watch: a combinator that is decided ends the watches of its branches")
+    CombinatorEndsWatch
+    @std.Name(text: "watch: a result from a stale lease doesn't end the watch")
+    StaleResultKeepsWatch
+    @std.Name(text: "watch: an execution that has ended isn't woken")
+    EndedIgnoresEffect
+    @std.Name(text: "whole writes: a watch that fails registers nothing, and can be repeated")
+    WatchIsWhole
+    @std.Name(text: "whole writes: an outcome is stored with its wakes, or not at all")
+    SettlementIsWhole
+    @std.Name(text: "durability: a wake from a settlement stays after a restart")
+    EffectWakeAfterRestart
+    @std.Name(text: "durability: effects, conflicts and watches stay after a restart")
+    EffectAfterRestart
+}
+
+/// Operations that must not happen twice, and the executions that wait for them.
+pub fn effects(options: Options) -> Suite {
+    new_suite(.Effects, [std.Name.name(c) for c in std.Variants.values<EffectCase>()], options)
+}
+
+/// Runs a case of `effects` on the storage that `next` asked for.
+pub fn Suite.run_effects(mut s: Suite) needs { Runtime, SharedState } {
+    let case = EffectCase.at(case_in(s, .Effects)) ?? return
+    let restart = begin_part(s)
+    let done = try run_effects_case(case, mut restart)
+    end_part(mut s, restart, if done is .Err(e) { .Some(e.detail.clone()) } else { .None })
+}
+
+priv fn run_effects_case(case: EffectCase, mut restart: Restart) needs { Runtime, SharedState } fails { Broken } {
+    match case {
+        .BegunOnce => begun_once()?,
+        .InputInOtherForm => input_in_other_form()?,
+        .OtherEffectRequest => other_effect_request()?,
+        .InvalidEffect => invalid_effect()?,
+        .OutcomeIsKept => outcome_is_kept()?,
+        .EqualOutcome => equal_outcome()?,
+        .OtherOutcome => other_outcome()?,
+        .EachConflict => each_conflict()?,
+        .FailureIsPermanent => failure_is_permanent()?,
+        .SecondFailure => second_failure()?,
+        .ResultAndFailure => result_and_failure()?,
+        .UnknownEffect => unknown_effect()?,
+        .SettlementWakes => settlement_wakes()?,
+        .FailureWakes => failure_wakes()?,
+        .LateWatch => late_watch()?,
+        .RepeatedWatch => repeated_watch()?,
+        .WatchInAnyOrder => watch_in_any_order()?,
+        .SettledDuringDelivery => settled_during_delivery()?,
+        .RepeatedOutcomeWakesNobody => repeated_outcome_wakes_nobody()?,
+        .ResultEndsWatch => result_ends_watch()?,
+        .CombinatorEndsWatch => combinator_ends_watch()?,
+        .StaleResultKeepsWatch => stale_result_keeps_watch()?,
+        .EndedIgnoresEffect => ended_ignores_effect()?,
+        .WatchIsWhole => watch_is_whole()?,
+        .SettlementIsWhole => settlement_is_whole()?,
+        .EffectWakeAfterRestart => effect_wake_after_restart(mut restart)?,
+        .EffectAfterRestart => effect_after_restart(mut restart)?,
+    }
+}
+
+priv const CHARGE: str = "Payments.charge"
+
+priv const CHARGE_INPUT: str = "{\"amount\":4999,\"currency\":\"usd\"}"
+
+/// `new`, `pending`, `mismatch`, or the outcome.
+priv fn begun_text(begun: durable.EffectBegun) -> str {
+    match begun {
+        .New => "new",
+        .Pending => "pending",
+        .Mismatch => "mismatch",
+        .Ended(outcome) => outcome.clone(),
+    }
+}
+
+priv fn begin_as(id: str, operation: str, input: str) -> str needs { durable.Effects } fails { Broken } {
+    let begun = durable.Effects.begin_effect(id, operation, input) catch { e => fail failed(e) }
+    begun_text(begun)
+}
+
+priv fn begin(id: str) -> str needs { durable.Effects } fails { Broken } { begin_as(id, CHARGE, CHARGE_INPUT)? }
+
+priv fn expect_begun(id: str, want: str) needs { durable.Effects, Peer } fails { Broken } {
+    expect_text(begin(id)?, want, "the answer to the begin of `$id`")?
+    let begun = Peer.begin_effect(id, CHARGE, CHARGE_INPUT) catch { e => fail failed(e) }
+    expect_text(begun_text(begun), want, "the answer to the begin of `$id` for the peer")?
+}
+
+/// Begins an effect that wasn't used before.
+priv fn begin_new(id: str) needs { durable.Effects } fails { Broken } {
+    expect_text(begin(id)?, "new", "the answer to the first begin of `$id`")?
+}
+
+/// Settles an effect, and checks which outcome stays.
+priv fn settle_as(id: str, outcome: str, want: str) needs { durable.Effects } fails { Broken } {
+    let stays = durable.Effects.settle_effect(id, outcome) catch { e => fail failed(e) }
+    expect_text(stays, want, "the outcome of `$id`")?
+}
+
+priv fn settle_first(id: str, outcome: str) needs { durable.Effects } fails { Broken } { settle_as(id, outcome, outcome)? }
+
+priv fn settle_on_peer(id: str, outcome: str, want: str) needs { Peer } fails { Broken } {
+    let stays = Peer.settle_effect(id, outcome) catch { e => fail failed(e) }
+    expect_text(stays, want, "the outcome of `$id` for the peer")?
+}
+
+/// The record of an effect as text, or `none`.
+priv fn effect_text(id: str) -> str needs { durable.Effects } fails { Broken } {
+    let found = durable.Effects.read_effect(id) catch { e => fail failed(e) }
+    if found is .Some(e) { std.json.encode(e) } else { "none" }
+}
+
+priv fn expect_effect(want: durable.EffectRecord) needs { durable.Effects, Peer } fails { Broken } {
+    expect_text(effect_text(want.effect_id)?, std.json.encode(want), "the effect `${want.effect_id}`")?
+    let on_peer = Peer.read_effect(want.effect_id) catch { e => fail failed(e) }
+    expect(on_peer is .Some(found) && found == want, "the peer sees another record of `${want.effect_id}`")?
+}
+
+priv fn charged(id: str, outcome: Option<str>, conflicts: Vec<durable.EffectConflict>) -> durable.EffectRecord {
+    durable.EffectRecord { effect_id: id.clone(), operation: CHARGE, input: CHARGE_INPUT, outcome: outcome.clone(), conflicts: conflicts.clone() }
+}
+
+priv fn conflict(outcome: str, reported_at: u64) -> durable.EffectConflict {
+    durable.EffectConflict { outcome: outcome.clone(), reported_at }
+}
+
+priv fn watch(effect_id: str, execution_id: str, position: str) needs { durable.Effects } fails { Broken } {
+    durable.Effects.watch_effect(effect_id, execution_id, position) catch { e => fail failed(e) }
+}
+
+priv fn watch_on_peer(effect_id: str, execution_id: str, position: str) needs { Peer } fails { Broken } {
+    Peer.watch_effect(effect_id, execution_id, position) catch { e => fail failed(e) }
+}
+
+priv fn begun_once() needs { Runtime, SharedState } fails { Broken } {
+    expect_text(effect_text("pay:42")?, "none", "an effect that wasn't begun")?
+    begin_new("pay:42")?
+    expect_effect(charged("pay:42", .None, []))?
+    expect_begun("pay:42", "pending")?
+    settle_first("pay:42", "ok:\"pay_1\"")?
+    expect_begun("pay:42", "ok:\"pay_1\"")?
+
+    let on_peer = Peer.begin_effect("pay:43", CHARGE, CHARGE_INPUT) catch { e => fail failed(e) }
+    expect(on_peer is .New, "the first begin of the peer isn't new")?
+    expect_begun("pay:43", "pending")?
+}
+
+priv fn input_in_other_form() needs { Runtime, SharedState } fails { Broken } {
+    let input = "{\"a\":1,\"b\":{\"c\":2,\"d\":[3,0]}}"
+    expect_text(begin_as("pay:keys", CHARGE, input)?, "new", "the first begin")?
+    expect_text(begin_as("pay:keys", CHARGE, "{ \"b\": { \"d\": [3.0, 0e0], \"c\": 2 }, \"a\": 10e-1 }")?, "pending", "the begin with an equal input")?
+    expect_text(begin_as("pay:keys", CHARGE, "{\"a\":1,\"b\":{\"c\":2,\"d\":[0,3]}}")?, "mismatch", "the begin with a list in another order")?
+}
+
+priv fn other_effect_request() needs { Runtime, SharedState } fails { Broken } {
+    begin_new("pay:changed")?
+    let others = [
+        ("Payments.refund", CHARGE_INPUT),
+        (CHARGE, "{\"amount\":5999,\"currency\":\"usd\"}"),
+        (CHARGE, "{\"amount\":4999}"),
+        (CHARGE, "{\"amount\":4999,\"currency\":\"usd\",\"note\":null}"),
+        (CHARGE, "{\"amount\":\"4999\",\"currency\":\"usd\"}"),
+    ]
+    for outcome in [Option<str>.None, .Some("ok:1")] {
+        if outcome is .Some(settled) {
+            settle_first("pay:changed", settled)?
+        }
+        for (operation, input) in others {
+            expect_text(begin_as("pay:changed", operation, input)?, "mismatch", "the begin of `$operation` with $input")?
+            let on_peer = Peer.begin_effect("pay:changed", operation, input) catch { e => fail failed(e) }
+            expect(on_peer is .Mismatch, "the peer accepted `$operation` with $input")?
+        }
+        expect_effect(charged("pay:changed", outcome, []))?
+    }
+}
+
+priv fn invalid_effect() needs { Runtime, SharedState } fails { Broken } {
+    for (id, operation, input) in [("", CHARGE, CHARGE_INPUT), ("pay:42", "", CHARGE_INPUT), ("pay:42", CHARGE, "[]"), ("pay:42", CHARGE, "4999"), ("pay:42", CHARGE, "{")] {
+        let begun = try durable.Effects.begin_effect(id, operation, input)
+        expect(begun.is_err(), "the effect `$id` with the operation `$operation` and the input $input was accepted")?
+        expect_text(effect_text(id)?, "none", "an effect that was refused")?
+    }
+}
+
+priv fn outcome_is_kept() needs { Runtime, SharedState } fails { Broken } {
+    for (id, outcome) in [
+        ("nothing", "ok:"),
+        ("null", "ok:null"),
+        ("text", "ok:\"a \\\"b\\\" é: {}\""),
+        ("object", "ok:{\"name\":\"Error\",\"message\":\"not an error\"}"),
+        ("large", "ok:18446744073709551615"),
+        ("failure", "Declined:{\"code\":\"do_not_honor\"}"),
+    ] {
+        begin_new(id)?
+        settle_first(id, outcome)?
+        expect_begun(id, outcome)?
+        expect_effect(charged(id, .Some(outcome.clone()), []))?
+    }
+}
+
+priv fn equal_outcome() needs { Runtime, SharedState } fails { Broken } {
+    let first = "ok:{\"paid\":true,\"fee\":30}"
+    begin_new("pay:equal")?
+    settle_first("pay:equal", first)?
+    settle_first("pay:equal", first)?
+    settle_on_peer("pay:equal", "ok:{\"fee\":30,\"paid\":true}", first)?
+    settle_on_peer("pay:equal", "ok:{\"fee\":30.0,\"paid\":true}", first)?
+    expect_effect(charged("pay:equal", .Some(first.clone()), []))?
+}
+
+priv fn other_outcome() needs { Runtime, SharedState } fails { Broken } {
+    begin_new("pay:conflict")?
+    settle_first("pay:conflict", "ok:\"pay_1\"")?
+    advance(10)
+    let reported_at = durable.Clock.now()
+    settle_on_peer("pay:conflict", "ok:\"pay_2\"", "ok:\"pay_1\"")?
+    advance(10)
+    settle_as("pay:conflict", "ok:\"pay_2\"", "ok:\"pay_1\"")?
+    settle_as("pay:conflict", "ok:\"pay_1\"", "ok:\"pay_1\"")?
+    expect_begun("pay:conflict", "ok:\"pay_1\"")?
+    expect_effect(charged("pay:conflict", .Some("ok:\"pay_1\""), [conflict("ok:\"pay_2\"", reported_at)]))?
+}
+
+priv fn each_conflict() needs { Runtime, SharedState } fails { Broken } {
+    begin_new("pay:report")?
+    for n in 1u64..=3 {
+        settle_as("pay:report", "ok:$n", "ok:1")?
+    }
+    // An equal outcome in another form was reported already.
+    settle_as("pay:report", "ok:3.0", "ok:1")?
+    expect_effect(charged("pay:report", .Some("ok:1"), [conflict("ok:2", START), conflict("ok:3", START)]))?
+}
+
+priv fn failure_is_permanent() needs { Runtime, SharedState } fails { Broken } {
+    begin_new("pay:declined")?
+    settle_first("pay:declined", "Declined:{\"code\":1}")?
+    expect_begun("pay:declined", "Declined:{\"code\":1}")?
+    expect_effect(charged("pay:declined", .Some("Declined:{\"code\":1}"), []))?
+}
+
+priv fn second_failure() needs { Runtime, SharedState } fails { Broken } {
+    begin_new("pay:declined")?
+    settle_first("pay:declined", "Declined:{\"code\":1}")?
+    settle_on_peer("pay:declined", "Declined:{\"code\":2}", "Declined:{\"code\":1}")?
+    settle_as("pay:declined", "Expired:{}", "Declined:{\"code\":1}")?
+    expect_effect(charged("pay:declined", .Some("Declined:{\"code\":1}"), []))?
+}
+
+priv fn result_and_failure() needs { Runtime, SharedState } fails { Broken } {
+    for (id, first, second) in [("pay:settled", "ok:1", "Declined:{}"), ("pay:failed", "Declined:{}", "ok:1")] {
+        begin_new(id)?
+        settle_first(id, first)?
+        settle_on_peer(id, second, first)?
+        expect_effect(charged(id, .Some(first.clone()), [conflict(second, START)]))?
+    }
+}
+
+priv fn unknown_effect() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("a")?
+    let settled = try durable.Effects.settle_effect("pay:unknown", "ok:1")
+    expect(settled.is_err(), "an effect that was never begun was settled")?
+    let watched = try durable.Effects.watch_effect("pay:unknown", "a", "1")
+    expect(watched.is_err(), "an effect that was never begun was watched")?
+    expect_text(effect_text("pay:unknown")?, "none", "an effect that was never begun")?
+    begin_new("pay:unknown")?
+    settle_first("pay:unknown", "ok:1")?
+    expect_nothing_due()?
+}
+
+priv fn settlement_wakes() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("a")?
+    admit_suspended("b")?
+    begin_new("pay:watched")?
+    watch("pay:watched", "a", "1")?
+    watch_on_peer("pay:watched", "b", "4")?
+    expect_nothing_due()?
+    settle_on_peer("pay:watched", "ok:1", "ok:1")?
+    expect_due("a b")?
+}
+
+priv fn failure_wakes() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("a")?
+    admit_suspended("b")?
+    begin_new("pay:failing")?
+    watch("pay:failing", "a", "1")?
+    settle_on_peer("pay:failing", "Declined:{}", "Declined:{}")?
+    expect_due("a")?
+    watch_on_peer("pay:failing", "b", "1")?
+    expect_due("b")?
+}
+
+priv fn late_watch() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("a")?
+    begin_new("pay:settled")?
+    settle_first("pay:settled", "ok:1")?
+    for _ in 0..2 {
+        watch("pay:settled", "a", "1")?
+        expect_woken("a")?
+        expect_nothing_due()?
+    }
+}
+
+priv fn repeated_watch() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("a")?
+    begin_new("pay:repeated")?
+    watch("pay:repeated", "a", "1")?
+    watch_on_peer("pay:repeated", "a", "1")?
+    watch("pay:repeated", "a", "1")?
+    deliver_step("a", step("1", "ok:"))?
+    settle_first("pay:repeated", "ok:1")?
+    expect_nothing_due()?
+}
+
+priv fn watch_in_any_order() needs { Runtime, SharedState } fails { Broken } {
+    for i in 0u64..4 {
+        let id = "racer-$i"
+        let effect = "pay:race-$i"
+        admit_suspended(id)?
+        begin_new(effect)?
+        expect_begun(effect, "pending")?
+        if i < 2 {
+            if i == 0 { watch(effect, id, "1")? } else { watch_on_peer(effect, id, "1")? }
+            settle_first(effect, "ok:1")?
+        } else {
+            settle_first(effect, "ok:1")?
+            if i == 2 { watch(effect, id, "1")? } else { watch_on_peer(effect, id, "1")? }
+        }
+        expect_due(id)?
+    }
+}
+
+priv fn settled_during_delivery() needs { Runtime, SharedState } fails { Broken } {
+    admit("a")?
+    let lease = claim_one("a")?
+    begin_new("pay:during")?
+    watch("pay:during", "a", "1")?
+    store(lease, waiting_step("1"))?
+    settle_on_peer("pay:during", "ok:1", "ok:1")?
+    expect_nothing_due()?
+    suspend(lease)?
+    expect_due("a")?
+}
+
+priv fn repeated_outcome_wakes_nobody() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("a")?
+    begin_new("pay:once")?
+    watch("pay:once", "a", "1")?
+    settle_first("pay:once", "ok:1")?
+    expect_woken("a")?
+    settle_as("pay:once", "ok:1", "ok:1")?
+    settle_as("pay:once", "ok:2", "ok:1")?
+    expect_nothing_due()?
+}
+
+priv fn result_ends_watch() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("a")?
+    begin_new("pay:recorded")?
+    begin_new("pay:unfinished")?
+    begin_new("pay:other")?
+    watch("pay:recorded", "a", "1")?
+    watch("pay:unfinished", "a", "2")?
+    watch("pay:other", "a", "10")?
+    deliver_step("a", waiting_step("1"))?
+    deliver_step("a", waiting_step("2"))?
+    deliver_step("a", step("1", "ok:"))?
+    settle_first("pay:recorded", "ok:1")?
+    expect_nothing_due()?
+    settle_first("pay:unfinished", "ok:1")?
+    expect_woken("a")?
+    settle_first("pay:other", "ok:1")?
+    expect_woken("a")?
+}
+
+priv fn combinator_ends_watch() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("a")?
+    begin_new("pay:abandoned")?
+    begin_new("pay:other")?
+    watch("pay:abandoned", "a", "3.0.1")?
+    watch("pay:other", "a", "30.0.1")?
+    deliver_step("a", step("3", "ok:"))?
+    settle_first("pay:abandoned", "ok:1")?
+    expect_nothing_due()?
+    settle_first("pay:other", "ok:1")?
+    expect_due("a")?
+}
+
+priv fn stale_result_keeps_watch() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("a")?
+    begin_new("pay:stale")?
+    watch("pay:stale", "a", "1")?
+    wake_now("a")?
+    let (stale, current) = take_over("a")?
+    expect(write(stale, step("1", "ok:"))?.is_none(), "a step was stored with a stale lease")?
+    suspend(current)?
+    settle_first("pay:stale", "ok:1")?
+    expect_due("a")?
+}
+
+priv fn ended_ignores_effect() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("a")?
+    begin_new("pay:terminal")?
+    watch("pay:terminal", "a", "1")?
+    end_with("a", .Completed("null"))?
+    settle_first("pay:terminal", "ok:1")?
+    expect_nothing_due()?
+    // A worker that is late can still watch.
+    watch("pay:terminal", "a", "1")?
+    expect_nothing_due()?
+    expect_status("a", "completed")?
+}
+
+priv fn watch_is_whole() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("a")?
+    begin_new("pay:failed")?
+    begin_new("pay:retried")?
+    begin_new("pay:settled")?
+    settle_first("pay:settled", "ok:1")?
+    inject(.Wait)?
+    let first = try durable.Effects.watch_effect("pay:failed", "a", "1")
+    let second = try durable.Effects.watch_effect("pay:retried", "a", "1")
+    let late = try durable.Effects.watch_effect("pay:settled", "a", "1")
+    repair()?
+    for result in [first, second, late] {
+        expect_fault(result, "a watch")?
+    }
+    settle_first("pay:failed", "ok:1")?
+    expect_nothing_due()?
+    watch("pay:retried", "a", "1")?
+    expect_nothing_due()?
+    settle_first("pay:retried", "ok:1")?
+    expect_due("a")?
+}
+
+priv fn settlement_is_whole() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("a")?
+    admit_suspended("b")?
+    begin_new("pay:whole")?
+    watch("pay:whole", "a", "1")?
+    watch("pay:whole", "b", "1")?
+    inject(.Execution("b"))?
+    let settled = try durable.Effects.settle_effect("pay:whole", "ok:1")
+    repair()?
+    expect_fault(settled, "a settlement")?
+    expect_effect(charged("pay:whole", .None, []))?
+    expect_nothing_due()?
+    // The provider may answer the repeated call in another way.
+    settle_first("pay:whole", "ok:2")?
+    expect_due("a b")?
+}
+
+priv fn effect_wake_after_restart(mut restart: Restart) needs { Runtime, SharedState } fails { Broken } {
+    if restart.before.is_none() {
+        admit_suspended("a")?
+        begin_new("pay:wake")?
+        watch("pay:wake", "a", "1")?
+        settle_first("pay:wake", "ok:1")?
+        restart.wanted = .Some([])
+        return
+    }
+    expect_due("a")?
+}
+
+priv fn effect_after_restart(mut restart: Restart) needs { Runtime, SharedState } fails { Broken } {
+    let .Some(before) = restart.before else {
+        admit_suspended("a")?
+        begin_new("pay:pending")?
+        watch("pay:pending", "a", "1")?
+        begin_new("pay:conflict")?
+        settle_first("pay:conflict", "ok:1")?
+        settle_as("pay:conflict", "ok:2", "ok:1")?
+        settle_as("pay:conflict", "Declined:{}", "ok:1")?
+        begin_new("pay:failed")?
+        settle_first("pay:failed", "Declined:{}")?
+        settle_as("pay:failed", "ok:1", "Declined:{}")?
+        restart.wanted = .Some([effect_text("pay:conflict")?, effect_text("pay:failed")?])
+        return
+    }
+    expect_text(effect_text("pay:conflict")?, before[0], "the settled effect after a restart")?
+    expect_text(effect_text("pay:failed")?, before[1], "the failed effect after a restart")?
+    expect_begun("pay:pending", "pending")?
+    expect_nothing_due()?
+    settle_first("pay:pending", "ok:1")?
+    expect_due("a")?
+}
