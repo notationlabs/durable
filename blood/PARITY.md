@@ -16,4 +16,4 @@
 | `waitForResult` | `Client.wait_for_result<T>` | Works |
 | `HttpRouteError`, `ExecutionAdmissionError`, `ExecutionListRequestError` | `RouteError`, `Rejected`, `BadListRequest` | Works |
 | `registerErrorClass` in the client | `ExecutionFailed.decode<E>(name)` | Works |
-| `signal` on `wait` | Cancelling the task that waits | Not tested |
+| `signal` on `wait` | Cancelling the task that waits | Works |

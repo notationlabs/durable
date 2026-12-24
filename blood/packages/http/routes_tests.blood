@@ -28,7 +28,7 @@ priv fn post(route: str, body: str) -> Res needs { http.Exchange } {
 
 /// Sends a request with a bearer token.
 priv fn post_as(user: str, route: str, body: str) -> Res needs { http.Exchange } {
-    let server = http.TestServer.new() catch { _ => return Res { status: 0, body: "no routes" } }
+    let server = http.TestServer.new() catch { e => return Res { status: 0, body: "$e" } }
     let request = http.TestReq.post("/$route").body_json(body)
     if !user.is_empty() { request = request.bearer(user) }
     let got = server.call(request)

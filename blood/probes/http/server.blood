@@ -3,7 +3,7 @@ namespace http_probe.server
 // A server with executions in memory, for `interop.ts`. The workflow ID says what
 // happens to an execution 50 ms after its admission.
 
-pub fn main() needs { std.sys.Env, std.sys.Stdio } {
+pub fn main() needs { std.sys.Env } {
     let port = std.num.parse_u64(std.os.args().get_cloned(0) ?? "0") ?? 0
     provide {
         std.sys.Host,
@@ -16,7 +16,7 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio } {
         run(port.to_u16()) catch {
             std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("I/O error: $path"),
             durable_http.BadRouteOptions { message } => std.sys.Stdio.eprintln(message),
-            _ => std.sys.Stdio.eprintln("route conflict"),
+            e => std.sys.Stdio.eprintln("$e"),
         }
     }
 }

@@ -76,6 +76,9 @@ pub layer Routes(move options: RouteOptions): http.Exchange
         match move answer {
             .Reply(response) => .Reply(move response),
             .Wait { execution_id, timeout, last } => {
+                let head = http.ResponseHead.ok().with_content_type("application/json") catch {
+                    e => return .Reply(internal_error("$e")),
+                }
                 let now = std.sys.Clock.now()
                 let wait = OpenWait {
                     request_id: meta.request_id,
@@ -85,9 +88,6 @@ pub layer Routes(move options: RouteOptions): http.Exchange
                     last,
                 }
                 std.sync.Shared.with_mutex(waits) { mut w => w.open.push(wait.clone()) }
-                let head = http.ResponseHead.ok().with_content_type("application/json") catch {
-                    _ => http.ResponseHead.ok(),
-                }
                 .Pull { head }
             },
         }
