@@ -58,7 +58,7 @@ pub bundle TestWorker = {
 pub fn work(
     options: DispatcherOptions = DispatcherOptions {},
     serve: Dispatcher -> std.Result<(), Infrastructure> from {},
-) needs { Shutdown, std.tasks.Tasks } fails { Infrastructure } {
+) needs { std.tasks.Tasks } fails { Infrastructure } {
     let dispatcher = Dispatcher.new(options)
     let failure: Option<str> = .None
     scope {

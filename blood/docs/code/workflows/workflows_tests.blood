@@ -61,7 +61,7 @@ test "without the layer Recorded, no email is sent" {
             The calls of `workflows.Mailer` aren't recorded, so a replay would repeat them. Provide `workflows.Mailer.Recorded` next to your own layer
             """
     }
-    assert std.sync.Shared.with_mutex(sent) { mut n => n.clone() } == 0
+    assert std.sync.Shared.with_mutex(sent) { mut n => n } == 0
 }
 
 test "an execution that was stored under an old ID still runs" {
