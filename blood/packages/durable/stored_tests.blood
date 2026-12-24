@@ -366,3 +366,11 @@ test "a list has the newest execution first, in pages that don't move" {
         }
     }
 }
+
+test "a value in the context replaces the earlier one with its name" {
+    let t = order("x").with_context("user", "a").with_context<u64>("tries", 1).with_context("user", "b")
+    assert t.context == "{\"tries\":1,\"user\":\"b\"}"
+    t.set_context("tries", "2")
+    assert t.context == "{\"user\":\"b\",\"tries\":\"2\"}"
+    assert Trigger { workflow_id: "order", context: "" }.with_context("user", "a").context == "{\"user\":\"a\"}"
+}

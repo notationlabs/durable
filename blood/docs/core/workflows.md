@@ -208,7 +208,7 @@ pub fn remind(email: str, user: str) -> str needs { durable.Executions } fails {
 
 ::
 
-`with_context` adds one value of any type with `std.Json`. `text` returns `.None` if the value isn't text. To read other values, decode `context`.
+`with_context` adds one value of any type with `std.Json`, and replaces an earlier value with the same name. `text` returns `.None` if the value isn't text. To read other values, decode `context`.
 
 A layer of the HTTP server can also put values in the context before [admission]{term}, such as the ID of the user. See [HTTP Server](./http-server.md).
 
