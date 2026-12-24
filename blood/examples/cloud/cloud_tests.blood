@@ -67,7 +67,11 @@ priv layer Cloud.Fake(move world: std.sync.Shared<std.sync.Mutex<World>>): Cloud
 
 priv layer App: durable.Router needs { Cloud, durable.Step, durable.Branches, std.tasks.Tasks } {
     fn deliver(delivery: durable.Delivery) -> durable.RunOutcome fails { durable.LeaseLost, durable.Infrastructure } {
-        if delivery.workflow_id == "deploy" { deploy.deliver(delivery)? } else { deploy_all.deliver(delivery)? }
+        match delivery.workflow_id {
+            "deploy" => deploy.deliver(delivery)?,
+            "one" => one_by_one.deliver(delivery)?,
+            _ => deploy_all.deliver(delivery)?,
+        }
     }
 }
 
@@ -120,5 +124,44 @@ test "a graph from a list creates each resource after its dependencies" {
         deploy_all.result(played.outcome)?
         assert calls.len() == 4 && calls[3] == "server"
         assert index_of(calls, "network") < index_of(calls, "database")
+    }
+}
+
+/// Creates one resource at a time, although none depends on another.
+@derive(durable.Workflow)
+priv fn one_by_one(
+    names: Vec<str>,
+) needs { Cloud, durable.Step, durable.Branches } fails { durable.Stopped } {
+    durable.Step.graph(1) { g =>
+        for name in names {
+            let _ = g.node { => Cloud.create(name)? }?
+        }
+    }?
+}
+
+test "a call that returns while the workflow is replayed doesn't disturb the others" {
+    provide { std.tasks.PoolTasks } {
+        let resources: Vec<Resource> = [
+            Resource { id: "network", depends_on: [] },
+            Resource { id: "database", depends_on: ["network"] },
+            Resource { id: "bucket", depends_on: [] },
+            Resource { id: "server", depends_on: ["database", "bucket"] },
+        ]
+        // The calls return at another moment each time.
+        for _ in 0..100 {
+            let (played, calls) = play("all", deploy_all.params(resources), 0)
+            deploy_all.result(played.outcome)?
+            assert calls.len() == 4 && played.deliveries == 1
+        }
+    }
+}
+
+test "a graph with a limit makes every call" {
+    provide { std.tasks.PoolTasks } {
+        for _ in 0..50 {
+            let (played, calls) = play("one", one_by_one.params(["a", "b", "c", "d"]), 0)
+            one_by_one.result(played.outcome)?
+            assert calls.len() == 4
+        }
     }
 }

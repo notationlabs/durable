@@ -185,3 +185,15 @@ test "a branch waits between two attempts while the deadline runs" {
         assert await_pickup.result(on_time.played.outcome)? && on_time.played.ended_at == 3 * MINUTE
     }
 }
+
+test "a call that returns while the workflow is replayed isn't made again" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let items: Vec<str> = [("item $i") for i in 0..8]
+        // The calls return at another moment each time.
+        for _ in 0..200 {
+            let went = deliver("notify", notify_suppliers.params(items), World {}, durable.History.new())
+            notify_suppliers.result(went.played.outcome)?
+            assert went.world.calls.len() == 8 && went.played.deliveries == 1
+        }
+    }
+}
