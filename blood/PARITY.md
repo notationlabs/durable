@@ -1,8 +1,34 @@
 # Parity with TypeScript
 
+## Steps
+
 | TypeScript | Blood | Status |
 |---|---|---|
 | `step.run` | `@derive(durable.Activity)` on a service | Works |
-| Typed errors with `registerErrorClass` | `fails` | Works |
-| No equivalent | `durable.check` tries every path | Works for activities |
-| No equivalent | `durable.upgrade` tries a deploy at every point | Works for activities |
+| `RetryableError` | `@durable.Activity(retry: "Unavailable", attempts: 5, interval: 60000)` on the operation | Works. All of the retried failures of an operation have the same policy |
+| `step.poll` | A retry for a failure such as `Building` | Works. See `examples/deploy` |
+| `step.delay` | `durable.Step.delay(ms)?` | Works |
+| `step.patched(id)` | `durable.Step.patched(id)?` | Works |
+| `workflow({ version: 3 }, ..)` | `durable.Step.version(3)?` before the first step | Works. It returns the version that the execution started with |
+| `event.executionId`, `workflowId`, `workflowVersion` | `durable.Step.event()` | Works |
+| `event.context` | `durable.Step.event().text(name)` | Works for text. Other values are in `context`, as JSON |
+| `event.params` | The arguments of the function | Works |
+| `logger` | The service `durable.Log` | Works, but has no test |
+| `createWorkflowRouter` | A layer for `durable.Router`, with a `match` on the workflow ID | Works |
+| Typed params of a trigger | `sync_contact.params(..)` | Works |
+| The result or error that a caller receives | `sync_contact.result(outcome)?` | Works |
+| Custom errors with `registerErrorClass` | `fails`, and `@derive(std.Json)` | Works, with nothing to register |
+| Durable values | Types with `std.Json` | Works. A type without it doesn't compile |
+| `{ schema }`, `STEP_SCHEMA_INVALID` | The type of the result | Not needed |
+| `STEP_SCHEMA_CHANGED` | A recorded value that no longer fits its type, or a recorded failure that is no longer in `fails` | Works |
+| `NONDETERMINISTIC_REPLAY` | The same | Works. `clearDivergence` belongs to the runtime |
+| `PATCH_IN_COMBINATOR` | The same code, but it parks the execution | Works |
+| Step keys, keyless steps, `requireStepKeys` | Positions | Not needed |
+| Hand-over at a delivery's deadline | `Delivery.hand_over_at` | Works |
+
+## Checking
+
+| TypeScript | Blood | Status |
+|---|---|---|
+| No equivalent | `durable.check` tries every path | Works for calls, retries, delays, patches and versions |
+| No equivalent | `durable.upgrade` tries a deploy at every point | Works for the same steps |

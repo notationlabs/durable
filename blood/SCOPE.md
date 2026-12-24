@@ -13,7 +13,9 @@ The code in this folder is a prototype on Blood 0.0.19. [What we tested](#what-w
 | `packages/durable` | The derives, the journal and the checker |
 | `examples/orders` | An order with a refund, planted mistakes, and new versions of the workflow |
 | `examples/expense` | A claim with a manager's decision |
-| `examples/contact` | The Blood version of `syncContact` from the TypeScript docs |
+| `examples/contact` | The Blood version of `syncContact` from the TypeScript docs, with its retry |
+| `examples/deploy` | The Blood version of `deploySite`, with a poll and a delay |
+| `examples/stability` | The versions and patches of `placeOrder` from the TypeScript docs |
 | `probes/machine` | The second form, with a transition function |
 
 ## The programming model
@@ -35,13 +37,20 @@ pub service Payments {
 }
 ```
 
+A call can be repeated after a failure. The workflow doesn't change:
+
+```blood
+@durable.Activity(idempotent, retry: "Unavailable", attempts: 5, interval: 60000)
+fn upsert_contact(customer: str) fails { InvalidContact, Unavailable, durable.Stopped }
+```
+
 `idempotent` says that the payment provider recognises a repeated call, and answers it as it did the first time.
 
 The derive writes two layers. `Payments.Recorded` goes in front of the real service and records each call. `Payments.Checked` replaces the real service in a test.
 
 ### Workflows
 
-A workflow is a function. It has no steps, no keys and no generator:
+A workflow is a function. It has no keys and no generator:
 
 ```blood
 @derive(durable.Workflow)
@@ -61,11 +70,13 @@ pub fn place_order(
 
 When the workflow calls `Payments.charge`:
 
-1. `Payments.Recorded` asks the journal for the next recorded call.
+1. `Payments.Recorded` asks `durable.Step` for the record of the next step.
 2. If there is a record, the layer returns the recorded result or raises the recorded failure.
 3. If there is no record, the layer calls the real service, records the outcome and returns it.
 
-The derive writes `place_order.run`, which makes one delivery. It refuses a workflow that needs a host service:
+Waits, versions and patches are calls to `durable.Step`, such as `durable.Step.delay(60_000)?`.
+
+The derive writes `place_order.deliver`, which makes a delivery for a worker, and `place_order.run`, which does so for the checker. It refuses a workflow that needs a host service:
 
 ```text
 a workflow can't use `std.sys.Clock`, because a replay would get a different answer
@@ -116,7 +127,7 @@ sent a refunded order
   Courier.book "42" -> "example"
 ```
 
-The old code has to be available to the test, so a team has to keep each version that still has executions. This check says that a change is unsafe. The author still needs a way to make it safe, such as a version or a patch, and we haven't designed that.
+The old code has to be available to the test, so a team has to keep each version that still has executions. This check says that a change is unsafe. The author can make it safe with `durable.Step.version` or `durable.Step.patched`, as in [`examples/stability`](examples/stability/stability.blood).
 
 ### Compared with TypeScript
 
@@ -212,7 +223,9 @@ Run `blood test` in this folder. All of the tests pass.
 
 We checked the messages of the derives by hand, because code that does not compile cannot be a test here.
 
-**Not tested:** calls in parallel, waits, stores, child workflows, SQLite, leases, and more than one worker.
+- Delays, retries, versions and patches work in deliveries on an in-memory heap, and in the checker.
+
+**Not tested:** calls in parallel, stores, child workflows, SQLite, leases, and more than one worker.
 
 **A limit of Blood that we found:** a clone of a generic value counts as a borrow of it. The transition function form needs a `snapshot` method in each workflow because of this. The main form does not, because its journal is not generic.
 
@@ -232,7 +245,7 @@ Then we build the runtime:
 
 ## Open questions
 
-- Can a derive on a workflow check that each service in `needs` is an activity?
+- How can a derive on a workflow check that each service in `needs` is an activity? It only sees their names today.
 - Can we find changed workflows from Blood's store? The compiler caches tests by a digest of the code that they reach. If a program can read that digest for a workflow, Durable could warn before a deploy that executions in flight run different code.
 - Should a Blood worker and a TypeScript worker share a SQLite file? That would need the same tables and the same value codec. I suggest that they do not share one at first.
 - Blood is at 0.0.19 and makes no compatibility promise before 1.0. We should pin a version, and expect to rewrite the derives, which use `std.meta`.
