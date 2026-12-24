@@ -7,12 +7,14 @@ namespace durable_host
 /// ```blood
 /// fn serve(worker: durable.Dispatcher) needs { durable_host.Live } fails { durable.Infrastructure } { .. }
 /// ```
+///
+/// It doesn't have `std.sys.Env`, because threads can't share it. A `main` that reads its
+/// arguments provides `std.sys.SystemEnv` too.
 pub bundle Live = {
     std.sys.SystemFs,
     std.sys.Clock.Live,
     std.sys.Random.Live,
     std.sys.SystemProcess,
-    std.sys.SystemEnv,
     std.sys.SystemStdio,
     std.sys.Net.Live,
     std.sys.Poll.Live,

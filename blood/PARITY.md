@@ -14,9 +14,11 @@
 | `event.context` | `durable.Step.event().text(name)` | Works for text. Other values are in `context`, as JSON |
 | `event.params` | The arguments of the function | Works |
 | `logger` | The service `durable.Log` | Works |
-| `createWorkflowRouter` | A layer for `durable.Router`, with a `match` on the workflow ID | Works |
+| `createWorkflowRouter` | The layer `sync_contact.Route` of each workflow, on `durable.Router.Empty` | Works. The ID is the name of the function. `durable.Router.Renamed` keeps an old ID |
+| No equivalent | A worker without the layer `Recorded` of a service doesn't start | Works |
+| No equivalent | A workflow that uses a service that isn't an activity doesn't compile | Works |
 | Stored params after a deploy | A new param of the type `Option` is `.None`. Other params that don't fit park an execution that has begun, with the code `PARAMS_SCHEMA_CHANGED` | Works |
-| Typed params of a trigger | `sync_contact.params(..)` | Works |
+| Typed params and ID of a trigger | `sync_contact.trigger(..)`, with `.once(id)`, `.with_id(id)` and `.with_context(name, value)` | Works |
 | The result or error that a caller receives | `sync_contact.result(outcome)?` | Works |
 | Custom errors with `registerErrorClass` | `fails`, and `@derive(std.Json)` | Works, with nothing to register |
 | Durable values | Types with `std.Json` | Works. A type without it doesn't compile |
@@ -103,12 +105,16 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 |---|---|---|
 | `SqliteRuntime` | The layers `durable_sqlite.File(path, .{})` and `durable.Stored` | Works, also with several processes on the same file |
 | `MemoryRuntime` | The layers `durable_sqlite.Memory` and `durable.Stored` | Works. Threads can share it |
-| `ExecutionDispatcher` | `durable.Dispatcher`, and `durable.dispatch_due` for tests | Works. It polls, and has no wakes |
+| The runtime, `createLocalSdk`, the dispatcher and the worker file of a program | `durable.work`, with the bundles `durable.Worker`, `durable.Client` and `durable_host.Live` | Works |
+| `createTestSdk` | The bundle `durable.TestWorker` | Works |
+| `ExecutionDispatcher` | `durable.work`, and `durable.dispatch_due` for tests | Works. It polls, and has no wakes |
 | `concurrency`, `pollInterval`, `leaseDuration`, `renewInterval`, `maxExpiredDeliveries`, `filter` | The same options in `DispatcherOptions` | Works. A filter can also name workflows, and can't have an empty list |
-| `abortGracePeriod`, worker processes | No equivalent | Missing. Blood waits for its tasks |
+| `dispatcher.stop()` | `durable.Shutdown`, which `durable_host.Live` connects to SIGTERM and SIGINT | Works. It ends a delivery before its next call, and TypeScript waits for the whole delivery |
+| `abortGracePeriod` | `stop_ms`, for a program that has to stop | Works for the program. A single delivery can't be stopped |
+| Worker processes | No equivalent | Missing. Workflows run on threads |
 | `trigger`, `idempotent` | `durable.Executions.trigger(..)` | Works, with the same error codes |
 | `poll`, `wait` | `durable.Executions.poll(id)`, `durable.wait(id, timeout_ms)` | Works |
-| `triggerAndWait` | `durable.trigger_and_wait(..)` | Works |
+| `triggerAndWait` | `sync_contact.trigger_and_wait(..)`, or `durable.trigger_and_wait(trigger)` for the outcome | Works |
 | `list` with `status`, `workflowId`, `diverged`, `limit`, `cursor` | `durable.Executions.list(..)` | Works |
 | `clearDivergence` | `durable.Executions.clear_divergence(id)` | Works |
 | Leases, fencing, redelivery delays, `DeliveryLimitError` | The same rules in `execution.blood` | Works |
@@ -161,7 +167,7 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 
 | TypeScript | Blood | Status |
 |---|---|---|
-| `createRoutes` | `durable_http.serve`, or the layer `durable_http.Routes` | Works. The layer `durable_server.Runtime` connects them to the runtime |
+| `createRoutes` | `durable_server.serve`, `durable_http.serve`, or the layer `durable_http.Routes` | Works. The layer `durable_server.Runtime` connects them to the runtime |
 | `/trigger`, `/poll`, `/wait`, `/list`, `/cancel`, `/clear-divergence` | The same routes, bodies and codes | Works, also between the languages |
 | `/events` (deprecated) | The same route | Works for ended executions. Answers `503` for an active one |
 | `createMiddleware` | A layer that wraps `durable_http.Trigger` | Works |

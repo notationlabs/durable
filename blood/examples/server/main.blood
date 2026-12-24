@@ -43,7 +43,7 @@ priv fn approve(file: str, id: str) needs { durable_host.Live } fails { durable.
 }
 
 pub fn main() fails { durable.Infrastructure } {
-    provide { durable_host.Live } {
+    provide { std.sys.SystemEnv, durable_host.Live } {
         let args = std.os.args()
         if args.len() == 3 && args[1] == "approve" {
             approve(args[0], args[2])?

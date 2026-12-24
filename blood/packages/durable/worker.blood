@@ -19,7 +19,8 @@ pub bundle Worker = {
 pub bundle Client = { Clock.System, Stored, Stores.Stored }
 
 /// `Worker` for tests. It has a clock that `Clock.Control` moves, and works together with
-/// `durable_sqlite.Memory` and `dispatch_due`.
+/// `durable_sqlite.Memory` and `dispatch_due`. A workflow that logs also needs a layer for
+/// `Log`, such as `Log.Silent`.
 pub bundle TestWorker = {
     std.sys.Clock.Fixed,
     std.Log.Null,
@@ -31,7 +32,6 @@ pub bundle TestWorker = {
     Effects.Stored,
     Step.Live,
     Branches.Live,
-    Log.Silent,
     Router.Empty,
 }
 

@@ -46,7 +46,7 @@ pub fn main() fails {
     durable.NoResult,
     std.tasks.Cancelled,
 } {
-    provide { durable_host.Live } {
+    provide { std.sys.SystemEnv, durable_host.Live } {
         let args = std.os.args()
         if args.len() != 2 {
             fail durable.Infrastructure { message: "usage: ship FILE ORDER" }
