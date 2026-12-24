@@ -68,7 +68,17 @@ Put what the step needs from outside in a service. The runtime has a layer for i
 - `Checker.Trial` has a clock. When a delivery waits, the checker moves the clock to the end of the wait.
 - Add the layer to the bundle `durable.Checker` if every test needs it.
 
-A branch uses `Step.enter(step, branch)` and `Step.leave()`. Its steps have positions below the step of the combinator, such as `3.0.1`. A branch that waits raises `Stopped`, and the combinator catches it, calls `leave` and continues with the next branch. This works for branches that run one after another in a delivery. Branches in parallel threads need another way to say which branch a step is in.
+### Steps in branches
+
+`branches.blood` has the combinators. A new kind of step works in a branch without changes to them, because `Stopped` ends only the branch there. Its steps have positions below the step of the combinator, such as `3.0.1`. These rules apply:
+
+- Services that a workflow with branches uses have to be `shareable`, and so do their layers. A layer can't keep a `view` of its state. It takes a `move` parameter, and the caller passes `store.share()`.
+- Call `Step.before_call(step)?` before you make a call that can be slow. In a branch it raises `Stopped`, and the call is then made on a thread of its own. Without it, the step works, but the other branches wait for it.
+- Call `Step.give_way(step)?` if the step would only win a race because time has passed, as `delay.blood` does.
+- `durable.ask` works in a branch. The checker then has open questions from several branches, and tries each order in which they can be answered.
+- A delivery can run the workflow several times. A step that has waited isn't asked again until the next delivery.
+
+`drive.blood` explains how a delivery uses threads.
 
 ## Findings
 
@@ -79,7 +89,11 @@ A branch uses `Step.enter(step, branch)` and `Step.leave()`. Its steps have posi
 - A derive on a workflow only sees the name of a service in `needs`. It can't tell whether the service is an activity, so a service of the app that reads the clock is still accepted.
 - A closure type can only forward `fails E`, so a function can't catch a particular failure of a closure. The runtime calls workflows through the service `Router` for this reason.
 - A generated function infers its `fails` from its body, but only if the value after `fail` is written there as a struct or a variant.
-- Services that several threads use have to be `shareable`, and so does their state. `Step`, `Heap` and `Clock` aren't yet.
+- Services that several threads use have to be `shareable`, and so does their state. `Step`, `Heap`, `Clock` and `Log` are, and so are the services of a workflow with branches.
+- A closure that can fail can't run on another thread, and generic code can't catch its failure. So the closures of branches run one after another. Each thread that makes a call runs the whole workflow up to that call, and a failure is raised only in the main run.
+- A derive can't write a closure in 0.0.19 (`not yet: plan expression Closure`). `durable.Workflow` writes a layer for the service `durable.Turns` instead.
+- A generic helper that calls a closure inside the closure of `with_mutex` can make the check take many minutes or be refused. The layer `Step.Live` repeats `r.focus()` for this reason.
+- Blood has no functions with any number of type arguments, so there are `all2`, `all3` and `all4`, and `all_of` for a list.
 
 These differences from TypeScript come from positions and typed calls:
 
@@ -87,4 +101,9 @@ These differences from TypeScript come from positions and typed calls:
 - Finished steps that change places diverge. In TypeScript each step finds its record by its key.
 - A new duration for a delay doesn't affect a wait that has begun. This is the same as in TypeScript.
 - A retry that isn't due waits, even if the execution is delivered early after a crash. TypeScript makes the call at once outside a combinator.
+- A race raises `AllBranchesFailed` without the failures of the branches, because generic code can't read them. A branch can catch its own failure and return it. The compiler also asks the workflow to handle the failures of the branches, although a race never ends with one.
+- `all` has no `settle` mode. A branch that catches its failure and returns an `Option` or an enum does the same, with types.
+- Durable runs a workflow with branches again after each result, and not only once per delivery. Code outside steps, such as a log line, runs more often than in TypeScript.
+- A variable that is set in a branch of a race, or in a node of a graph that didn't return, isn't set after the step. In `all` it is, up to the step where the branch stopped, as in TypeScript.
+- When calls wait for a place under `at_once`, earlier branches go first. In TypeScript the call that has waited longest goes first.
 - The runtime doesn't get a step record for the result of a workflow. TypeScript has one, so that a crash before the acknowledgement can't change the result. The runtime should store the outcome in one write.

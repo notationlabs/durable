@@ -100,12 +100,10 @@ priv struct Went {
     priv records: Vec<durable.StepRecord>
 }
 
-priv fn deliver(workflow: str, params: str, move world: World, move history: durable.History) -> Went {
+priv fn deliver(workflow: str, params: str, move world: World, move history: durable.History) -> Went needs { std.sys.Clock, std.tasks.Tasks } {
     let shared = std.sync.Shared.new_mutex<World>(move world)
     let store = std.sync.Shared.new_mutex<durable.History>(move history)
     let played = provide {
-        std.sys.Clock.Live,
-        std.tasks.PoolTasks,
         durable.History.Store(store.share()),
         durable.Step.Live,
         durable.Branches.Live,
@@ -129,47 +127,61 @@ priv fn deliver(workflow: str, params: str, move world: World, move history: dur
 }
 
 test "the calls of branches are made at the same time" {
-    let went = deliver("check", check_order.params("42"), World { together: 3 }, durable.History.new())
-    assert check_order.result(went.played.outcome)? == Checks { in_stock: true, fraud: 7, shipping: 12 }
-    assert went.world.most == 3 && went.world.calls.len() == 3 && went.played.deliveries == 1
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let went = deliver("check", check_order.params("42"), World { together: 3 }, durable.History.new())
+        assert check_order.result(went.played.outcome)? == Checks { in_stock: true, fraud: 7, shipping: 12 }
+        assert went.world.most == 3 && went.world.calls.len() == 3 && went.played.deliveries == 1
+    }
 }
 
 test "at_once limits the calls" {
-    let items: Vec<str> = [("item $i") for i in 0..12]
-    let went = deliver("notify", notify_suppliers.params(items), World { together: 5 }, durable.History.new())
-    notify_suppliers.result(went.played.outcome)?
-    assert went.world.most == 5 && went.world.calls.len() == 12
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let items: Vec<str> = [("item $i") for i in 0..12]
+        let went = deliver("notify", notify_suppliers.params(items), World { together: 5 }, durable.History.new())
+        notify_suppliers.result(went.played.outcome)?
+        assert went.world.most == 5 && went.world.calls.len() == 12
+    }
 }
 
 test "a failure stops the workflow after the calls that are being made" {
-    let went = deliver("check", check_order.params("42"), World { together: 3, refuses: ["dhl"] }, durable.History.new())
-    assert went.played.outcome is .Failed(f) && f.name == "Refused"
-    assert went.records.len() == 4 && went.world.calls.len() == 3
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let went = deliver("check", check_order.params("42"), World { together: 3, refuses: ["dhl"] }, durable.History.new())
+        assert went.played.outcome is .Failed(f) && f.name == "Refused"
+        assert went.records.len() == 4 && went.world.calls.len() == 3
+    }
 }
 
 test "a delivery after a crash doesn't repeat the calls that were recorded" {
-    let went = deliver("check", check_order.params("42"), World {}, durable.History.dies_at(3))
-    assert check_order.result(went.played.outcome)?.fraud == 7
-    assert went.played.deliveries == 2 && went.world.calls.len() == 3
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let went = deliver("check", check_order.params("42"), World {}, durable.History.dies_at(3))
+        assert check_order.result(went.played.outcome)?.fraud == 7
+        assert went.played.deliveries == 2 && went.world.calls.len() == 3
+    }
 }
 
 test "the quote that arrives first wins, and the other one is recorded" {
-    let went = deliver("quote", quote_with_fallback.params("42"), World { together: 2 }, durable.History.new())
-    assert quote_with_fallback.result(went.played.outcome)? is .Some(q) && q.price == 12
-    assert went.world.calls.len() == 2 && went.records.len() == 3
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let went = deliver("quote", quote_with_fallback.params("42"), World { together: 2 }, durable.History.new())
+        assert quote_with_fallback.result(went.played.outcome)? is .Some(q) && q.price == 12
+        assert went.world.calls.len() == 2 && went.records.len() == 3
+    }
 }
 
 test "a refused quote doesn't end the race" {
-    let went = deliver("quote", quote_with_fallback.params("42"), World { refuses: ["dhl"] }, durable.History.new())
-    assert quote_with_fallback.result(went.played.outcome)? == .Some(Quote { carrier: "ups", price: 12 })
-    let none = deliver("quote", quote_with_fallback.params("42"), World { refuses: ["dhl", "ups"] }, durable.History.new())
-    assert quote_with_fallback.result(none.played.outcome)?.is_none()
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let went = deliver("quote", quote_with_fallback.params("42"), World { refuses: ["dhl"] }, durable.History.new())
+        assert quote_with_fallback.result(went.played.outcome)? == .Some(Quote { carrier: "ups", price: 12 })
+        let none = deliver("quote", quote_with_fallback.params("42"), World { refuses: ["dhl", "ups"] }, durable.History.new())
+        assert quote_with_fallback.result(none.played.outcome)?.is_none()
+    }
 }
 
 test "a branch waits between two attempts while the deadline runs" {
-    let late = deliver("pickup", await_pickup.params("42"), World { not_yet: 1000 }, durable.History.new())
-    assert !await_pickup.result(late.played.outcome)? && late.played.ended_at == 30 * MINUTE
-    assert late.world.calls.contains("release")
-    let on_time = deliver("pickup", await_pickup.params("42"), World { not_yet: 3 }, durable.History.new())
-    assert await_pickup.result(on_time.played.outcome)? && on_time.played.ended_at == 3 * MINUTE
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let late = deliver("pickup", await_pickup.params("42"), World { not_yet: 1000 }, durable.History.new())
+        assert !await_pickup.result(late.played.outcome)? && late.played.ended_at == 30 * MINUTE
+        assert late.world.calls.contains("release")
+        let on_time = deliver("pickup", await_pickup.params("42"), World { not_yet: 3 }, durable.History.new())
+        assert await_pickup.result(on_time.played.outcome)? && on_time.played.ended_at == 3 * MINUTE
+    }
 }
