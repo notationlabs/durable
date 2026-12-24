@@ -44,6 +44,26 @@
 | Cancellation in branches | | Missing. It needs area F |
 
 A workflow with branches lists `durable.Branches` in `needs`, and its services are `shareable`.
+## Effects
+
+The Blood version of `chargeOrder` is in `examples/charge`.
+
+| TypeScript | Blood | Status |
+|---|---|---|
+| `step.effect(key, { .. })` | `@durable.Activity(effect: "acme:charge:{order}", ..)` on the operation. The workflow only calls it | Works |
+| `effectId` | The text in `effect`, with arguments in braces. The real layer gets it from `Payments.charge_id(..)` | Works |
+| `operation` | The name of the operation, or `operation: ".."` | Works |
+| `input` | All of the arguments | Works |
+| `lookup` | Another operation of the service, named by `lookup:`. It returns the result, or raises a failure from `fails_on`, `durable.NotMade` or `durable.OutcomeUnknown`. Any other failure means that the outcome isn't known | Works |
+| `perform` | The operation itself | Works |
+| `retryIn`, `maxAttempts` | `interval`, `attempts` | Works |
+| `failsOn` | `fails_on: "Declined, Expired"`, by the name of the failure | Works. It can't look at a value in the failure |
+| `EFFECT_OUTCOME_UNKNOWN`, `EFFECT_REQUEST_MISMATCH` | The failures `durable.OutcomeUnknown` and `durable.RequestMismatch` | Works |
+| `INVALID_EFFECT_REQUEST` | The code doesn't compile | Not needed |
+| `EffectClient` | The service `durable.Effects`, with the layer `durable.Effects.Stored` | Works |
+| `getEffect`, conflict reports | `durable.Effects.read_effect(id)` | Works |
+| No lookup or payment after a lost lease | None | Missing. See the findings in PLAN.md |
+| No equivalent | `durable.check` tries crashes, unknown outcomes, a lookup that is behind, and a worker that is overtaken | Works |
 
 ## Checking
 
