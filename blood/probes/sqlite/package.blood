@@ -1,0 +1,9 @@
+Package {
+    name: "sqlite_probe"
+    version: "0.1.0"
+    entry: "sqlite_probe.main"
+    deps: [
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}
