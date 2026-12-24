@@ -25,7 +25,12 @@ priv fn DispatcherOptions.renewal(o: DispatcherOptions) -> u64 {
 
 priv fn DispatcherOptions.is_valid(o: DispatcherOptions) -> bool {
     let limit_is_valid = !(o.max_expired_deliveries is .Some(0))
-    o.concurrency > 0 && o.renewal() > 0 && o.renewal() < o.lease_ms && limit_is_valid
+    let can_match = !is_empty_list(o.filter.execution_ids) && !is_empty_list(o.filter.workflow_ids)
+    o.concurrency > 0 && o.renewal() > 0 && o.renewal() < o.lease_ms && limit_is_valid && can_match
+}
+
+priv fn is_empty_list(ids: Option<Vec<str>>) -> bool {
+    if ids is .Some(list) { list.is_empty() } else { false }
 }
 
 /// Delivers executions as they become due, in several tasks of this process.
@@ -58,7 +63,7 @@ pub struct Dispatcher {
 }
 
 /// `options` with a `concurrency` of 0, a renewal that isn't shorter than the
-/// lease, or a delivery limit of 0 trap.
+/// lease, a delivery limit of 0, or a filter with an empty list trap.
 pub fn Dispatcher.new(options: DispatcherOptions) -> Dispatcher requires options.is_valid() {
     Dispatcher {
         options: options.clone(),

@@ -202,13 +202,18 @@ priv fn store_cleared(execution_id: str) -> Option<bool> needs { sql.Db, Clock }
     } catch { e => fail storage_failed(e) }
 }
 
+/// `IN` with a list that can be empty, which `sql.list` refuses.
+priv fn one_of(ids: Vec<str>) -> sql.Query {
+    if ids.is_empty() { sql"IN (NULL)" } else { sql"IN ${sql.list(ids.view_of())}" }
+}
+
 priv fn due_executions(request: ClaimRequest, now: u64) -> sql.Query {
     let filters: Vec<sql.Query> = [sql"next_claim_at <= $now"]
-    if !request.filter.execution_ids.is_empty() {
-        filters.push(sql"execution_id IN ${sql.list(request.filter.execution_ids.view_of())}")
+    if request.filter.execution_ids is .Some(ids) {
+        filters.push(sql"execution_id ${one_of(ids)}")
     }
-    if !request.filter.workflow_ids.is_empty() {
-        filters.push(sql"workflow_id IN ${sql.list(request.filter.workflow_ids.view_of())}")
+    if request.filter.workflow_ids is .Some(ids) {
+        filters.push(sql"workflow_id ${one_of(ids)}")
     }
     sql"SELECT execution_id FROM executions ${sql.where_all(filters.view_of())} ORDER BY next_claim_at, execution_id LIMIT ${request.limit}"
 }
