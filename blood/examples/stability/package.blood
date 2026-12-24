@@ -1,0 +1,4 @@
+Package {
+    name: "stability"
+    deps: [Dep { name: "durable" }]
+}

@@ -1,0 +1,91 @@
+namespace stability
+
+// The workflows of docs/core/replay-stability.md. Each is the code of
+// `place-order` after another deploy.
+
+@derive(durable.Activity)
+pub service Warehouse {
+    @durable.Activity(idempotent)
+    fn reserve(order: str) fails { durable.Stopped }
+}
+
+@derive(durable.Activity)
+pub service Payments {
+    @durable.Activity(idempotent)
+    fn charge(order: str) fails { durable.Stopped }
+
+    @durable.Activity(idempotent)
+    fn charge_with_tax(order: str) fails { durable.Stopped }
+}
+
+@derive(durable.Activity)
+pub service Mail {
+    @durable.Activity(idempotent)
+    fn receipt(order: str) fails { durable.Stopped }
+}
+
+const DAY: u64 = 24 * 60 * 60_000
+
+@derive(durable.Workflow)
+pub fn place_order(
+    order: str,
+) -> str needs { Warehouse, Payments, durable.Step } fails { durable.Stopped } {
+    durable.Step.version(2)?
+    Warehouse.reserve(order)?
+    Payments.charge(order)?
+    durable.Step.delay(2 * DAY)?
+    "shipped"
+}
+
+/// Charges tax, and breaks the orders in progress.
+@derive(durable.Workflow)
+pub fn charges_tax(
+    order: str,
+) -> str needs { Warehouse, Payments, durable.Step } fails { durable.Stopped } {
+    Warehouse.reserve(order)?
+    Payments.charge_with_tax(order)?
+    durable.Step.delay(2 * DAY)?
+    "shipped"
+}
+
+/// Charges tax on new orders only.
+@derive(durable.Workflow)
+pub fn charges_tax_from_version_3(
+    order: str,
+) -> str needs { Warehouse, Payments, durable.Step } fails { durable.Stopped } {
+    let version = durable.Step.version(3)?
+    Warehouse.reserve(order)?
+    if version < 3 {
+        Payments.charge(order)?
+    } else {
+        Payments.charge_with_tax(order)?
+    }
+    durable.Step.delay(2 * DAY)?
+    "shipped"
+}
+
+/// Sends a receipt, and breaks the orders in progress.
+@derive(durable.Workflow)
+pub fn sends_receipt(
+    order: str,
+) -> str needs { Warehouse, Payments, Mail, durable.Step } fails { durable.Stopped } {
+    Warehouse.reserve(order)?
+    Payments.charge(order)?
+    Mail.receipt(order)?
+    durable.Step.delay(2 * DAY)?
+    "shipped"
+}
+
+/// Sends a receipt for an order that hasn't come to the courier yet.
+@derive(durable.Workflow)
+pub fn sends_receipt_with_patch(
+    order: str,
+) -> str needs { Warehouse, Payments, Mail, durable.Step } fails { durable.Stopped } {
+    Warehouse.reserve(order)?
+    Payments.charge(order)?
+    if durable.Step.patched("send-receipt")? {
+        Mail.receipt(order)?
+    }
+    durable.Step.delay(2 * DAY)?
+    "shipped"
+}
