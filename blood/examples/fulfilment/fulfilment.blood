@@ -13,6 +13,7 @@ pub shareable service Warehouse {
     @durable.Activity(idempotent)
     fn reserve(order: str) fails { durable.Stopped }
 
+    /// Puts the stock back, unless it wasn't reserved or the parcel has left.
     @durable.Activity(idempotent)
     fn release(order: str) fails { durable.Stopped }
 
@@ -53,21 +54,30 @@ pub fn pay(order: str) needs { durable.Stores } fails { durable.Infrastructure }
 
 /// Waits half an hour for the payment. Then the parcel is delivered and insured at
 /// the same time. A cancellation takes back what the order has done.
+///
+/// The cancellation is caught around everything else, because it can arrive at any
+/// step, also at the release in `fulfil_paid`.
 @derive(durable.Workflow)
 pub fn fulfil(
     order: str,
 ) -> Option<str> needs { Warehouse, Insurer, durable.Step, durable.Branches, durable.StoreSteps, durable.Children } fails { durable.AllBranchesFailed, durable.OutcomeUnknown, durable.RequestMismatch, durable.JoinError, durable.Stopped } {
-    Warehouse.reserve(order)?
-    let first = durable.Step.race2(
-        { => durable.Step.store<Payment>(order).when { p => p.paid }? },
-        { => durable.Step.delay(30 * MINUTE)? },
-    ) catch {
+    fulfil_paid(order) catch {
         durable.Stopped.Cancelled => {
             Warehouse.release(order)?
             fail durable.Stopped.Cancelled
         },
         _ => ?,
     }
+}
+
+priv fn fulfil_paid(
+    order: str,
+) -> Option<str> needs { Warehouse, Insurer, durable.Step, durable.Branches, durable.StoreSteps, durable.Children } fails { durable.AllBranchesFailed, durable.OutcomeUnknown, durable.RequestMismatch, durable.JoinError, durable.Stopped } {
+    Warehouse.reserve(order)?
+    let first = durable.Step.race2(
+        { => durable.Step.store<Payment>(order).when { p => p.paid }? },
+        { => durable.Step.delay(30 * MINUTE)? },
+    )?
     if first is .Second(_) {
         Warehouse.release(order)?
         return .None
