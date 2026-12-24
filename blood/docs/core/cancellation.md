@@ -48,6 +48,7 @@ pub service Venue {
     /// Gives back the seats of a booking. It does nothing if there are none.
     @durable.Activity(idempotent)
     fn release(booking_id: str) fails { durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 ```
 

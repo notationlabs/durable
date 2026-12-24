@@ -1,0 +1,21 @@
+namespace durable_server
+
+/// Asks the program to stop after it was asked `polls` times.
+priv layer StopsSoon(polls: u64): durable.Shutdown {
+    let asked: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+
+    fn is_requested() -> bool { asked.fetch_add(1, std.sync.Ordering.SeqCst) >= polls }
+    fn give_up() {}
+}
+
+test "the server stops with the program" {
+    provide { std.sys.Host, std.Log.Null, durable_sqlite.Memory, durable.Client, Runtime, durable_http.Trigger.Admit, AllowAll, StopsSoon(3) } {
+        serve(.{}, http.ServerConfig { port: 0 })?
+    }
+}
+
+test "the server says which option is wrong" {
+    provide { std.sys.Host, std.Log.Null, durable_sqlite.Memory, durable.Client, Runtime, durable_http.Trigger.Admit, AllowAll, StopsSoon(3) } {
+        assert (try serve(.{ max_wait: 0 }, http.ServerConfig { port: 0 })) is .Err(e) && e.message.contains("max_wait")
+    }
+}

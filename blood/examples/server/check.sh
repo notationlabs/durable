@@ -2,7 +2,7 @@
 # Usage: check.sh SERVER_BINARY [PORT]
 # Starts a workflow over HTTP, kills the server while the workflow waits, approves the
 # expense from another process, and gets the result over HTTP from a new server. Then it
-# cancels another expense over HTTP while it waits.
+# cancels another expense over HTTP while it waits, and stops the server with SIGTERM.
 set -u
 server=$1
 port=${2:-18473}
@@ -34,8 +34,9 @@ for _ in $(seq 10); do
   echo "$cancelled" | grep -q timed-out || break
 done
 echo "$cancelled"
-kill -9 $pid; wait $pid 2>/dev/null
+kill -TERM $pid; wait $pid; stopped=$?
+echo "stopped with $stopped"
 grep '^email' "$dir/log"
-echo "$ended" | grep -q '"completed"' && echo "$cancelled" | grep -q '"cancelled"' && [ "$(grep -c '^email' "$dir/log")" = 1 ] && rm -rf "$dir" && exit 0
+[ $stopped = 0 ] && echo "$ended" | grep -q '"completed"' && echo "$cancelled" | grep -q '"cancelled"' && [ "$(grep -c '^email' "$dir/log")" = 1 ] && rm -rf "$dir" && exit 0
 echo "kept $dir"
 exit 1

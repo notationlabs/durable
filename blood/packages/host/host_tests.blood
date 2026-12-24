@@ -1,0 +1,20 @@
+namespace durable_host
+
+test "SIGTERM requests a shutdown" {
+    provide { std.sys.Host, Signals } {
+        assert !durable.Shutdown.is_requested()
+        std.sys.Process.kill(std.sys.Process.pid().to_u64(), 15)?
+        for _ in 0..500 {
+            if durable.Shutdown.is_requested() {
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert durable.Shutdown.is_requested()
+        assert durable.Shutdown.is_requested()
+    }
+}
+
+test "a line has the level, the message and the fields" {
+    assert line_of(.Warn, "Failed to renew", [.Str("id", "a \"b\""), .Uint("times", 3)]) == "${std.log.Level.Warn.as_str()} Failed to renew id=\"a \\\"b\\\"\" times=3"
+}

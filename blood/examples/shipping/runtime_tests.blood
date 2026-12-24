@@ -160,7 +160,6 @@ priv fn run_for(
         durable.TriggerError { message, .. } => one(message),
         durable.ListRequestError { message } => one(message),
         durable.ExecutionPruned { .. } => one("pruned"),
-        e => one(durable.storage_failed(e).message),
     }
     let calls = std.sync.Shared.with_mutex(world) { mut w => w.calls.clone() }
     std.sync.Shared.release_mutex(move world)

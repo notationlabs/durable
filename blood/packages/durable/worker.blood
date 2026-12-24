@@ -1,0 +1,89 @@
+namespace durable
+
+/// What a task of a worker needs besides a database, the activities and the workflows of
+/// the app. See `durable.work`.
+pub bundle Worker = {
+    Clock.System,
+    Stored,
+    StoreSteps.Stored,
+    Effects.Stored,
+    Step.Live,
+    Step.HandsOver,
+    Branches.Live,
+    Log.Live,
+    Router.Empty,
+}
+
+/// What a program needs besides a database to start and observe executions, and to use
+/// stores.
+pub bundle Client = { Clock.System, Stored, Stores.Stored }
+
+/// `Worker` for tests. It has a clock that `Clock.Control` moves, and works together with
+/// `durable_sqlite.Memory` and `dispatch_due`.
+pub bundle TestWorker = {
+    std.sys.Clock.Fixed,
+    std.Log.Null,
+    Random.Sequence,
+    Clock.Manual,
+    Stored,
+    StoreSteps.Stored,
+    Stores.Stored,
+    Effects.Stored,
+    Step.Live,
+    Branches.Live,
+    Log.Silent,
+    Router.Empty,
+}
+
+/// Runs workflows until the program has to stop. It returns when every delivery has ended
+/// or is handed over to another worker.
+///
+/// It calls `serve` on several threads. A database connection and the steps of a delivery
+/// belong to one thread, so each call provides the layers. Blood wants them in a function
+/// of their own, and not in the closure:
+///
+/// ```blood
+/// fn serve(worker: durable.Dispatcher) needs { durable_host.Live } fails { durable.Infrastructure } {
+///     provide { durable_sqlite.File("app.db", .{}), durable.Worker, Email.Smtp, Email.Recorded, onboarding.Route } {
+///         worker.run()?
+///     }
+/// }
+///
+/// durable.work(.{ concurrency: 4 }) { worker => try serve(worker) }?
+/// ```
+///
+/// It fails if a thread can't start, for example because the database can't be opened or
+/// a layer `Recorded` is missing. An error of the database after that is logged, and the
+/// worker tries again.
+pub fn work(
+    options: DispatcherOptions = DispatcherOptions {},
+    serve: Dispatcher -> std.Result<(), Infrastructure> from {},
+) needs { Shutdown, std.tasks.Tasks } fails { Infrastructure } {
+    let dispatcher = Dispatcher.new(options)
+    let failure: Option<str> = .None
+    scope {
+        let tasks: Vec<std.tasks.Task<Option<str>, std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..dispatcher.tasks() {
+            let task = fork {
+                let ended = serve(dispatcher)
+                if ended is .Err(e) {
+                    dispatcher.stop()
+                    Option<str>.Some(e.message.clone())
+                } else {
+                    Option<str>.None
+                }
+            }
+            tasks.push_linear(move task)
+        }
+        tasks.drain_with { move task =>
+            let problem = std.tasks.Task.join_ok(move task)
+            if failure.is_none() {
+                failure = move problem
+            }
+        }
+    }
+    Dispatcher.close(move dispatcher)
+    if failure is .Some(message) {
+        fail Infrastructure { message: message.clone() }
+    }
+}

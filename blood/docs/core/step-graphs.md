@@ -65,6 +65,7 @@ pub shareable service Cloud {
 
     @durable.Activity(idempotent)
     fn create(resource: str) -> str fails { durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 ```
 

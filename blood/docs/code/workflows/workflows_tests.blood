@@ -19,25 +19,18 @@ test "a trigger gets a typed result, and the workflow gets the context" {
     let lines = std.sync.Shared.new_mutex<Vec<str>>([])
     defer std.sync.Shared.release_mutex(move lines)
     provide {
-        std.sys.Clock.Fixed,
-        durable.Random.Sequence,
-        std.Log.Null,
         durable_sqlite.Memory,
-        durable.Clock.Manual,
-        durable.Stored,
-        durable.Step.Live,
+        durable.TestWorker,
         Lines(lines.share()),
         Invoices.Fake,
         Invoices.Recorded,
         Mailer.Fake,
         Mailer.Recorded,
-        Workflows,
+        send_invoice.Route,
+        send_reminder.Route,
     } {
         let reminder = remind("ada@example.com", "user-7")?
-        let invoice = durable.Executions.trigger(durable.Trigger {
-            workflow_id: "send-invoice",
-            params: send_invoice.params("inv-42", "ada@example.com"),
-        })?
+        let invoice = durable.Executions.trigger(send_invoice.trigger("inv-42", "ada@example.com"))?
         let lost = durable.Executions.trigger(durable.Trigger { workflow_id: "missing" })?
         assert durable.dispatch_due(.{})? == 3
 
@@ -53,28 +46,35 @@ test "a trigger gets a typed result, and the workflow gets the context" {
     }
 }
 
-test "without the layer Recorded, a replay sends the email again" {
-    let sent = std.sync.Shared.new_mutex<Vec<str>>([])
+/// Counts the emails that are really sent.
+priv layer Mailer.Counted(move sent: std.sync.Shared<std.sync.Mutex<u64>>): Mailer {
+    fn send(_to: str, _attachment: str) { std.sync.Shared.with_mutex(sent) { mut n => n += 1 } }
+}
+
+test "without the layer Recorded, no email is sent" {
+    let sent = std.sync.Shared.new_mutex<u64>(0)
     defer std.sync.Shared.release_mutex(move sent)
-    provide { std.sys.Clock.Fixed, durable.Random.Sequence, std.Log.Null, durable_sqlite.Memory, durable.Clock.Manual, durable.Stored, durable.Step.Live, Unrecorded(sent.share()), Waits } {
-        let _ = durable.Executions.trigger(durable.Trigger { workflow_id: "waits", params: waits.params("ada@example.com") })?
-        let _ = durable.dispatch_due(.{})?
-        durable.Clock.Control.advance(1_000)
-        let _ = durable.dispatch_due(.{})?
+    provide { durable_sqlite.Memory, durable.TestWorker, Mailer.Counted(sent.share()), send_reminder.Route } {
+        let _ = remind("ada@example.com", "user-7")?
+        let refused = try durable.dispatch_due(.{})
+        assert refused is .Err(e) && e.message == """
+            The calls of `workflows.Mailer` aren't recorded, so a replay would repeat them. Provide `workflows.Mailer.Recorded` next to your own layer
+            """
     }
-    assert std.sync.Shared.with_mutex(sent) { mut s => s.len() } == 2
+    assert std.sync.Shared.with_mutex(sent) { mut n => n.clone() } == 0
 }
 
-@derive(durable.Workflow)
-priv fn waits(email: str) needs { Mailer, durable.Step } fails { durable.Stopped } {
-    Mailer.send(email, "a.pdf")?
-    durable.Step.delay(1_000)?
-}
-
-priv layer Unrecorded(move sent: std.sync.Shared<std.sync.Mutex<Vec<str>>>): Mailer {
-    fn send(to: str, _attachment: str) { std.sync.Shared.with_mutex(sent) { mut s => s.push(to.clone()) } }
-}
-
-priv layer Waits: durable.Router needs { Mailer, durable.Step } {
-    fn deliver(delivery: durable.Delivery) -> durable.RunOutcome fails { durable.LeaseLost, durable.Infrastructure } { waits.deliver(delivery)? }
+test "an execution that was stored under an old ID still runs" {
+    provide {
+        durable_sqlite.Memory,
+        durable.TestWorker,
+        Mailer.Fake,
+        Mailer.Recorded,
+        send_reminder.Route,
+        durable.Router.Renamed("remind", send_reminder.id()),
+    } {
+        let ack = durable.Executions.trigger(durable.Trigger { workflow_id: "remind", params: send_reminder.params("ada@example.com") })?
+        assert durable.dispatch_due(.{})? == 1
+        assert durable.Executions.poll(ack.execution_id)? is .Some(e) && e.status == .Completed
+    }
 }

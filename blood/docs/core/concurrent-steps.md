@@ -75,6 +75,7 @@ pub struct Order {
 pub shareable service Orders {
     @durable.Activity(idempotent)
     fn get(order_id: str) -> Order fails { durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 
 @derive(durable.Activity)
@@ -84,12 +85,14 @@ pub shareable service Warehouse {
 
     @durable.Activity(idempotent)
     fn release(order_id: str) fails { durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 
 @derive(durable.Activity)
 pub shareable service Fraud {
     @durable.Activity(idempotent)
     fn score(card: str) -> u64 fails { durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 
 @derive(durable.Activity)
@@ -99,6 +102,7 @@ pub shareable service Courier {
 
     @durable.Activity(idempotent)
     fn cancel(order_id: str) fails { durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 ```
 

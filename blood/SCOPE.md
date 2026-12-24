@@ -44,6 +44,7 @@ pub service Payments {
 
     @durable.Activity(idempotent)
     fn refund(charge: str) fails { durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 ```
 

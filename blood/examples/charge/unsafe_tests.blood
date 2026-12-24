@@ -9,6 +9,7 @@ priv service Slow {
     fn charge(order: str) -> u64 fails { durable.RequestMismatch, durable.Stopped }
 
     fn find(effect_id: str) -> u64 fails { durable.NotMade, durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 
 @derive(durable.Workflow)
@@ -40,6 +41,7 @@ priv service Prompt {
 
     @durable.Activity(strict)
     fn find(effect_id: str) -> u64 fails { durable.NotMade, durable.OutcomeUnknown, durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 
 @derive(durable.Workflow)
@@ -75,6 +77,7 @@ priv service Keyed {
     fn charge(order: str, pence: u64) fails { durable.OutcomeUnknown, durable.RequestMismatch, durable.Stopped }
 
     fn find(effect_id: str) fails { durable.NotMade, durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 
 /// Wrong, because the customer may have been charged.

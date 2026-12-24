@@ -1,23 +1,17 @@
 namespace steps
 
-@derive(Eq, std.Json, durable.Sample)
+@derive(Eq, std.Json)
 pub struct Invoice {
     pub id: str
     pub email: str
 }
 
-@derive(Eq, std.Json)
-pub struct Overdue {
-    pub invoices: Vec<Invoice>
-}
-
-impl durable.Sample for Overdue {
+/// The checker also tries a list with both.
+impl durable.Sample for Invoice {
     fn sample(i: u64) -> Option<Self> {
-        let ada = Invoice { id: "inv-1", email: "ada@example.com" }
-        let bo = Invoice { id: "inv-2", email: "bo@example.com" }
         match i {
-            0 => .Some(Overdue { invoices: [] }),
-            1 => .Some(Overdue { invoices: [move ada, move bo] }),
+            0 => .Some(Invoice { id: "inv-1", email: "ada@example.com" }),
+            1 => .Some(Invoice { id: "inv-2", email: "bo@example.com" }),
             _ => .None,
         }
     }
@@ -25,14 +19,15 @@ impl durable.Sample for Overdue {
 
 @derive(durable.Activity)
 pub service Invoices {
-    fn overdue(customer_id: str) -> Overdue fails { durable.Stopped }
+    fn overdue(customer_id: str) -> Vec<Invoice> fails { durable.Stopped }
     fn send_reminder(invoice: Invoice) fails { durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 
 @derive(durable.Workflow)
 pub fn reminders(customer_id: str) needs { Invoices } fails { durable.Stopped } {
     let overdue = Invoices.overdue(customer_id)?
-    for invoice in overdue.invoices {
+    for invoice in overdue {
         Invoices.send_reminder(invoice)?
     }
 }

@@ -42,6 +42,7 @@ pub struct Reservation {
 pub service Stock {
     @durable.Activity(idempotent)
     fn reserve(order: str, sku: str, quantity: u64) -> Reservation fails { durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 
 @derive(Eq, std.Json)
@@ -91,6 +92,7 @@ struct StockHold {
 @derive(durable.Activity)
 service Stock {
     fn reserve(sku: str) -> StockHold fails { durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 ```
 
@@ -126,7 +128,7 @@ These values need a type with `std.Json`:
 
 ## The checker needs examples
 
-The [checker](./testing.md) decides what an activity returns, so it needs example values of the result type. They come from the trait `durable.Sample`. Text, `u64`, `i64`, `bool` and `Option` have it, and a struct or an enum can derive it:
+The [checker](./testing.md) decides what an activity returns, so it needs example values of the result type. They come from the trait `durable.Sample`. Text, `u64`, `i64`, `bool`, `Option`, `Vec` and `Map` have it, and a struct or an enum can derive it:
 
 ```blood [contact/contact.blood]
 @derive(std.Json, durable.Sample)
@@ -135,7 +137,7 @@ pub struct InvalidContact {
 }
 ```
 
-Durable has no samples for `Vec` and `Map`. Write them yourself for a type that contains one of these:
+The sample of a text is `"example"`, and that of a number is `1`. If the workflow looks for a certain value, write the samples yourself. `reserve_stock` looks up a product and a tag, so its samples need them:
 
 ```blood [sample.blood]
 impl durable.Sample for Reservation {
@@ -152,7 +154,9 @@ impl durable.Sample for Reservation {
 
 `sample(i)` returns the example with the number `i`, and `.None` when there are no more. The checker tries each of them.
 
-An activity that returns a list needs a struct around it, such as `Overdue` in [Steps](./steps.md#step-positions). Blood doesn't let your package write an implementation of `durable.Sample` for `Vec<Invoice>` itself.
+For a list, the checker tries an empty one, a list with one item for each sample of the item, and a list with all of these items. A map is empty or has one entry.
+
+A loop is therefore only tested with several items if their type has several samples. The type `Invoice` in [Steps](./steps.md#step-positions) has two for this reason.
 
 ## Schemas
 

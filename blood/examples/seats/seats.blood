@@ -10,6 +10,7 @@ pub service Venue {
 
     @durable.Activity(idempotent)
     fn release(booking: str) fails { durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 
 @derive(durable.Activity)
@@ -17,6 +18,7 @@ pub service Payments {
     /// Returns once the booking is paid. Durable asks again every minute.
     @durable.Activity(idempotent, retry: "NotPaid", attempts: 3, interval: 60000)
     fn received(booking: str) fails { NotPaid, durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 
 /// Holds seats until the booking is paid. The venue gets the seats back if the

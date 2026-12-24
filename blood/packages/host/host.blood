@@ -1,0 +1,105 @@
+namespace durable_host
+
+/// What a program with a worker needs from the computer: threads, the signals that stop
+/// it, and lines on stderr for problems. Provide it once in `main`, and name it in the
+/// `needs` of functions that open a database or run a worker:
+///
+/// ```blood
+/// fn serve(worker: durable.Dispatcher) needs { durable_host.Live } fails { durable.Infrastructure } { .. }
+/// ```
+pub bundle Live = {
+    std.sys.SystemFs,
+    std.sys.Clock.Live,
+    std.sys.Random.Live,
+    std.sys.SystemProcess,
+    std.sys.SystemEnv,
+    std.sys.SystemStdio,
+    std.sys.Net.Live,
+    std.sys.Poll.Live,
+    std.tasks.PoolTasks,
+    Stderr,
+    Signals,
+}
+
+/// Prints log events from the level `Info` as lines on stderr. The package `log` of Blood
+/// has layers with more options.
+pub layer Stderr: std.Log needs { std.sys.Stdio } {
+    fn enabled(level: std.log.Level, _target: str) -> bool { level.severity() >= std.log.Level.Info.severity() }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        if level.severity() >= std.log.Level.Info.severity() {
+            std.sys.Stdio.eprintln(line_of(level, msg, fields))
+        }
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+priv fn line_of(level: std.log.Level, msg: str, fields: [std.log.Field]) -> str {
+    let line = "${level.as_str()} $msg"
+    for field in fields {
+        line.push(match field {
+            .Str(name, value) => " $name=${std.json.encode(value)}",
+            .Int(name, value) => " $name=$value",
+            .Uint(name, value) => " $name=$value",
+            .Float(name, value) => " $name=$value",
+            .Bool(name, value) => " $name=$value",
+        })
+    }
+    line
+}
+
+/// Stops the program in an orderly way after `SIGTERM` or Ctrl-C (`SIGINT`). A second
+/// signal ends it at once.
+///
+/// Provide it outside `durable.work`, as `Live` does, so that the signals are held before a thread starts.
+pub layer Signals: durable.Shutdown needs { std.sys.Process } fails { durable.Infrastructure } {
+    let requested: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let watcher: std.sync.Mutex<Option<std.sys.SignalWatcher>> = hold_signals()?
+    defer let_signals_go(move watcher)
+
+    fn is_requested() -> bool {
+        if !requested.load(std.sync.Ordering.SeqCst) && has_signal(watcher) {
+            requested.store(true, std.sync.Ordering.SeqCst)
+        }
+        requested.load(std.sync.Ordering.SeqCst)
+    }
+    fn give_up() { std.sys.Process.exit(1) }
+}
+
+priv fn hold_signals() -> std.sync.Mutex<Option<std.sys.SignalWatcher>> needs { std.sys.Process } fails { durable.Infrastructure } {
+    provide { std.sys.Signals.Live } {
+        let watcher = std.sys.Signals.open([.Term, .Int]) catch {
+            _ => fail durable.Infrastructure { message: "can't watch the signals SIGTERM and SIGINT" },
+        }
+        std.sync.Mutex.new(.Some(move watcher))
+    }
+}
+
+/// Whether a signal has arrived. After the first one, the next signal has its usual
+/// effect again.
+priv fn has_signal(watcher: std.sync.Mutex<Option<std.sys.SignalWatcher>>) -> bool needs { std.sys.Process } {
+    provide { std.sys.Signals.Live } {
+        watcher.with { mut held =>
+            let has_arrived = if held is .Some(w) { (std.sys.Signals.try_recv(w) ?? .None).is_some() } else { false }
+            if has_arrived {
+                close_watcher(std.mem.take(mut held))
+            }
+            has_arrived
+        }
+    }
+}
+
+priv fn let_signals_go(move watcher: std.sync.Mutex<Option<std.sys.SignalWatcher>>) needs { std.sys.Process } {
+    provide { std.sys.Signals.Live } { close_watcher(std.sync.Mutex.into_inner(move watcher)) }
+}
+
+priv fn close_watcher(move watcher: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
+    match move watcher {
+        .Some(w) => {
+            let _ = try std.sys.Signals.close(move w)
+        },
+        .None => (),
+    }
+}

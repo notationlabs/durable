@@ -212,7 +212,7 @@ test "a file from a version without pruning gets the column, and its executions 
 priv const CROWD: u64 = 60
 
 /// Triggers and ends `CROWD` executions with a step each.
-priv fn fill(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, TriggerError, LeaseLost, Infrastructure } {
+priv fn fill(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { TriggerError, LeaseLost, Infrastructure } {
     provide { durable_sqlite.File(path, .{}), Clock.System, Stored } {
         for i in 0..CROWD {
             trigger_as("x$i", "packs", "{}")?
@@ -243,9 +243,7 @@ priv fn prune_file(path: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.
             count
         }
     } catch {
-        Infrastructure { message } => fail Infrastructure { message },
         ListRequestError { message } => fail Infrastructure { message },
-        e => fail storage_failed(e),
     }
 }
 
@@ -268,18 +266,13 @@ test "several connections prune each execution once" {
     }
 }
 
-priv fn serve_packs(path: str, dispatcher: Dispatcher, task: u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { Infrastructure } {
-    try {
-        provide { durable_sqlite.File(path, .{}), Clock.System, Stored, Step.Live, PackWorkflows } { dispatcher.run(task) }
-    } catch {
-        Infrastructure { message } => fail Infrastructure { message },
-        e => fail storage_failed(e),
-    }
+priv fn work_on_packs(path: str, options: DispatcherOptions) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log, Shutdown } {
+    let _ = (try work(options) { worker => try serve_packs(worker, path) }).is_ok()
+    false
 }
 
-priv fn serve_all_packs(path: str, dispatcher: Dispatcher) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
-    let _ = std.tasks.all_n(dispatcher.tasks(), dispatcher.tasks()) { task => try serve_packs(path, dispatcher, task) }
-    false
+priv fn serve_packs(worker: Dispatcher, path: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log, Shutdown } fails { Infrastructure } {
+    provide { durable_sqlite.File(path, .{}), Clock.System, Stored, Step.Live, PackWorkflows } { worker.run()? }
 }
 
 /// Whether the execution is pruned within a minute.
@@ -298,22 +291,17 @@ priv fn see_it_pruned(path: str, id: str) -> bool needs { std.tasks.Tasks, std.s
     } catch {
         // The answer is false then, which fails the test.
         TriggerError { .. } | Infrastructure { .. } | std.tasks.Cancelled {} => false,
-        e => { std.Log.error(storage_failed(e).message); false },
     }
 }
 
 test "a dispatcher prunes in the background, also what its filter leaves out" {
-    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, Shutdown.Never } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = std.path.join(dir.path(), "test.db")
         fill(path)?
         let options = DispatcherOptions { concurrency: 1, filter: .{ execution_ids: .Some(["late"]) }, retain: .Some(keep_none()), prune_ms: 20 }
-        let dispatcher = Dispatcher.new(options)
-        assert dispatcher.tasks() == 3
-        let pruned = race { see_it_pruned(path, "late"), serve_all_packs(path, dispatcher) }
-        Dispatcher.close(move dispatcher)
-        assert pruned
+        assert race { see_it_pruned(path, "late"), work_on_packs(path, options) }
         provide { durable_sqlite.File(path, .{}), Clock.System, Stored } {
             assert Executions.list(.{})?.executions.is_empty()
         }

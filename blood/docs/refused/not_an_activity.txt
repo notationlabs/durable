@@ -1,0 +1,1 @@
+no method `is_recorded` on `refused.Today`

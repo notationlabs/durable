@@ -1,0 +1,16 @@
+namespace refused
+
+@derive(durable.Activity)
+service Reports {
+    fn send(email: str, day: u64) fails { durable.Stopped }
+    fn is_recorded() -> bool { false }
+}
+
+service Today {
+    fn day() -> u64
+}
+
+@derive(durable.Workflow)
+fn send_report(email: str) needs { Reports, Today } fails { durable.Stopped } {
+    Reports.send(email, Today.day())?
+}

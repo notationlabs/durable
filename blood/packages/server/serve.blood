@@ -1,0 +1,41 @@
+namespace durable_server
+
+/// Serves the routes of `durable_http` until the program has to stop, or until the scope
+/// that calls it is cancelled. Requests that have begun are answered first.
+///
+/// ```blood
+/// provide { durable_sqlite.File("app.db", .{}), durable.Client, durable_server.Runtime, durable_http.Trigger.Admit, RequireOwner } {
+///     durable_server.serve(.{ base_path: "/durable" }, http.ServerConfig { port: 8080 })?
+/// }
+/// ```
+///
+/// `durable_http.serve` does the same for a program that wants the handle of the server.
+pub fn serve(options: durable_http.RouteOptions, move config: http.ServerConfig) needs {
+    durable_http.Executions,
+    durable_http.Trigger,
+    durable_http.Observation,
+    durable.Shutdown,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.Log,
+} fails { durable.Infrastructure } {
+    try {
+        provide { durable_http.Routes(options.clone()), StopsWithProgram, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+            let (server, handle) = http.BoundServer.bind(durable_http.server_config(options, move config))?
+            defer handle.release()
+            std.Log.info("Listening on port ${handle.port()}")
+            server.run()?
+        }
+    } catch {
+        durable_http.BadRouteOptions { message } => fail durable.Infrastructure { message },
+        std.sys.IoError { path, .. } => fail durable.Infrastructure { message: "the HTTP server failed: I/O error $path" },
+        _ => fail durable.Infrastructure { message: "the routes don't fit together" },
+    }
+}
+
+priv layer StopsWithProgram: http.Ticker needs { durable.Shutdown } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        if durable.Shutdown.is_requested() || std.tasks.scope_cancelled() { .Stop } else { .Continue }
+    }
+}

@@ -16,6 +16,7 @@ pub service Payments {
     /// The provider lists a payment as soon as it accepts it.
     @durable.Activity(strict)
     fn find_charge(effect_id: str) -> str fails { Declined, durable.NotMade, durable.OutcomeUnknown, durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 
 @derive(Eq, std.Json)
