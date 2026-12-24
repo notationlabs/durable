@@ -1,0 +1,175 @@
+namespace checkout
+
+// Deliveries on the layers that a worker uses, with the calls on threads.
+
+priv struct World {
+    /// Calls that wait until this many of them are being made.
+    priv together: u64 = 1
+    priv refuses: Vec<str> = []
+    /// How many times the courier says that it doesn't have the order yet.
+    priv not_yet: u64 = 0
+    priv calls: Vec<str> = []
+    priv running: u64 = 0
+    priv most: u64 = 0
+}
+
+/// Notes a call, and waits up to 20 seconds for the other ones.
+priv fn visit(world: std.sync.Shared<std.sync.Mutex<World>>, call: str) needs { std.sys.Clock } {
+    std.sync.Shared.with_mutex(world) { mut w =>
+        w.calls.push(call.clone())
+        w.running += 1
+        w.most = std.num.max(w.most, w.running)
+    }
+    for _ in 0..2000 {
+        let all_here = std.sync.Shared.with_mutex(world) { mut w => w.most >= w.together }
+        if all_here {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    std.sync.Shared.with_mutex(world) { mut w => w.running -= 1 }
+}
+
+priv layer Warehouse.Fake(move world: std.sync.Shared<std.sync.Mutex<World>>): Warehouse needs { std.sys.Clock } {
+    fn check_stock(_order: str) -> bool {
+        visit(world, "stock")
+        true
+    }
+    fn reserve(_order: str) { visit(world, "reserve") }
+    fn release(_order: str) { visit(world, "release") }
+}
+
+priv layer Fraud.Fake(move world: std.sync.Shared<std.sync.Mutex<World>>): Fraud needs { std.sys.Clock } {
+    fn score(_order: str) -> u64 {
+        visit(world, "fraud")
+        7
+    }
+}
+
+priv layer Courier.Fake(move world: std.sync.Shared<std.sync.Mutex<World>>): Courier needs { std.sys.Clock } {
+    fn quote(carrier: str, _order: str) -> u64 fails { Refused } {
+        visit(world, "quote $carrier")
+        let refused = std.sync.Shared.with_mutex(world) { mut w => w.refuses.contains(carrier) }
+        if refused {
+            fail Refused {}
+        }
+        12
+    }
+    fn ship(_order: str) fails { Refused } {
+        visit(world, "ship")
+        let refused = std.sync.Shared.with_mutex(world) { mut w => w.refuses.contains("ship") }
+        if refused {
+            fail Refused {}
+        }
+    }
+    fn picked_up(_order: str) fails { NotYet } {
+        visit(world, "picked up")
+        let waits = std.sync.Shared.with_mutex(world) { mut w =>
+            let more = w.not_yet > 0
+            if more {
+                w.not_yet -= 1
+            }
+            more
+        }
+        if waits {
+            fail NotYet {}
+        }
+    }
+}
+
+priv layer Suppliers.Fake(move world: std.sync.Shared<std.sync.Mutex<World>>): Suppliers needs { std.sys.Clock } {
+    fn notify(item: str) { visit(world, item) }
+}
+
+priv layer App: durable.Router needs { Warehouse, Fraud, Courier, Suppliers, durable.Step, durable.Branches, std.tasks.Tasks } {
+    fn deliver(delivery: durable.Delivery) -> durable.RunOutcome fails { durable.LeaseLost, durable.Infrastructure } {
+        match delivery.workflow_id {
+            "check" => check_order.deliver(delivery)?,
+            "ship" => reserve_and_ship.deliver(delivery)?,
+            "quote" => quote_with_fallback.deliver(delivery)?,
+            "pickup" => await_pickup.deliver(delivery)?,
+            "notify" => notify_suppliers.deliver(delivery)?,
+            _ => durable.unknown_workflow(delivery),
+        }
+    }
+}
+
+priv struct Went {
+    priv played: durable.Played
+    priv world: World
+    priv records: Vec<durable.StepRecord>
+}
+
+priv fn deliver(workflow: str, params: str, move world: World, move history: durable.History) -> Went {
+    let shared = std.sync.Shared.new_mutex<World>(move world)
+    let store = std.sync.Shared.new_mutex<durable.History>(move history)
+    let played = provide {
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        durable.History.Store(store.share()),
+        durable.Step.Live,
+        durable.Branches.Live,
+        Warehouse.Fake(shared.share()),
+        Warehouse.Recorded,
+        Fraud.Fake(shared.share()),
+        Fraud.Recorded,
+        Courier.Fake(shared.share()),
+        Courier.Recorded,
+        Suppliers.Fake(shared.share()),
+        Suppliers.Recorded,
+        App,
+    } {
+        durable.History.play(store, workflow, params)
+    }
+    let after = std.sync.Shared.with_mutex(shared) { mut w => w.clone() }
+    let records = std.sync.Shared.with_mutex(store) { mut h => h.records.clone() }
+    std.sync.Shared.release_mutex(move shared)
+    std.sync.Shared.release_mutex(move store)
+    Went { played: move played, world: move after, records: move records }
+}
+
+test "the calls of branches are made at the same time" {
+    let went = deliver("check", check_order.params("42"), World { together: 3 }, durable.History.new())
+    assert check_order.result(went.played.outcome)? == Checks { in_stock: true, fraud: 7, shipping: 12 }
+    assert went.world.most == 3 && went.world.calls.len() == 3 && went.played.deliveries == 1
+}
+
+test "at_once limits the calls" {
+    let items: Vec<str> = [("item $i") for i in 0..12]
+    let went = deliver("notify", notify_suppliers.params(items), World { together: 5 }, durable.History.new())
+    notify_suppliers.result(went.played.outcome)?
+    assert went.world.most == 5 && went.world.calls.len() == 12
+}
+
+test "a failure stops the workflow after the calls that are being made" {
+    let went = deliver("check", check_order.params("42"), World { together: 3, refuses: ["dhl"] }, durable.History.new())
+    assert went.played.outcome is .Failed(f) && f.name == "Refused"
+    assert went.records.len() == 4 && went.world.calls.len() == 3
+}
+
+test "a delivery after a crash doesn't repeat the calls that were recorded" {
+    let went = deliver("check", check_order.params("42"), World {}, durable.History.dies_at(3))
+    assert check_order.result(went.played.outcome)?.fraud == 7
+    assert went.played.deliveries == 2 && went.world.calls.len() == 3
+}
+
+test "the quote that arrives first wins, and the other one is recorded" {
+    let went = deliver("quote", quote_with_fallback.params("42"), World { together: 2 }, durable.History.new())
+    assert quote_with_fallback.result(went.played.outcome)? is .Some(q) && q.price == 12
+    assert went.world.calls.len() == 2 && went.records.len() == 3
+}
+
+test "a refused quote doesn't end the race" {
+    let went = deliver("quote", quote_with_fallback.params("42"), World { refuses: ["dhl"] }, durable.History.new())
+    assert quote_with_fallback.result(went.played.outcome)? == .Some(Quote { carrier: "ups", price: 12 })
+    let none = deliver("quote", quote_with_fallback.params("42"), World { refuses: ["dhl", "ups"] }, durable.History.new())
+    assert quote_with_fallback.result(none.played.outcome)?.is_none()
+}
+
+test "a branch waits between two attempts while the deadline runs" {
+    let late = deliver("pickup", await_pickup.params("42"), World { not_yet: 1000 }, durable.History.new())
+    assert !await_pickup.result(late.played.outcome)? && late.played.ended_at == 30 * MINUTE
+    assert late.world.calls.contains("release")
+    let on_time = deliver("pickup", await_pickup.params("42"), World { not_yet: 3 }, durable.History.new())
+    assert await_pickup.result(on_time.played.outcome)? && on_time.played.ended_at == 3 * MINUTE
+}

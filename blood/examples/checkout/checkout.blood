@@ -1,0 +1,152 @@
+namespace checkout
+
+// The Blood versions of the workflows in docs/core/concurrent-steps.md.
+
+@derive(std.Json, durable.Sample)
+pub struct Refused {}
+
+/// The courier hasn't picked the order up yet.
+@derive(std.Json, durable.Sample)
+pub struct NotYet {}
+
+@derive(durable.Activity)
+pub shareable service Warehouse {
+    @durable.Activity(idempotent)
+    fn check_stock(order: str) -> bool fails { durable.Stopped }
+
+    @durable.Activity(idempotent)
+    fn reserve(order: str) fails { durable.Stopped }
+
+    @durable.Activity(idempotent)
+    fn release(order: str) fails { durable.Stopped }
+}
+
+@derive(durable.Activity)
+pub shareable service Fraud {
+    @durable.Activity(idempotent)
+    fn score(order: str) -> u64 fails { durable.Stopped }
+}
+
+@derive(durable.Activity)
+pub shareable service Courier {
+    @durable.Activity(idempotent)
+    fn quote(carrier: str, order: str) -> u64 fails { Refused, durable.Stopped }
+
+    @durable.Activity(idempotent)
+    fn ship(order: str) fails { Refused, durable.Stopped }
+
+    @durable.Activity(idempotent, retry: "NotYet", attempts: 100, interval: 60000)
+    fn picked_up(order: str) fails { NotYet, durable.Stopped }
+}
+
+@derive(durable.Activity)
+pub shareable service Suppliers {
+    @durable.Activity(idempotent)
+    fn notify(item: str) fails { durable.Stopped }
+}
+
+const MINUTE: u64 = 60_000
+
+@derive(Eq, std.Json)
+pub struct Checks {
+    pub in_stock: bool
+    pub fraud: u64
+    pub shipping: u64
+}
+
+/// Makes three calls at the same time.
+@derive(durable.Workflow)
+pub fn check_order(
+    order: str,
+) -> Checks needs { Warehouse, Fraud, Courier, durable.Step, durable.Branches } fails { Refused, durable.Stopped } {
+    let (in_stock, fraud, shipping) = durable.Step.all3(
+        { => Warehouse.check_stock(order)? },
+        { => Fraud.score(order)? },
+        { => Courier.quote("dhl", order)? },
+    )?
+    Checks { in_stock, fraud, shipping }
+}
+
+/// Releases the stock again if the courier refuses the order.
+@derive(durable.Workflow)
+pub fn reserve_and_ship(
+    order: str,
+) needs { Warehouse, Courier, durable.Step, durable.Branches } fails { durable.Stopped } {
+    let reserved = false
+    durable.Step.all2(
+        { =>
+            Warehouse.reserve(order)?
+            reserved = true
+        },
+        { => Courier.ship(order)? },
+    ) catch {
+        Refused {} => {
+            if reserved {
+                Warehouse.release(order)?
+            }
+        },
+        _ => ?,
+    }
+}
+
+@derive(Eq, std.Json)
+pub struct Quote {
+    pub carrier: str
+    pub price: u64
+}
+
+/// Takes the quote that arrives first.
+@derive(durable.Workflow)
+pub fn quote_with_fallback(
+    order: str,
+) -> Option<Quote> needs { Courier, durable.Step, durable.Branches } fails { durable.Stopped } {
+    let first = durable.Step.race2(
+        { => Courier.quote("dhl", order)? },
+        { => Courier.quote("ups", order)? },
+    ) catch {
+        durable.AllBranchesFailed {} | Refused {} => return .None,
+        _ => ?,
+    }
+    match first {
+        .First(price) => .Some(Quote { carrier: "dhl", price }),
+        .Second(price) => .Some(Quote { carrier: "ups", price }),
+    }
+}
+
+/// Waits up to 30 minutes until the courier has the order.
+@derive(durable.Workflow)
+pub fn await_pickup(
+    order: str,
+) -> bool needs { Courier, Warehouse, durable.Step, durable.Branches } fails { NotYet, durable.AllBranchesFailed, durable.Stopped } {
+    let first = durable.Step.race2(
+        { => Courier.picked_up(order)? },
+        { => durable.Step.delay(30 * MINUTE)? },
+    )?
+    if first is .Second(_) {
+        Warehouse.release(order)?
+        return false
+    }
+    true
+}
+
+/// Notifies every supplier, five at a time.
+@derive(durable.Workflow)
+pub fn notify_suppliers(
+    items: Vec<str>,
+) needs { Suppliers, durable.Step, durable.Branches } fails { durable.Stopped } {
+    durable.Step.all_of(items, at_once: 5) { item => Suppliers.notify(item)? }?
+}
+
+/// Makes every check, whether or not another one fails.
+@derive(durable.Workflow)
+pub fn quote_all(
+    order: str,
+) -> Vec<Option<u64>> needs { Courier, durable.Step, durable.Branches } fails { durable.Stopped } {
+    let carriers: Vec<str> = ["dhl", "ups"]
+    durable.Step.all_of(carriers) { carrier =>
+        try { .Some(Courier.quote(carrier, order)?) } catch {
+            Refused {} => .None,
+            _ => ?,
+        }
+    }?
+}

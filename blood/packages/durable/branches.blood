@@ -1,0 +1,317 @@
+namespace durable
+
+// Branches of a workflow that run together. A branch is a closure with steps.
+//
+// A combinator never returns while a branch still waits. It raises `Stopped`,
+// and the workflow runs again from the start when a branch can go on.
+
+/// How the calls of branches are made. A workflow lists it in `needs` when it
+/// uses branches, and its services have to be `shareable`.
+pub shareable service Branches {
+    /// How many calls a delivery can make at the same time.
+    fn at_once() -> u64
+}
+
+pub layer Branches.Live: Branches {
+    fn at_once() -> u64 { 64 }
+}
+
+/// The checker has all of the calls made at the same time.
+pub layer Branches.Checked: Branches {
+    fn at_once() -> u64 { std.u64.MAX }
+}
+
+/// Every branch of a race failed, or the race had no branches.
+@derive(Copy, Eq, std.Json, Sample)
+pub struct AllBranchesFailed {}
+
+/// Runs each branch and returns what they returned.
+///
+/// If a branch fails, the others start no more steps, and the failure is
+/// raised. `at_once` limits how many of the branches can make a call at the
+/// same time.
+pub fn Step.all2<A, B>(
+    a: () -> A from {} fails E,
+    b: () -> B from {} fails E,
+    at_once: u64 = std.u64.MAX,
+) -> (A, B) needs { Step, Branches } fails { E, Stopped } {
+    let va: Option<A> = .None
+    let vb: Option<B> = .None
+    let group = open(.All, 2, at_once)?
+    run_group(mut group) { i =>
+        if i == 0 { va = .Some(a()?) } else { vb = .Some(b()?) }
+    }?
+    (returned(move va)?, returned(move vb)?)
+}
+
+/// `Step.all2` for three branches.
+pub fn Step.all3<A, B, C>(
+    a: () -> A from {} fails E,
+    b: () -> B from {} fails E,
+    c: () -> C from {} fails E,
+    at_once: u64 = std.u64.MAX,
+) -> (A, B, C) needs { Step, Branches } fails { E, Stopped } {
+    let va: Option<A> = .None
+    let vb: Option<B> = .None
+    let vc: Option<C> = .None
+    let group = open(.All, 3, at_once)?
+    run_group(mut group) { i =>
+        match i {
+            0 => va = .Some(a()?),
+            1 => vb = .Some(b()?),
+            _ => vc = .Some(c()?),
+        }
+    }?
+    (returned(move va)?, returned(move vb)?, returned(move vc)?)
+}
+
+/// `Step.all2` for four branches.
+pub fn Step.all4<A, B, C, D>(
+    a: () -> A from {} fails E,
+    b: () -> B from {} fails E,
+    c: () -> C from {} fails E,
+    d: () -> D from {} fails E,
+    at_once: u64 = std.u64.MAX,
+) -> (A, B, C, D) needs { Step, Branches } fails { E, Stopped } {
+    let va: Option<A> = .None
+    let vb: Option<B> = .None
+    let vc: Option<C> = .None
+    let vd: Option<D> = .None
+    let group = open(.All, 4, at_once)?
+    run_group(mut group) { i =>
+        match i {
+            0 => va = .Some(a()?),
+            1 => vb = .Some(b()?),
+            2 => vc = .Some(c()?),
+            _ => vd = .Some(d()?),
+        }
+    }?
+    (returned(move va)?, returned(move vb)?, returned(move vc)?, returned(move vd)?)
+}
+
+/// Runs a branch for each item, and returns what they returned, in the order of
+/// `items`. The items have to be the same on every delivery.
+pub fn Step.all_of<T, R>(
+    items: Vec<T>,
+    at_once: u64 = std.u64.MAX,
+    branch: T -> R from {} fails E,
+) -> Vec<R> needs { Step, Branches } fails { E, Stopped } {
+    let found: Vec<Option<R>> = [Option<R>.None for _ in items]
+    let group = open(.All, items.len(), at_once)?
+    run_group(mut group) { i => found[i] = .Some(branch(items[i])?) }?
+    let out: Vec<R> = Vec.with_capacity(items.len())
+    for value in move found {
+        out.push(returned(move value)?)
+    }
+    out
+}
+
+/// The branch of a race that returned first, with its value.
+@derive(Eq)
+pub enum First2<A, B> {
+    First(A)
+    Second(B)
+}
+
+@derive(Eq)
+pub enum First3<A, B, C> {
+    First(A)
+    Second(B)
+    Third(C)
+}
+
+/// The branch of `Step.race_of` that returned first, with its value.
+@derive(Eq)
+pub struct Winner<R> {
+    pub index: u64
+    pub value: R
+}
+
+/// Runs both branches until one of them returns. The other one starts no more
+/// steps after that.
+///
+/// A branch that fails doesn't end the race. If both of them fail, it raises
+/// `AllBranchesFailed`. A delay can win against a step that waits, but not
+/// against a call that is being made.
+pub fn Step.race2<A, B>(
+    a: () -> A from {} fails E,
+    b: () -> B from {} fails E,
+) -> First2<A, B> needs { Step, Branches } fails { E, AllBranchesFailed, Stopped } {
+    let won: Option<First2<A, B>> = .None
+    let group = open(.Race, 2, std.u64.MAX)?
+    run_group(mut group) { i =>
+        if i == 0 { won = .Some(.First(a()?)) } else { won = .Some(.Second(b()?)) }
+    }?
+    winner(group, move won)?
+}
+
+/// `Step.race2` for three branches.
+pub fn Step.race3<A, B, C>(
+    a: () -> A from {} fails E,
+    b: () -> B from {} fails E,
+    c: () -> C from {} fails E,
+) -> First3<A, B, C> needs { Step, Branches } fails { E, AllBranchesFailed, Stopped } {
+    let won: Option<First3<A, B, C>> = .None
+    let group = open(.Race, 3, std.u64.MAX)?
+    run_group(mut group) { i =>
+        match i {
+            0 => won = .Some(.First(a()?)),
+            1 => won = .Some(.Second(b()?)),
+            _ => won = .Some(.Third(c()?)),
+        }
+    }?
+    winner(group, move won)?
+}
+
+/// Races a branch for each item. The items have to be the same on every
+/// delivery.
+pub fn Step.race_of<T, R>(
+    items: Vec<T>,
+    branch: T -> R from {} fails E,
+) -> Winner<R> needs { Step, Branches } fails { E, AllBranchesFailed, Stopped } {
+    let won: Option<Winner<R>> = .None
+    let group = open(.Race, items.len(), std.u64.MAX)?
+    run_group(mut group) { i => won = .Some(Winner { index: i, value: branch(items[i])? }) }?
+    winner(group, move won)?
+}
+
+/// What a node of a graph returned, if it has.
+pub struct Node<T> {
+    priv value: Option<T>
+}
+
+/// Runs nodes that can depend on each other. `build` declares them with
+/// `g.node` and `g.after`, and a node starts when those it depends on have
+/// returned. Nodes that don't depend on each other run together.
+///
+/// The step ends when every node has returned, also those that `build` doesn't
+/// use. If a node fails, the others start no more steps, and the failure is
+/// raised. `build` has to declare the same nodes in the same order on every
+/// delivery.
+pub fn Step.graph<R>(
+    at_once: u64 = std.u64.MAX,
+    build: (mut Group) -> R from {} fails E,
+) -> R needs { Step, Branches } fails { E, Stopped } {
+    let group = open(.Graph, 0, at_once)?
+    let out = {
+        errdefer Step.interrupt_group(mut group)
+        build(mut group)?
+    }
+    Step.close_group(mut group)?
+    out
+}
+
+/// Declares a node that depends on no other.
+pub fn Group.node<T>(
+    mut g: Group,
+    run: () -> T from {} fails E,
+) -> Node<T> needs { Step } fails { E, Stopped } {
+    let node: Node<T> = Node { value: .None }
+    let index = g.size
+    g.size += 1
+    if Step.enter_branch(mut g, index) {
+        {
+            errdefer Step.branch_raised(mut g, index)
+            node.value = .Some(run()?)
+        }
+        Step.branch_returned(mut g, index)?
+    }
+    node
+}
+
+/// Declares a node that starts when `dep` has returned, with its value.
+pub fn Group.after<D, T>(
+    mut g: Group,
+    dep: Node<D>,
+    run: D -> T from {} fails E,
+) -> Node<T> needs { Step } fails { E, Stopped } {
+    let .Some(value) = dep.value else { return g.not_yet() }
+    g.node { => run(value)? }?
+}
+
+/// `g.after` for a node that depends on two others.
+pub fn Group.after2<D, F, T>(
+    mut g: Group,
+    first: Node<D>,
+    second: Node<F>,
+    run: (D, F) -> T from {} fails E,
+) -> Node<T> needs { Step } fails { E, Stopped } {
+    let .Some(x) = first.value else { return g.not_yet() }
+    let .Some(y) = second.value else { return g.not_yet() }
+    g.node { => run(x, y)? }?
+}
+
+/// `g.after` for a node that depends on any number of others.
+pub fn Group.after_all<D: std.Clone, T>(
+    mut g: Group,
+    deps: Vec<Node<D>>,
+    run: Vec<D> -> T from {} fails E,
+) -> Node<T> needs { Step } fails { E, Stopped } {
+    let values: Vec<D> = []
+    for dep in deps {
+        if dep.value is .Some(value) {
+            values.push(value.clone())
+        }
+    }
+    if values.len() < deps.len() {
+        return g.not_yet()
+    }
+    g.node { => run(values)? }?
+}
+
+/// The value of a node. `build` ends with it, after it has declared every node,
+/// because the nodes that come later wait for this one.
+pub fn Node.get<T: std.Clone>(node: Node<T>) -> T fails { Stopped } {
+    if node.value is .Some(value) { value.clone() } else { fail Stopped {} }
+}
+
+/// Counts a node that can't start yet.
+priv fn Group.not_yet<T>(mut g: Group) -> Node<T> {
+    g.size += 1
+    Node { value: .None }
+}
+
+priv fn open(combinator: Combinator, size: u64, at_once: u64) -> Group needs { Step, Branches } fails { Stopped } {
+    Step.open_group(combinator, size, std.num.min(at_once, Branches.at_once()))?
+}
+
+/// Runs the branches, of which `run` is given the number, and ends the step.
+priv fn run_group(mut group: Group, run: u64 -> () fails E) needs { Step } fails { E, Stopped } {
+    {
+        errdefer Step.interrupt_group(mut group)
+        run_from(mut group, 0, run)?
+    }
+    Step.close_group(mut group)?
+}
+
+/// Runs the branches from number `k` of the order. A closure's failure can't be
+/// caught in Blood, so the next branches run in a `defer`, whatever this one
+/// raises. The first failure is the one that is raised in the end.
+priv fn run_from(mut group: Group, k: u64, run: u64 -> () fails E) needs { Step } fails { E, Stopped } {
+    if k == group.order.len() {
+        return
+    }
+    defer run_from(mut group, k + 1, run)?
+    let branch = group.order[k]
+    if Step.enter_branch(mut group, branch) {
+        {
+            errdefer Step.branch_raised(mut group, branch)
+            run(branch)?
+        }
+        Step.branch_returned(mut group, branch)?
+    }
+}
+
+priv fn winner<R>(group: Group, move won: Option<R>) -> R fails { AllBranchesFailed, Stopped } {
+    if group.decision is .Some(d) && d.how is .NoneWon {
+        fail AllBranchesFailed {}
+    }
+    returned(move won)?
+}
+
+priv fn returned<T>(move value: Option<T>) -> T fails { Stopped } {
+    match move value {
+        .Some(v) => move v,
+        .None => fail Stopped {},
+    }
+}

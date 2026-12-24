@@ -29,14 +29,20 @@ priv fn split_record(record: str) -> (str, str) {
     (record[0..colon].clone(), record[colon + 1..record.len()].clone())
 }
 
+/// The name of the failure that the workflow raised, apart from `Stopped`.
+pub fn raised_in(record: str) -> Option<str> {
+    let (name, _) = split_record(record)
+    if name == "ok" || name.is_empty() { .None } else { .Some(name) }
+}
+
 /// Ends a delivery. `record` is what the workflow returned or raised.
 pub fn conclude(record: str) -> RunOutcome needs { Step } fails { LeaseLost, Infrastructure } {
     let (name, value) = split_record(record)
-    let raised: Option<str> = if name == "ok" || record.is_empty() { .None } else { .Some(name.clone()) }
-    match Step.finish(raised) {
+    match Step.finish(raised_in(record)) {
         .Waiting(wake_at) => .Suspended(wake_at),
         .Diverged(divergence) => .Diverged(divergence.clone()),
         .Lost => fail LeaseLost {},
+        .Calling | .Again => fail Infrastructure { message: "a workflow with branches has to list `durable.Branches` in `needs`" },
         .Aborted(message) => fail Infrastructure { message: message.clone() },
         .Ran => {
             if record.is_empty() {

@@ -1,0 +1,76 @@
+namespace cloud
+
+// The Blood versions of the workflows in docs/core/step-graphs.md.
+
+/// The CDN isn't ready yet.
+@derive(std.Json, durable.Sample)
+pub struct Building {}
+
+@derive(durable.Activity)
+pub shareable service Cloud {
+    @durable.Activity(idempotent)
+    fn create_queue(app: str) -> str fails { durable.Stopped }
+
+    @durable.Activity(idempotent)
+    fn create_cdn(app: str) -> str fails { durable.Stopped }
+
+    @durable.Activity(idempotent, retry: "Building", attempts: 30, interval: 60000)
+    fn cdn_ready(cdn: str) fails { Building, durable.Stopped }
+
+    @durable.Activity(idempotent)
+    fn create_function(app: str, queue: str) -> str fails { durable.Stopped }
+
+    @durable.Activity(idempotent)
+    fn create(resource: str) -> str fails { durable.Stopped }
+}
+
+@derive(Eq, std.Json)
+pub struct Deployed {
+    pub cdn: str
+    pub function: str
+}
+
+/// The function needs the queue, and doesn't wait for the CDN.
+@derive(durable.Workflow)
+pub fn deploy(
+    app: str,
+) -> Deployed needs { Cloud, durable.Step, durable.Branches } fails { Building, durable.Stopped } {
+    durable.Step.graph() { g =>
+        let queue = g.node { => Cloud.create_queue(app)? }?
+        let cdn = g.node { =>
+            let id = Cloud.create_cdn(app)?
+            Cloud.cdn_ready(id)?
+            id
+        }?
+        let function = g.after(queue) { id => Cloud.create_function(app, id)? }?
+        Deployed { cdn: cdn.get()?, function: function.get()? }
+    }?
+}
+
+/// Something to create after the resources that it depends on.
+@derive(Eq, std.Json)
+pub struct Resource {
+    pub id: str
+    pub depends_on: Vec<str>
+}
+
+/// Creates resources in the order of their dependencies. Each one comes after
+/// those that it depends on in the list.
+@derive(durable.Workflow)
+pub fn deploy_all(
+    resources: Vec<Resource>,
+) needs { Cloud, durable.Step, durable.Branches } fails { durable.Stopped } {
+    durable.Step.graph() { g =>
+        let nodes: Map<str, durable.Node<str>> = Map.new()
+        for r in resources {
+            let deps: Vec<durable.Node<str>> = []
+            for id in r.depends_on {
+                if nodes.lookup(id) is .Some(node) {
+                    deps.push(node.clone())
+                }
+            }
+            let node = g.after_all(deps) { _ids => Cloud.create(r.id)? }?
+            nodes.insert(r.id.clone(), move node)
+        }
+    }?
+}
