@@ -1,0 +1,22 @@
+namespace worker
+
+@derive(durable.Activity)
+pub service Warehouse {
+    /// Packs one box, and returns its label.
+    @durable.Activity(idempotent)
+    fn pack(order: str, box_number: u64) -> str fails { durable.Stopped }
+}
+
+/// Packs the boxes of an order, one after another, and waits a moment before the
+/// last one.
+@derive(durable.Workflow)
+pub fn ship(order: str, boxes: u64) -> str needs { Warehouse, durable.Step } fails { durable.Stopped } {
+    let labels: Vec<str> = []
+    for i in 1..=boxes {
+        if i == boxes {
+            durable.Step.delay(500)?
+        }
+        labels.push(Warehouse.pack(order, i)?)
+    }
+    std.text.join(labels, ", ")
+}
