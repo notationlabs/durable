@@ -101,10 +101,13 @@ pub struct Progress {
     pub begun: Vec<str> = []
 }
 
-/// Takes in that the call at `position` has a result, so its branch can go on.
+/// Takes in that the call at `position` has a result, so its branch can go on. So can
+/// the branches that waited for a place among the calls.
 pub fn Progress.returned(mut p: Progress, position: str) {
     p.flying = p.flying.filter { f => f.position != position }
-    p.skipped = p.skipped.filter { s => s.why is .Lost || !position.starts_with(s.prefix) }
+    p.skipped = p.skipped.filter { s =>
+        s.why is .Lost || (!position.starts_with(s.prefix) && !(s.why is .Call && !p.flying.any { f => f.position.starts_with(s.prefix) }))
+    }
 }
 
 pub fn Progress.is_flying(p: Progress, position: str) -> bool {

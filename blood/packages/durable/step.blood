@@ -248,6 +248,11 @@ priv struct Run {
     priv patches: Map<str, bool> = Map.new()
     /// Calls that were being made when their branch was abandoned.
     priv held_back: Vec<str> = []
+    /// The start of the positions in each branch that this run didn't enter. The
+    /// list in `Progress` can change during the run, when a call returns.
+    priv skipped: Vec<str> = []
+    /// `Replay.returns` when the run began.
+    priv returns: u64 = 0
     /// The call that this run is for. It does no other work.
     priv only: Option<Plan> = .None
     priv made: bool = false
@@ -257,8 +262,9 @@ priv struct Run {
 /// A call to make on another thread.
 priv struct Plan {
     priv position: str
-    /// The branches that couldn't go on when the call was found.
-    priv skipped: Vec<Skipped>
+    /// The branches that the run which found the call didn't enter. A run on another
+    /// thread has to leave out the same ones to get to the call.
+    priv skipped: Vec<str>
 }
 
 /// One delivery.
@@ -269,6 +275,8 @@ priv struct Replay {
     /// Where each position is in `records`.
     priv found: Map<str, u64> = Map.new()
     priv progress: Progress = Progress {}
+    /// How many calls have returned in this delivery.
+    priv returns: u64 = 0
     /// Whether a step without a result has begun in this delivery.
     priv progressed: bool = false
     /// Set when the whole delivery is over, whatever the other threads do.
@@ -323,7 +331,7 @@ priv fn Replay.focus(mut r: Replay) {
 
 /// Starts to replay from the first step.
 priv fn Replay.restart(mut r: Replay) {
-    let fresh = Run {}
+    let fresh = Run { returns: r.returns }
     for record in r.records {
         fresh.expected.insert(record.position.clone())
     }
@@ -605,9 +613,12 @@ priv fn Replay.before_call(mut r: Replay, step: OpenStep) fails { Stopped } {
     if r.threads == 0 || r.run.scopes.len() == 1 {
         return
     }
-    if !r.progress.is_flying(step.position) && r.progress.flying.len() < r.threads && r.has_place() {
+    // Another thread can have recorded the step since this run asked for it. The next
+    // run finds the record.
+    let is_new = r.next_attempt(step.position) == step.attempt
+    if is_new && !r.progress.is_flying(step.position) && r.progress.flying.len() < r.threads && r.has_place() {
         r.progress.flying.push(Flying { position: step.position.clone(), reads: false })
-        r.plans.push(Plan { position: step.position.clone(), skipped: r.progress.skipped.clone() })
+        r.plans.push(Plan { position: step.position.clone(), skipped: r.run.skipped.clone() })
     }
     r.pause(.Call)?
 }
@@ -721,7 +732,7 @@ priv fn Replay.enter_branch(mut r: Replay, mut g: Group, branch: u64) -> bool {
     } else if r.run.only is .Some(plan) {
         let on_path = plan.position.starts_with(prefix)
         // The call can need the values of nodes that returned.
-        let gives_value = g.combinator is .Graph && !plan.skipped.any({ s => s.prefix == prefix })
+        let gives_value = g.combinator is .Graph && !plan.skipped.contains(prefix)
         if on_path || gives_value { .Live } else { .Skip }
     } else {
         let out: Entry = .Live
@@ -738,6 +749,7 @@ priv fn Replay.enter_branch(mut r: Replay, mut g: Group, branch: u64) -> bool {
     }
     if entry is .Skip {
         r.pass_over(prefix)
+        r.run.skipped.push(prefix.clone())
         return false
     }
     let scope = Scope {
@@ -822,7 +834,9 @@ priv fn Replay.branch_raised(mut r: Replay, mut g: Group, branch: u64) -> Option
         // A graph can't go past a node that raised `Stopped`, so the next run
         // skips the node.
         if g.combinator is .Graph {
-            if !(why is .Turn) {
+            // A call that returned during this run can have made room for the node,
+            // so the next run tries it again.
+            if !(why is .Turn) && !(why is .Call && r.returns != r.run.returns) {
                 r.progress.skipped.push(Skipped { prefix: g.prefix(branch), why })
             }
             g.again = true
@@ -982,7 +996,7 @@ priv fn Replay.end_turn(mut r: Replay, now: u64, turn: u64, record: str) -> Turn
             let message = "Replay did not reach step $position again"
             r.fatal = .Some(.Diverged(Divergence { code: NONDETERMINISTIC_REPLAY, position: .Some(position.clone()), message, detected_at: now }))
         }
-        r.progress.returned(position)
+        r.returned(position)
     }
     r.run = Run {}
     let calls = r.plans.len() - r.handed_out
@@ -1011,7 +1025,12 @@ priv fn Replay.keep(mut r: Replay, record: StepRecord) {
         r.found.insert(position.clone(), r.records.len())
         r.records.push(record.clone())
     }
+    r.returned(position)
+}
+
+priv fn Replay.returned(mut r: Replay, position: str) {
     r.progress.returned(position)
+    r.returns += 1
 }
 
 /// Replays the steps from the `Heap`, and records new ones there.

@@ -245,6 +245,7 @@ A cancellation in branches follows the TypeScript docs:
 - An effect isn't a wait that wins against an elapsed delay. A race between an effect and a delay ends when the delay does, and the operation can still happen.
 - An answer to an effect can come after its race is decided. The wait that the call then records is removed in the same write, so it wakes nothing.
 - A deadline and a wait in two branches look at the store one after the other. Something that happens between the two looks is missed, as in TypeScript. A wait that is over when the delivery starts wins.
+- **Calls can return at any moment while the workflow is replayed.** Three mistakes in how a delivery uses threads came from this. In stress runs, healthy executions were parked with "Replay did not reach step", in up to 23% of the runs of a graph and 8% of an `all` with a limit. A graph with a limit could also stop making calls. The checker can't find this, because it makes one run at a time. The stress tests in `examples/cloud` and `examples/checkout` do.
 - `path.records` has the records from before the last delivery, and `path.world` has the state after it.
 - A cancellation counts as one more way to go on, so the checker visits more points than before. `examples/expense` has 6 points without cancellations. With them it has 12, because the execution can be cancelled at the start and after each of the 5 records.
 
