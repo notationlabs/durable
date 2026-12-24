@@ -32,3 +32,21 @@
 |---|---|---|
 | No equivalent | `durable.check` tries every path | Works for calls, retries, delays, patches and versions |
 | No equivalent | `durable.upgrade` tries a deploy at every point | Works for the same steps |
+
+## Runtime
+
+| TypeScript | Blood | Status |
+|---|---|---|
+| `SqliteRuntime` | The layers `durable_sqlite.File(path, .{})` and `durable.Stored` | Works, also with several processes on the same file |
+| `MemoryRuntime` | The layers `durable_sqlite.Memory` and `durable.Stored` | Works. The database belongs to one task |
+| `ExecutionDispatcher` | `durable.Dispatcher`, and `durable.dispatch_due` for tests | Works. It polls, and has no wakes |
+| `concurrency`, `pollInterval`, `leaseDuration`, `renewInterval`, `maxExpiredDeliveries`, `filter` | The same options in `DispatcherOptions` | Works. A filter can also name workflows |
+| `abortGracePeriod`, worker processes | No equivalent | Missing. Blood waits for its tasks |
+| `trigger`, `idempotent` | `durable.Executions.trigger(..)` | Works, with the same error codes |
+| `poll`, `wait` | `durable.Executions.poll(id)`, `durable.wait(id, timeout_ms)` | Works |
+| `triggerAndWait` | `durable.trigger_and_wait(..)` | Works |
+| `list` with `status`, `workflowId`, `diverged`, `limit`, `cursor` | `durable.Executions.list(..)` | Works |
+| `clearDivergence` | `durable.Executions.clear_divergence(id)` | Works |
+| Leases, fencing, redelivery delays, `DeliveryLimitError` | The same rules in `execution.blood` | Works |
+| No equivalent | A model of the lease protocol | Works |
+| Cancellation, children, retention | Not in the runtime yet | Areas F and H |
