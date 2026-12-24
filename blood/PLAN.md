@@ -80,6 +80,24 @@ Put what the step needs from outside in a service. The runtime has a layer for i
 
 `drive.blood` explains how a delivery uses threads.
 
+### How branches affect the checker
+
+The checker tries each order in which the calls of branches can return. These are the points for `all_of` with one call in each branch, in a release build on a busy computer:
+
+| Branches | One result, no crash | One result, one crash | Two results, no crash | Two results, one crash | Two results, one crash, `merge_orders: false` |
+|---|---|---|---|---|---|
+| 1 | 2 | 4 | 3 | 7 | 7 |
+| 2 | 5 | 17 | 13 | 51 | 55 |
+| 3 | 13 | 58 | 61 | 277 | 401 |
+| 4 | 33 | 173 | 269 | 1,299 (0.3 s) | 2,935 (0.9 s) |
+| 5 | 81 | 476 | 1,101 | 5,553 (2 s) | 22,437 (6 s) |
+| 6 | 193 | 1,243 | 4,245 | 22,207 (5 s) | Over the limit of 100,000 |
+
+A branch multiplies the points by about 2.5 if its call has one result, and by about 4 if it has two. A test of a workflow with a list should use two or three items. These defaults of `CheckOptions` limit the proof:
+
+- `merge_orders: true` treats two points as the same if they differ only in the order of earlier calls. The rule still sees each point once, but not each path that continues from it. Set it to `false` for a rule about the order of calls in different branches.
+- `lost_calls: 1` lets a crash lose the record of one call that took effect. With `2`, six branches take 39,575 points and 32 s.
+
 ## Findings
 
 - A clone of a generic value counts as a borrow of it, so generic code that returns owned values has to move them.
