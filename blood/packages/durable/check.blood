@@ -424,6 +424,7 @@ priv fn walk<R>(
         let seen = Seen { asked: [], records: [], answers: [] }
         let end: End<R> = .Stopped
         let ending: Ending = .Again
+        let asked: Vec<Asked> = []
         while ending is .Again {
             Trials.begin(after.path.records, point.path.now, after.answers)
             Step.start(Delivery {
@@ -436,11 +437,28 @@ priv fn walk<R>(
             ending = Step.finish(if end is .Failed(name) { .Some(name.clone()) } else { .None })
             after.progress = Step.progress()
             seen = Trials.end()
+            for a in seen.asked {
+                if !asked.any({ other => other.position == a.position }) {
+                    asked.push(a.clone())
+                }
+            }
             after.path.records = seen.records.clone()
             after.answers = seen.answers.clone()
         }
-        // A delivery only ends when the calls of abandoned branches have returned.
-        let abandoned = point.flying.filter { f => !seen.asked.any({ a => a.position == f.position }) }
+        // A run doesn't ask again for the calls of nodes that it skipped. A call
+        // that isn't asked for otherwise belongs to an abandoned branch. The
+        // delivery only ends when it has returned.
+        let abandoned: Vec<Asked> = []
+        for f in point.flying {
+            if asked.any({ a => a.position == f.position }) {
+                continue
+            }
+            if after.progress.skipped.any({ s => f.position.starts_with(s.prefix) }) {
+                asked.push(f.clone())
+            } else if f.question.takes_effect {
+                abandoned.push(f.clone())
+            }
+        }
         let fault = fault_in(point.upgraded, end, ending)
         if fault.is_none() {
             fault = rule(point.path, if abandoned.is_empty() { end } else { .Stopped })
@@ -448,9 +466,15 @@ priv fn walk<R>(
         if fault is .Some(why) {
             return .Broken { rule: why.clone(), story: point.path.story.clone() }
         }
-        after.flying = seen.asked.clone()
+        after.flying = asked.clone()
+        for a in abandoned {
+            after.flying.push(a.clone())
+        }
         let waits_until: Option<u64> = if ending is .Waiting(at) { at } else { .None }
-        if abandoned.is_empty() && seen.asked.is_empty() && waits_until.is_none() {
+        if abandoned.is_empty() && asked.is_empty() && waits_until.is_none() {
+            if ending is .Calling {
+                return .Broken { rule: "a branch waits for a call that the checker doesn't know of", story: point.path.story.clone() }
+            }
             continue
         }
         if !visited.insert(after.identity(options.merge_orders)) {
@@ -462,13 +486,13 @@ priv fn walk<R>(
         }
         if !abandoned.is_empty() {
             // Nothing depends on the result, so the calls end one after another.
-            let asked = abandoned[0].clone()
-            after.flying = point.flying.filter { f => f.position != asked.position }
-            for o in point.outcomes(asked.question) {
-                points.push(after.settle(asked, o))
+            let first = abandoned[0].clone()
+            after.flying = after.flying.filter { f => f.position != first.position }
+            for o in point.outcomes(first.question) {
+                points.push(after.settle(first, o))
             }
             if point.crashes < options.crashes {
-                for died in after.deaths(point.flying, options.lost_calls) {
+                for died in after.deaths(after.flying, options.lost_calls) {
                     points.push(died.clone())
                 }
             }
@@ -487,21 +511,21 @@ priv fn walk<R>(
             deployed.path.story.push("the new code is deployed")
             points.push(move deployed)
         }
-        if seen.asked.is_empty() {
+        if asked.is_empty() {
             points.push(move after)
             continue
         }
-        for asked in seen.asked {
-            for o in point.outcomes(asked.question) {
-                let next = after.settle(asked, o)
-                next.flying = after.flying.filter { f => f.position != asked.position }
-                next.progress.returned(asked.position)
-                next.answers.push(Answer { position: asked.position.clone(), record: o.record.clone() })
+        for choice in asked {
+            for o in point.outcomes(choice.question) {
+                let next = after.settle(choice, o)
+                next.flying = after.flying.filter { f => f.position != choice.position }
+                next.progress.returned(choice.position)
+                next.answers.push(Answer { position: choice.position.clone(), record: o.record.clone() })
                 points.push(move next)
             }
         }
         if point.crashes < options.crashes {
-            for died in after.deaths(seen.asked, options.lost_calls) {
+            for died in after.deaths(asked, options.lost_calls) {
                 points.push(died.clone())
             }
         }
