@@ -248,7 +248,7 @@ let dispatcher = durable.Dispatcher.new(.{
 
 ### Speed
 
-`probes/speed` measures the runtime on a file, with calls that do nothing. `probes/speed/compare.ts` measures the TypeScript version in the same way, in one Bun process. The table has the median and the range of four runs on a shared Mac, with a load average between 16 and 69. For 3,200 nodes the load rose to about 110 or more in the last round. "Old" means that the file already has 5,000 finished executions.
+`probes/speed` measures the runtime on a file, with calls that do nothing. `probes/speed/compare.ts` measures the TypeScript version in the same way, in one Bun process. The table has the median and the range of four runs on a shared Mac, with a load average between 16 and 69. For 3,200 nodes the load rose to about 110 or more in the last round. "Old" means that the file already has 5,000 finished executions. One run of the long workflow in TypeScript had no second delivery, so that row has three.
 
 | Scenario | Before | Now | TypeScript |
 | :--- | :--- | :--- | :--- |
@@ -263,7 +263,7 @@ let dispatcher = durable.Dispatcher.new(.{
 | Nodes per second in a graph of 800 | 336 (299–351) | 595 (538–1,242) | 3,200 (1,630–6,532) |
 | Nodes per second in a graph of 3,200 | 105 (101–108) | 206 (83–274) | 1,583 (226–2,537) |
 
-- **Only large differences mean something.** The time of one commit varied between 0.6 and 5 ms. With one worker on a new file, the clock shows no difference between before and now. The program executes between 5% and 45% fewer instructions there.
+- **Only large differences mean something.** The time of one commit varied between 0.6 and 5 ms. With one worker on a new file, the clock shows no difference between before and now. The program executes between 3% and 45% fewer instructions there.
 - **The two versions don't flush a commit in the same way on macOS.** Both have `synchronous = FULL`. SQLite calls `fsync`, which took 0.3 to 0.7 ms here, and `bsqlite` uses `F_BARRIERFSYNC`, which took about 1.1 ms. In one run with `F_FULLFSYNC`, which took 5 to 7 ms on its own, TypeScript made 463 steps per second in the chain and 667 in the long workflow. We haven't measured on Linux.
 - **The commits limit the speed now.** An execution with one step has a commit for its claim, one for the step and one for its end, and a file has one writer at a time. Several steps or claims in one commit would help most.
 - **Tasks of one process should share one `durable_sqlite.File`.** Provide it once, outside `std.tasks.all_n`. With a connection each, they wait for each other in `bsqlite`, which sleeps between 0.5 and 10 ms before it tries again.
