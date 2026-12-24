@@ -3,6 +3,7 @@ Package {
     deps: [
         Dep { name: "durable", caps: [.Clock] }
         Dep { name: "durable_sqlite", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
     ]
 }

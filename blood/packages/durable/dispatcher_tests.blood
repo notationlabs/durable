@@ -18,7 +18,7 @@ priv layer Router.Scripted(script: view std.sync.Shared<std.sync.Mutex<Script>>)
             s.delivered.push(id.clone())
             if s.errors > 0 {
                 s.errors -= 1
-                (true, 0)
+                (true, 0i64)
             } else {
                 (false, if id == "slow" { s.slow_ms } else { 0 })
             }
@@ -48,7 +48,7 @@ priv fn delivered(script: std.sync.Shared<std.sync.Mutex<Script>>) -> Vec<str> {
 test "what is due is delivered once, in order" {
     let script = std.sync.Shared.new_mutex<Script>(Script {})
     defer std.sync.Shared.release_mutex(move script)
-    provide { std.sys.Clock.Fixed, durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored, Router.Scripted(script) } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored, Router.Scripted(script) } {
         trigger_all(["a", "b"])?
         assert dispatch_due(.{})? == 2
         assert dispatch_due(.{})? == 0
@@ -60,7 +60,7 @@ test "what is due is delivered once, in order" {
 test "a delivery that ends with an error is made again after the delay" {
     let script = std.sync.Shared.new_mutex<Script>(Script { errors: 1 })
     defer std.sync.Shared.release_mutex(move script)
-    provide { std.sys.Clock.Fixed, durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored, Router.Scripted(script) } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored, Router.Scripted(script) } {
         trigger_all(["a"])?
         assert dispatch_due(.{})? == 1
         assert (Executions.poll("a")? ?? fail Infrastructure { message: "gone" }).status == .Admitted
@@ -75,7 +75,7 @@ test "a delivery that ends with an error is made again after the delay" {
 test "an execution of a workflow that the worker doesn't have fails" {
     let script = std.sync.Shared.new_mutex<Script>(Script {})
     defer std.sync.Shared.release_mutex(move script)
-    provide { std.sys.Clock.Fixed, durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored, Router.Scripted(script) } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored, Router.Scripted(script) } {
         let _ = Executions.trigger(Trigger { workflow_id: "unknown", execution_id: .Some("a") })?
         assert dispatch_due(.{})? == 1
         assert (Executions.poll("a")? ?? fail Infrastructure { message: "gone" }).status == .Failed
@@ -88,7 +88,7 @@ priv fn serve_scripted(
     script: std.sync.Shared<std.sync.Mutex<Script>>,
     dispatcher: Dispatcher,
     task: u64,
-) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Infrastructure } {
+) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { Infrastructure } {
     try {
         provide { durable_sqlite.File(path, .{}), Clock.System, Stored, Router.Scripted(script) } { dispatcher.run(task) }
     } catch {
@@ -103,11 +103,11 @@ priv fn dispatch_all(
     ids: [str],
     options: DispatcherOptions,
     move start: Script,
-) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, Infrastructure } {
+) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { std.sys.IoError, Infrastructure } {
     let script = std.sync.Shared.new_mutex<Script>(move start)
     defer std.sync.Shared.release_mutex(move script)
     let dir = std.r#test.TempDir.new()?
-    let path = dir.join("test.db")
+    let path = dir.join("test.db") catch { e => { std.r#test.TempDir.close(move dir)?; fail e } }
     let dispatcher = Dispatcher.new(options)
     let all_ended = race { trigger_and_follow(path, ids), serve_tasks(path, script, dispatcher) }
     Dispatcher.close(move dispatcher)
@@ -122,7 +122,7 @@ priv fn serve_tasks(
     path: str,
     script: std.sync.Shared<std.sync.Mutex<Script>>,
     dispatcher: Dispatcher,
-) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
     let _ = std.tasks.all_n(dispatcher.tasks(), dispatcher.tasks()) { task => try serve_scripted(path, script, dispatcher, task) }
     false
 }
@@ -143,7 +143,7 @@ priv fn trigger_and_follow(path: str, ids: [str]) -> bool needs { std.tasks.Task
 }
 
 test "a dispatcher runs its deliveries at the same time" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks } {
         let ids: Vec<str> = ["slow"]
         for i in 0..30 {
             ids.push("e$i")
@@ -157,7 +157,7 @@ test "a dispatcher runs its deliveries at the same time" {
 }
 
 test "a delivery that takes longer than its lease keeps it" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks } {
         assert dispatch_all(["slow"], .{ concurrency: 2, lease_ms: 2_000, renew_ms: .Some(300) }, Script { slow_ms: 5_000 })? == ["slow"]
     }
 }
