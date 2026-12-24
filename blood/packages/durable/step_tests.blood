@@ -14,12 +14,14 @@ priv fn went(
     now: u64,
     body: Body,
     hand_over_at: Option<u64> = .None,
+    cancellation: Option<Cancellation> = .None,
 ) -> Went {
     std.sync.Shared.with_mutex(history) { mut h => h.now = now }
     provide { History.Store(history), Step.Live } {
         let delivery = delivery_of("workflow", "{}")
         delivery.context = "{\"by\":\"user-7\",\"n\":1}"
         delivery.hand_over_at = hand_over_at
+        delivery.cancellation = cancellation.clone()
         Step.start(delivery)
         let log: Vec<str> = []
         try { run_body(body, mut log)? } catch { Stopped.Waiting | Stopped.Cancelled => log.push("stopped") }
@@ -35,6 +37,8 @@ priv enum Body {
     WaitsLonger
     /// The same, but the first step has another kind.
     OtherKind
+    /// The same, and it undoes `a` in two steps when it is cancelled.
+    CleansUp
     /// The same without the last two.
     Short
     Nothing
@@ -70,6 +74,19 @@ priv fn run_body(body: Body, mut log: Vec<str>) needs { Step } fails { Stopped }
             quick("b", mut log)?
         },
         .OtherKind => Step.delay(1)?,
+        .CleansUp => {
+            quick("a", mut log)?
+            log.push("received ${Step.cancellation().is_some()}")
+            Step.delay(100) catch {
+                Stopped.Cancelled => {
+                    log.push("received ${Step.cancellation().is_some()}")
+                    quick("undo a", mut log)?
+                    Step.delay(50)?
+                    fail Stopped.Cancelled
+                },
+                _ => ?,
+            }
+        },
         .Short => quick("a", mut log)?,
         .Nothing => {},
         .Catches => {
@@ -176,6 +193,38 @@ test "a workflow that catches Stopped does no more work" {
     let first = went(h, 0, .Catches)
     assert first.log == ["caught", "stopped"] && wakes_at(first.ending, 100)
     assert records(h).len() == 1
+}
+
+priv fn request_delivered(delivered_at: Option<u64>) -> Option<Cancellation> {
+    .Some(Cancellation { reason: .None, source: .None, forced: false, requested_at: 10, delivered_at })
+}
+
+test "a cancellation ends a wait, and the cleanup goes on over several deliveries" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    assert went(h, 0, .CleansUp).log == ["a runs", "received false", "stopped"]
+    let second = went(h, 40, .CleansUp, .None, request_delivered(.None))
+    assert second.log == ["a was ok:", "received false", "received true", "undo a runs", "stopped"]
+    assert wakes_at(second.ending, 90)
+    let third = went(h, 90, .CleansUp, .None, request_delivered(.Some(40)))
+    assert third.log == ["a was ok:", "received false", "received true", "undo a was ok:", "stopped"]
+    assert third.ending is .Ran
+}
+
+test "a cancellation goes past a delay that is over" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    went(h, 0, .Waits)
+    assert went(h, 100, .Waits, .None, request_delivered(.None)).log == ["a was ok:", "stopped"]
+    assert [r.cancelled for r in records(h)] == [false, false, true]
+}
+
+test "a cancellation doesn't change the answer of a patch" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    assert went(h, 0, .PatchTwice, .None, request_delivered(.None)).log == ["stopped"]
+    assert [r.kind.clone() for r in records(h)] == ["patch", "call"]
+    assert [r.cancelled for r in records(h)] == [false, true]
 }
 
 test "a delivery hands over after one step" {

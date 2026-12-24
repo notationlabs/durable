@@ -15,6 +15,8 @@ The code in this folder is a prototype on Blood 0.0.19. [What we tested](#what-w
 | `examples/expense` | A claim with a manager's decision |
 | `examples/contact` | The Blood version of `syncContact` from the TypeScript docs, with its retry |
 | `examples/deploy` | The Blood version of `deploySite`, with a poll and a delay |
+| `examples/seats` | The Blood version of `holdSeats`, with its cleanup after a cancellation |
+| `examples/shipping` | Orders that start a shipment as a child, and wait for it |
 | `examples/stability` | The versions and patches of `placeOrder` from the TypeScript docs |
 | `probes/machine` | The second form, with a transition function |
 
@@ -143,7 +145,7 @@ The old code has to be available to the test, so a team has to keep each version
 
 - **At-least-once calls.** If the worker dies after a call and before its record, the next delivery makes the call again. The checker finds a workflow where that breaks a rule. A safe charge still needs the `lookup` and `perform` design of `step.effect`.
 - **`idempotent` is a claim.** Durable trusts the author. The real service must send an idempotency key, and Durable does not supply one yet.
-- **`durable.Stopped` is visible.** Blood has no generators, so a wait has to unwind the function with a failure. Each operation and workflow must list it. If a workflow catches it, the journal refuses all further calls and the checker reports the mistake.
+- **`durable.Stopped` is visible.** Blood has no generators, so a wait has to unwind the function with a failure. Each operation and workflow must list it. If a workflow catches `Stopped.Waiting`, the journal refuses all further calls and the checker reports the mistake. A workflow may catch `Stopped.Cancelled`, to clean up after a cancellation.
 - **Hidden host services.** The derive refuses names that start with `std.`. It accepts a service of the author's own that reads the clock and is not an activity.
 - **Example values.** If a workflow branches on a number or on text, the author has to implement `durable.Sample` to supply values for each branch.
 - **Endless loops.** A loop with no end has no full proof. The checker says that it found no broken rule within its limits.
@@ -225,7 +227,7 @@ We checked the messages of the derives by hand, because code that does not compi
 
 - Delays, retries, versions and patches work in deliveries on an in-memory heap, and in the checker.
 
-**Not tested:** calls in parallel, stores, child workflows, SQLite, leases, and more than one worker.
+**Not tested:** calls in parallel and stores.
 
 **A limit of Blood that we found:** a clone of a generic value counts as a borrow of it. The transition function form needs a `snapshot` method in each workflow because of this. The main form does not, because its journal is not generic.
 

@@ -70,10 +70,14 @@ An area is done when:
 3. Call `Step.settle(step, result)?` to record the result. To wait, call `Step.hold(step, state, wake)?`, which records an attempt and ends the delivery. If a recorded wait isn't over, call `Step.suspend(step.wake_at)?`, which records nothing.
 4. If the runtime fails, call `Step.abort(message)?`. The delivery then has no outcome.
 
+`Step.begin` also raises a cancellation, so a kind of step needs no code for it. A step that writes to tables of its own gets the lease from `Step.lease()`, and calls `Step.lose()?` if another worker has the execution.
+
 Put what the step needs from outside in a service. The runtime has a layer for it, and the checker has another one:
 
 - The checker's layer calls `durable.ask(Question { .. })?` with every way in which the service can answer. The checker continues once for each of them.
 - `takes_effect: true` also makes the checker try a worker that dies after the call and before the record.
+- The checker cancels the execution before each step, and after each record.
+- A delivery that waits with `Wake.Never` is made again after it has recorded something, because something else can wake it.
 - `Checker.Trial` has a clock. When a delivery waits, the checker moves the clock to the end of the wait.
 - Add the layer to the bundle `durable.Checker` if every test needs it.
 
@@ -120,7 +124,51 @@ These differences from TypeScript come from the runtime:
 - There are no worker processes. A trap in a workflow ends the whole process, and the executions are delivered again when their leases expire.
 - The dispatcher always polls every 10 ms, and has no wakes within a process.
 - The cursor of a list stays valid after `VACUUM`, because the order of admission has a column of its own.
-- Pages of a list have no filter for a parent, and an execution has no cancellation request. Areas F and H add these.
+- Pages of a list have no filter for a parent.
+
+### Cancellation
+
+A workflow sees a cancellation as `durable.Stopped.Cancelled`. `Stopped` is an enum now, and its other variant is `Stopped.Waiting`, which a workflow still never catches.
+
+```blood
+Payments.received(booking) catch {
+    durable.Stopped.Cancelled => {
+        Venue.release(booking)?
+        fail durable.Stopped.Cancelled
+    },
+    _ => ?,
+}
+```
+
+- We also considered a failure of its own, `durable.Cancelled`. Every operation, step and workflow would then list two failures of Durable in `fails`, and it would tell the reader nothing, because every step can be cancelled. We also considered a function that takes the work and the cleanup as closures. A closure can't be kept, and a workflow couldn't use the same cleanup for a business failure.
+- **A cancellation goes past the handlers of other failures.** `_ => ?` passes it on without a word, and the compiler can't help. The checker cancels at every point by default, so a rule finds this if it also looks at `End.Cancelled`. `end.is_over()` is true for every way to end.
+- **It can also arrive in the cleanup after another failure.** If the release after `NotPaid` is the next step, that step is cancelled and the seats are kept. The same is true in TypeScript. The cancellation has to be caught around everything, as in `examples/seats`.
+- **The cancelled step may have made its call.** If the worker died before the record, the workflow gets `Stopped.Cancelled` and no result. The cleanup then has to work without the result. The checker tries this too.
+- The step that receives the cancellation gets a record with `cancelled`, in the same transaction that sets `delivered_at`. Replay raises it there again, so the cleanup steps are ordinary steps.
+- `Step.cancellation()` returns the reason and the source, and is `.None` until the workflow has received the cancellation.
+- A patch isn't cancelled, and neither is a delay whose time has passed. The cancellation goes to the next step.
+- The checker doesn't try a forced cancellation, because no workflow code runs after it.
+- `cancel` answers with the execution, or `.None` if there is no such execution. TypeScript also says `requested`, which is the same as a status that isn't terminal.
+- A diverged execution keeps the request, and receives it after the divergence is cleared. A forced cancellation ends it at once. This is the same as in TypeScript.
+
+What the combinators of area G have to do:
+
+- The step of a combinator must not receive the cancellation itself, so `Replay.is_cancelled_at` has to answer `false` for it.
+- `delivered_at` is set by the first branch that receives the cancellation. If the worker dies before the next branch has its record, the next delivery wouldn't cancel that branch. One way to solve this is an attempt at the combinator's step that has `cancelled` and isn't `done`. While it is the latest attempt, each branch without a cancelled record receives the cancellation at its next step.
+
+### Children
+
+- **A child has typed functions.** `@derive(durable.Workflow, durable.Child)` writes `ship_order.call(..)`, `.start(..)`, `.join(id)` and others. The parent gets the result and the failures of the child with their own types. Every other problem is a `durable.JoinError`.
+- The ID of a child is the name of its function with hyphens, `ship_order.id()`. The compiler doesn't check that the `Router` has a workflow with this ID. The child fails with `UnknownWorkflow` if it doesn't.
+- `durable.Child` is separate from `durable.Workflow`, because the results and failures of a child need `durable.Sample` for the checker of its parent.
+- `call` is a start and a join, and so it has two step records. TypeScript has one.
+- A deadline is a number of milliseconds from the first delivery that waits, as for `Step.delay`, because a workflow can't read the clock. `call_within` and `join_within` return `.None` when it has passed.
+- Adding a deadline to a join that waits, or removing one, is safe. A join that has already ended at its deadline diverges if the deadline is removed.
+- A changed start request parks the execution, with the code `NONDETERMINISTIC_REPLAY` if the start was recorded, and `START_REQUEST_MISMATCH` if it wasn't. TypeScript raises an error in the workflow in the second case.
+- A start checks the lease, so a worker that lost the execution can't start a child. TypeScript doesn't check this.
+- There is no `call` with `detached`. Use `start_detached` and `join`.
+- A `linear` handle for a child was an idea in SCOPE.md. We don't have one, because a parent can leave a child that isn't detached without a join, as in `holdSeats` in the docs.
+- `JOIN_TARGET_PRUNED` belongs to area H.
 
 ### HTTP
 
