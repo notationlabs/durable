@@ -1,0 +1,61 @@
+namespace direct
+
+/// Ends a delivery early: the workflow waits, or the worker died. A later
+/// delivery replays the journal and carries on.
+@derive(Copy, Eq)
+pub struct Stopped {}
+
+/// The recorded calls of an execution, in the order the workflow made them.
+pub service Journal {
+    /// The recorded result of the next call, or `.None` when it is new.
+    fn replay(op: str) -> Option<str> fails { Stopped }
+    /// Records the result of the call that `replay` answered `.None` for.
+    fn record(op: str, value: str) fails { Stopped }
+}
+
+pub struct Entry {
+    pub op: str
+    pub value: str
+}
+
+/// What outlives a delivery. `fail_at` kills the delivery before that write.
+pub struct History {
+    pub entries: Vec<Entry>
+    pub at: u64 = 0
+    pub writes: u64 = 0
+    pub fail_at: Option<u64> = .None
+    pub diverged: bool = false
+}
+
+pub layer Journal.Memory(history: view std.sync.Shared<std.sync.Mutex<History>>): Journal {
+    fn replay(op: str) -> Option<str> fails { Stopped } {
+        std.sync.Shared.with_mutex(history) { mut h => next(mut h, op)? }
+    }
+
+    fn record(op: str, value: str) fails { Stopped } {
+        std.sync.Shared.with_mutex(history) { mut h => append(mut h, op, value)? }
+    }
+}
+
+priv fn next(mut h: History, op: str) -> Option<str> fails { Stopped } {
+    if h.at >= h.entries.len() {
+        return .None
+    }
+    if h.entries[h.at].op != op {
+        h.diverged = true
+        fail Stopped {}
+    }
+    let value = h.entries[h.at].value.clone()
+    h.at += 1
+    .Some(value)
+}
+
+priv fn append(mut h: History, op: str, value: str) fails { Stopped } {
+    let write = h.writes
+    h.writes += 1
+    if h.fail_at is .Some(n) && n == write {
+        fail Stopped {}
+    }
+    h.entries.push(Entry { op: op.clone(), value: value.clone() })
+    h.at += 1
+}

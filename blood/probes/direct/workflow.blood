@@ -1,0 +1,37 @@
+namespace direct
+
+/// Marks a function as a workflow. It refuses a function that needs a host
+/// service, such as the clock or the network, because a replay would get a
+/// different answer from it.
+@deriver(derive_workflow, outputs: ["fn {T}.workflow_id"], uses: [])
+pub trait Workflow {}
+
+pub fn derive_workflow(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { workflow_items(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn workflow_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let sig = match info.shape {
+        .Fn { sig, .. } => sig,
+        _ => fail std.meta.Refused { field: "", reason: "this derive goes on a function" },
+    }
+    for need in sig.needs {
+        let path = std.meta.def_info(s, need).path.clone()
+        if path.starts_with("std.") {
+            fail std.meta.Refused { field: "", reason: "a workflow can't use `$path`, because a replay would get a different answer" }
+        }
+    }
+    let b = std.meta.builder(s)
+    let id = std.meta.str_lit(mut b, info.path)
+    std.meta.items(b, [
+        .Fn {
+            name: "${info.name}.workflow_id",
+            params: [],
+            return_type: std.meta.push_ty(mut b, .Str),
+            needs: [],
+            overflow: .Default,
+            body: id,
+        },
+    ])
+}

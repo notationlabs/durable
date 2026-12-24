@@ -1,0 +1,87 @@
+namespace direct.shop
+
+priv struct World {
+    priv charges: u64 = 0
+    priv bookings: u64 = 0
+}
+
+priv layer Payments.Fake(world: view std.sync.Shared<std.sync.Mutex<World>>): Payments {
+    fn charge(order: str, pence: u64) -> str {
+        std.sync.Shared.with_mutex(world) { mut w => w.charges += 1 }
+        "ch-$order-$pence"
+    }
+}
+
+priv layer Payments.Broke: Payments {
+    fn charge(_order: str, _pence: u64) -> str fails { Declined } {
+        fail Declined { reason: "no funds" }
+    }
+}
+
+priv layer Courier.Fake(world: view std.sync.Shared<std.sync.Mutex<World>>): Courier {
+    fn book(order: str) -> str {
+        std.sync.Shared.with_mutex(world) { mut w => w.bookings += 1 }
+        "parcel-$order"
+    }
+}
+
+/// Delivers order 42 until it finishes. The first delivery dies at `fail_at`.
+priv fn deliver(fail_at: Option<u64>) -> (str, u64, u64) {
+    let world = std.sync.Shared.new_mutex<World>(World {})
+    let history = std.sync.Shared.new_mutex<direct.History>(direct.History { entries: [], fail_at })
+    let out: str = ""
+    while out.is_empty() {
+        std.sync.Shared.with_mutex(history) { mut h => h.at = 0 }
+        out = provide {
+            direct.Journal.Memory(history),
+            Payments.Fake(world),
+            Payments.Recorded,
+            Courier.Fake(world),
+            Courier.Recorded,
+        } {
+            try { place_order("42")? } catch {
+                Declined { .. } => "declined",
+                direct.Stopped {} => "",
+            }
+        }
+    }
+    let counts = std.sync.Shared.with_mutex(world) { mut w => (w.charges, w.bookings) }
+    std.sync.Shared.release_mutex(move world)
+    std.sync.Shared.release_mutex(move history)
+    (out, counts.0, counts.1)
+}
+
+test "runs each call once when no worker dies" {
+    assert deliver(.None) == ("ch-42-1200/parcel-42", 1, 1)
+}
+
+test "replays the charge when the worker dies while it books the courier" {
+    assert deliver(.Some(1)) == ("ch-42-1200/parcel-42", 1, 2)
+}
+
+test "charges again when the worker dies between the charge and its record" {
+    assert deliver(.Some(0)) == ("ch-42-1200/parcel-42", 2, 1)
+}
+
+test "replays a typed failure" {
+    let history = std.sync.Shared.new_mutex<direct.History>(direct.History { entries: [] })
+    let world = std.sync.Shared.new_mutex<World>(World {})
+    for i in 0..2 {
+        std.sync.Shared.with_mutex(history) { mut h => h.at = 0 }
+        let reason = provide {
+            direct.Journal.Memory(history),
+            Payments.Broke,
+            Payments.Recorded,
+            Courier.Fake(world),
+        } {
+            try { place_order("42")? } catch {
+                Declined { reason } => reason.clone(),
+                direct.Stopped {} => "stopped",
+            }
+        }
+        assert reason == "no funds"
+        assert std.sync.Shared.with_mutex(history) { mut h => h.writes } == 1
+    }
+    std.sync.Shared.release_mutex(move world)
+    std.sync.Shared.release_mutex(move history)
+}

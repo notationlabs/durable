@@ -1,0 +1,97 @@
+namespace machine.order
+
+@derive(Eq, Hash)
+pub enum State {
+    Reserving
+    Charging
+    Shipping
+    Refunding
+    Shipped
+    Cancelled
+}
+
+@derive(Eq, Hash)
+pub enum Event {
+    Reserved
+    OutOfStock
+    Charged
+    Declined
+    Collected
+    CourierLost
+    Refunded
+}
+
+@derive(Eq, Hash)
+pub enum Command {
+    Reserve
+    Charge
+    Ship
+    Refund
+}
+
+/// The two flags plant the bugs that the checker has to find.
+@derive(Copy)
+pub struct Order {
+    pub forgets_refund: bool = false
+    pub plain_charge: bool = false
+}
+
+impl machine.Workflow<State, Event, Command> for Order {
+    fn start(_w: Self) -> machine.Next<State, Command> {
+        machine.Next { state: .Reserving, run: [.Reserve] }
+    }
+
+    fn on(w: Self, s: State, e: Event) -> Option<machine.Next<State, Command>> {
+        match (s, e) {
+            (.Reserving, .Reserved) => .Some(machine.Next { state: .Charging, run: [.Charge] }),
+            (.Reserving, .OutOfStock) => .Some(machine.Next { state: .Cancelled, run: [] }),
+            (.Charging, .Charged) => .Some(machine.Next { state: .Shipping, run: [.Ship] }),
+            (.Charging, .Declined) => .Some(machine.Next { state: .Cancelled, run: [] }),
+            (.Shipping, .Collected) => .Some(machine.Next { state: .Shipped, run: [] }),
+            (.Shipping, .CourierLost) => if w.forgets_refund {
+                .Some(machine.Next { state: .Cancelled, run: [] })
+            } else {
+                .Some(machine.Next { state: .Refunding, run: [.Refund] })
+            },
+            (.Refunding, .Refunded) => .Some(machine.Next { state: .Cancelled, run: [] }),
+            _ => .None,
+        }
+    }
+
+    fn finished(_w: Self, s: State) -> bool {
+        s is .Shipped | .Cancelled
+    }
+
+    fn outcomes(_w: Self, c: Command) -> Vec<Event> {
+        match c {
+            .Reserve => [.Reserved, .OutOfStock],
+            .Charge => [.Charged, .Declined],
+            .Ship => [.Collected, .CourierLost],
+            .Refund => [.Refunded],
+        }
+    }
+
+    fn idempotent(w: Self, c: Command) -> bool {
+        match c {
+            .Charge => !w.plain_charge,
+            .Refund => true,
+            _ => false,
+        }
+    }
+
+    fn broken(_w: Self, s: State, world: Vec<machine.Did<Event, Command>>) -> Option<str> {
+        let charges: u64 = 0
+        let refunds: u64 = 0
+        for did in world {
+            if did.event is .Charged { charges += 1 }
+            if did.event is .Refunded { refunds += 1 }
+        }
+        if charges > 1 { return .Some("charged twice") }
+        if s is .Cancelled && charges != refunds { return .Some("kept the money") }
+        .None
+    }
+
+    fn snapshot(_w: Self, s: machine.System<State, Event, Command>) -> machine.System<State, Event, Command> {
+        s.clone()
+    }
+}
