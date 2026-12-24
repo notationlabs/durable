@@ -98,6 +98,27 @@ These differences from TypeScript come from positions and typed calls:
 - A retry that isn't due waits, even if the execution is delivered early after a crash. TypeScript makes the call at once outside a combinator.
 - The runtime doesn't get a step record for the result of a workflow. TypeScript has one, so that a crash before the acknowledgement can't change the result. The runtime should store the outcome in one write.
 
+### Effects
+
+An effect is an operation with `effect:` in its `@durable.Activity`. The doc comment of `durable.Activity` explains all of the attributes.
+
+- The generated layer does the whole decision flow, so the workflow can't tell an effect from another call, apart from its failures.
+- Blood requires a derive to write each of its outputs for every operation. So `Payments.refund_id` also exists when `refund` isn't an effect. It takes and returns nothing.
+- The checker keeps what happened in the other system apart from what Durable knows. A payment whose answer was lost still counts in `Payments.charge_count(path)`.
+- The checker believes two claims of the author. `idempotent` on the operation says that the provider recognises the effect ID. `strict` on the lookup says that it sees each accepted payment at once. Without `strict`, the lookup can answer `NotMade` after a payment was made.
+- `idempotent` is needed even with a `strict` lookup. A worker can lose its lease between the lookup and the payment, and pay after another worker has paid. `CheckOptions.overtakes: false` leaves this out.
+- The checker doesn't test the other guarantees in the docs, which are that a result never changes and that a failure in `fails_on` is permanent. It takes them as given.
+- The checker has one execution. It doesn't try another one that uses the same effect ID.
+- Without `attempts`, the checker lets an effect end one attempt without an answer, because more of them lead to the same state. If something else can happen in the meantime, such as a deadline in another branch, raise `CheckOptions.unknowns`.
+- `explore` skips a point that it reached before in another way, if the execution has effects. A rule must depend on the state in `Path` and not on its `story`.
+
+These differences from TypeScript come from the service:
+
+- All of the arguments are the `input`, so a changed note or label is a `RequestMismatch` too.
+- The effect ID is part of the request of the step. If a deploy changes the ID, an execution that has reached the step diverges. In TypeScript an unfinished step would pay again under the new ID.
+- A worker that lost its lease can still call the lookup or make the payment. TypeScript checks for a lost lease before each of these calls. This makes a late payment less likely, and doesn't rule it out. In both languages the idempotency key prevents the second payment.
+- A failure that isn't in `fails_on`, such as a timeout, never reaches the workflow. If it is in the `fails` of the operation, the workflow has to handle it anyway. Let the real layer raise `durable.OutcomeUnknown` instead.
+
 ### Runtime
 
 - **Several processes can use the same SQLite file safely.** We killed workers at random moments while others wrote to the same file. Every write that a worker saw commit was in the file afterwards. `probes/sqlite/stress.sh` repeats this.

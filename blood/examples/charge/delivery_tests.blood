@@ -1,0 +1,145 @@
+namespace charge
+
+// `charge_order` on the runtime, with a payment provider that follows a script.
+
+priv struct Books {
+    /// What the provider does with the next calls. After the last one it works.
+    priv script: Vec<str> = []
+    priv calls: Vec<str> = []
+    /// The payments, by their effect ID.
+    priv charges: Map<str, str> = Map.new()
+}
+
+/// What the provider does with this call, which is `usual` after the script.
+priv fn Books.answer(mut b: Books, call: str, usual: str) -> str {
+    b.calls.push(call.clone())
+    if b.script.is_empty() { usual.clone() } else { b.script.remove(0) }
+}
+
+priv fn Books.accept(mut b: Books, effect_id: str) -> str {
+    if !b.charges.contains(effect_id) {
+        b.charges.insert(effect_id.clone(), "ch-${b.charges.len() + 1}")
+    }
+    b.charges.lookup(effect_id) ?? ""
+}
+
+priv layer Provider(books: view std.sync.Shared<std.sync.Mutex<Books>>): Payments needs { durable.Step } {
+    fn charge(order: str, pence: u64) -> str fails { Declined, durable.OutcomeUnknown, durable.Stopped } {
+        let id = Payments.charge_id(order, pence)
+        let (answer, charge) = std.sync.Shared.with_mutex(books) { mut b =>
+            let answer = b.answer("charge", "works")
+            let is_made = answer == "works" || answer == "times out" || answer == "dies after"
+            (answer, if is_made { b.accept(id) } else { "" })
+        }
+        match answer {
+            "declines" => fail Declined { reason: "no funds" },
+            "times out" | "is down" => fail durable.OutcomeUnknown {},
+            "dies after" | "dies before" => durable.Step.abort("the worker died")?,
+            _ => (),
+        }
+        charge
+    }
+
+    fn find_charge(effect_id: str) -> str fails { durable.NotMade, durable.OutcomeUnknown } {
+        let (answer, found) = std.sync.Shared.with_mutex(books) { mut b => (b.answer("find", "works"), b.charges.lookup(effect_id)) }
+        if answer == "is down" {
+            fail durable.OutcomeUnknown {}
+        }
+        found ?? fail durable.NotMade {}
+    }
+}
+
+priv layer Workflows: durable.Router needs { durable.Step, Payments } {
+    fn deliver(delivery: durable.Delivery) -> durable.RunOutcome fails { durable.LeaseLost, durable.Infrastructure } {
+        charge_order.deliver(delivery)?
+    }
+}
+
+/// Runs one execution for each of `amounts`, all for the same order, and says how
+/// they ended, what was called, and how long it took.
+priv fn play(script: Vec<str>, amounts: Vec<u64>) -> str fails { durable.Infrastructure, durable.TriggerError, sql.Error } {
+    let books = std.sync.Shared.new_mutex<Books>(Books { script: script.clone() })
+    defer std.sync.Shared.release_mutex(move books)
+    provide {
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.Log.Null,
+        durable_sqlite.Memory,
+        durable.Clock.Manual,
+        durable.Stored,
+        durable.Effects.Stored,
+        durable.Step.Live,
+        Provider(books),
+        Payments.Recorded,
+        Workflows,
+    } {
+        let said: Vec<str> = []
+        for i in 0..amounts.len() {
+            let _ = durable.Executions.trigger(durable.Trigger {
+                workflow_id: "charge",
+                params: charge_order.params("42", amounts[i]),
+                execution_id: .Some("$i"),
+            })?
+        }
+        // A second at a time, up to a quarter of an hour.
+        let seconds: u64 = 0
+        for _ in 0..900 {
+            let _ = durable.dispatch_due(.{})?
+            if ended(amounts.len())? {
+                break
+            }
+            durable.Clock.Control.advance(1_000)
+            seconds += 1
+        }
+        for i in 0..amounts.len() {
+            let e = durable.Executions.poll("$i")? ?? fail durable.Infrastructure { message: "gone" }
+            said.push(match e.outcome {
+                .Some(.Completed(result)) => result.clone(),
+                .Some(.Failed(f)) => f.name.clone(),
+                _ => "not ended",
+            })
+        }
+        let (calls, charges) = std.sync.Shared.with_mutex(books) { mut b => (std.text.join(b.calls, " "), b.charges.len()) }
+        "${std.text.join(said, " ")}; $calls; $charges charged; $seconds s"
+    }
+}
+
+priv fn ended(executions: u64) -> bool needs { durable.Executions } fails { durable.Infrastructure } {
+    for i in 0..executions {
+        if durable.Executions.poll("$i")? is .Some(e) && e.outcome.is_none() {
+            return false
+        }
+    }
+    true
+}
+
+test "a new effect is performed without a lookup" {
+    assert play([], [1200])? == "{\"Paid\":\"ch-1\"}; charge; 1 charged; 0 s"
+}
+
+test "after a crash, a payment is looked up before it is made again" {
+    assert play(["dies after"], [1200])? == "{\"Paid\":\"ch-1\"}; charge find; 1 charged; 1 s"
+    assert play(["dies before"], [1200])? == "{\"Paid\":\"ch-1\"}; charge find charge; 1 charged; 1 s"
+}
+
+test "an unknown outcome is looked up after the interval" {
+    assert play(["times out"], [1200])? == "{\"Paid\":\"ch-1\"}; charge find; 1 charged; 60 s"
+    assert play(["times out", "is down"], [1200])? == "{\"Paid\":\"ch-1\"}; charge find find; 1 charged; 120 s"
+}
+
+test "a failure that is certain is permanent, also for the next execution" {
+    assert play(["declines"], [1200, 1200])? == "\"Declined\" \"Declined\"; charge; 0 charged; 0 s"
+}
+
+test "after its last attempt the workflow learns that the outcome is unknown" {
+    let down = ["is down", "is down", "is down", "is down", "is down"]
+    assert play(down, [1200])? == "\"NeedsReview\"; charge find find find find; 0 charged; 240 s"
+}
+
+test "executions with the same effect ID share the payment" {
+    assert play([], [1200, 1200])? == "{\"Paid\":\"ch-1\"} {\"Paid\":\"ch-1\"}; charge; 1 charged; 0 s"
+}
+
+test "another amount for the same effect ID is refused before any call" {
+    assert play([], [1200, 1300])? == "{\"Paid\":\"ch-1\"} RequestMismatch; charge; 1 charged; 0 s"
+}
