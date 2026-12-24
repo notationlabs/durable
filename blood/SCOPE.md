@@ -2,12 +2,9 @@
 
 ## Summary
 
-We should not translate the TypeScript API. Durable for Blood should offer two ways to write a workflow, on the same runtime:
+We should not translate the TypeScript API. In Durable for Blood, a workflow is an ordinary function. Durable records the service calls that it makes, and a checker can try every path through it, including worker crashes.
 
-- **Direct workflows** are ordinary functions. Durable records the service calls that they make. This is the default.
-- **Machine workflows** are transition functions. Durable saves the state instead of replaying code, and a model checker can test every path, including worker crashes. This is for workflows where a mistake is expensive.
-
-We should start with the direct form, the SQLite runtime and a checked model of the lease protocol. The machine form comes after that.
+We should build this form first. A second form, where the author writes a transition function, is possible but should wait until someone needs it.
 
 The probes in this folder test the main ideas on Blood 0.0.19. [What the probes show](#what-the-probes-show) separates what we tested from what we only expect.
 
@@ -67,7 +64,35 @@ a workflow can't use `std.sys.Clock`, because a replay would get a different ans
 
 - **At-least-once calls.** If the worker dies after a charge and before its record, the next delivery charges again. The probe has a test that shows this. A charge still needs the `lookup` and `perform` design of `step.effect`, which would be a different derive on the service.
 - **Changed code.** Without keys, a call is identified by its position and its operation. A new call in the middle of a workflow makes an execution in flight diverge, as it does in TypeScript today. We still need versions or patches.
-- **Stopping a delivery.** Blood has no generators, so a wait has to unwind the function. The probe uses a typed failure, `Stopped`. An author can catch it by mistake with `catch { _ => .. }`. The journal must refuse all further calls in that delivery, and the lint or the derive should reject the catch if it can.
+- **Stopping a delivery.** Blood has no generators, so a wait has to unwind the function. The probe uses a typed failure, `Stopped`. An author can catch it by mistake with `catch { _ => .. }`. The journal then refuses all further calls in that delivery, and the checker reports the mistake.
+
+## Checking a direct workflow
+
+A direct workflow is already a state machine. It is deterministic, so the calls in its journal decide what it does next. The checker uses the journal as the state:
+
+1. Run the workflow until it makes a call that has no record.
+2. Try each outcome that the call can have. Also try a worker that dies after the call took effect and before it was recorded.
+3. Run the workflow again from each of those journals.
+4. Check the author's rules after every choice.
+
+The author writes the workflow and the rules. For an order that forgets the refund, the checker prints the shortest path that breaks a rule:
+
+```text
+kept the money
+  Payments.charge: charged
+  Courier.book: lost
+```
+
+The workflow and its recording layers are the same code that a real run uses. Only the service behind the recording layer is replaced.
+
+The checker also reports a workflow that catches `Stopped`, and a workflow that diverges from its own journal.
+
+**Limits:**
+
+- Someone has to list the outcomes of each call. A derive could list the failures from `fails`, but successful results need example values.
+- A loop with no end has no full proof. The checker stops at a limit, and says that it found no mistake up to that number of calls.
+- Two different journals are two states, even if the workflow behaves the same after both. A long workflow with many outcomes will be slow to check. We have not measured this.
+- The rules are only checked against what the author listed. The checker does not test the code that calls the real service.
 
 ## Machine workflows
 
@@ -108,7 +133,8 @@ The author also writes the rules, such as "a cancelled order has no unrefunded c
 | Good for | Sequences of calls, loops, agents | Payments, orders, approvals, very long lives |
 | Resumes by | Replaying the journal | Loading the state |
 | A deploy can break | The order of calls | The shape of the state |
-| Checked for crashes by | Killing a test delivery at each write | Visiting every state |
+| Checked by | Visiting every journal | Visiting every state |
+| A loop with no end | Checked up to a limit | Can be proved, if the states repeat |
 
 The machine form is not a replacement for the direct form. Most workflows read better as a function, and a transition function for a simple sequence is longer and harder to follow.
 
@@ -140,6 +166,10 @@ Run them with `blood test` in this folder. All of the tests pass on Blood 0.0.19
 - A worker that dies between a charge and its record charges twice.
 - The compiler refuses a function that reads the clock without declaring it, and the derive refuses a workflow that declares it. We ran these cases by hand, because code that does not compile cannot be a test here.
 
+- The checker proves the rules of an order with a refund, with up to two crashes. It visited 26 states and 34 transitions.
+- The checker finds a missing refund, a charge that is not idempotent, and a workflow that catches `Stopped`.
+- A workflow that books couriers forever is reported as checked up to a limit, and not as proved.
+
 **Tested in `probes/machine`:**
 
 - The order workflow keeps its rules in every reachable state, with up to two worker crashes. The checker visited 138 states and 144 transitions.
@@ -157,14 +187,14 @@ Run them with `blood test` in this folder. All of the tests pass on Blood 0.0.19
 
 ## Plan
 
-1. **Model the lease protocol** with claims, renewals, expiry, late writes and cancellation. Check that a worker with an old token cannot change an execution, and that an execution that is due is eventually claimed.
-2. **Generate the recording layers.** Replace the layers written by hand in the probe with a derive on the service. Decide how a record identifies its call, including its arguments.
-3. **Build the in-memory runtime** with delays, retries and stores. Add a test helper that kills a delivery at every write, for any workflow.
+1. **Generate the layers.** Replace the recording and checking layers written by hand in the probe with a derive on the service. Decide how a record identifies its call, including its arguments.
+2. **Model the lease protocol** with claims, renewals, expiry, late writes and cancellation. Check that a worker with an old token cannot change an execution, and that an execution that is due is eventually claimed.
+3. **Build the in-memory runtime** with delays, retries and stores. Move the checker from the probe into the library.
 4. **Build the SQLite runtime** on `sql.sqlite`. First test whether its transactions and file locks are safe with several worker processes.
 5. **Add effects, branches and child workflows.**
-6. **Build the machine form** on the same leases and stores.
+6. **Build the machine form**, if someone needs it, on the same leases and stores.
 
-Step 2 is the point where we learn whether the direct form works in practice, so we should decide there whether to continue with it.
+Step 1 is the point where we learn whether the direct form works in practice, so we should decide there whether to continue with it.
 
 ## Open questions
 

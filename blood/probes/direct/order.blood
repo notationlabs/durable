@@ -1,0 +1,96 @@
+namespace direct.order
+
+@derive(Copy)
+pub struct Declined {}
+
+@derive(Copy)
+pub struct Lost {}
+
+@derive(Copy)
+pub struct Cancelled {}
+
+pub service Payments {
+    fn charge(order: str, pence: u64) -> str fails { Declined, direct.Stopped }
+    fn refund(charge: str) -> str fails { direct.Stopped }
+}
+
+pub service Courier {
+    fn book(order: str) -> str fails { Lost, direct.Stopped }
+}
+
+@derive(std.Json)
+pub enum Charged {
+    Ok(str)
+    Declined
+}
+
+@derive(std.Json)
+pub enum Booked {
+    Ok(str)
+    Lost
+}
+
+pub layer Payments.Recorded: Payments needs { Payments, direct.Journal } {
+    fn charge(order: str, pence: u64) -> str fails { Declined, direct.Stopped } {
+        let result: Charged = match direct.Journal.replay("Payments.charge")? {
+            .Some(raw) => std.json.decode<Charged>(raw) ?? fail direct.Stopped {},
+            .None => {
+                let fresh: Charged = try { .Ok(Payments.charge(order, pence)?) } catch {
+                    Declined {} => .Declined,
+                    _ => ?,
+                }
+                direct.Journal.record("Payments.charge", std.json.encode(fresh))?
+                fresh
+            },
+        }
+        match result {
+            .Ok(id) => id.clone(),
+            .Declined => fail Declined {},
+        }
+    }
+
+    fn refund(charge: str) -> str fails { direct.Stopped } {
+        if direct.Journal.replay("Payments.refund")? is .Some(raw) {
+            return raw.clone()
+        }
+        let id = Payments.refund(charge)?
+        direct.Journal.record("Payments.refund", id)?
+        id
+    }
+}
+
+pub layer Courier.Recorded: Courier needs { Courier, direct.Journal } {
+    fn book(order: str) -> str fails { Lost, direct.Stopped } {
+        let result: Booked = match direct.Journal.replay("Courier.book")? {
+            .Some(raw) => std.json.decode<Booked>(raw) ?? fail direct.Stopped {},
+            .None => {
+                let fresh: Booked = try { .Ok(Courier.book(order)?) } catch {
+                    Lost {} => .Lost,
+                    _ => ?,
+                }
+                direct.Journal.record("Courier.book", std.json.encode(fresh))?
+                fresh
+            },
+        }
+        match result {
+            .Ok(id) => id.clone(),
+            .Lost => fail Lost {},
+        }
+    }
+}
+
+/// Charges for an order and books a courier. If the courier loses the parcel,
+/// the customer gets the money back.
+@derive(direct.Workflow)
+pub fn place_order(
+    order: str,
+) -> str needs { Payments, Courier } fails { Declined, Cancelled, direct.Stopped } {
+    let charge = Payments.charge(order, 1200)?
+    try { Courier.book(order)? } catch {
+        Lost {} => {
+            Payments.refund(charge)?
+            fail Cancelled {}
+        },
+        _ => ?,
+    }
+}
