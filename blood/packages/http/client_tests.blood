@@ -52,7 +52,10 @@ priv fn sleep_ms(ms: i64) needs { std.sys.Clock } {
 
 priv fn complete_later(id: str, ms: i64) needs { durable.Leases, std.sys.Clock, std.Log } {
     sleep_ms(ms)
-    deliver(id, .Completed("{\"total\":7}")) catch { _ => std.Log.error("$id can't be delivered") }
+    deliver(id, .Completed("{\"total\":7}")) catch {
+        durable.LeaseLost {} => std.Log.error("the lease was lost"),
+        durable.Infrastructure { message } => std.Log.error(message),
+    }
 }
 
 pub bundle Net = {
