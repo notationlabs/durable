@@ -277,7 +277,7 @@ priv fn serve_packs(worker: Dispatcher, path: str) needs { std.tasks.Tasks, std.
 }
 
 /// Whether the execution is pruned within a minute.
-priv fn see_it_pruned(path: str, id: str) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+priv fn see_it_pruned(path: str, id: str) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     try {
         provide { durable_sqlite.File(path, .{}), Clock.System, Stored } {
             trigger_as(id, "packs", "{}")?

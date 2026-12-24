@@ -2,7 +2,7 @@
 
 # Leases & Delivery
 
-A `Dispatcher` runs an [execution]{term} under a lease, which expires if it isn't renewed. Every lease has a number, called a fencing token. The storage refuses writes with an old token. Together, these rules let another process take over after a crash, and stop a process that was only slow from changing the history.
+A [worker](../environments/running-a-program.md) runs an [execution]{term} under a lease, which expires if it isn't renewed. Every lease has a number, called a fencing token. The storage refuses writes with an old token. Together, these rules let another process take over after a crash, and stop a process that was only slow from changing the history.
 
 The rules are the same as in TypeScript.
 

@@ -124,7 +124,7 @@ priv fn serve_script(
     provide { durable_sqlite.File(path, .{}), Clock.System, Stored, Router.Scripted(script) } { worker.run()? }
 }
 
-priv fn trigger_and_follow(path: str, ids: [str]) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+priv fn trigger_and_follow(path: str, ids: [str]) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     try {
         provide { durable_sqlite.File(path, .{}), Clock.System, Stored } {
             trigger_all(ids)?

@@ -2,7 +2,7 @@
 
 An execution is one run of a workflow. The service `durable.Executions` starts executions, reads their status and results, lists them, and cancels them. The [HTTP SDK](./http-sdk.md) has the same operations for other processes.
 
-Neither of them runs workflow code. A trigger saves an execution and returns. A `Dispatcher` on the same database runs it.
+Neither of them runs workflow code. A trigger saves an execution and returns. A [worker](../environments/running-a-program.md) on the same database runs it.
 
 These functions manage a workflow that exports a monthly report:
 

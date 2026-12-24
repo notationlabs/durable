@@ -22,7 +22,7 @@ pub fn start_export(
     durable_http.Unreachable,
 } {
     let ack = client.trigger(.{
-        workflow_id: "export-report",
+        workflow_id: executions.export_report.id(),
         execution_id: .Some("export:$account_id:$month"),
         idempotent: true,
         params: .Some(executions.export_report.params(account_id, month)),
