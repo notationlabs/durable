@@ -1,0 +1,10 @@
+namespace executions
+
+/// Waits for up to 30 seconds. Answers `false` if the export needs longer, or if
+/// there is none.
+pub fn is_exported(
+    execution_id: str,
+) -> bool needs { durable.Executions, std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled, durable.ExecutionPruned, durable.Infrastructure } {
+    let execution = durable.wait(execution_id, .Some(30_000))? ?? return false
+    execution.status.is_terminal()
+}

@@ -1,0 +1,9 @@
+Package {
+    name: "http_sdk"
+    deps: [
+        Dep { name: "durable", caps: [.Clock] }
+        Dep { name: "durable_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "executions", caps: [.Clock] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

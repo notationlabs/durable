@@ -1,0 +1,8 @@
+Package {
+    name: "local_sqlite"
+    test_caps: [.Env, .Fs]
+    deps: [
+        Dep { name: "durable", caps: [.Clock] }
+        Dep { name: "durable_sqlite", caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

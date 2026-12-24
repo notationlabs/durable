@@ -1,0 +1,31 @@
+namespace waiting_on_state
+
+@derive(Eq, std.Json)
+pub struct Job {
+    pub id: str
+    pub claimed_by: Option<str> = .None
+}
+
+@derive(durable.Store, std.Json)
+@durable.Store(name: "queue")
+pub struct Queue {
+    pub jobs: Vec<Job> = []
+}
+
+/// Returns the ID of a job that no other execution has.
+@derive(durable.Workflow)
+pub fn claim_job(queue_id: str) -> str needs { durable.Step, durable.StoreSteps } fails { durable.Stopped } {
+    let queue = durable.Step.store<Queue>(queue_id)
+    let me = durable.Step.event().execution_id
+
+    let job = queue.take { mut state =>
+        for job in mut state.jobs {
+            if job.claimed_by.is_none() {
+                job.claimed_by = .Some(me.clone())
+                return .Some(job.clone())
+            }
+        }
+        .None
+    }?
+    job.id
+}

@@ -1,0 +1,43 @@
+namespace testing
+
+const DAY: u64 = 24 * 60 * 60 * 1000
+
+@derive(Eq, std.Json, durable.Sample)
+pub enum Plan {
+    Trial
+    Paid
+}
+
+@derive(durable.Store, std.Json)
+@durable.Store(name: "account")
+pub struct Account {
+    pub plan: Plan = Plan.Trial
+}
+
+@derive(durable.Activity)
+pub service Email {
+    fn send(to: str, subject: str) fails { durable.Stopped }
+}
+
+@derive(Eq, std.Json)
+pub enum Reminder {
+    Sent
+    Skipped
+}
+
+@derive(durable.Workflow)
+pub fn trial_ending(
+    account_id: str,
+    email: str,
+) -> Reminder needs { Email, durable.Step, durable.StoreSteps } fails { durable.Stopped } {
+    durable.Step.delay(11 * DAY)?
+
+    let account = durable.Step.store<Account>(account_id)
+    let plan = account.select { state => state.plan.clone() }?
+    if plan == .Paid {
+        return .Skipped
+    }
+
+    Email.send(email, "Your trial ends in 3 days")?
+    .Sent
+}

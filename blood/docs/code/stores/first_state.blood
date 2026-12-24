@@ -1,0 +1,11 @@
+namespace stores
+
+@derive(std.Json)
+pub struct Profile {
+    pub name: str
+}
+
+impl durable.Store for Profile {
+    fn store_name() -> str { "profile" }
+    fn initial(id: str) -> Self { Profile { name: "user $id" } }
+}

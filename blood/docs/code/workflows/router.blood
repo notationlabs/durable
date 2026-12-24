@@ -1,0 +1,11 @@
+namespace workflows
+
+pub layer Workflows: durable.Router needs { Invoices, Mailer, durable.Step, durable.Log } {
+    fn deliver(delivery: durable.Delivery) -> durable.RunOutcome fails { durable.LeaseLost, durable.Infrastructure } {
+        match delivery.workflow_id {
+            "send-invoice" => send_invoice.deliver(delivery)?,
+            "send-reminder" => send_reminder.deliver(delivery)?,
+            _ => durable.unknown_workflow(delivery),
+        }
+    }
+}

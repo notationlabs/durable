@@ -1,0 +1,18 @@
+namespace external_store_access
+
+/// Returns `false` if there is an unread message, or if somebody else changed the
+/// conversation.
+pub fn close_if_answered(conversation_id: str) -> bool needs { durable.Stores } fails { durable.Infrastructure } {
+    let conversation = durable.Stores.store<stores.Conversation>(conversation_id)
+    let snapshot = conversation.get()?
+
+    if !snapshot.state.inbox.is_empty() {
+        return false
+    }
+
+    conversation.update_from(snapshot) { mut state => state.is_open = false } catch {
+        durable.StoreChanged { .. } => return false,
+        _ => ?,
+    }
+    true
+}

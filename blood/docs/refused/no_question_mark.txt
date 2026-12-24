@@ -1,0 +1,1 @@
+`refused.Mailer.send` raises `durable.Stopped`, which is not handled here — write `try ...`, or handle them with `catch`

@@ -1,0 +1,9 @@
+namespace local_sqlite
+
+/// The options of a dispatcher that runs only these orders.
+pub fn only(orders: Vec<str>) -> durable.DispatcherOptions {
+    durable.DispatcherOptions {
+        concurrency: 4,
+        filter: durable.ClaimFilter { execution_ids: .Some(orders.clone()) },
+    }
+}

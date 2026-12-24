@@ -1,0 +1,16 @@
+namespace external_store_access
+
+pub fn post_message(
+    conversation_id: str,
+    message_id: str,
+    text: str,
+) needs { durable.Stores } fails { durable.Infrastructure } {
+    let conversation = durable.Stores.store<stores.Conversation>(conversation_id)
+
+    conversation.update { mut state =>
+        let message = stores.Message { id: message_id.clone(), role: .User, text: text.clone() }
+        if !state.inbox.contains(message) && !state.messages.contains(message) {
+            state.inbox.push(move message)
+        }
+    }?
+}
