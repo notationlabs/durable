@@ -1,0 +1,99 @@
+namespace machine
+
+/// An execution together with the outside world.
+@derive(Eq, Hash)
+pub struct System<S, E, C> {
+    pub state: S
+    pub outbox: Vec<C>
+    pub world: Vec<Did<E, C>>
+    pub crashes: u64
+}
+
+/// Runs the command in `slot`, which leads to its outcome number `outcome`. With
+/// `crash`, the worker dies after the command took effect and before its event
+/// was recorded.
+@derive(Copy, Eq, Hash)
+pub struct Act {
+    pub slot: u64
+    pub outcome: u64
+    pub crash: bool
+}
+
+/// Workflow `W` run by workers that can die `max_crashes` times.
+pub struct Durable<W> {
+    pub workflow: W
+    pub max_crashes: u64
+}
+
+priv fn earlier<E: std.Eq, C: std.Eq>(world: Vec<Did<E, C>>, c: C) -> Option<u64> {
+    for i in 0..world.len() {
+        if world[i].command == c {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+impl<
+    W: Workflow<S, E, C>,
+    S: std.Clone + std.Eq + std.Hash,
+    E: std.Clone + std.Eq + std.Hash,
+    C: std.Clone + std.Eq + std.Hash,
+> verify.Model<System<S, E, C>, Act> for Durable<W> {
+    fn init(m: Self, mut out: Vec<System<S, E, C>>) {
+        let first = Workflow.start(m.workflow)
+        out.push(System { state: first.state.clone(), outbox: first.run.clone(), world: [], crashes: 0 })
+    }
+
+    fn actions(m: Self, s: System<S, E, C>, mut out: Vec<Act>) {
+        for slot in 0..s.outbox.len() {
+            let events = Workflow.outcomes(m.workflow, s.outbox[slot])
+            let settled: Option<u64> = if Workflow.idempotent(m.workflow, s.outbox[slot]) {
+                earlier(s.world, s.outbox[slot])
+            } else {
+                .None
+            }
+            for outcome in 0..events.len() {
+                // The other system answers a repeat with what happened the first time.
+                if settled is .Some(i) && events[outcome] != s.world[i].event {
+                    continue
+                }
+                out.push(Act { slot, outcome, crash: false })
+                if s.crashes < m.max_crashes {
+                    out.push(Act { slot, outcome, crash: true })
+                }
+            }
+        }
+    }
+
+    fn step(m: Self, s: System<S, E, C>, a: Act) -> Option<System<S, E, C>> {
+        let next = Workflow.snapshot(m.workflow, s)
+        let before = Workflow.snapshot(m.workflow, s)
+        let command = before.outbox.remove(a.slot) ?? return .None
+        let events = Workflow.outcomes(m.workflow, command)
+        let to = Workflow.on(m.workflow, s.state, events[a.outcome])
+        let repeat = Workflow.idempotent(m.workflow, command) && earlier(s.world, command).is_some()
+        if !repeat {
+            let event = events.remove(a.outcome) ?? return .None
+            next.world.push(Did { command: move command, event: move event })
+        }
+        if a.crash {
+            next.crashes += 1
+            return .Some(move next)
+        }
+        let .Some(after) = move to else { return .None }
+        let _ = try next.outbox.remove(a.slot)
+        next.state = move after.state
+        next.outbox.append_move(move after.run)
+        .Some(move next)
+    }
+
+    fn check(m: Self, s: System<S, E, C>, mut broken: Vec<verify.FailureId>) {
+        if Workflow.broken(m.workflow, s.state, s.world) is .Some(rule) {
+            broken.push(verify.FailureId.invariant("workflow", .Custom(rule.clone())))
+        }
+        if s.outbox.is_empty() && !Workflow.finished(m.workflow, s.state) {
+            broken.push(verify.FailureId.invariant("workflow", .Custom("waits forever")))
+        }
+    }
+}

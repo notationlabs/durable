@@ -1,0 +1,30 @@
+namespace machine.order
+
+priv fn prove(order: Order) -> verify.Proof<machine.Act> {
+    let model = machine.Durable<Order> { workflow: order, max_crashes: 2 }
+    verify.spec<machine.Durable<Order>, machine.System<State, Event, Command>, machine.Act>(model)
+        .try_explore(.{ name: "order" }).verdict
+}
+
+test "no crash breaks a rule of the order" {
+    let proof = prove(Order {})
+    proof.assert_proved()
+}
+
+test "the checker finds a missing refund" {
+    verify.breaks("forgets_refund", prove(Order { forgets_refund: true }), op: .Some("workflow"), kind: .Some(.Custom("kept the money"))).assert_caught()
+}
+
+test "the checker finds a charge that is not idempotent" {
+    verify.breaks("plain_charge", prove(Order { plain_charge: true }), op: .Some("workflow"), kind: .Some(.Custom("charged twice"))).assert_caught()
+}
+
+test "the runner uses the same transitions as the checker" {
+    let end = machine.run<Order, State, Event, Command>(Order {}) { c => match c {
+        .Reserve => .Reserved,
+        .Charge => .Charged,
+        .Ship => .CourierLost,
+        .Refund => .Refunded,
+    } }
+    assert end is .Some(.Cancelled)
+}

@@ -1,0 +1,65 @@
+namespace direct.shop
+
+@derive(std.Json)
+pub struct Declined {
+    pub reason: str
+}
+
+pub service Payments {
+    fn charge(order: str, pence: u64) -> str fails { Declined, direct.Stopped }
+}
+
+pub service Courier {
+    fn book(order: str) -> str fails { direct.Stopped }
+}
+
+@derive(std.Json)
+priv enum Charged {
+    Ok(str)
+    Declined(Declined)
+}
+
+/// Records each charge. A replay returns the recorded one.
+pub layer Payments.Recorded: Payments needs { Payments, direct.Journal } {
+    fn charge(order: str, pence: u64) -> str fails { Declined, direct.Stopped } {
+        let recorded = direct.Journal.replay("Payments.charge")?
+        let result: Charged = match recorded {
+            .Some(raw) => std.json.decode<Charged>(raw) ?? .Declined(Declined { reason: "unreadable" }),
+            .None => {
+                let fresh: Charged = try {
+                    .Ok(Payments.charge(order, pence)?)
+                } catch {
+                    Declined { reason } => .Declined(Declined { reason: reason.clone() }),
+                    _ => ?,
+                }
+                direct.Journal.record("Payments.charge", std.json.encode(fresh))?
+                fresh
+            },
+        }
+        match result {
+            .Ok(id) => id.clone(),
+            .Declined(d) => fail Declined { reason: d.reason.clone() },
+        }
+    }
+}
+
+pub layer Courier.Recorded: Courier needs { Courier, direct.Journal } {
+    fn book(order: str) -> str fails { direct.Stopped } {
+        if direct.Journal.replay("Courier.book")? is .Some(raw) {
+            return raw.clone()
+        }
+        let id = Courier.book(order)?
+        direct.Journal.record("Courier.book", id)?
+        id
+    }
+}
+
+/// The workflow. It is an ordinary function, and has no step keys.
+@derive(direct.Workflow)
+pub fn place_order(
+    order: str,
+) -> str needs { Payments, Courier } fails { Declined, direct.Stopped } {
+    let charge = Payments.charge(order, 1200)?
+    let parcel = Courier.book(order)?
+    "$charge/$parcel"
+}
