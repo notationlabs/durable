@@ -16,6 +16,8 @@ pub bundle Live = {
     std.sys.SystemProcess,
     std.sys.SystemStdio,
     std.sys.Net.Live,
+    std.sys.Dns.Live,
+    std.sys.TlsRoots.Live,
     std.sys.Poll.Live,
     std.tasks.PoolTasks,
     Stderr,
