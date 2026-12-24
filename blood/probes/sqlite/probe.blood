@@ -1,0 +1,41 @@
+namespace sqlite_probe
+
+// A worker for stress.sh. Several copies of it, some of them killed part-way,
+// write to one database file.
+
+/// Adds one to the counter and records who did it. If two workers could be
+/// inside this at once, the counter would lose an update.
+priv fn count(worker: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { tx =>
+        let n = tx.scalar<i64>(sql"SELECT n FROM counter")? + 1
+        let _ = tx.exec(sql"UPDATE counter SET n = $n")?
+        let _ = tx.exec(sql"INSERT INTO log(n, worker, pad) VALUES ($n, $worker, hex(randomblob(200)))")?
+        n
+    }?
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 3 {
+        std.sys.Stdio.eprintln("usage: probe FILE WORKER WRITES")
+        return 2
+    }
+    let writes = std.num.parse_u64(args[2]) ?? 0
+    try {
+        provide { sql.sqlite.Open(args[0], busy_ms: 10_000) } {
+            sql.exec_script("CREATE TABLE IF NOT EXISTS counter(id INTEGER PRIMARY KEY, n INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS log(n INTEGER PRIMARY KEY, worker TEXT NOT NULL, pad TEXT); INSERT OR IGNORE INTO counter(id, n) VALUES (1, 0)")?
+            for _ in 0..writes {
+                let n = count(args[1])?
+                // Printed after the commit, so every printed number has to be in the file.
+                std.sys.Stdio.write_out("$n\n")?
+            }
+        }
+        0
+    } catch {
+        std.sys.IoError { .. } => 3,
+        e => {
+            std.sys.Stdio.eprintln("${args[1]}: $e")
+            1
+        },
+    }
+}
