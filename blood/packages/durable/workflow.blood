@@ -31,7 +31,7 @@ pub fn end_stopped<R>() -> End<R> { .Stopped }
 /// `std.tasks.Tasks`, and the services of the workflow have to be `shareable`.
 @deriver(
     derive_workflow,
-    outputs: ["fn {T}.run", "fn {T}.deliver", "fn {T}.params", "fn {T}.result"],
+    outputs: ["fn {T}.run", "fn {T}.deliver", "fn {T}.params", "fn {T}.result", "layer {T}.Turns"],
     uses: [
         End,
         end_done,
@@ -55,6 +55,7 @@ pub fn end_stopped<R>() -> End<R> { .Stopped }
         result_ok,
         result_unit,
         Branches,
+        Turns,
         drive,
         std.tasks.Tasks,
     ],
@@ -172,11 +173,23 @@ priv fn workflow_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
     if !records.is_empty() {
         record = std.meta.push_expr(mut b, .Try { body: record, arms: records, pass_on: false })
     }
+    // A workflow with branches runs on several threads, so its run is a layer.
+    let first_items: Vec<std.meta.Item> = []
     let deliver = if has_branches {
-        // The calls of branches are made on threads, which run the workflow too.
+        let turns = std.meta.declared_use(s, "durable.Turns")?
+        first_items.push(.Layer {
+            name: "${info.name}.Turns",
+            params: [],
+            needs: needs.clone(),
+            ops: [std.meta.ImplFn { name: "run", overflow: .Default, body: record }],
+            target: .Some(turns),
+        })
         deliver_needs.push(std.meta.named_ty(mut b, std.meta.declared_use(s, "std.tasks.Tasks")?))
-        let work = std.meta.push_expr(mut b, .Closure(std.meta.Closure { params: [], ret: str_ty, fails: [], body: record, spelling: .Pipe }))
-        let driven = generic_call(s, mut b, "durable.drive", [], [delivery, work])?
+        let layer = std.meta.push_expr(mut b, .Def { target: std.meta.emitted_def(0) })
+        let driven = std.meta.push_expr(mut b, .ProvideItems {
+            items: [std.meta.ProvideItem.Wiring { item: std.meta.read_arg(layer) }],
+            body: generic_call(s, mut b, "durable.drive", [], [delivery])?,
+        })
         propagate(mut b, generic_call(s, mut b, "durable.conclude", [], [driven])?)
     } else {
         let started = generic_call(s, mut b, "durable.start", [], [delivery])?
@@ -224,8 +237,9 @@ priv fn workflow_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
     let read = propagate(mut b, generic_call(s, mut b, "durable.outcome_record", [], [outcome])?)
     result = std.meta.let_expr(mut b, "ended", str_ty, read, result)
 
-    std.meta.items(b, [
-        .Fn {
+    let items = first_items.clone()
+    for item in [
+        std.meta.Item.Fn {
             name: "${info.name}.run",
             params: taken,
             return_type: end_ty,
@@ -257,5 +271,8 @@ priv fn workflow_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
             overflow: .Default,
             body: result,
         },
-    ])
+    ] {
+        items.push(item.clone())
+    }
+    std.meta.items(b, items)
 }
