@@ -20,7 +20,7 @@ priv fn claim_only() -> Lease needs { Leases } fails { Infrastructure } {
     leases[0].clone()
 }
 
-priv fn status_of(id: str) -> str needs { Executions } fails { Infrastructure } {
+priv fn status_of(id: str) -> str needs { Executions } fails { ExecutionPruned, Infrastructure } {
     if Executions.poll(id)? is .Some(e) { e.status.as_str() } else { "missing" }
 }
 

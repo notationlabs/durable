@@ -141,7 +141,7 @@ priv fn trigger_and_follow(path: str, ids: [str]) -> bool needs { std.tasks.Task
         }
     } catch {
         // `all_ended` is false then, which fails the test.
-        TriggerError { .. } | Infrastructure { .. } | std.tasks.Cancelled {} => false,
+        TriggerError { .. } | ExecutionPruned { .. } | Infrastructure { .. } | std.tasks.Cancelled {} => false,
         e => { std.Log.error(storage_failed(e).message); false },
     }
 }

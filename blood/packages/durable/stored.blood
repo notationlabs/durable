@@ -8,22 +8,26 @@ namespace durable
 /// branches uses the layer from several threads, so each operation provides `Over`.
 /// The other layer uses the functions in schema.blood to change an execution in
 /// the same transaction as its own tables.
-pub layer Stored: Executions, Leases, Heap, Children needs { durable_db.Connection, Clock, std.sys.Random } fails { Infrastructure } {
-    let _ready: bool = prepare_tables()?
+pub layer Stored: Executions, Leases, Heap, Children, Pruning needs { durable_db.Connection, Clock, std.sys.Random } fails { Infrastructure } {
+    // Pruning can delete stores, also if the app has none.
+    let _ready: bool = prepare_store_tables()?
 
     fn trigger(trigger: Trigger) -> TriggerAck fails { TriggerError, Infrastructure } {
         provide { durable_db.Over } { store_trigger(trigger)? }
     }
-    fn poll(execution_id: str) -> Option<Execution> fails { Infrastructure } {
+    fn poll(execution_id: str) -> Option<Execution> fails { ExecutionPruned, Infrastructure } {
         provide { durable_db.Over } { read_execution(execution_id)? }
     }
     fn list(request: ListRequest) -> ExecutionPage fails { ListRequestError, Infrastructure } {
         provide { durable_db.Over } { read_page(request)? }
     }
+    fn list_pruned(request: PrunedRequest) -> PrunedPage fails { ListRequestError, Infrastructure } {
+        provide { durable_db.Over } { read_pruned_page(request)? }
+    }
     fn clear_divergence(execution_id: str) -> Option<bool> fails { Infrastructure } {
         provide { durable_db.Over } { store_cleared(execution_id)? }
     }
-    fn cancel(execution_id: str, options: CancelOptions) -> Option<Execution> fails { Infrastructure } {
+    fn cancel(execution_id: str, options: CancelOptions) -> Option<Execution> fails { ExecutionPruned, Infrastructure } {
         provide { durable_db.Over } { store_cancellation(execution_id, options)? }
     }
 
@@ -54,6 +58,10 @@ pub layer Stored: Executions, Leases, Heap, Children needs { durable_db.Connecti
         provide { durable_db.Over } { look_at_target(lease, position, join.execution_id)? }
     }
     fn is_checked() -> bool { false }
+
+    fn prune(retain: Retention, limit: u64) -> PruneResult fails { Infrastructure } {
+        provide { durable_db.Over } { prune_stored(retain, limit)? }
+    }
 }
 
 /// The JSON object in `text` with its keys sorted, at each level, its numbers in their
@@ -125,6 +133,9 @@ priv fn store_trigger(trigger: Trigger) -> TriggerAck needs { sql.Db, Clock, std
     if !trigger.idempotent {
         fail TriggerError { code: .ExecutionIdConflict, message: "Execution \"$id\" already exists" }
     }
+    if earlier.pruned_at.is_some() {
+        fail TriggerError { code: .ExecutionPruned, message: "Execution \"$id\" was pruned, so the request cannot be compared with it" }
+    }
     if earlier.workflow_id != trigger.workflow_id || earlier.params != params {
         fail TriggerError { code: .ExecutionRequestMismatch, message: "Execution \"$id\" was admitted with a different workflow ID or params" }
     }
@@ -170,11 +181,15 @@ priv fn seen_at(e: ExecutionState, now: u64) -> Execution {
     }
 }
 
-priv fn read_execution(execution_id: str) -> Option<Execution> needs { sql.Db, Clock } fails { Infrastructure } {
+priv fn read_execution(execution_id: str) -> Option<Execution> needs { sql.Db, Clock } fails { ExecutionPruned, Infrastructure } {
     let found = try {
         sql"SELECT ${state_columns()} FROM executions WHERE execution_id = $execution_id".query_opt<ExecutionState>()?
     } catch { e => fail storage_failed(e) }
-    if found is .Some(e) { .Some(seen_at(e, Clock.now())) } else { .None }
+    let .Some(e) = found else { return .None }
+    if tombstone_of(e) is .Some(tombstone) {
+        fail ExecutionPruned { tombstone: tombstone.clone() }
+    }
+    .Some(seen_at(e, Clock.now()))
 }
 
 @derive(sql.Row)
@@ -185,20 +200,25 @@ priv struct SequenceRow {
 
 priv const MAX_LIST_LIMIT: u64 = 1_000
 
-priv fn read_page(request: ListRequest) -> ExecutionPage needs { sql.Db, Clock } fails { ListRequestError, Infrastructure } {
-    if request.limit == 0 {
+/// The limit of a page, and the sequence that all of its executions come before.
+priv fn page_bounds(limit: u64, cursor: Option<str>) -> (u64, u64) fails { ListRequestError } {
+    if limit == 0 {
         fail ListRequestError { message: "limit must be a positive integer" }
     }
-    let limit = std.num.min(request.limit, MAX_LIST_LIMIT)
     let before = std.i64.MAX.to_u64()
-    if request.cursor is .Some(text) {
+    if cursor is .Some(text) {
         before = std.num.parse_u64(text) ?? fail ListRequestError { message: "cursor is not a list cursor" }
         if before > std.i64.MAX.to_u64() {
             fail ListRequestError { message: "cursor is not a list cursor" }
         }
     }
+    (std.num.min(limit, MAX_LIST_LIMIT), before)
+}
+
+priv fn read_page(request: ListRequest) -> ExecutionPage needs { sql.Db, Clock } fails { ListRequestError, Infrastructure } {
+    let (limit, before) = page_bounds(request.limit, request.cursor)?
     let now = Clock.now()
-    let filters: Vec<sql.Query> = [sql"sequence < $before"]
+    let filters: Vec<sql.Query> = [sql"sequence < $before", sql"pruned_at IS NULL"]
     if request.workflow_id is .Some(id) {
         filters.push(sql"workflow_id = $id")
     }
@@ -250,15 +270,25 @@ priv fn store_cleared(execution_id: str) -> Option<bool> needs { sql.Db, Clock }
     } catch { e => fail storage_failed(e) }
 }
 
-priv fn store_cancellation(execution_id: str, options: CancelOptions) -> Option<Execution> needs { sql.Db, Clock } fails { Infrastructure } {
+priv fn store_cancellation(execution_id: str, options: CancelOptions) -> Option<Execution> needs { sql.Db, Clock } fails { ExecutionPruned, Infrastructure } {
     let request = CancelRequest { reason: options.reason.clone(), force: options.force }
     try {
         sql.tx_write { tx =>
             let now = Clock.now()
             cancel_execution(tx, execution_id, request, now)?
-            if load_execution(tx, execution_id)? is .Some(e) { Option<Execution>.Some(seen_at(e, now)) } else { .None }
+            if load_execution(tx, execution_id)? is .Some(e) {
+                if tombstone_of(e) is .Some(tombstone) {
+                    fail ExecutionPruned { tombstone: tombstone.clone() }
+                }
+                Option<Execution>.Some(seen_at(e, now))
+            } else {
+                .None
+            }
         }?
-    } catch { e => fail storage_failed(e) }
+    } catch {
+        ExecutionPruned { tombstone } => fail ExecutionPruned { tombstone },
+        e => fail storage_failed(e),
+    }
 }
 
 /// `IN` with a list that can be empty, which `sql.list` refuses.
@@ -361,10 +391,21 @@ priv fn store_outcome(lease: Lease, outcome: RunOutcome) needs { sql.Db, Clock }
     }
 }
 
+priv fn is_pruned(execution_id: str) -> bool needs { sql.Db } fails { Infrastructure } {
+    try {
+        sql"SELECT count(*) FROM executions WHERE execution_id = $execution_id AND pruned_at IS NOT NULL".scalar<i64>()? > 0
+    } catch { e => fail storage_failed(e) }
+}
+
 priv fn read_latest_steps(execution_id: str) -> Vec<StepRecord> needs { sql.Db } fails { Infrastructure } {
     let rows = try {
         sql"SELECT position, kind, request, attempt, done, result, wake_at, workflow_version, cancelled FROM steps WHERE execution_id = $execution_id ORDER BY sequence".query_as<StepRow>()?
     } catch { e => fail storage_failed(e) }
+    // A late delivery would take an empty history for a new execution, and repeat calls
+    // that were recorded.
+    if rows.is_empty() && is_pruned(execution_id)? {
+        fail Infrastructure { message: "execution \"$execution_id\" was pruned" }
+    }
     let latest: Vec<StepRecord> = []
     let index: Map<str, u64> = Map.new()
     for row in move rows {

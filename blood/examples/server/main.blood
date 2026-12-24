@@ -31,6 +31,8 @@ priv layer Everybody: durable_http.Observation {
     fn decide(_req: http.Request, _request: durable_http.ObservationRequest) -> durable_http.Decision { .Allow }
 }
 
+priv const DAY: u64 = 86_400_000
+
 /// Runs one task of the dispatcher, with a database connection of its own.
 priv fn work(
     file: str,
@@ -136,7 +138,11 @@ pub fn main() -> u8 {
         }
         let port = std.num.parse_u64(args[2]) ?? 0
         // The lease is short, so that a restart doesn't wait long for it to expire.
-        let dispatcher = durable.Dispatcher.new(.{ concurrency: 2, lease_ms: 2_000 })
+        let dispatcher = durable.Dispatcher.new(.{
+            concurrency: 2,
+            lease_ms: 2_000,
+            retain: .Some(.{ default: .{ completed: .Some(7 * DAY), failed: .Some(30 * DAY), cancelled: .Some(7 * DAY) } }),
+        })
         let said = race { listen(args[0], port.to_u16()), work_all(args[0], dispatcher) }
         durable.Dispatcher.close(move dispatcher)
         std.sys.Stdio.eprintln(said)

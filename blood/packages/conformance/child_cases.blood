@@ -143,6 +143,7 @@ priv fn joined_text(target: durable.JoinTarget) -> str {
     match target {
         .Active => "active",
         .Missing => "missing",
+        .Pruned => "pruned",
         .Ended(outcome) => match outcome {
             .Completed(result) => "completed $result",
             .Failed(failure) => "failed ${failure.name} ${failure.value}",

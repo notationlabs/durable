@@ -149,16 +149,27 @@ priv fn because(reason: str) -> durable.CancelOptions { durable.CancelOptions { 
 
 priv fn by_force(reason: str) -> durable.CancelOptions { durable.CancelOptions { reason: .Some(reason.clone()), force: true } }
 
+/// No case here prunes, so a pruned execution counts as a failure of the storage.
+priv fn ask_to_cancel(id: str, options: durable.CancelOptions) -> Option<durable.Execution> needs { durable.Executions } fails { durable.Infrastructure } {
+    durable.Executions.cancel(id, options) catch {
+        durable.ExecutionPruned { .. } => fail durable.Infrastructure { message: "`$id` is pruned" },
+        _ => ?,
+    }
+}
+
 /// Cancels an execution, which has to exist, and checks its status after that.
 priv fn cancel(id: str, options: durable.CancelOptions, status: str) needs { durable.Executions } fails { Broken } {
-    let e = durable.Executions.cancel(id, options) catch { e => fail failed(e) }
+    let e = ask_to_cancel(id, options) catch { e => fail failed(e) }
     let after = e ?? fail Broken { detail: "`$id` wasn't found when it was cancelled" }
     expect_text(after.status.as_str(), status, "the status in the answer to the cancellation of `$id`")?
     expect_unchanged(after)?
 }
 
 priv fn cancel_on_peer(id: str, options: durable.CancelOptions) needs { Peer } fails { Broken } {
-    let e = Peer.cancel(id, options) catch { e => fail failed(e) }
+    let e = Peer.cancel(id, options) catch {
+        durable.ExecutionPruned { .. } => fail Broken { detail: "`$id` is pruned for the peer" },
+        durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
+    }
     expect(e.is_some(), "the peer didn't find `$id` when it cancelled it")?
 }
 
@@ -270,7 +281,7 @@ priv fn cancelled_stays() needs { Runtime, SharedState } fails { Broken } {
 priv fn unknown_is_not_cancelled() needs { Runtime, SharedState } fails { Broken } {
     for options in [because("late"), by_force("late")] {
         for id in ["unknown", ""] {
-            let found = durable.Executions.cancel(id, options) catch { e => fail failed(e) }
+            let found = ask_to_cancel(id, options) catch { e => fail failed(e) }
             expect(found.is_none(), "an unknown execution was cancelled")?
             expect(find(id)?.is_none(), "a cancellation created an execution")?
         }
@@ -401,7 +412,7 @@ priv fn forced_is_whole() needs { Runtime, SharedState } fails { Broken } {
     admit_joiner("a", "1", "target")?
     let before = look("target")?
     inject(.Execution("a"))?
-    let cancelled = try durable.Executions.cancel("target", by_force("stuck"))
+    let cancelled = try ask_to_cancel("target", by_force("stuck"))
     repair()?
     expect_fault(cancelled, "a cancellation")?
     expect_unchanged(before)?
@@ -525,7 +536,7 @@ priv fn request_is_whole() needs { Runtime, SharedState } fails { Broken } {
     let grandchild = add_child(child, "1", false)?
     let before = [look("a")?, look(child)?, look(grandchild)?]
     inject(.Execution(grandchild.clone()))?
-    let cancelled = try durable.Executions.cancel("a", because("abandoned"))
+    let cancelled = try ask_to_cancel("a", because("abandoned"))
     repair()?
     expect_fault(cancelled, "a cancellation")?
     for e in before {

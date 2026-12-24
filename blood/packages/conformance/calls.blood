@@ -76,7 +76,10 @@ priv fn admit_to(id: str, workflow_id: str) needs { durable.Executions } fails {
 }
 
 priv fn find(id: str) -> Option<durable.Execution> needs { durable.Executions } fails { Broken } {
-    durable.Executions.poll(id) catch { e => fail failed(e) }
+    try { durable.Executions.poll(id)? } catch {
+        durable.ExecutionPruned { .. } => fail Broken { detail: "`$id` is pruned" },
+        durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
+    }
 }
 
 /// The execution, which has to exist.
@@ -85,7 +88,10 @@ priv fn look(id: str) -> durable.Execution needs { durable.Executions } fails { 
 }
 
 priv fn look_on_peer(id: str) -> durable.Execution needs { Peer } fails { Broken } {
-    let found = Peer.poll(id) catch { e => fail failed(e) }
+    let found = try { Peer.poll(id)? } catch {
+        durable.ExecutionPruned { .. } => fail Broken { detail: "`$id` is pruned for the peer" },
+        durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
+    }
     found ?? fail Broken { detail: "the execution `$id` is missing for the peer" }
 }
 

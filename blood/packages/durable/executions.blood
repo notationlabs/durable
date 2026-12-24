@@ -1,8 +1,8 @@
 namespace durable
 
 // What the runtime offers. `Executions` is for an app and its users, and
-// `Leases` is for a dispatcher. `Heap` in contract.blood is for a delivery.
-// stored.blood implements all three.
+// `Leases` is for a dispatcher, as is `Pruning` in retention.blood. `Heap` in contract.blood is for a delivery.
+// stored.blood implements them.
 
 /// Asks for a new execution.
 @derive(Eq)
@@ -30,6 +30,9 @@ pub struct TriggerAck {
 @derive(Copy, Eq)
 pub enum TriggerErrorCode {
     ExecutionIdConflict
+    /// Only for an idempotent trigger. The params of a pruned execution are gone, so
+    /// they can't be compared.
+    ExecutionPruned
     ExecutionRequestMismatch
     IdempotentTriggerRequiresId
     InvalidExecutionEvent
@@ -39,6 +42,7 @@ pub enum TriggerErrorCode {
 pub fn TriggerErrorCode.as_str(code: TriggerErrorCode) -> str {
     match code {
         .ExecutionIdConflict => "EXECUTION_ID_CONFLICT",
+        .ExecutionPruned => "EXECUTION_PRUNED",
         .ExecutionRequestMismatch => "EXECUTION_REQUEST_MISMATCH",
         .IdempotentTriggerRequiresId => "IDEMPOTENT_TRIGGER_REQUIRES_ID",
         .InvalidExecutionEvent => "INVALID_EXECUTION_EVENT",
@@ -125,10 +129,13 @@ pub struct ListRequestError {
 pub shareable service Executions {
     /// Stores a new execution, which is due at once.
     fn trigger(trigger: Trigger) -> TriggerAck fails { TriggerError, Infrastructure }
-    fn poll(execution_id: str) -> Option<Execution> fails { Infrastructure }
+    /// `.None` means that the ID was never used.
+    fn poll(execution_id: str) -> Option<Execution> fails { ExecutionPruned, Infrastructure }
     /// Lists executions in the order in which they were stored. New executions
-    /// don't change the later pages.
+    /// don't change the later pages. Pruned executions are left out.
     fn list(request: ListRequest) -> ExecutionPage fails { ListRequestError, Infrastructure }
+    /// Lists the tombstones of pruned executions, in the same order as `list`.
+    fn list_pruned(request: PrunedRequest) -> PrunedPage fails { ListRequestError, Infrastructure }
     /// Makes a parked execution due again. Answers `.Some(false)` if it wasn't
     /// parked, and `.None` if there is no such execution.
     fn clear_divergence(execution_id: str) -> Option<bool> fails { Infrastructure }
@@ -138,7 +145,7 @@ pub shareable service Executions {
     /// The workflow receives the cancellation at its next step without a result, so
     /// that it can clean up. This doesn't wait for it. An execution that has ended
     /// doesn't change, and a repeated request keeps the first reason.
-    fn cancel(execution_id: str, options: CancelOptions) -> Option<Execution> fails { Infrastructure }
+    fn cancel(execution_id: str, options: CancelOptions) -> Option<Execution> fails { ExecutionPruned, Infrastructure }
 }
 
 /// Which executions a dispatcher delivers. A list that is `.None` matches all, and an
@@ -188,11 +195,12 @@ pub shareable service Leases {
 /// Waits until the execution has ended or `timeout_ms` has passed, and answers
 /// with its latest state. `.None` means that there is no such execution.
 ///
-/// It reads the stored execution, so any process can have run it.
+/// It reads the stored execution, so any process can have run it. It raises
+/// `ExecutionPruned` at once if the outcome isn't kept any more.
 pub fn wait(
     execution_id: str,
     timeout_ms: Option<u64>,
-) -> Option<Execution> needs { Executions, std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled, Infrastructure } {
+) -> Option<Execution> needs { Executions, std.sys.Clock, std.tasks.Tasks } fails { ExecutionPruned, std.tasks.Cancelled, Infrastructure } {
     let started = std.sys.Clock.now()
     loop {
         let execution = Executions.poll(execution_id)? ?? return .None
@@ -210,7 +218,7 @@ priv const WAIT_POLL_MS: i64 = 10
 /// turns the outcome into what the workflow returned.
 pub fn trigger_and_wait(
     trigger: Trigger,
-) -> RunOutcome needs { Executions, std.sys.Clock, std.tasks.Tasks } fails { TriggerError, std.tasks.Cancelled, Infrastructure } {
+) -> RunOutcome needs { Executions, std.sys.Clock, std.tasks.Tasks } fails { TriggerError, ExecutionPruned, std.tasks.Cancelled, Infrastructure } {
     let ack = Executions.trigger(trigger)?
     if wait(ack.execution_id, .None)? is .Some(execution) && execution.outcome is .Some(outcome) {
         return outcome.clone()
