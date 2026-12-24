@@ -87,6 +87,9 @@ priv fn activity_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         for f in op.sig.fails {
             if std.meta.def_info(s, f).path == "durable.Stopped" { stops = true } else { failures.push(f) }
         }
+        // The compiler doesn't keep the order in the source. A fixed order keeps
+        // the path that the checker reports the same from build to build.
+        failures.sort_by { a, b => std.meta.def_info(s, a).path.cmp(std.meta.def_info(s, b).path) }
         if !stops {
             fail std.meta.Refused { field: name, reason: "add `durable.Stopped` to its `fails`, so that Durable can stop the workflow at this call" }
         }

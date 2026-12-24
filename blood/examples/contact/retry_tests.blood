@@ -55,10 +55,10 @@ priv fn check_price(rule_name: str) -> str {
 }
 
 test "attempts are counted over all of the failures that are retried" {
-    assert check_price("Busy") == """
-        Busy at 0
-          Prices.quote ["apples"] -> Unavailable:{}
+    assert check_price("Unavailable") == """
+        Unavailable at 0
           Prices.quote ["apples"] -> Busy:{}
+          Prices.quote ["apples"] -> Unavailable:{}
         """
 }
 
