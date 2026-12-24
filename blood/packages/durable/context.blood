@@ -5,14 +5,23 @@ namespace durable
 /// Sets a text in the context, and replaces an earlier value with the same name. The
 /// workflow reads it with `Step.event().text(name)`.
 pub fn Trigger.set_context(mut t: Trigger, name: str, text: str) {
-    let context = std.json.object()
-    if (try std.json.Value.parse(t.context)).ok() is .Some(.Object { keys, values }) {
+    t.context = context_with(t.context, name, text)
+}
+
+/// The same trigger, with one more value in the context. It replaces an earlier value
+/// with the same name.
+pub fn Trigger.with_context<T: std.Json>(t: Trigger, name: str, value: T) -> Trigger {
+    Trigger { context: context_with(t.context, name, value), ..t.clone() }
+}
+
+priv fn context_with<T: std.Json>(context: str, name: str, value: T) -> str {
+    let others = std.json.object()
+    if (try std.json.Value.parse(context)).ok() is .Some(.Object { keys, values }) {
         for i in 0..keys.len() {
-            if keys.get(i) != name { context.push(keys.get(i), values.get(i).clone()) }
+            if keys.get(i) != name { others.push(keys.get(i), values.get(i).clone()) }
         }
     }
-    context.push(name, .Str(text.clone()))
-    t.context = std.json.ObjectBuilder.finish(move context).encode()
+    with_param(std.json.ObjectBuilder.finish(move others).encode(), name, value)
 }
 
 /// The text called `name` in the context, or `.None` if there isn't one.
