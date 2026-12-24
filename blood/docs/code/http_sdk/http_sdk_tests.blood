@@ -26,7 +26,14 @@ priv fn run_server(ready: std.sync.Channel<http.ServerHandle>) needs {
             .Err(.Full { item }) => item.release(),
         }
     } catch {
-        e => std.Log.error("the server stopped: $e"),
+        durable_http.BadRouteOptions { message } => std.Log.error(message),
+        std.sys.IoError { path, .. } => std.Log.error("I/O error: $path"),
+        http.RouteConflict.Duplicate { .. }
+            | http.RouteConflict.AmbiguousParam { .. }
+            | http.RouteConflict.AmbiguousAffix { .. }
+            | http.RouteConflict.DuplicateRouteId { .. }
+            | http.RouteConflict.InvalidPattern { .. }
+            | http.RouteConflict.BacktrackLimitExceeded { .. } => std.Log.error("the routes don't fit together"),
     }
     std.sync.Channel.close(ready)
 }
