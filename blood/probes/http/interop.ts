@@ -4,7 +4,7 @@
  *
  *   (cd blood && blood build http_probe.server.main -o /tmp/probe-server \
  *             && blood build http_probe.client.main -o /tmp/probe-client)
- *   npx tsx blood/probes/http/interop.ts /tmp/probe-server /tmp/probe-client
+ *   node node_modules/tsx/dist/cli.mjs blood/probes/http/interop.ts /tmp/probe-server /tmp/probe-client
  */
 import { spawn } from "node:child_process";
 import { deepStrictEqual } from "node:assert";
