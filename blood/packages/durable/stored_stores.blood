@@ -167,10 +167,11 @@ priv fn write_store_step(
             } else {
                 let changed = change_store(tx, key, seen, change, instance, Clock.now())?
                 if changed {
-                    let _ = write_step(tx, attempt.lease, attempt.record)?
                     if change is .Watch {
                         add_waiter(tx, store_topic(key), held.execution_id, attempt.record.position)?
                     }
+                    // Last, because it removes the wait of a branch that was abandoned.
+                    let _ = write_step(tx, attempt.lease, attempt.record)?
                 }
                 changed
             }

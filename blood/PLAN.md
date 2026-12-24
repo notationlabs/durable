@@ -260,7 +260,8 @@ provide { durable_host.Live, durable_sqlite.File(FILE, .{}) } {
 
 **The router is a chain of layers for the same service.** Each `<fn>.Route` answers for its own workflow and calls the `Router` below it. A duplicate ID and a missing `Recorded` are found through the same chain. A router that the app writes with a `match` still works. It doesn't report a missing `Recorded` at the start, but its workflows end their deliveries with an error before they make a call.
 
-- The ID in a route is always the name of the function with hyphens. `Router.Renamed(old, new)` keeps the executions of a renamed function.
+- The ID in a route is always the name of the function with hyphens. `Router.Renamed(old, new)` delivers the executions of a renamed function. It doesn't help parents, joins, idempotent triggers and filters, which compare the stored ID.
+- An ID that the author chooses would solve this. Blood 0.0.19 has no place to write it, because it refuses an attribute on a function (`not_built_yet`). An attribute on a parameter works, but a workflow can have no parameters, and `durable.Child` wouldn't see it.
 - `trigger_and_wait` of a workflow has no failure for each reason, only `durable.NotCompleted` with a message. Otherwise each caller would list five failures. `durable.trigger_and_wait` still has them.
 
 ### Retention
@@ -359,6 +360,9 @@ A cancellation in branches follows the TypeScript docs:
 - An answer to an effect can come after its race is decided. The wait that the call then records is removed in the same write, so it wakes nothing.
 - A deadline and a wait in two branches look at the store one after the other. Something that happens between the two looks is missed, as in TypeScript. A wait that is over when the delivery starts wins.
 - **Calls can return at any moment while the workflow is replayed.** Three mistakes in how a delivery uses threads came from this. In stress runs, healthy executions were parked with "Replay did not reach step", in up to 23% of the runs of a graph and 8% of an `all` with a limit. A graph with a limit could also stop making calls. The checker can't find this, because it makes one run at a time. The stress tests in `examples/cloud` and `examples/checkout` do.
+- **A run for one call can stop early for a good reason.** Another branch lost the lease or couldn't write, or the worker has to stop. After an early `Node.get`, this was taken for a divergence. It now counts only if the delivery goes on and the run didn't find its call. The stress tests in `examples/cloud` have failed writes and shutdowns too.
+- `Node.get` in the closure of another node makes only that node wait, with `Wait.Blocked`. Before, the graph failed with `Stopped` if the value wasn't there yet.
+- A wait that ends after the year 292 million is stored with the last time that fits into a signed integer. An overflow would otherwise end the worker, or fail every write of the wait.
 - `path.records` has the records from before the last delivery, and `path.world` has the state after it.
 - A cancellation counts as one more way to go on, so the checker visits more points than before. `examples/expense` has 6 points without cancellations. With them it has 12, because the execution can be cancelled at the start and after each of the 5 records.
 

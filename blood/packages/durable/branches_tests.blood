@@ -284,3 +284,38 @@ test "a run for one call enters only the branch of the call" {
         assert Step.open_group(.All, 100, 8)?.order == [42]
     }
 }
+
+/// Makes a turn 0 in which a branch finds the call `Post.send`, and returns how many
+/// calls it plans.
+priv fn plan_send() -> u64 needs { Step } fails { Stopped } {
+    Step.start_turn(0)
+    let found = Step.open_group(.All, 1, 8)?
+    if Step.enter_branch(mut found, 0) {
+        let _ = try {
+            if Step.begin("call", "Post.send")? is .Open(step) {
+                Step.before_call(step)?
+            }
+        }
+        Step.branch_raised(mut found, 0)
+    }
+    Step.interrupt_group(mut found)
+    Step.end_turn(0, "").calls
+}
+
+test "a run that a failed write ends early doesn't park the execution" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { History.Store(h.share()), Step.Live } {
+        Step.start(delivery_of("workflow", "{}"))
+        Step.use_threads(8)
+        assert plan_send()? == 1
+        // This run doesn't find the call, so the next one replays every node.
+        Step.start_turn(1)
+        let _ = Step.end_turn(1, "")
+        assert plan_send()? == 1
+        Step.start_turn(2)
+        let _ = try Step.abort("a write in another branch failed")
+        let _ = Step.end_turn(2, "")
+        assert Step.finish(.None) is .Aborted(_)
+    }
+}

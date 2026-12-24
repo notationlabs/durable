@@ -22,6 +22,38 @@ impl Sample for i64 {
     fn sample(i: u64) -> Option<Self> { if i == 0 { .Some(1) } else { .None } }
 }
 
+impl Sample for u8 {
+    fn sample(i: u64) -> Option<Self> { if i == 0 { .Some(1) } else { .None } }
+}
+
+impl Sample for u16 {
+    fn sample(i: u64) -> Option<Self> { if i == 0 { .Some(1) } else { .None } }
+}
+
+impl Sample for u32 {
+    fn sample(i: u64) -> Option<Self> { if i == 0 { .Some(1) } else { .None } }
+}
+
+impl Sample for i8 {
+    fn sample(i: u64) -> Option<Self> { if i == 0 { .Some(1) } else { .None } }
+}
+
+impl Sample for i16 {
+    fn sample(i: u64) -> Option<Self> { if i == 0 { .Some(1) } else { .None } }
+}
+
+impl Sample for i32 {
+    fn sample(i: u64) -> Option<Self> { if i == 0 { .Some(1) } else { .None } }
+}
+
+impl Sample for f32 {
+    fn sample(i: u64) -> Option<Self> { if i == 0 { .Some(1.0) } else { .None } }
+}
+
+impl Sample for f64 {
+    fn sample(i: u64) -> Option<Self> { if i == 0 { .Some(1.0) } else { .None } }
+}
+
 impl Sample for bool {
     fn sample(i: u64) -> Option<Self> {
         match i {
