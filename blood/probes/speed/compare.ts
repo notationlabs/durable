@@ -6,6 +6,10 @@
  *
  * It sets `synchronous = FULL` as Blood does. `--own-sync` keeps the setting that
  * the TypeScript version has in production.
+ *
+ * On macOS the two still flush a commit in different ways. SQLite calls `fsync`, and
+ * `bsqlite` uses `F_BARRIERFSYNC`, which takes longer. `--fullfsync` makes SQLite use
+ * `F_FULLFSYNC`, which takes longer than both.
  */
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -85,6 +89,7 @@ function say(name: string, value: number, unit: string) {
 function open(path: string) {
   const db = createSqliteDb({ path });
   if (!ownSync) db.run("PRAGMA synchronous = FULL");
+  if (args.includes("--fullfsync")) db.run("PRAGMA fullfsync = ON");
   return db;
 }
 
@@ -196,12 +201,16 @@ try {
   }
   if (wants("long")) {
     const m = await run(join(dir, "long.db"), "waits", { steps: long }, 1, 1);
-    say(`long: ${long} steps`, (long * 1000) / (m.runMs - m.lastMs), "steps/s");
-    say("long: replay them in the second delivery", m.lastMs, "ms");
+    // On a slow disk the delay is over before the delivery ends, and there is no second one.
+    const replays = m.runMs > m.lastMs;
+    say(`long: ${long} steps`, (long * 1000) / (replays ? m.runMs - m.lastMs : m.runMs), "steps/s");
+    if (replays) say("long: replay them in the second delivery", m.lastMs, "ms");
   }
   if (wants("graph")) {
-    const m = await run(join(dir, "graph.db"), "graph", { nodes, width: 40 }, 1, 1);
-    say(`graph: ${nodes} nodes in chains of ${nodes / 40}`, (nodes * 1000) / m.runMs, "nodes/s");
+    for (const n of [nodes, nodes * 4]) {
+      const m = await run(join(dir, `graph-${n}.db`), "graph", { nodes: n, width: 40 }, 1, 1);
+      say(`graph: ${n} nodes in chains of ${n / 40}`, (n * 1000) / m.runMs, "nodes/s");
+    }
   }
 } finally {
   rmSync(dir, { recursive: true, force: true });

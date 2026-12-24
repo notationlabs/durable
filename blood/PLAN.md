@@ -106,7 +106,7 @@ Put what the step needs from outside in a service. The runtime has a layer for i
 
 `drive.blood` explains how a delivery uses threads.
 
-`probes/branches` measures how long a delivery takes when `all_of` has many calls that do nothing, on steps in memory. In a release build on a busy computer, 3,200 branches take between 0.4 and 1.2 s. A graph with as many nodes takes 30 s, because a run for one call replays every node that has returned. The call can need their values.
+`probes/branches` measures how long a delivery takes when `all_of` has many calls that do nothing, on steps in memory. In a release build on a busy computer, 3,200 branches take between 0.4 and 1.2 s. A graph is slower, see [Speed](#speed).
 
 ### How branches affect the checker
 
@@ -241,10 +241,37 @@ let dispatcher = durable.Dispatcher.new(.{
 - **`waiters` also says which executions are needed.** A join registers its wait under its lease, and the wait goes when the join is recorded or the joiner ends. So an execution can be pruned if it has no waiters.
 - `bsqlite` refuses a correlated subquery that is nested, is part of an `OR`, or has a `||`, with `Error.Usage` or `Error.NotFound`. `sql` refuses `PRAGMA` and `EXPLAIN` in a query.
 - There are no receipts of store updates to delete. The step record is the receipt, and a store write checks the lease, so a late delivery can't change a store.
-- **`bsqlite` scans the whole table for an `UPDATE`, unless its condition is a rowid.** Storing the state of an execution took about 10 ms in a table with 4,000 executions, and more with each one that was added. `save_execution` now looks up the rowid first, and pruning 100 executions in a table of 2,200 went from 4.7 s to 0.2 s. An update of a store still has this problem.
+- **`bsqlite` scans the whole table for an `UPDATE`, unless its condition is a rowid.** Storing the state of an execution took about 10 ms in a table with 4,000 executions, and more with each one that was added. `save_execution` now looks up the rowid first, and pruning 100 executions in a table of 2,200 went from 4.7 s to 0.2 s. Stores, waits and pruning do the same now, see [Speed](#speed).
 - A tombstone has the same row as its execution. SQLite uses the freed pages again, but the file doesn't get smaller without `VACUUM`.
 - `Stored` also creates the table of the stores, because pruning can delete from it.
 - A file from an earlier version gets the new column when it is opened. All processes that share the file need the new version before one of them prunes. A child whose start wasn't recorded before the upgrade has no waiter, so it isn't kept for its parent.
+
+### Speed
+
+`probes/speed` measures the runtime on a file, with calls that do nothing. `probes/speed/compare.ts` measures the TypeScript version in the same way, in one Bun process. The table has the median and the range of four runs on a shared Mac, with a load average between 16 and 69. For 3,200 nodes the load rose to about 110 or more in the last round. "Old" means that the file already has 5,000 finished executions.
+
+| Scenario | Before | Now | TypeScript |
+| :--- | :--- | :--- | :--- |
+| Steps per second, one after another, new file | 571 (454–813) | 555 (177–1,369) | 2,184 (1,378–4,009) |
+| Steps per second in a workflow of 2,000 | 747 (650–945) | 946 (842–1,346) | 5,156 (3,025–6,830) |
+| Replay of 2,000 steps | 12 ms | 11 ms | 57 ms |
+| Executions of one step per second, 10 at a time, new file | 236 (191–244) | 292 (175–333) | 756 (635–1,016) |
+| The same, old file | 167 (155–187) | 306 (230–366) | 639 (167–1,299) |
+| The same with 4 connections, old file | 14 (11–18) | 148 (132–162) | |
+| Store updates per second, old file | 79 (72–98) | 866 (764–1,093) | 1,658 (109–2,299) |
+| Effects per second, old file | 135 (129–188) | 341 (193–501) | 1,665 (64–2,464) |
+| Nodes per second in a graph of 800 | 336 (299–351) | 595 (538–1,242) | 3,200 (1,630–6,532) |
+| Nodes per second in a graph of 3,200 | 105 (101–108) | 206 (83–274) | 1,583 (226–2,537) |
+
+- **Only large differences mean something.** The time of one commit varied between 0.6 and 5 ms. With one worker on a new file, the clock shows no difference between before and now. The program executes between 5% and 45% fewer instructions there.
+- **The two versions don't flush a commit in the same way on macOS.** Both have `synchronous = FULL`. SQLite calls `fsync`, which took 0.3 to 0.7 ms here, and `bsqlite` uses `F_BARRIERFSYNC`, which took about 1.1 ms. In one run with `F_FULLFSYNC`, which took 5 to 7 ms on its own, TypeScript made 463 steps per second in the chain and 667 in the long workflow. We haven't measured on Linux.
+- **The commits limit the speed now.** An execution with one step has a commit for its claim, one for the step and one for its end, and a file has one writer at a time. Several steps or claims in one commit would help most.
+- **Tasks of one process should share one `durable_sqlite.File`.** Provide it once, outside `std.tasks.all_n`. With a connection each, they wait for each other in `bsqlite`, which sleeps between 0.5 and 10 ms before it tries again.
+- **`bsqlite` checked the whole file after each commit of another connection.** With several connections, each write therefore took longer as the file grew. `durable_sqlite` now lets `open_rw` check the file once, and then uses `open_rw_trusted`, which doesn't check it again. Damage that happens to the file while a program runs is found later than before, or not at all. `synchronous` and the journal are the same. `probes/sqlite/stress.sh` and `examples/worker/kill.sh` found no lost write.
+- **An `UPDATE` or `DELETE` finds its rows with a `SELECT` first**, because `bsqlite` uses an index only for a `SELECT`. In a table of 20,000 rows, deleting by an indexed column took 53 ms, and by rowid less than 0.1 ms.
+- `bsqlite` doesn't use an index that has a `WHERE`. It also sorts every match for `ORDER BY a, b LIMIT n`, even if an index on `a` gives the same order.
+- `durable_sqlite` keeps 64 prepared statements for a connection. `bsqlite` prepares them again when the tables change.
+- **A call in a graph replays only the nodes that it depends on.** If a workflow uses `Node.get` before it has declared every node, the delivery notices that the call isn't reached, and replays every node from then on. The time still grows faster than the number of nodes, because the workflow is also replayed as a whole whenever calls have returned.
 
 ### Cancellation
 

@@ -6,6 +6,9 @@ namespace speed
 //     blood build speed.main -o /tmp/speed
 //     /tmp/speed [--old=EXECUTIONS] [--long=STEPS] [--nodes=NODES] [SCENARIO]...
 //
+// It takes about half a minute. The time of a commit changes with whatever else uses the
+// disk, so compare two versions by running them in turns, a few times each.
+//
 // `compare.ts` makes the same measurements for the TypeScript version.
 
 @derive(durable.Activity)
@@ -378,8 +381,10 @@ priv fn measure_all(dir: str, a: Args) needs { std.tasks.Tasks, std.sys.Fs, std.
         say("long: replay them in the second delivery", m.last_ms, "ms")
     }
     if a.wants("graph") {
-        let m = run("$dir/graph.db", "graph", graph.params(a.nodes, 40), 1, 1)?
-        say("graph: ${a.nodes} nodes in chains of ${a.nodes / 40}", per_s(a.nodes, m.run_ms), "nodes/s")
+        for nodes in [a.nodes, a.nodes * 4] {
+            let m = run("$dir/graph-$nodes.db", "graph", graph.params(nodes, 40), 1, 1)?
+            say("graph: $nodes nodes in chains of ${nodes / 40}", per_s(nodes, m.run_ms), "nodes/s")
+        }
     }
 }
 
