@@ -60,22 +60,22 @@ namespace quickstart
 const FILE: str = "durable.sqlite"
 
 /// Runs workflows on one thread. The worker calls it once for each of its threads.
-fn serve(worker: durable.Dispatcher) needs { durable_host.Live } fails { durable.Infrastructure } {
-    provide { durable_sqlite.File(FILE, .{}), durable.Worker, Email.Printed, Email.Recorded, onboarding.Route } {
+fn serve(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Live } fails { durable.Infrastructure } {
+    provide { durable.Worker, Email.Printed, Email.Recorded, onboarding.Route } {
         worker.run()?
     }
 }
 
 /// Starts the workflow and waits for its result.
-fn onboard(email: str) needs { durable_host.Live } fails { durable.Infrastructure, durable.NotCompleted } {
-    provide { durable_sqlite.File(FILE, .{}), durable.Client } {
+fn onboard(email: str) needs { durable_db.Connection, durable_host.Live } fails { durable.Infrastructure, durable.NotCompleted } {
+    provide { durable.Client } {
         onboarding.trigger_and_wait(email)?
     }
     std.sys.Stdio.eprintln("Onboarding finished")
 }
 
 pub fn main() fails { durable.Infrastructure, durable.NotCompleted } {
-    provide { durable_host.Live } {
+    provide { durable_host.Live, durable_sqlite.File(FILE, .{}) } {
         race {
             onboard("ada@example.com")?,
             durable.work(.{ concurrency: 2 }) { worker => try serve(worker) }?,
@@ -125,18 +125,22 @@ The delivery ends when the workflow reaches `durable.Step.delay`, so the workflo
 
 | Layer | What it does |
 | :--- | :--- |
-| `durable_sqlite.File(FILE, .{})` | Opens the database, and creates its tables |
 | `durable.Worker` | A bundle with everything that Durable needs to run workflows |
 | `Email.Printed` | Your own implementation of `Email` |
 | `Email.Recorded` | Records each result of the layer before it, so that a replay doesn't send the email again. The derive writes it |
 | `onboarding.Route` | Adds the workflow to the worker. The derive writes it |
 
-`durable_host.Live` in `main` is a bundle too. It gives the program its threads, files, clock and signals.
+`main` provides the layers that all of the threads share:
+
+| Layer | What it does |
+| :--- | :--- |
+| `durable_host.Live` | A bundle that gives the program its threads, files, clock and signals |
+| `durable_sqlite.File(FILE, .{})` | Opens the database, and creates its tables |
 
 > [!NOTE]
 > `Email.Recorded` has to come after your own layer. If you leave it out, the program compiles, but the worker stops at the start with a message that names the missing layer.
 
-Every thread has its own layers, because a database connection and the state of a delivery belong to one thread. Blood wants these layers in a function such as `serve`, and not in the closure of `durable.work`.
+Every thread has its own layers from `serve`, because the state of a delivery belongs to one thread. Blood wants these layers in a function such as `serve`, and not in the closure of `durable.work`. The database connection is shared, which is faster than a connection for each thread.
 
 ## Compared with TypeScript
 

@@ -223,13 +223,15 @@ These differences from TypeScript come from the runtime:
 A program with a worker looks like this. `docs/core/quickstart.md` has the whole program:
 
 ```blood
-fn serve(worker: durable.Dispatcher) needs { durable_host.Live } fails { durable.Infrastructure } {
-    provide { durable_sqlite.File(FILE, .{}), durable.Worker, Email.Printed, Email.Recorded, onboarding.Route } {
+fn serve(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Live } fails { durable.Infrastructure } {
+    provide { durable.Worker, Email.Printed, Email.Recorded, onboarding.Route } {
         worker.run()?
     }
 }
 
-durable.work(.{ concurrency: 2 }) { worker => try serve(worker) }?
+provide { durable_host.Live, durable_sqlite.File(FILE, .{}) } {
+    durable.work(.{ concurrency: 2 }) { worker => try serve(worker) }?
+}
 ```
 
 **A missing `Recorded` layer is found when the program runs, and not when it compiles.**
@@ -309,7 +311,7 @@ let dispatcher = durable.Dispatcher.new(.{
 - **Only large differences mean something.** The time of one commit varied between 0.6 and 5 ms. With one worker on a new file, the clock shows no difference between before and now. The program executes between 3% and 45% fewer instructions there.
 - **The two versions don't flush a commit in the same way on macOS.** Both have `synchronous = FULL`. SQLite calls `fsync`, which took 0.3 to 0.7 ms here, and `bsqlite` uses `F_BARRIERFSYNC`, which took about 1.1 ms. In one run with `F_FULLFSYNC`, which took 5 to 7 ms on its own, TypeScript made 463 steps per second in the chain and 667 in the long workflow. We haven't measured on Linux.
 - **The commits limit the speed now.** An execution with one step has a commit for its claim, one for the step and one for its end, and a file has one writer at a time. Several steps or claims in one commit would help most.
-- **Tasks of one process should share one `durable_sqlite.File`.** Provide it once, outside `std.tasks.all_n`. With a connection each, they wait for each other in `bsqlite`, which sleeps between 0.5 and 10 ms before it tries again.
+- **Tasks of one process should share one `durable_sqlite.File`.** Provide it once, outside `durable.work`. In ten comparisons with 4 workers, a shared connection ran about 970 executions per second and separate ones about 590. With a connection each, they wait for each other in `bsqlite`, which sleeps between 0.5 and 10 ms before it tries again.
 - **`bsqlite` checked the whole file after each commit of another connection.** With several connections, each write therefore took longer as the file grew. `durable_sqlite` now lets `open_rw` check the file once, and then uses `open_rw_trusted`, which doesn't check it again. Damage that happens to the file while a program runs is found later than before, or not at all. `synchronous` and the journal are the same. `probes/sqlite/stress.sh` and `examples/worker/kill.sh` found no lost write.
 - **An `UPDATE` or `DELETE` finds its rows with a `SELECT` first**, because `bsqlite` uses an index only for a `SELECT`. In a table of 20,000 rows, deleting by an indexed column took 53 ms, and by rowid less than 0.1 ms.
 - `bsqlite` doesn't use an index that has a `WHERE`. It also sorts every match for `ORDER BY a, b LIMIT n`, even if an index on `a` gives the same order.

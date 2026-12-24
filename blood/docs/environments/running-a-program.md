@@ -18,9 +18,9 @@ A program with Durable for Blood is one native executable. It has no worker proc
 Each thread calls a function of yours, which provides the layers and calls `worker.run()`:
 
 ```blood [main.blood]
-/// Runs workflows on one thread, with a database connection of its own.
-priv fn work(worker: durable.Dispatcher, file: str) needs { durable_host.Live } fails { durable.Infrastructure } {
-    provide { durable_sqlite.File(file, .{}), durable.Worker, Email.Printed, approval.Email.Recorded, approval.expense.Route } {
+/// Runs workflows on one thread.
+priv fn work(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Live } fails { durable.Infrastructure } {
+    provide { durable.Worker, Email.Printed, approval.Email.Recorded, approval.expense.Route } {
         worker.run()?
     }
 }
@@ -39,18 +39,20 @@ The worker checks these layers when it starts. If a layer `Recorded` is missing,
 This program serves the [HTTP routes](../core/http-server.md) and runs the workflows. `all` runs both, and returns when both have ended:
 
 ```blood [main.blood]
-let _ = all {
-    listen(args[0], port.to_u16())?,
-    durable.work(options) { worker => try work(worker, args[0]) }?,
+provide { durable_sqlite.File(args[0], .{}) } {
+    let _ = all {
+        listen(port.to_u16())?,
+        durable.work(options) { worker => try work(worker) }?,
+    }
 }
 ```
 
-`listen` provides the database and the routes:
+The threads of the worker and the server share the database connection. `listen` provides the routes:
 
 ```blood [main.blood]
 /// Serves the routes until the program has to stop.
-priv fn listen(file: str, port: u16) needs { durable_host.Live } fails { durable.Infrastructure } {
-    provide { durable_sqlite.File(file, .{}), durable.Client, durable_http.Trigger.Admit, Everybody } {
+priv fn listen(port: u16) needs { durable_db.Connection, durable_host.Live } fails { durable.Infrastructure } {
+    provide { durable.Client, durable_http.Trigger.Admit, Everybody } {
         durable_http.serve(.{ base_path: "/durable" }, http.ServerConfig { port })?
     }
 }

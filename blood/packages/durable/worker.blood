@@ -38,18 +38,20 @@ pub bundle TestWorker = {
 /// Runs workflows until the program has to stop. It returns when every delivery has ended
 /// or is handed over to another worker.
 ///
-/// It calls `serve` on several threads. A database connection and the steps of a delivery
-/// belong to one thread, so each call provides the layers. Blood wants them in a function
-/// of their own, and not in the closure:
+/// It calls `serve` on several threads. The steps of a delivery belong to one thread, so
+/// each call provides the layers. Blood wants them in a function of their own, and not in
+/// the closure. The threads share a database connection, which is faster than one each:
 ///
 /// ```blood
-/// fn serve(worker: durable.Dispatcher) needs { durable_host.Live } fails { durable.Infrastructure } {
-///     provide { durable_sqlite.File("app.db", .{}), durable.Worker, Email.Smtp, Email.Recorded, onboarding.Route } {
+/// fn serve(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Live } fails { durable.Infrastructure } {
+///     provide { durable.Worker, Email.Smtp, Email.Recorded, onboarding.Route } {
 ///         worker.run()?
 ///     }
 /// }
 ///
-/// durable.work(.{ concurrency: 4 }) { worker => try serve(worker) }?
+/// provide { durable_host.Live, durable_sqlite.File("app.db", .{}) } {
+///     durable.work(.{ concurrency: 4 }) { worker => try serve(worker) }?
+/// }
 /// ```
 ///
 /// It fails if a thread can't start, for example because the database can't be opened or
