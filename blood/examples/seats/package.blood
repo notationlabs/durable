@@ -1,0 +1,4 @@
+Package {
+    name: "seats"
+    deps: [Dep { name: "durable", caps: [.Clock] }]
+}

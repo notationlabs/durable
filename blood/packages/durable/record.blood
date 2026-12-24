@@ -29,7 +29,7 @@ pub fn revive<T: std.Json>(record: str) -> T needs { Step } fails { Stopped } {
     try { std.json.decode<T>(record[colon + 1..record.len()])? } catch {
         std.json.Bad { .. } => {
             Step.diverge(STEP_SCHEMA_CHANGED, "The recorded value `$record` doesn't fit its type any more")?
-            fail Stopped {}
+            fail Stopped.Waiting
         },
     }
 }

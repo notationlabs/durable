@@ -1,0 +1,112 @@
+namespace seats
+
+/// The rule that a path of the booking breaks.
+priv fn seats_rule<R>(path: durable.Path, end: durable.End<R>) -> Option<str> {
+    let is_paid = end is .Done(_)
+    if end.is_over() && !is_paid && Venue.hold_count(path) > Venue.release_count(path) {
+        return .Some("kept the seats")
+    }
+    .None
+}
+
+test "nobody keeps seats that they didn't pay for" {
+    provide { durable.Checker, Venue.Checked, Payments.Checked } {
+        durable.check(.{}, { => hold_seats.run("42") }, { path, end => seats_rule(path, end) })
+    }
+}
+
+/// The mistake that is easy to make. Each failure is handled, and the cancellation
+/// goes past the handler.
+@derive(durable.Workflow)
+priv fn forgets_cancellation(booking: str) needs { Venue, Payments } fails { NotPaid, durable.Stopped } {
+    Venue.hold(booking)?
+    Payments.received(booking) catch {
+        NotPaid {} => {
+            Venue.release(booking)?
+            fail NotPaid {}
+        },
+        _ => ?,
+    }
+}
+
+test "the checker finds a cancellation without cleanup" {
+    let text = provide { durable.Checker, Venue.Checked, Payments.Checked } {
+        durable.explore(.{ crashes: 0 }, { => forgets_cancellation.run("42") }, { path, end => seats_rule(path, end) })
+    }.text()
+    assert text == """
+        kept the seats
+          Venue.hold "42" -> ok
+          the execution is cancelled
+        """
+}
+
+/// Cleans up while it waits for the payment, but not if the worker dies after it
+/// made the call to hold the seats.
+@derive(durable.Workflow)
+priv fn trusts_the_record(booking: str) needs { Venue, Payments } fails { NotPaid, durable.Stopped } {
+    Venue.hold(booking)?
+    Payments.received(booking) catch {
+        durable.Stopped.Cancelled => {
+            Venue.release(booking)?
+            fail durable.Stopped.Cancelled
+        },
+        NotPaid {} => {
+            Venue.release(booking)?
+            fail NotPaid {}
+        },
+        _ => ?,
+    }
+}
+
+test "the checker finds a cancellation after a call that wasn't recorded" {
+    let text = provide { durable.Checker, Venue.Checked, Payments.Checked } {
+        durable.explore(.{}, { => trusts_the_record.run("42") }, { path, end => seats_rule(path, end) })
+    }.text()
+    assert text == """
+        kept the seats
+          Venue.hold "42" -> ok, then the worker dies
+          the execution is cancelled
+        """
+}
+
+/// Handles both ways to end, but the cancellation can also arrive at the release
+/// after a payment that failed.
+@derive(durable.Workflow)
+priv fn catches_side_by_side(booking: str) needs { Venue, Payments } fails { NotPaid, durable.Stopped } {
+    try {
+        Venue.hold(booking)?
+        Payments.received(booking)?
+    } catch {
+        durable.Stopped.Cancelled => {
+            Venue.release(booking)?
+            fail durable.Stopped.Cancelled
+        },
+        NotPaid {} => {
+            Venue.release(booking)?
+            fail NotPaid {}
+        },
+        _ => ?,
+    }
+}
+
+test "the checker finds a cancellation of the cleanup after another failure" {
+    let text = provide { durable.Checker, Venue.Checked, Payments.Checked } {
+        durable.explore(.{ crashes: 0 }, { => catches_side_by_side.run("42") }, { path, end => seats_rule(path, end) })
+    }.text()
+    assert text == """
+        kept the seats
+          Venue.hold "42" -> ok
+          Payments.received "42" -> NotPaid:{}
+          60000 ms pass
+          Payments.received "42" -> NotPaid:{}
+          60000 ms pass
+          Payments.received "42" -> NotPaid:{}
+          the execution is cancelled
+        """
+}
+
+test "without cancellations the checker doesn't look for this" {
+    provide { durable.Checker, Venue.Checked, Payments.Checked } {
+        durable.check(.{ cancels: false }, { => forgets_cancellation.run("42") }, { path, end => seats_rule(path, end) })
+    }
+}

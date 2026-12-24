@@ -32,14 +32,17 @@ priv fn split_record(record: str) -> (str, str) {
 /// Ends a delivery. `record` is what the workflow returned or raised.
 pub fn conclude(record: str) -> RunOutcome needs { Step } fails { LeaseLost, Infrastructure } {
     let (name, value) = split_record(record)
-    let raised: Option<str> = if name == "ok" || record.is_empty() { .None } else { .Some(name.clone()) }
+    let raised: Option<str> = if name == "ok" || name.is_empty() { .None } else { .Some(name.clone()) }
     match Step.finish(raised) {
         .Waiting(wake_at) => .Suspended(wake_at),
         .Diverged(divergence) => .Diverged(divergence.clone()),
         .Lost => fail LeaseLost {},
         .Aborted(message) => fail Infrastructure { message: message.clone() },
         .Ran => {
-            if record.is_empty() {
+            if record == CANCELLED && Step.cancellation() is .Some(c) {
+                .Cancelled { reason: c.reason.clone(), source: c.source.clone() }
+            } else if name.is_empty() {
+                // The workflow raised it itself.
                 .Failed(Failure { name: "Stopped", value: "{}" })
             } else if name == "ok" {
                 .Completed(if value.is_empty() { "null" } else { value })
@@ -50,7 +53,15 @@ pub fn conclude(record: str) -> RunOutcome needs { Step } fails { LeaseLost, Inf
     }
 }
 
-pub fn stopped_record() -> str { "" }
+/// No failure has an empty name, so this can't be the record of one.
+priv const CANCELLED: str = ":cancelled"
+
+pub fn stopped_record(why: Stopped) -> str {
+    match why {
+        .Waiting => "",
+        .Cancelled => CANCELLED,
+    }
+}
 
 /// The outcome for an execution whose workflow the worker doesn't have.
 pub fn unknown_workflow(delivery: Delivery) -> RunOutcome {
@@ -62,7 +73,7 @@ pub fn unknown_workflow(delivery: Delivery) -> RunOutcome {
 pub enum NoResult {
     /// It failed in a way that the workflow doesn't declare, such as `InvalidParams`.
     Failed(Failure)
-    Cancelled
+    Cancelled { reason: Option<str>, source: Option<str> }
     /// The execution hasn't ended.
     Unfinished
 }
@@ -72,7 +83,7 @@ pub fn outcome_record(outcome: RunOutcome) -> str fails { NoResult } {
     match outcome {
         .Completed(result) => "ok:$result",
         .Failed(failure) => "${failure.name}:${failure.value}",
-        .Cancelled => fail NoResult.Cancelled,
+        .Cancelled { reason, source } => fail NoResult.Cancelled { reason: reason.clone(), source: source.clone() },
         _ => fail NoResult.Unfinished,
     }
 }

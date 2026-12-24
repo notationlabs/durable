@@ -88,7 +88,7 @@ priv fn deliveries(codes: Vec<str>, move start: durable.History) -> (Vec<durable
         let out: Vec<durable.RunOutcome> = []
         for code in codes {
             let delivery = durable.delivery_of(code, place_order.params("42"))
-            out.push(durable.Router.deliver(delivery) ?? .Cancelled)
+            out.push(durable.Router.deliver(delivery) ?? .Suspended(.None))
         }
         out
     }

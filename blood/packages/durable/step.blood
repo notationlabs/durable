@@ -5,12 +5,30 @@ namespace durable
 // that calls `Step.begin` and then `Step.settle` or `Step.hold`. `delay.blood`
 // is the shortest example.
 
-/// Ends a delivery early, because the workflow has to wait or the worker is
-/// stopping. A later delivery replays the steps and carries on.
-///
-/// Durable raises it. A workflow lists it in `fails` and never catches it.
+/// Durable stops the workflow at a step. Each operation and each workflow lists it
+/// in `fails`, and only Durable raises it first.
 @derive(Copy, Eq)
-pub struct Stopped {}
+pub enum Stopped {
+    /// The workflow has to wait, or the worker is stopping. A later delivery
+    /// replays the steps and carries on, so a workflow never catches this.
+    Waiting
+    /// Somebody cancelled the execution. A workflow can catch this to undo what it
+    /// has done, with any steps that it needs, and then raises it again:
+    ///
+    /// ```blood
+    /// Payments.wait(booking) catch {
+    ///     durable.Stopped.Cancelled => {
+    ///         Venue.release(hold)?
+    ///         fail durable.Stopped.Cancelled
+    ///     },
+    ///     _ => ?,
+    /// }
+    /// ```
+    ///
+    /// An execution receives it once, at the first step that has no result. That
+    /// step may have made its call already, if the worker died before the record.
+    Cancelled
+}
 
 /// What a workflow can know about its execution.
 pub struct Event {
@@ -83,12 +101,18 @@ pub service Step {
     /// Starts a delivery.
     fn start(delivery: Delivery)
     fn event() -> Event
+    /// The cancellation that the workflow has received, with its reason. It is
+    /// `.None` before the step at which the workflow receives it.
+    fn cancellation() -> Option<Cancellation>
+    /// The lease of the delivery, for a step that writes to tables of its own.
+    fn lease() -> Lease
     /// Says that the code is version `current` now, and returns the version that
     /// the execution started with. It has to come before the first step. The
     /// version of a workflow that doesn't call it is 1.
     fn version(current: u64) -> u64 fails { Stopped }
     /// Goes to the next step, and says what is recorded for it. `kind` and
-    /// `request` have to be the same on every delivery.
+    /// `request` have to be the same on every delivery. If the execution was
+    /// cancelled, this records it at the step and raises `Stopped.Cancelled`.
     fn begin(kind: str, request: str) -> Begun fails { Stopped }
     /// Records the result of a step.
     fn settle(step: OpenStep, result: str) fails { Stopped }
@@ -100,6 +124,8 @@ pub service Step {
     fn diverge(code: str, message: str) fails { Stopped }
     /// Ends the delivery without an outcome, because the runtime failed.
     fn abort(message: str) fails { Stopped }
+    /// Ends the delivery, because another worker has the execution.
+    fn lose() fails { Stopped }
     /// Whether the execution reached this point after the patch `id` was
     /// deployed. An execution that is already past it carries on as it began.
     fn patched(id: str) -> bool fails { Stopped }
@@ -137,6 +163,8 @@ priv struct Replay {
     priv progressed: bool = false
     /// Set when the whole delivery has ended.
     priv ended: Option<Ending> = .None
+    /// Whether the workflow has received the cancellation at an earlier step.
+    priv cancelled: bool = false
 }
 
 priv fn no_delivery() -> Delivery {
@@ -160,7 +188,7 @@ priv fn Replay.end(mut r: Replay, why: Ending) fails { Stopped } {
     if r.ended.is_none() {
         r.ended = .Some(why.clone())
     }
-    fail Stopped {}
+    fail Stopped.Waiting
 }
 
 priv fn Replay.diverge(mut r: Replay, now: u64, code: str, position: Option<str>, message: str) fails { Stopped } {
@@ -174,13 +202,13 @@ priv fn Replay.wait(mut r: Replay, wake_at: Option<u64>) fails { Stopped } {
         r.end(.Waiting(wake_at))?
     }
     r.scopes[i].waits = .Some(wake_at)
-    fail Stopped {}
+    fail Stopped.Waiting
 }
 
 /// A workflow that caught `Stopped` can't do more work.
 priv fn Replay.assert_running(r: Replay) fails { Stopped } {
     if r.ended.is_some() || r.scopes[r.scopes.len() - 1].waits.is_some() {
-        fail Stopped {}
+        fail Stopped.Waiting
     }
 }
 
@@ -223,6 +251,10 @@ priv fn Replay.begin(mut r: Replay, now: u64, kind: str, request: str) -> Begun 
             let message = "Step $position is recorded as `${named(old.kind, old.request)}`, but replay asked for `${named(kind, request)}`"
             r.diverge(now, NONDETERMINISTIC_REPLAY, .Some(position.clone()), message)?
         }
+        if old.cancelled {
+            r.cancelled = true
+            fail Stopped.Cancelled
+        }
         if old.done {
             return .Settled(old.result.clone())
         }
@@ -253,6 +285,13 @@ priv fn Replay.begin(mut r: Replay, now: u64, kind: str, request: str) -> Begun 
         step.wake_at = old.wake_at
     }
     .Open(move step)
+}
+
+/// Whether the workflow receives the cancellation at this step. A patch isn't work,
+/// and a delay whose time has passed counts as finished.
+priv fn Replay.is_cancelled_at(r: Replay, step: OpenStep) -> bool {
+    let is_over = step.kind == "delay" && step.wake_at.is_some() && step.is_due()
+    r.delivery.cancellation is .Some(c) && c.delivered_at.is_none() && !r.cancelled && step.kind != "patch" && !is_over
 }
 
 priv fn named(kind: str, request: str) -> str {
@@ -339,13 +378,27 @@ pub layer Step.Live: Step needs { Heap, Clock } {
         }
     }
 
+    fn cancellation() -> Option<Cancellation> {
+        std.sync.Shared.with_mutex(state) { mut r => if r.cancelled { r.delivery.cancellation.clone() } else { .None } }
+    }
+
+    fn lease() -> Lease {
+        std.sync.Shared.with_mutex(state) { mut r => r.delivery.lease.clone() }
+    }
+
     fn begin(kind: str, request: str) -> Begun fails { Stopped } {
         let now = Clock.now()
-        std.sync.Shared.with_mutex(state) { mut r => r.begin(now, kind, request)? }
+        let begun = std.sync.Shared.with_mutex(state) { mut r => r.begin(now, kind, request)? }
+        if begun is .Open(step) && std.sync.Shared.with_mutex(state, { mut r => r.is_cancelled_at(step) }) {
+            write_attempt(state, step, .Cancelled, "", .None)?
+            std.sync.Shared.with_mutex(state) { mut r => r.cancelled = true }
+            fail Stopped.Cancelled
+        }
+        begun
     }
 
     fn settle(step: OpenStep, result: str) fails { Stopped } {
-        write_attempt(state, step, true, result, .None)?
+        write_attempt(state, step, .Done, result, .None)?
     }
 
     fn hold(step: OpenStep, state_now: str, wake: Wake) fails { Stopped } {
@@ -354,7 +407,7 @@ pub layer Step.Live: Step needs { Heap, Clock } {
             .After(ms) => .Some(Clock.now() + ms),
             .Never => .None,
         }
-        write_attempt(state, step, false, state_now, wake_at)?
+        write_attempt(state, step, .Waits, state_now, wake_at)?
         std.sync.Shared.with_mutex(state) { mut r => r.wait(wake_at)? }
     }
 
@@ -375,13 +428,17 @@ pub layer Step.Live: Step needs { Heap, Clock } {
         std.sync.Shared.with_mutex(state) { mut r => r.end(.Aborted(message.clone()))? }
     }
 
+    fn lose() fails { Stopped } {
+        std.sync.Shared.with_mutex(state) { mut r => r.end(.Lost)? }
+    }
+
     fn patched(id: str) -> bool fails { Stopped } {
         let now = Clock.now()
         let patch = std.sync.Shared.with_mutex(state) { mut r => r.patch(now, id)? }
         match patch {
             .Known(answer) => answer,
             .Edge(step) => {
-                write_attempt(state, step, true, "", .None)?
+                write_attempt(state, step, .Done, "", .None)?
                 true
             },
         }
@@ -442,10 +499,18 @@ priv fn Replay.finish(mut r: Replay, now: u64, failure: Option<str>) -> Ending {
     ending
 }
 
+/// What an attempt did for its step.
+@derive(Copy, Eq)
+priv enum Attempt {
+    Done
+    Waits
+    Cancelled
+}
+
 priv fn write_attempt(
     state: std.sync.Shared<std.sync.Mutex<Replay>>,
     step: OpenStep,
-    done: bool,
+    attempt: Attempt,
     result: str,
     wake_at: Option<u64>,
 ) needs { Heap } fails { Stopped } {
@@ -458,10 +523,11 @@ priv fn write_attempt(
         kind: step.kind.clone(),
         request: step.request.clone(),
         attempt: step.attempt,
-        done,
+        done: attempt != .Waits,
         result: result.clone(),
         wake_at,
         workflow_version: version,
+        cancelled: attempt == .Cancelled,
     }
     let problem: Option<Ending> = try {
         if Heap.write_step(lease, record)? == record {
