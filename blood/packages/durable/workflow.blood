@@ -23,14 +23,10 @@ pub fn end_stopped<R>() -> End<R> { .Stopped }
 /// - `<fn>.result` turns the outcome of an execution into what the workflow
 ///   returned, or raises its failure.
 ///
-/// `@durable.Workflow(version: 2)` says which version the code has. A workflow
-/// without it has version 1.
-///
 /// It refuses a function that needs a host service, such as the clock or the
 /// network, because a replay would get a different answer from it.
 @deriver(
     derive_workflow,
-    attrs: WorkflowAttrs,
     outputs: ["fn {T}.run", "fn {T}.deliver", "fn {T}.params", "fn {T}.result"],
     uses: [
         End,
@@ -40,7 +36,6 @@ pub fn end_stopped<R>() -> End<R> { .Stopped }
         Step,
         Delivery,
         RunOutcome,
-        declare,
         start,
         param,
         InvalidParams,
@@ -59,12 +54,6 @@ pub fn end_stopped<R>() -> End<R> { .Stopped }
 )
 pub trait Workflow {}
 
-pub struct WorkflowAttrs {
-    pub version: i64 = 1
-}
-
-pub fn declare(version: u64) needs { Step } { Step.declare(version) }
-
 pub fn start(delivery: Delivery) needs { Step } { Step.start(delivery) }
 
 pub fn derive_workflow(s: std.meta.Schema) -> std.meta.DerivePlan {
@@ -77,21 +66,18 @@ priv fn workflow_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         .Fn { sig, .. } => sig,
         _ => fail std.meta.Refused { field: "", reason: "this derive goes on a function" },
     }
-    let version = std.meta.attr_int(std.meta.def_attrs(s, s.target), "version", 1)?
-    if version < 0 {
-        fail std.meta.Refused { field: "", reason: "the version of a workflow can't be negative" }
-    }
     let b = std.meta.builder(s)
-    let step = std.meta.declared_use(s, "durable.Step")?
-    let needs: Vec<std.meta.Ty> = [std.meta.named_ty(mut b, step)]
+    let needs: Vec<std.meta.Ty> = []
+    let has_step = false
     for need in sig.needs {
         assert_replayable(s, need)?
-        if std.meta.def_info(s, need).path != "durable.Step" {
-            needs.push(std.meta.named_ty(mut b, need))
-        }
+        has_step = has_step || std.meta.def_info(s, need).path == "durable.Step"
+        needs.push(std.meta.named_ty(mut b, need))
     }
-    let version_lit = std.meta.u64_lit(mut b, version.to_u64())
-    let declared = generic_call(s, mut b, "durable.declare", [], [version_lit])?
+    let deliver_needs = needs.clone()
+    if !has_step {
+        deliver_needs.push(std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.Step")?))
+    }
     let ret = sig.return_type
     let is_unit = std.meta.ty_node(s, ret) is .Unit
     let str_ty = std.meta.push_ty(mut b, .Str)
@@ -134,7 +120,6 @@ priv fn workflow_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
     if !ends.is_empty() {
         run = std.meta.push_expr(mut b, .Try { body: run, arms: ends, pass_on: false })
     }
-    run = std.meta.block_tail(mut b, [declared], run)
     let end_ty = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "durable.End")?, args: [ret] })
 
     // deliver
@@ -177,7 +162,7 @@ priv fn workflow_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
     }
     let started = generic_call(s, mut b, "durable.start", [], [delivery])?
     let concluded = propagate(mut b, generic_call(s, mut b, "durable.conclude", [], [record])?)
-    let deliver = std.meta.block_tail(mut b, [started, declared], concluded)
+    let deliver = std.meta.block_tail(mut b, [started], concluded)
     let delivery_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.Delivery")?)
     let outcome_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.RunOutcome")?)
 
@@ -224,7 +209,7 @@ priv fn workflow_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
             name: "${info.name}.run",
             params: taken,
             return_type: end_ty,
-            needs: needs.clone(),
+            needs,
             overflow: .Default,
             body: run,
         },
@@ -232,7 +217,7 @@ priv fn workflow_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
             name: "${info.name}.deliver",
             params: [read_param("delivery", delivery_ty)],
             return_type: outcome_ty,
-            needs,
+            needs: deliver_needs,
             overflow: .Default,
             body: deliver,
         },

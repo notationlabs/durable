@@ -1,0 +1,43 @@
+namespace deploy
+
+// The Blood version of `deploySite` in docs/core/steps.md.
+
+/// The build hasn't finished.
+@derive(std.Json, durable.Sample)
+pub struct Building {}
+
+@derive(durable.Activity)
+pub service Builds {
+    @durable.Activity(idempotent)
+    fn start(site: str) -> str fails { durable.Stopped }
+
+    /// Fails with `Building` until the build has finished. This is how a
+    /// workflow polls.
+    @durable.Activity(idempotent, retry: "Building", attempts: 30, interval: 10000)
+    fn wait_for(build: str) fails { Building, durable.Stopped }
+}
+
+@derive(durable.Activity)
+pub service Hosting {
+    @durable.Activity(idempotent)
+    fn publish(site: str, build: str) fails { durable.Stopped }
+}
+
+@derive(durable.Activity)
+pub service Cdn {
+    @durable.Activity(idempotent)
+    fn purge(site: str) fails { durable.Stopped }
+}
+
+const MINUTE: u64 = 60_000
+
+@derive(durable.Workflow)
+pub fn deploy_site(
+    site: str,
+) needs { Builds, Hosting, Cdn, durable.Step } fails { Building, durable.Stopped } {
+    let build = Builds.start(site)?
+    Builds.wait_for(build)?
+    Hosting.publish(site, build)?
+    durable.Step.delay(5 * MINUTE)?
+    Cdn.purge(site)?
+}
