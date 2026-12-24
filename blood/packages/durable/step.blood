@@ -1,0 +1,463 @@
+namespace durable
+
+// The part of a delivery that every kind of step shares: where the step is, what
+// is recorded for it, and why the delivery ended. A kind of step is a function
+// that calls `Step.begin` and then `Step.settle` or `Step.hold`. `delay.blood`
+// is the shortest example.
+
+/// Ends a delivery early, because the workflow has to wait or the worker is
+/// stopping. A later delivery replays the steps and carries on.
+///
+/// Durable raises it. A workflow lists it in `fails` and never catches it.
+@derive(Copy, Eq)
+pub struct Stopped {}
+
+/// What a workflow can know about its execution.
+pub struct Event {
+    pub workflow_id: str
+    pub execution_id: str
+    /// What the trigger attached to the execution, as a JSON object.
+    pub context: str
+    /// The version of the workflow that the execution started with, whatever
+    /// version the code has now.
+    pub workflow_version: u64
+}
+
+/// The text called `name` in the context, or `.None` if there isn't one.
+pub fn Event.text(e: Event, name: str) -> Option<str> {
+    let context = std.json.Cursor.new(std.bytes.of_str(e.context))
+    try { context.opt_str(name)? } catch { std.json.Bad { .. } => .None }
+}
+
+/// A step that has no result yet.
+@derive(Eq)
+pub struct OpenStep {
+    pub position: str
+    pub kind: str
+    pub request: str
+    /// How many attempts are recorded.
+    pub attempt: u64
+    /// What the last attempt recorded, or `.None` on the first one.
+    pub state: Option<str>
+    /// When the last attempt asked to be looked at again.
+    pub wake_at: Option<u64>
+    /// The time when this delivery reached the step.
+    pub reached_at: u64
+}
+
+/// Whether the last attempt has finished waiting.
+pub fn OpenStep.is_due(step: OpenStep) -> bool {
+    if step.wake_at is .Some(at) { at <= step.reached_at } else { true }
+}
+
+pub enum Begun {
+    /// The step finished in an earlier delivery.
+    Settled(str)
+    Open(OpenStep)
+}
+
+/// When a step that isn't finished has to be looked at again.
+pub enum Wake {
+    At(u64)
+    After(u64)
+    /// Only when something else wakes the execution.
+    Never
+}
+
+/// Why a delivery ended, apart from what the workflow returned.
+pub enum Ending {
+    /// Nothing stopped the workflow.
+    Ran
+    Waiting(Option<u64>)
+    Diverged(Divergence)
+    /// Another worker has the execution.
+    Lost
+    /// Nothing is known about the execution, so the delivery has no outcome.
+    Aborted(str)
+}
+
+/// The steps of the execution that is being delivered. Workflows use the
+/// functions `Step.delay`, `Step.patched` and `Step.event`. The other operations
+/// are for writing a new kind of step.
+pub service Step {
+    /// Starts a delivery.
+    fn start(delivery: Delivery)
+    /// Says which version the code has.
+    fn declare(version: u64)
+    fn event() -> Event
+    /// Goes to the next step, and says what is recorded for it. `kind` and
+    /// `request` have to be the same on every delivery.
+    fn begin(kind: str, request: str) -> Begun fails { Stopped }
+    /// Records the result of a step.
+    fn settle(step: OpenStep, result: str) fails { Stopped }
+    /// Records an attempt that didn't finish the step, and ends the delivery.
+    fn hold(step: OpenStep, state: str, wake: Wake) fails { Stopped }
+    /// Ends the delivery without a record, because a recorded attempt still waits.
+    fn suspend(wake_at: Option<u64>) fails { Stopped }
+    /// Parks the execution, because the code doesn't fit what is recorded.
+    fn diverge(code: str, message: str) fails { Stopped }
+    /// Ends the delivery without an outcome, because the runtime failed.
+    fn abort(message: str) fails { Stopped }
+    /// Whether the execution reached this point after the patch `id` was
+    /// deployed. An execution that is already past it carries on as it began.
+    fn patched(id: str) -> bool fails { Stopped }
+    /// Counts the steps that follow as those of branch `branch` of `step`.
+    fn enter(step: OpenStep, branch: u64)
+    /// Goes back to the steps outside the branch. It returns `.Waiting` if the
+    /// branch stopped to wait, and otherwise why the whole delivery has ended.
+    fn leave() -> Ending
+    /// Says why the delivery ended. `failure` is what the workflow raised.
+    fn finish(failure: Option<str>) -> Ending
+}
+
+/// The workflow itself, or a branch.
+priv struct Scope {
+    priv prefix: str
+    priv next: u64 = 0
+    /// Set when the branch waits. Other branches can continue.
+    priv waits: Option<Option<u64>> = .None
+}
+
+/// One delivery.
+priv struct Replay {
+    priv delivery: Delivery
+    priv declared: u64 = 1
+    priv records: Vec<StepRecord> = []
+    /// Where each position is in `records`.
+    priv found: Map<str, u64> = Map.new()
+    /// Which records the workflow has asked for.
+    priv reached: Vec<bool> = []
+    priv unreached: u64 = 0
+    /// The scope that the workflow is in is the last one.
+    priv scopes: Vec<Scope> = [Scope { prefix: "" }]
+    priv patches: Map<str, bool> = Map.new()
+    /// Whether a step without a result has begun in this delivery.
+    priv progressed: bool = false
+    /// Set when the whole delivery has ended.
+    priv ended: Option<Ending> = .None
+}
+
+priv fn no_delivery() -> Delivery {
+    Delivery { workflow_id: "", lease: Lease { execution_id: "", token: 0, expires_at: 0 } }
+}
+
+priv fn Replay.version(r: Replay) -> u64 {
+    if r.records.is_empty() { r.declared } else { r.records[0].workflow_version }
+}
+
+priv fn Replay.end(mut r: Replay, why: Ending) fails { Stopped } {
+    if r.ended.is_none() {
+        r.ended = .Some(why.clone())
+    }
+    fail Stopped {}
+}
+
+priv fn Replay.diverge(mut r: Replay, now: u64, code: str, position: Option<str>, message: str) fails { Stopped } {
+    let divergence = Divergence { code: code.clone(), position: position.clone(), message: message.clone(), detected_at: now }
+    r.end(.Diverged(move divergence))?
+}
+
+priv fn Replay.wait(mut r: Replay, wake_at: Option<u64>) fails { Stopped } {
+    let i = r.scopes.len() - 1
+    if i == 0 {
+        r.end(.Waiting(wake_at))?
+    }
+    r.scopes[i].waits = .Some(wake_at)
+    fail Stopped {}
+}
+
+/// A workflow that caught `Stopped` can't do more work.
+priv fn Replay.assert_running(r: Replay) fails { Stopped } {
+    if r.ended.is_some() || r.scopes[r.scopes.len() - 1].waits.is_some() {
+        fail Stopped {}
+    }
+}
+
+/// The first recorded step that the workflow hasn't asked for.
+priv fn Replay.first_unreached(r: Replay) -> Option<str> {
+    if r.unreached > 0 {
+        for i in 0..r.records.len() {
+            if !r.reached[i] {
+                return .Some(r.records[i].position.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn Replay.next_position(r: Replay) -> str {
+    let i = r.scopes.len() - 1
+    "${r.scopes[i].prefix}${r.scopes[i].next}"
+}
+
+/// Moves to the next step of the scope, and returns its record.
+priv fn Replay.advance(mut r: Replay, position: str) -> Option<StepRecord> {
+    let i = r.scopes.len() - 1
+    r.scopes[i].next += 1
+    let .Some(at) = r.found.lookup(position) else { return .None }
+    if !r.reached[at] {
+        r.reached[at] = true
+        r.unreached -= 1
+    }
+    .Some(r.records[at].clone())
+}
+
+priv fn Replay.begin(mut r: Replay, now: u64, kind: str, request: str) -> Begun fails { Stopped } {
+    r.assert_running()?
+    let position = r.next_position()
+    let record = r.advance(position)
+    if record is .Some(old) {
+        if old.kind != kind || old.request != request {
+            let message = "Step $position is recorded as `${named(old.kind, old.request)}`, but replay asked for `${named(kind, request)}`"
+            r.diverge(now, NONDETERMINISTIC_REPLAY, .Some(position.clone()), message)?
+        }
+        if old.done {
+            return .Settled(old.result.clone())
+        }
+    }
+    // Branches run in another order on each delivery, so they are only checked
+    // when the delivery ends.
+    if r.scopes.len() == 1 && r.first_unreached() is .Some(missed) {
+        let message = "Step $position would run `${named(kind, request)}`, but replay did not reach recorded step $missed"
+        r.diverge(now, NONDETERMINISTIC_REPLAY, .Some(position.clone()), message)?
+    }
+    if r.progressed && r.delivery.hand_over_at is .Some(at) && at <= now {
+        r.wait(.Some(now))?
+    }
+    r.progressed = true
+    let step = OpenStep {
+        position,
+        kind: kind.clone(),
+        request: request.clone(),
+        attempt: 0,
+        state: .None,
+        wake_at: .None,
+        reached_at: now,
+    }
+    if record is .Some(old) {
+        step.attempt = old.attempt + 1
+        step.state = .Some(old.result.clone())
+        step.wake_at = old.wake_at
+    }
+    .Open(move step)
+}
+
+priv fn named(kind: str, request: str) -> str {
+    if kind == "call" { request.clone() } else { "$kind $request".trim() }
+}
+
+/// The answer of `patched`, or the marker that has to be written first.
+priv enum Patch {
+    Known(bool)
+    Edge(OpenStep)
+}
+
+priv fn Replay.patch(mut r: Replay, now: u64, id: str) -> Patch fails { Stopped } {
+    r.assert_running()?
+    if r.scopes.len() > 1 {
+        let message = "Step.patched(\"$id\") can't be called in a branch, because whether the execution passed it depends on the other branches"
+        r.diverge(now, PATCH_IN_COMBINATOR, .Some(r.next_position()), message)?
+    }
+    if r.patches.lookup(id) is .Some(answer) {
+        return .Known(answer)
+    }
+    let position = r.next_position()
+    let marked = if r.found.lookup(position) is .Some(at) {
+        r.records[at].kind == "patch" && r.records[at].request == id
+    } else {
+        false
+    }
+    let applies = marked || r.unreached == 0
+    r.patches.insert(id.clone(), applies)
+    if !applies {
+        return .Known(false)
+    }
+    match r.begin(now, "patch", id)? {
+        .Settled(_) => .Known(true),
+        .Open(step) => .Edge(step.clone()),
+    }
+}
+
+/// The recorded step was not asked for, was asked for as another step, or a new
+/// step comes before it.
+pub const NONDETERMINISTIC_REPLAY: str = "NONDETERMINISTIC_REPLAY"
+
+/// A recorded value no longer fits the type in the code.
+pub const STEP_SCHEMA_CHANGED: str = "STEP_SCHEMA_CHANGED"
+
+pub const PATCH_IN_COMBINATOR: str = "PATCH_IN_COMBINATOR"
+
+/// Replays the steps from the `Heap`, and records new ones there.
+pub layer Step.Live: Step needs { Heap, Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<Replay>> = std.sync.Shared.new_mutex<Replay>(Replay { delivery: no_delivery() })
+
+    fn start(delivery: Delivery) {
+        let fresh = Replay { delivery: delivery.clone() }
+        try {
+            fresh.records = Heap.read_steps(delivery.lease.execution_id)?
+        } catch {
+            Infrastructure { message } => {
+                fresh.ended = .Some(.Aborted(message.clone()))
+            },
+        }
+        for i in 0..fresh.records.len() {
+            fresh.found.insert(fresh.records[i].position.clone(), i)
+            fresh.reached.push(false)
+        }
+        fresh.unreached = fresh.records.len()
+        std.sync.Shared.with_mutex(state) { mut r => std.mem.swap(mut r, mut fresh) }
+    }
+
+    fn declare(version: u64) {
+        std.sync.Shared.with_mutex(state) { mut r => r.declared = version }
+    }
+
+    fn event() -> Event {
+        std.sync.Shared.with_mutex(state) { mut r =>
+            Event {
+                workflow_id: r.delivery.workflow_id.clone(),
+                execution_id: r.delivery.lease.execution_id.clone(),
+                context: r.delivery.context.clone(),
+                workflow_version: r.version(),
+            }
+        }
+    }
+
+    fn begin(kind: str, request: str) -> Begun fails { Stopped } {
+        let now = Clock.now()
+        std.sync.Shared.with_mutex(state) { mut r => r.begin(now, kind, request)? }
+    }
+
+    fn settle(step: OpenStep, result: str) fails { Stopped } {
+        write_attempt(state, step, true, result, .None)?
+    }
+
+    fn hold(step: OpenStep, state_now: str, wake: Wake) fails { Stopped } {
+        let wake_at: Option<u64> = match wake {
+            .At(at) => .Some(at),
+            .After(ms) => .Some(Clock.now() + ms),
+            .Never => .None,
+        }
+        write_attempt(state, step, false, state_now, wake_at)?
+        std.sync.Shared.with_mutex(state) { mut r => r.wait(wake_at)? }
+    }
+
+    fn suspend(wake_at: Option<u64>) fails { Stopped } {
+        std.sync.Shared.with_mutex(state) { mut r => r.wait(wake_at)? }
+    }
+
+    fn diverge(code: str, message: str) fails { Stopped } {
+        let now = Clock.now()
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.assert_running()?
+            let position = r.last_position()
+            r.diverge(now, code, position, message)?
+        }
+    }
+
+    fn abort(message: str) fails { Stopped } {
+        std.sync.Shared.with_mutex(state) { mut r => r.end(.Aborted(message.clone()))? }
+    }
+
+    fn patched(id: str) -> bool fails { Stopped } {
+        let now = Clock.now()
+        let patch = std.sync.Shared.with_mutex(state) { mut r => r.patch(now, id)? }
+        match patch {
+            .Known(answer) => answer,
+            .Edge(step) => {
+                write_attempt(state, step, true, "", .None)?
+                true
+            },
+        }
+    }
+
+    fn enter(step: OpenStep, branch: u64) {
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.scopes.push(Scope { prefix: "${step.position}.$branch." })
+        }
+    }
+
+    fn leave() -> Ending {
+        std.sync.Shared.with_mutex(state) { mut r => r.leave() }
+    }
+
+    fn finish(failure: Option<str>) -> Ending {
+        let now = Clock.now()
+        std.sync.Shared.with_mutex(state) { mut r => r.finish(now, failure) }
+    }
+}
+
+/// The step that began last in this scope.
+priv fn Replay.last_position(r: Replay) -> Option<str> {
+    let i = r.scopes.len() - 1
+    if r.scopes[i].next == 0 {
+        return .None
+    }
+    .Some("${r.scopes[i].prefix}${r.scopes[i].next - 1}")
+}
+
+priv fn Replay.leave(mut r: Replay) -> Ending {
+    let waits: Option<Option<u64>> = .None
+    if r.scopes.len() > 1 {
+        let i = r.scopes.len() - 1
+        waits = r.scopes[i].waits
+        r.scopes.truncate(i)
+    }
+    if r.ended is .Some(why) {
+        return why.clone()
+    }
+    if waits is .Some(wake_at) { .Waiting(wake_at) } else { .Ran }
+}
+
+priv fn Replay.finish(mut r: Replay, now: u64, failure: Option<str>) -> Ending {
+    let ending: Ending = if r.ended is .Some(why) { why.clone() } else { .Ran }
+    if ending is .Ran | .Waiting(_) && r.first_unreached() is .Some(missed) {
+        let message = "Replay did not reach recorded step $missed"
+        if failure is .Some(name) {
+            message.push(", because the workflow raised $name first")
+        }
+        return .Diverged(Divergence {
+            code: NONDETERMINISTIC_REPLAY,
+            position: .None,
+            message,
+            detected_at: now,
+        })
+    }
+    ending
+}
+
+priv fn write_attempt(
+    state: std.sync.Shared<std.sync.Mutex<Replay>>,
+    step: OpenStep,
+    done: bool,
+    result: str,
+    wake_at: Option<u64>,
+) needs { Heap } fails { Stopped } {
+    let (lease, version) = std.sync.Shared.with_mutex(state) { mut r =>
+        r.assert_running()?
+        (r.delivery.lease.clone(), r.version())
+    }
+    let record = StepRecord {
+        position: step.position.clone(),
+        kind: step.kind.clone(),
+        request: step.request.clone(),
+        attempt: step.attempt,
+        done,
+        result: result.clone(),
+        wake_at,
+        workflow_version: version,
+    }
+    let problem: Option<Ending> = try {
+        if Heap.write_step(lease, record)? == record {
+            .None
+        } else {
+            .Some(.Aborted("another delivery has recorded step ${step.position}"))
+        }
+    } catch {
+        LeaseLost {} => .Some(.Lost),
+        Infrastructure { message } => .Some(.Aborted(message.clone())),
+    }
+    if problem is .Some(why) {
+        std.sync.Shared.with_mutex(state) { mut r => r.end(why)? }
+    }
+}

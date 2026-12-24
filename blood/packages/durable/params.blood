@@ -1,0 +1,95 @@
+namespace durable
+
+// How the arguments and the result of a workflow are stored and sent.
+
+/// The arguments of the execution don't fit the workflow.
+@derive(Eq, std.Json)
+pub struct InvalidParams {
+    pub param: str
+    pub reason: str
+}
+
+pub fn param<T: std.Json>(delivery: Delivery, name: str) -> T fails { InvalidParams } {
+    let params = std.json.Cursor.new(std.bytes.of_str(delivery.params))
+    try { params.field(name)?.decode<T>()? } catch {
+        std.json.Bad { .. } => fail InvalidParams { param: name.clone(), reason: "it is missing, or has another type" },
+    }
+}
+
+/// `others`, which is a JSON object, with one more field.
+pub fn with_param<T: std.Json>(others: str, name: str, value: T) -> str {
+    let start: view str = others[0..others.len() - 1]
+    let comma = if start.len() > 1 { "," } else { "" }
+    "$start$comma${std.json.encode(name)}:${std.json.encode(value)}}"
+}
+
+/// The name and the value in a record.
+priv fn split_record(record: str) -> (str, str) {
+    let colon = record.find(":") ?? return (record.clone(), "")
+    (record[0..colon].clone(), record[colon + 1..record.len()].clone())
+}
+
+/// Ends a delivery. `record` is what the workflow returned or raised.
+pub fn conclude(record: str) -> RunOutcome needs { Step } fails { LeaseLost, Infrastructure } {
+    let (name, value) = split_record(record)
+    let raised: Option<str> = if name == "ok" || record.is_empty() { .None } else { .Some(name.clone()) }
+    match Step.finish(raised) {
+        .Waiting(wake_at) => .Suspended(wake_at),
+        .Diverged(divergence) => .Diverged(divergence.clone()),
+        .Lost => fail LeaseLost {},
+        .Aborted(message) => fail Infrastructure { message: message.clone() },
+        .Ran => {
+            if record.is_empty() {
+                .Failed(Failure { name: "Stopped", value: "{}" })
+            } else if name == "ok" {
+                .Completed(if value.is_empty() { "null" } else { value })
+            } else {
+                .Failed(Failure { name, value })
+            }
+        },
+    }
+}
+
+pub fn stopped_record() -> str { "" }
+
+/// The outcome for an execution whose workflow the worker doesn't have.
+pub fn unknown_workflow(delivery: Delivery) -> RunOutcome {
+    let message = "No workflow registered for \"${delivery.workflow_id}\""
+    .Failed(Failure { name: "UnknownWorkflow", value: with_param("{}", "message", message) })
+}
+
+/// Why an outcome has no result, apart from the failures of the workflow.
+pub enum NoResult {
+    /// It failed in a way that the workflow doesn't declare, such as `InvalidParams`.
+    Failed(Failure)
+    Cancelled
+    /// The execution hasn't ended.
+    Unfinished
+}
+
+/// The record of a finished execution.
+pub fn outcome_record(outcome: RunOutcome) -> str fails { NoResult } {
+    match outcome {
+        .Completed(result) => "ok:$result",
+        .Failed(failure) => "${failure.name}:${failure.value}",
+        .Cancelled => fail NoResult.Cancelled,
+        _ => fail NoResult.Unfinished,
+    }
+}
+
+pub fn result_value<T: std.Json>(record: str) -> T fails { NoResult } {
+    let (name, value) = split_record(record)
+    std.json.decode<T>(value) ?? fail NoResult.Failed(Failure { name, value })
+}
+
+pub fn result_ok<T: std.Json>(record: str) -> T fails { NoResult } {
+    result_unit(record)?
+    result_value<T>(record)?
+}
+
+pub fn result_unit(record: str) fails { NoResult } {
+    if !failed_as(record, "ok") {
+        let (name, value) = split_record(record)
+        fail NoResult.Failed(Failure { name, value })
+    }
+}
