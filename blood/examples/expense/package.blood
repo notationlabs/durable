@@ -1,0 +1,4 @@
+Package {
+    name: "expense"
+    deps: [Dep { name: "durable" }]
+}

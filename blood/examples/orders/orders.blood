@@ -1,0 +1,40 @@
+namespace orders
+
+@derive(std.Json, durable.Sample)
+pub struct Declined {}
+
+@derive(std.Json, durable.Sample)
+pub struct Lost {}
+
+pub struct Cancelled {}
+
+@derive(durable.Activity)
+pub service Payments {
+    @durable.Activity(idempotent)
+    fn charge(order: str, pence: u64) -> str fails { Declined, durable.Stopped }
+
+    @durable.Activity(idempotent)
+    fn refund(charge: str) fails { durable.Stopped }
+}
+
+@derive(durable.Activity)
+pub service Courier {
+    @durable.Activity(idempotent)
+    fn book(order: str) -> str fails { Lost, durable.Stopped }
+}
+
+/// Charges for an order and books a courier. If the courier loses the parcel,
+/// the customer gets the money back.
+@derive(durable.Workflow)
+pub fn place_order(
+    order: str,
+) -> str needs { Payments, Courier } fails { Declined, Cancelled, durable.Stopped } {
+    let charge = Payments.charge(order, 1200)?
+    try { Courier.book(order)? } catch {
+        Lost {} => {
+            Payments.refund(charge)?
+            fail Cancelled {}
+        },
+        _ => ?,
+    }
+}

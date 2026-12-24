@@ -1,0 +1,271 @@
+namespace durable
+
+/// A result that a call can have, as the journal records it.
+@derive(Eq)
+pub struct Outcome {
+    pub name: str
+    pub record: str
+}
+
+pub fn unit_outcomes() -> Vec<Outcome> {
+    [Outcome { name: "ok", record: "ok:" }]
+}
+
+pub fn ok_outcomes<T: Sample + std.Json>() -> Vec<Outcome> {
+    let out: Vec<Outcome> = []
+    for i in 0..sample_count<T>() {
+        let text = std.json.encode(sample_at<T>(i, 1))
+        out.push(Outcome { name: text.clone(), record: "ok:$text" })
+    }
+    out
+}
+
+/// `others`, and each sample of the failure `E`.
+pub fn failed_outcomes<E: Sample + std.Json>(name: str, others: Vec<Outcome>) -> Vec<Outcome> {
+    let out = others.clone()
+    for i in 0..sample_count<E>() {
+        let record = failed_record(name, sample_at<E>(i, 1))
+        out.push(Outcome { name: record.clone(), record: record.clone() })
+    }
+    out
+}
+
+/// A new call, which the checker has to choose a result for.
+@derive(Eq)
+pub struct Question {
+    pub call: str
+    pub idempotent: bool
+    pub outcomes: Vec<Outcome>
+}
+
+pub service Explorer {
+    fn ask(question: Question) fails { Stopped }
+}
+
+/// Ends the delivery at a new call. It never returns a record.
+pub fn ask(
+    call: str,
+    idempotent: bool,
+    outcomes: Vec<Outcome>,
+) -> str needs { Explorer } fails { Stopped } {
+    Explorer.ask(Question { call: call.clone(), idempotent, outcomes: outcomes.clone() })?
+    ""
+}
+
+/// Starts and ends the deliveries of the checker.
+pub service Deliveries {
+    fn begin(journal: Vec<Entry>)
+    fn finish() -> Seen
+}
+
+pub struct Seen {
+    pub asked: Option<Question>
+    pub diverged: bool
+}
+
+priv struct Trial {
+    priv history: History
+    priv asked: Option<Question>
+}
+
+/// The services that `durable.check` and `Checked` layers need.
+pub layer Checker: Journal, Explorer, Deliveries {
+    let trial: std.sync.Shared<std.sync.Mutex<Trial>> = std.sync.Shared.new_mutex<Trial>(Trial {
+        history: History.new(),
+        asked: .None,
+    })
+
+    fn replay(call: str) -> Option<str> fails { Stopped } {
+        std.sync.Shared.with_mutex(trial) { mut t => replay_next(mut t.history, call)? }
+    }
+
+    fn record(call: str, result: str) fails { Stopped } {
+        std.sync.Shared.with_mutex(trial) { mut t => record_next(mut t.history, call, result)? }
+    }
+
+    fn ask(question: Question) fails { Stopped } {
+        std.sync.Shared.with_mutex(trial) { mut t =>
+            t.asked = .Some(question.clone())
+            stop(mut t.history)?
+        }
+    }
+
+    fn begin(journal: Vec<Entry>) {
+        std.sync.Shared.with_mutex(trial) { mut t =>
+            t.history = History { entries: journal.clone() }
+            t.asked = .None
+        }
+    }
+
+    fn finish() -> Seen {
+        std.sync.Shared.with_mutex(trial) { mut t =>
+            let unread = t.asked.is_none() && t.history.at < t.history.entries.len()
+            Seen { asked: t.asked.clone(), diverged: t.history.diverged || unread }
+        }
+    }
+}
+
+/// A call that took effect outside, whether or not it was recorded.
+@derive(Eq)
+pub struct Effect {
+    pub call: str
+    pub outcome: Outcome
+}
+
+/// What the checker has done to reach a point in the workflow.
+pub struct Path {
+    pub journal: Vec<Entry>
+    pub effects: Vec<Effect>
+    pub story: Vec<str>
+}
+
+/// How many times `op` has succeeded outside.
+pub fn count(path: Path, op: str) -> u64 {
+    let n: u64 = 0
+    for e in path.effects {
+        if e.outcome.record.starts_with("ok:") && (e.call == op || e.call.starts_with("$op ")) {
+            n += 1
+        }
+    }
+    n
+}
+
+pub struct CheckOptions {
+    /// How many times a worker can die on one path.
+    pub crashes: u64 = 1
+    /// The longest path to try, in calls and crashes.
+    pub max_calls: u64 = 30
+    pub max_points: u64 = 100_000
+}
+
+pub enum Report {
+    /// Every path keeps the rules.
+    Proved { points: u64 }
+    /// No broken rule so far, but some paths are longer than the limits.
+    Bounded { points: u64 }
+    Broken { rule: str, story: Vec<str> }
+}
+
+pub fn Report.text(r: Report) -> str {
+    match r {
+        .Proved { points } => "proved at $points points",
+        .Bounded { points } => "not proved: no broken rule at $points points, but some paths are longer",
+        .Broken { rule, story } => "$rule\n  ${std.text.join(story, "\n  ")}",
+    }
+}
+
+priv struct Node {
+    priv path: Path
+    priv crashes: u64
+    /// The call that the last worker made and didn't record before it died.
+    priv settled: Option<Effect>
+    /// Whether the new code has been deployed.
+    priv upgraded: bool
+}
+
+/// Tries every path through a workflow, shortest first. `run` makes one delivery
+/// of it. `rule` returns the rule that is broken at a point, if any.
+pub fn explore<R>(
+    options: CheckOptions,
+    run: () -> End<R>,
+    rule: (Path, End<R>) -> Option<str>,
+) -> Report needs { Deliveries } {
+    walk(options, false, { _ => run() }, rule)
+}
+
+/// Tries every path through `old` on which `new` is deployed at some point
+/// before the end. It reports a journal that doesn't fit `new`, and a rule that
+/// the two versions break together.
+pub fn upgrade<R>(
+    options: CheckOptions,
+    old: () -> End<R>,
+    new: () -> End<R>,
+    rule: (Path, End<R>) -> Option<str>,
+) -> Report needs { Deliveries } {
+    walk(options, true, { upgraded => if upgraded { new() } else { old() } }, rule)
+}
+
+priv fn walk<R>(
+    options: CheckOptions,
+    deploys: bool,
+    run: bool -> End<R>,
+    rule: (Path, End<R>) -> Option<str>,
+) -> Report needs { Deliveries } {
+    let nodes: Vec<Node> = [
+        Node { path: Path { journal: [], effects: [], story: [] }, crashes: 0, settled: .None, upgraded: false },
+    ]
+    let bounded = false
+    let i: u64 = 0
+    while i < nodes.len() {
+        let node = nodes[i].clone()
+        i += 1
+        Deliveries.begin(node.path.journal)
+        let end = run(node.upgraded)
+        let seen = Deliveries.finish()
+        let fault: Option<str> = if seen.diverged {
+            .Some(if node.upgraded {
+                "the new code doesn't fit the journal"
+            } else {
+                "the workflow took another path when it was replayed"
+            })
+        } else if seen.asked.is_some() && !(end is .Stopped) {
+            .Some("the workflow caught durable.Stopped")
+        } else {
+            rule(node.path, end)
+        }
+        if fault is .Some(why) {
+            return .Broken { rule: why.clone(), story: node.path.story.clone() }
+        }
+        let .Some(q) = seen.asked else { continue }
+        if node.path.story.len() >= options.max_calls || nodes.len() >= options.max_points {
+            bounded = true
+            continue
+        }
+        if deploys && !node.upgraded {
+            let deployed = node.clone()
+            deployed.upgraded = true
+            deployed.path.story.push("the new code is deployed")
+            nodes.push(move deployed)
+        }
+        // An idempotent call that is repeated after a crash has the same result.
+        let before: Option<Outcome> = if node.settled is .Some(e) && q.idempotent && e.call == q.call {
+            .Some(e.outcome.clone())
+        } else {
+            .None
+        }
+        for o in q.outcomes {
+            let repeat = before is .Some(_)
+            if before is .Some(b) && b != o {
+                continue
+            }
+            let next = node.clone()
+            if !repeat {
+                next.path.effects.push(Effect { call: q.call.clone(), outcome: o.clone() })
+            }
+            if node.crashes < options.crashes {
+                let died = next.clone()
+                died.crashes += 1
+                died.settled = .Some(Effect { call: q.call.clone(), outcome: o.clone() })
+                died.path.story.push("${q.call} -> ${o.name}, then the worker dies")
+                nodes.push(move died)
+            }
+            next.settled = .None
+            next.path.journal.push(Entry { call: q.call.clone(), result: o.record.clone() })
+            next.path.story.push("${q.call} -> ${o.name}")
+            nodes.push(move next)
+        }
+    }
+    if bounded { .Bounded { points: nodes.len() } } else { .Proved { points: nodes.len() } }
+}
+
+/// Fails the test unless every path through the workflow keeps the rules.
+pub fn check<R>(
+    options: CheckOptions,
+    run: () -> End<R>,
+    rule: (Path, End<R>) -> Option<str>,
+) needs { Deliveries, std.test.Asserts } {
+    let report = explore(options, run, rule)
+    if !(report is .Proved { .. }) {
+        std.test.fail_msg(report.text())
+    }
+}

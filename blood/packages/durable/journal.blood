@@ -1,0 +1,95 @@
+namespace durable
+
+/// Ends a delivery early, because the workflow has to wait or the worker is
+/// stopping. A later delivery replays the journal and carries on.
+///
+/// Durable raises it. A workflow lists it in `fails` and never catches it.
+@derive(Copy, Eq)
+pub struct Stopped {}
+
+/// The calls that an execution has made, in order.
+pub service Journal {
+    /// The recorded result of the next call, or `.None` if the call is new.
+    fn replay(call: str) -> Option<str> fails { Stopped }
+    /// Records the result of the call that `replay` returned `.None` for.
+    fn record(call: str, result: str) fails { Stopped }
+}
+
+/// A call with its arguments, such as `Payments.charge "42" 1200`, and its result.
+@derive(Eq)
+pub struct Entry {
+    pub call: str
+    pub result: str
+}
+
+/// What outlives a delivery.
+pub struct History {
+    pub entries: Vec<Entry> = []
+    priv die_at_write: Option<u64> = .None
+    priv at: u64 = 0
+    priv writes: u64 = 0
+    priv stopped: bool = false
+    priv diverged: bool = false
+}
+
+pub fn History.new() -> History {
+    History {}
+}
+
+/// A history that kills the worker instead of making write `write`, counted from
+/// 0. For tests.
+pub fn History.dies_at(write: u64) -> History {
+    History { die_at_write: .Some(write) }
+}
+
+/// Prepares for the next delivery.
+pub fn History.restart(mut h: History) {
+    h.at = 0
+    h.stopped = false
+}
+
+priv fn stop(mut h: History) fails { Stopped } {
+    h.stopped = true
+    fail Stopped {}
+}
+
+priv fn replay_next(mut h: History, call: str) -> Option<str> fails { Stopped } {
+    // A workflow that caught `Stopped` can't do more work.
+    if h.stopped {
+        fail Stopped {}
+    }
+    if h.at >= h.entries.len() {
+        return .None
+    }
+    if h.entries[h.at].call != call {
+        h.diverged = true
+        stop(mut h)?
+    }
+    let result = h.entries[h.at].result.clone()
+    h.at += 1
+    .Some(result)
+}
+
+priv fn record_next(mut h: History, call: str, result: str) fails { Stopped } {
+    if h.stopped {
+        fail Stopped {}
+    }
+    let write = h.writes
+    h.writes += 1
+    if h.die_at_write is .Some(n) && n == write {
+        stop(mut h)?
+    }
+    h.entries.push(Entry { call: call.clone(), result: result.clone() })
+    h.at += 1
+}
+
+/// Keeps the journal in `history`.
+pub layer Journal.Memory(history: view std.sync.Shared<std.sync.Mutex<History>>): Journal {
+    fn replay(call: str) -> Option<str> fails { Stopped } {
+        std.sync.Shared.with_mutex(history) { mut h => replay_next(mut h, call)? }
+    }
+
+    fn record(call: str, result: str) fails { Stopped } {
+        std.sync.Shared.with_mutex(history) { mut h => record_next(mut h, call, result)? }
+    }
+}

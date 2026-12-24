@@ -1,0 +1,6 @@
+namespace durable
+
+test "samples of plain types" {
+    assert sample_count<bool>() == 2 && sample_count<str>() == 1 && sample_count<Option<bool>>() == 3
+    assert sample_at<bool>(1, 1) == false && sample_at<bool>(1, 2) == true
+}
