@@ -13,7 +13,7 @@ priv struct Books {
 /// What the provider does with this call, which is `usual` after the script.
 priv fn Books.answer(mut b: Books, call: str, usual: str) -> str {
     b.calls.push(call.clone())
-    if b.script.is_empty() { usual.clone() } else { b.script.remove(0) }
+    b.script.remove(0) ?? usual.clone()
 }
 
 priv fn Books.accept(mut b: Books, effect_id: str) -> str {
@@ -55,53 +55,36 @@ priv layer Workflows: durable.Router needs { durable.Step, Payments } {
     }
 }
 
-/// Runs one execution for each of `amounts`, all for the same order, and says how
-/// they ended, what was called, and how long it took.
-priv fn play(script: Vec<str>, amounts: Vec<u64>) -> str fails { durable.Infrastructure, durable.TriggerError, sql.Error } {
-    let books = std.sync.Shared.new_mutex<Books>(Books { script: script.clone() })
-    defer std.sync.Shared.release_mutex(move books)
-    provide {
-        std.sys.Clock.Fixed,
-        std.sys.Random.Fixed,
-        std.Log.Null,
-        durable_sqlite.Memory,
-        durable.Clock.Manual,
-        durable.Stored,
-        durable.Effects.Stored,
-        durable.Step.Live,
-        Provider(books),
-        Payments.Recorded,
-        Workflows,
-    } {
-        let said: Vec<str> = []
-        for i in 0..amounts.len() {
-            let _ = durable.Executions.trigger(durable.Trigger {
-                workflow_id: "charge",
-                params: charge_order.params("42", amounts[i]),
-                execution_id: .Some("$i"),
-            })?
-        }
-        // A second at a time, up to a quarter of an hour.
-        let seconds: u64 = 0
-        for _ in 0..900 {
-            let _ = durable.dispatch_due(.{})?
-            if ended(amounts.len())? {
-                break
-            }
-            durable.Clock.Control.advance(1_000)
-            seconds += 1
-        }
-        for i in 0..amounts.len() {
-            let e = durable.Executions.poll("$i")? ?? fail durable.Infrastructure { message: "gone" }
-            said.push(match e.outcome {
-                .Some(.Completed(result)) => result.clone(),
-                .Some(.Failed(f)) => f.name.clone(),
-                _ => "not ended",
-            })
-        }
-        let (calls, charges) = std.sync.Shared.with_mutex(books) { mut b => (std.text.join(b.calls, " "), b.charges.len()) }
-        "${std.text.join(said, " ")}; $calls; $charges charged; $seconds s"
+/// Runs one execution for each of `amounts`, all for the same order. A second
+/// passes at a time, up to a quarter of an hour. Says how the executions ended and
+/// how long it took.
+priv fn play(amounts: Vec<u64>) -> str needs { durable.Executions, durable.Leases, durable.Router, durable.Clock.Control, std.Log } fails { durable.Infrastructure, durable.TriggerError } {
+    for i in 0..amounts.len() {
+        let _ = durable.Executions.trigger(durable.Trigger {
+            workflow_id: "charge",
+            params: charge_order.params("42", amounts[i]),
+            execution_id: .Some("$i"),
+        })?
     }
+    let seconds: u64 = 0
+    while seconds < 900 {
+        let _ = durable.dispatch_due(.{})?
+        if ended(amounts.len())? {
+            break
+        }
+        durable.Clock.Control.advance(1_000)
+        seconds += 1
+    }
+    let said: Vec<str> = []
+    for i in 0..amounts.len() {
+        let e = durable.Executions.poll("$i")? ?? fail durable.Infrastructure { message: "gone" }
+        said.push(match e.outcome {
+            .Some(.Completed(result)) => result.clone(),
+            .Some(.Failed(f)) => f.name.clone(),
+            _ => "not ended",
+        })
+    }
+    "${std.text.join(said, " ")} after $seconds s"
 }
 
 priv fn ended(executions: u64) -> bool needs { durable.Executions } fails { durable.Infrastructure } {
@@ -113,33 +96,70 @@ priv fn ended(executions: u64) -> bool needs { durable.Executions } fails { dura
     true
 }
 
-test "a new effect is performed without a lookup" {
-    assert play([], [1200])? == "{\"Paid\":\"ch-1\"}; charge; 1 charged; 0 s"
+/// How the provider behaves for some executions of the same order, and what has to
+/// come of it.
+priv struct Case {
+    priv name: str
+    priv script: Vec<str> = []
+    priv amounts: Vec<u64> = [1200]
+    priv ends: str
+    priv calls: str
+    priv charges: u64 = 1
 }
 
-test "after a crash, a payment is looked up before it is made again" {
-    assert play(["dies after"], [1200])? == "{\"Paid\":\"ch-1\"}; charge find; 1 charged; 1 s"
-    assert play(["dies before"], [1200])? == "{\"Paid\":\"ch-1\"}; charge find charge; 1 charged; 1 s"
+priv const PAID: str = "{\"Paid\":{\"0\":\"ch-1\"}}"
+
+priv fn cases() -> Vec<Case> {
+    [
+        Case { name: "a new effect is performed without a lookup", ends: "$PAID after 0 s", calls: "charge" },
+        Case { name: "a crash after the payment", script: ["dies after"], ends: "$PAID after 1 s", calls: "charge find" },
+        Case { name: "a crash before the payment", script: ["dies before"], ends: "$PAID after 1 s", calls: "charge find charge" },
+        Case { name: "a timeout of the payment", script: ["times out"], ends: "$PAID after 60 s", calls: "charge find" },
+        Case { name: "a lookup that fails", script: ["times out", "is down"], ends: "$PAID after 120 s", calls: "charge find find" },
+        Case {
+            name: "no answer until the last attempt",
+            script: ["is down", "is down", "is down", "is down", "is down"],
+            ends: "\"NeedsReview\" after 240 s",
+            calls: "charge find find find find",
+            charges: 0,
+        },
+        Case {
+            name: "a certain failure is permanent, also for the next execution",
+            script: ["declines"],
+            amounts: [1200, 1200],
+            ends: "\"Declined\" \"Declined\" after 0 s",
+            calls: "charge",
+            charges: 0,
+        },
+        Case { name: "executions with the same effect ID share the payment", amounts: [1200, 1200], ends: "$PAID $PAID after 0 s", calls: "charge" },
+        Case { name: "another amount is refused before any call", amounts: [1200, 1300], ends: "$PAID RequestMismatch after 0 s", calls: "charge" },
+    ]
 }
 
-test "an unknown outcome is looked up after the interval" {
-    assert play(["times out"], [1200])? == "{\"Paid\":\"ch-1\"}; charge find; 1 charged; 60 s"
-    assert play(["times out", "is down"], [1200])? == "{\"Paid\":\"ch-1\"}; charge find find; 1 charged; 120 s"
-}
-
-test "a failure that is certain is permanent, also for the next execution" {
-    assert play(["declines"], [1200, 1200])? == "\"Declined\" \"Declined\"; charge; 0 charged; 0 s"
-}
-
-test "after its last attempt the workflow learns that the outcome is unknown" {
-    let down = ["is down", "is down", "is down", "is down", "is down"]
-    assert play(down, [1200])? == "\"NeedsReview\"; charge find find find find; 0 charged; 240 s"
-}
-
-test "executions with the same effect ID share the payment" {
-    assert play([], [1200, 1200])? == "{\"Paid\":\"ch-1\"} {\"Paid\":\"ch-1\"}; charge; 1 charged; 0 s"
-}
-
-test "another amount for the same effect ID is refused before any call" {
-    assert play([], [1200, 1300])? == "{\"Paid\":\"ch-1\"} RequestMismatch; charge; 1 charged; 0 s"
+test "a payment is looked up before it is made again" {
+    let wrong: Vec<str> = []
+    for c in cases() {
+        let books = std.sync.Shared.new_mutex<Books>(Books { script: c.script.clone() })
+        defer std.sync.Shared.release_mutex(move books)
+        let ends = provide {
+            std.sys.Clock.Fixed,
+            std.sys.Random.Fixed,
+            std.Log.Null,
+            durable_sqlite.Memory,
+            durable.Clock.Manual,
+            durable.Stored,
+            durable.Effects.Stored,
+            durable.Step.Live,
+            Provider(books),
+            Payments.Recorded,
+            Workflows,
+        } {
+            play(c.amounts)?
+        }
+        let (calls, charges) = std.sync.Shared.with_mutex(books) { mut b => (std.text.join(b.calls, " "), b.charges.len()) }
+        if ends != c.ends || calls != c.calls || charges != c.charges {
+            wrong.push("${c.name}: $ends, $calls, $charges")
+        }
+    }
+    assert std.text.join(wrong, "\n") == ""
 }
