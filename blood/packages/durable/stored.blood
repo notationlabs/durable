@@ -60,9 +60,12 @@ pub layer Stored: Executions, Leases, Heap, Children needs { durable_db.Connecti
 /// plain form, and without spaces. `.None` if it isn't an object.
 priv fn canonical_object(text: str) -> Option<str> {
     let value = (try std.json.Value.parse(text)).ok() ?? return .None
-    if !value.is_object() {
-        return .None
-    }
+    if value.is_object() { canonical_json(text) } else { .None }
+}
+
+/// Like `canonical_object`, for any JSON. Equal values have equal text.
+priv fn canonical_json(text: str) -> Option<str> {
+    let value = (try std.json.Value.parse(text)).ok() ?? return .None
     .Some(sorted(value).encode())
 }
 
