@@ -269,6 +269,7 @@ These parts of Durable carry over as designs. The code is new.
 | `step.delay`, `when`, `take` | Done. `Step.delay`, and the operations of a store |
 | `step.all`, `step.race`, `step.dag` | Done, in `branches.blood`. Each branch has its own positions, below that of the combinator |
 | `step.effect` | Done. `effect:` and `lookup:` on an operation of a service |
+| Retention | Done, in `retention.blood`. An option of the dispatcher |
 | Child workflows | Done, with typed functions from `durable.Child` |
 | Conformance suite | A `pkg/verify` model that each runtime is tested against |
 
@@ -294,13 +295,15 @@ We checked the messages of the derives by hand, because code that does not compi
 - Workers that are killed at random moments finish their orders, with four processes on one file.
 - An execution can be started, observed and cancelled over HTTP while a worker in the same program runs it.
 
-**Not tested:** retention, and any storage except SQLite.
+- Executions are pruned after their retention period, by several processes at once, and stay as long as another execution needs them.
+
+**Not tested:** any storage except SQLite.
 
 **A limit of Blood that we found:** a clone of a generic value counts as a borrow of it. The transition function form needs a `snapshot` method in each workflow because of this. The main form does not, because its journal is not generic.
 
 ## Plan
 
-[PLAN.md](PLAN.md) lists the areas of work and what each one found. [PARITY.md](PARITY.md) compares each part with TypeScript. Retention, most of the conformance suite, the Blood version of the docs, and Cloudflare are left.
+[PLAN.md](PLAN.md) lists the areas of work and what each one found. [PARITY.md](PARITY.md) compares each part with TypeScript. Most of the conformance suite, the Blood version of the docs, and Cloudflare are left.
 
 ## Open questions
 

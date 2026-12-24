@@ -1,0 +1,167 @@
+namespace durable
+
+// Pruning in SQLite. Everything that an execution leaves is deleted in the transaction
+// that writes its tombstone, so a pass that is interrupted leaves no work behind.
+
+/// Adds what a file from a version without pruning doesn't have.
+priv fn prepare_pruning() -> bool needs { sql.Db } fails { sql.Error } {
+    let made = sql"SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND name = 'executions_ended'"
+    if made.scalar<i64>()? > 0 {
+        return true
+    }
+    sql.tx_write { tx =>
+        if tx.scalar<i64>(sql"SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'executions' AND instr(sql, 'pruned_at') > 0")? == 0 {
+            let _ = tx.exec(sql"ALTER TABLE executions ADD COLUMN pruned_at INTEGER")?
+        }
+        let _ = tx.exec(sql"CREATE INDEX IF NOT EXISTS executions_ended ON executions(updated_at) WHERE pruned_at IS NULL AND status IN ('completed', 'failed', 'cancelled')")?
+    }?
+    true
+}
+
+/// Matches the executions that no other execution needs. The waiters say which ones are
+/// needed. A step removes its waiters when it is recorded, and an execution when it ends.
+priv fn is_unneeded() -> sql.Query {
+    sql"execution_id NOT IN (SELECT substr(topic, length('execution:') + 1) FROM waiters WHERE topic >= 'execution:' AND topic < 'execution;') AND execution_id NOT IN (SELECT substr(topic, length('started:') + 1) FROM waiters WHERE topic >= 'started:' AND topic < 'started;')"
+}
+
+@derive(sql.Row)
+priv struct EndedRow {
+    execution_id: str
+    updated_at: u64
+    sequence: u64
+}
+
+/// The executions of `workflows` that have expired under `policy`.
+priv fn expired_under(
+    policy: RetentionPolicy,
+    workflows: sql.Query,
+    now: u64,
+    limit: u64,
+) -> Vec<EndedRow> needs { sql.Db } fails { sql.Error } {
+    let periods: Vec<sql.Query> = []
+    for status in [Status.Completed, .Failed, .Cancelled] {
+        if policy.cutoff(status, now) is .Some(at) {
+            periods.push(sql"status = ${status.as_str()} AND updated_at <= $at")
+        }
+    }
+    if periods.is_empty() {
+        return []
+    }
+    sql"SELECT execution_id, updated_at, sequence FROM executions WHERE pruned_at IS NULL AND status IN ('completed', 'failed', 'cancelled') AND (${sql.or_all(periods.view_of())}) AND $workflows AND ${is_unneeded()} ORDER BY updated_at, sequence LIMIT $limit".query_as<EndedRow>()?
+}
+
+/// The IDs of up to `limit` executions that have expired. The one that ended first is
+/// first.
+priv fn expired_ids(retain: Retention, now: u64, limit: u64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let named: Vec<str> = []
+    let found: Vec<EndedRow> = []
+    for entry in retain.workflows {
+        if named.contains(entry.workflow_id) {
+            continue
+        }
+        named.push(entry.workflow_id.clone())
+        found.append_move(expired_under(entry.policy, sql"workflow_id = ${entry.workflow_id}", now, limit)?)
+    }
+    let others = if named.is_empty() { sql"1 = 1" } else { sql"workflow_id NOT IN ${sql.list(named.view_of())}" }
+    found.append_move(expired_under(retain.default, others, now, limit)?)
+    found.sort_by { a, b => if a.updated_at == b.updated_at { a.sequence.cmp(b.sequence) } else { a.updated_at.cmp(b.updated_at) } }
+    let ids: Vec<str> = []
+    for i in 0..std.num.min(limit, found.len()) {
+        ids.push(found[i].execution_id.clone())
+    }
+    ids
+}
+
+priv fn prune_stored(retain: Retention, limit: u64) -> PruneResult needs { sql.Db, Clock } fails { Infrastructure } {
+    // A larger number doesn't fit into a column.
+    let most = std.num.min(limit, std.i64.MAX.to_u64())
+    let ids = try { expired_ids(retain, Clock.now(), most)? } catch { e => fail storage_failed(e) }
+    let result = PruneResult { pruned: 0, failed: [] }
+    for id in ids {
+        let pruned = try { sql.tx_write { tx => prune_in(tx, retain, id)? }? } catch {
+            e => {
+                result.failed.push(FailedPrune { execution_id: id.clone(), message: storage_failed(e).message })
+                false
+            },
+        }
+        if pruned {
+            result.pruned += 1
+        }
+    }
+    result
+}
+
+/// Answers `false` if the execution was pruned by another process, or is needed since
+/// it was found.
+priv fn prune_in(tx: sql.Tx, retain: Retention, execution_id: str) -> bool needs { sql.Db, Clock } fails { sql.Error } {
+    let now = Clock.now()
+    let needed = tx.scalar<i64>(sql"SELECT count(*) FROM waiters WHERE topic IN (${ended_topic(execution_id)}, ${started_topic(execution_id)})")? > 0
+    let e = load_execution(tx, execution_id)? ?? return false
+    if needed || !e.is_expired(retain, now) {
+        return false
+    }
+    e.prune(now)
+    save_execution(tx, e)?
+    let _ = tx.exec(sql"UPDATE executions SET params = '', context = '', parent_id = NULL, parent_position = NULL, detached = 0, pruned_at = ${e.pruned_at} WHERE sequence = ${sequence_of(tx, execution_id)?}")?
+    let _ = tx.exec(sql"DELETE FROM steps WHERE execution_id = $execution_id")?
+    let _ = tx.exec(sql"DELETE FROM waiters WHERE execution_id = $execution_id")?
+    if retain.policy_for(e.workflow_id).prune_own_stores {
+        delete_own_stores(tx, execution_id, now)?
+    }
+    true
+}
+
+@derive(sql.Row)
+priv struct StoreNameRow {
+    name: str
+}
+
+/// The waiters of the stores stay registered. The executions wake, find a new store,
+/// and wait for its changes.
+priv fn delete_own_stores(tx: sql.Tx, execution_id: str, now: u64) needs { sql.Db } fails { sql.Error } {
+    for store in tx.query_as<StoreNameRow>(sql"SELECT name FROM stores WHERE id = $execution_id")? {
+        let _ = tx.exec(sql"DELETE FROM stores WHERE name = ${store.name} AND id = $execution_id")?
+        wake_waiters(tx, store_topic(StoreKey { name: store.name.clone(), id: execution_id.clone() }), now)?
+    }
+}
+
+@derive(sql.Row)
+priv struct TombstoneRow {
+    execution_id: str
+    workflow_id: str
+    status: Status
+    pruned_at: u64
+    sequence: u64
+}
+
+priv fn tombstone_of(e: ExecutionState) -> Option<Tombstone> {
+    let at = e.pruned_at ?? return .None
+    .Some(Tombstone {
+        execution_id: e.execution_id.clone(),
+        workflow_id: e.workflow_id.clone(),
+        terminal_status: e.status,
+        pruned_at: at,
+    })
+}
+
+priv fn read_pruned_page(request: PrunedRequest) -> PrunedPage needs { sql.Db } fails { ListRequestError, Infrastructure } {
+    let (limit, before) = page_bounds(request.limit, request.cursor)?
+    let filters: Vec<sql.Query> = [sql"sequence < $before", sql"pruned_at IS NOT NULL"]
+    if request.workflow_id is .Some(id) {
+        filters.push(sql"workflow_id = $id")
+    }
+    let rows = try {
+        sql"SELECT execution_id, workflow_id, status, pruned_at, sequence FROM executions ${sql.where_all(filters.view_of())} ORDER BY sequence DESC LIMIT ${limit + 1}".query_as<TombstoneRow>()?
+    } catch { e => fail storage_failed(e) }
+    let executions: Vec<Tombstone> = []
+    for i in 0..std.num.min(limit, rows.len()) {
+        let row = rows[i]
+        executions.push(Tombstone {
+            execution_id: row.execution_id.clone(),
+            workflow_id: row.workflow_id.clone(),
+            terminal_status: row.status,
+            pruned_at: row.pruned_at,
+        })
+    }
+    PrunedPage { executions, cursor: if rows.len() > limit { .Some("${rows[limit - 1].sequence}") } else { .None } }
+}

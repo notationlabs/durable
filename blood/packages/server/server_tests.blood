@@ -91,3 +91,58 @@ test "the routes serve the executions that a worker runs from the same file" {
         }
     }
 }
+
+/// Prunes everything that has ended, over another connection to the file.
+priv fn prune(file: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, durable.Infrastructure } {
+    let retain = durable.Retention { default: .{ completed: .Some(0), cancelled: .Some(0) } }
+    provide { durable_sqlite.File(file, .{}), durable.Clock.System, durable.Stored } { durable.Pruning.prune(retain, 100)?.pruned }
+}
+
+test "the routes show the tombstone of a pruned execution" {
+    provide { std.sys.Host, std.Log.Null } {
+        let dir = std.r#test.TempDir.with_prefix("durable-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = std.path.join(dir.path(), "test.db")
+        provide {
+            durable_sqlite.File(file, .{}),
+            durable.Clock.System,
+            durable.Stored,
+            Runtime,
+            durable_http.Trigger.Admit,
+            AllowAll,
+            durable_http.Routes(.{}),
+        } {
+            for id in ["g", "h"] {
+                assert post("trigger", "{\"executionId\":\"$id\",\"workflowId\":\"greet\",\"params\":{\"name\":\"Bo\"}}").starts_with("202 ")
+            }
+            assert post("trigger", "{\"executionId\":\"w\",\"workflowId\":\"waits\",\"params\":{}}").starts_with("202 ")
+            assert work(file)? == 3
+            assert prune(file)? == 2
+
+            let seen = post("poll", "{\"executionId\":\"g\"}")
+            assert seen.starts_with("200 {\"executionId\":\"g\",\"prunedAt\":")
+            assert seen.ends_with(",\"status\":\"pruned\",\"terminalStatus\":\"completed\",\"workflowId\":\"greet\"}")
+            // At once, although the wait could take longer.
+            assert post("wait", "{\"executionId\":\"g\"}") == seen
+            assert post("cancel", "{\"executionId\":\"g\",\"force\":true}") == seen
+            assert post("clear-divergence", "{\"executionId\":\"g\"}") == "200 {\"status\":\"not-diverged\"}"
+            let events = post("events", "{\"executionId\":\"g\"}")
+            assert events.starts_with("410 ") && events.contains("EXECUTION_PRUNED")
+
+            let again = "{\"executionId\":\"g\",\"workflowId\":\"greet\",\"params\":{\"name\":\"Bo\"}"
+            let refused = post("trigger", "$again}")
+            assert refused.starts_with("409 ") && refused.contains("EXECUTION_ID_CONFLICT")
+            let repeated = post("trigger", "$again,\"idempotent\":true}")
+            assert repeated.starts_with("409 ") && repeated.contains("EXECUTION_PRUNED")
+
+            let live = post("list", "{}")
+            assert live.contains("\"w\"") && !live.contains("\"g\"") && !live.contains("\"h\"")
+            assert post("list", "{\"status\":\"completed\"}") == "200 {\"executions\":[]}"
+            assert post("list", "{\"status\":\"pruned\",\"diverged\":true}") == "200 {\"executions\":[]}"
+            let first = post("list", "{\"status\":\"pruned\",\"limit\":1}")
+            assert first.contains("\"h\"") && !first.contains("\"g\"") && first.contains("\"cursor\":\"2\"")
+            let second = post("list", "{\"status\":\"pruned\",\"limit\":1,\"cursor\":\"2\"}")
+            assert second.contains("\"g\"") && !second.contains("cursor")
+        }
+    }
+}

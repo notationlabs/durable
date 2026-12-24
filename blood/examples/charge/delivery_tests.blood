@@ -58,7 +58,7 @@ priv layer Workflows: durable.Router needs { durable.Step, Payments } {
 /// Runs one execution for each of `amounts`, all for the same order. A second
 /// passes at a time, up to a quarter of an hour. Says how the executions ended and
 /// how long it took.
-priv fn play(amounts: Vec<u64>) -> str needs { durable.Executions, durable.Leases, durable.Router, durable.Clock.Control, std.Log } fails { durable.Infrastructure, durable.TriggerError } {
+priv fn play(amounts: Vec<u64>) -> str needs { durable.Executions, durable.Leases, durable.Router, durable.Clock.Control, std.Log } fails { durable.ExecutionPruned, durable.Infrastructure, durable.TriggerError } {
     for i in 0..amounts.len() {
         let _ = durable.Executions.trigger(durable.Trigger {
             workflow_id: "charge",
@@ -87,7 +87,7 @@ priv fn play(amounts: Vec<u64>) -> str needs { durable.Executions, durable.Lease
     "${std.text.join(said, " ")} after $seconds s"
 }
 
-priv fn ended(executions: u64) -> bool needs { durable.Executions } fails { durable.Infrastructure } {
+priv fn ended(executions: u64) -> bool needs { durable.Executions } fails { durable.ExecutionPruned, durable.Infrastructure } {
     for i in 0..executions {
         if durable.Executions.poll("$i")? is .Some(e) && e.outcome.is_none() {
             return false

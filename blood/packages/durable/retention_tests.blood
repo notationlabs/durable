@@ -1,0 +1,314 @@
+namespace durable
+
+// The guarantees that any storage has to give are cases of `durable_conformance`. These
+// tests are about the policy, the dispatcher, the workflow that joins, and SQLite.
+
+priv const KEEP_NONE: RetentionPolicy = RetentionPolicy { completed: .Some(0), failed: .Some(0), cancelled: .Some(0) }
+
+priv fn keep_none() -> Retention { Retention { default: KEEP_NONE.clone() } }
+
+priv fn ended_at(workflow_id: str, status: Status, at: u64) -> ExecutionState {
+    let e = ExecutionState.admitted("x", workflow_id, "{\"n\":1}", "{}", at)
+    e.status = status
+    e
+}
+
+test "a workflow's policy replaces the whole default" {
+    let retain = Retention {
+        default: .{ completed: .Some(10), failed: .Some(20) },
+        workflows: [
+            .{ workflow_id: "audit", policy: .{ completed: .Some(1_000) } },
+            .{ workflow_id: "audit", policy: KEEP_NONE.clone() },
+        ],
+    }
+    assert !ended_at("order", .Completed, 100).is_expired(retain, 109)
+    assert ended_at("order", .Completed, 100).is_expired(retain, 110)
+    assert !ended_at("order", .Failed, 100).is_expired(retain, 119)
+    assert ended_at("order", .Failed, 100).is_expired(retain, 120)
+    assert !ended_at("order", .Cancelled, 100).is_expired(retain, std.u64.MAX)
+    assert !ended_at("audit", .Completed, 100).is_expired(retain, 1_099)
+    assert ended_at("audit", .Completed, 100).is_expired(retain, 1_100)
+    assert !ended_at("audit", .Failed, 100).is_expired(retain, std.u64.MAX)
+}
+
+test "an active execution or a tombstone never expires, and a long period is no error" {
+    for status in [Status.Admitted, .Suspended] {
+        assert !ended_at("order", status, 0).is_expired(keep_none(), std.u64.MAX)
+    }
+    let forever = Retention { default: .{ completed: .Some(std.u64.MAX) } }
+    assert !ended_at("order", .Completed, 5).is_expired(forever, 1_000)
+
+    let e = ended_at("order", .Completed, 5)
+    e.lease_token = 3
+    e.prune(7)
+    assert e.lease_token == 3 && e.params.is_empty() && e.pruned_at == .Some(7)
+    assert !e.is_expired(keep_none(), 1_000)
+    assert !e.wake(8, 8) && !e.cancel(CancelRequest { force: true }, 8)
+    assert e.next_claim_at().is_none()
+}
+
+@derive(Workflow, Child)
+priv fn packs() -> u64 needs { Step } fails { Stopped } {
+    Step.delay(0)?
+    7
+}
+
+/// Joins the execution `target`, and replays the join after a wait.
+@derive(Workflow)
+priv fn follows(target: str) -> str needs { Step, Children } fails { Stopped } {
+    let found = try { "${packs.join(target)?}" } catch {
+        JoinError.Pruned { execution_id } => "$execution_id was pruned",
+        Stopped.Waiting => fail Stopped.Waiting,
+        Stopped.Cancelled => fail Stopped.Cancelled,
+        _ => "another problem",
+    }
+    Step.delay(100)?
+    found
+}
+
+priv layer PackWorkflows: Router needs { Step, Children } {
+    fn deliver(delivery: Delivery) -> RunOutcome fails { LeaseLost, Infrastructure } {
+        match delivery.workflow_id {
+            "packs" => packs.deliver(delivery)?,
+            "follows" => follows.deliver(delivery)?,
+            _ => unknown_workflow(delivery),
+        }
+    }
+}
+
+/// A worker on a database in memory, with a clock that the test moves.
+priv bundle PackWorker = {
+    std.sys.Clock.Fixed,
+    Random.Sequence,
+    std.Log.Null,
+    durable_sqlite.Memory,
+    Clock.Manual,
+    Stored,
+    Step.Live,
+    PackWorkflows,
+}
+
+priv fn trigger_as(id: str, workflow_id: str, params: str) needs { Executions } fails { TriggerError, Infrastructure } {
+    let _ = Executions.trigger(Trigger { workflow_id: workflow_id.clone(), params: params.clone(), execution_id: .Some(id.clone()) })?
+}
+
+priv fn result_of(id: str) -> str needs { Executions } fails { Infrastructure } {
+    let e = try { Executions.poll(id)? } catch {
+        ExecutionPruned { tombstone } => return "pruned at ${tombstone.pruned_at}",
+        Infrastructure { message } => fail Infrastructure { message },
+    }
+    let .Some(found) = e else { return "missing" }
+    if found.outcome is .Some(.Completed(result)) { result.clone() } else { found.status.as_str() }
+}
+
+test "a workflow gets a failure for a join of a pruned execution, also when it replays" {
+    provide { PackWorker } {
+        trigger_as("p", "packs", "{}")?
+        assert dispatch_due(.{})? == 1
+        assert Pruning.prune(keep_none(), 10)?.pruned == 1
+        trigger_as("f", "follows", follows.params("p"))?
+        assert dispatch_due(.{})? == 1
+        assert result_of("f")? == "suspended"
+        Clock.Control.advance(100)
+        assert dispatch_due(.{})? == 1
+        assert result_of("f")? == "\"p was pruned\""
+    }
+}
+
+test "the target of a join stays until the join is recorded" {
+    provide { PackWorker } {
+        trigger_as("p", "packs", "{}")?
+        let first = ClaimFilter { execution_ids: .Some(["f"]) }
+        trigger_as("f", "follows", follows.params("p"))?
+        assert dispatch_due(.{ filter: first.clone() })? == 1
+        assert dispatch_due(.{ filter: .{ execution_ids: .Some(["p"]) } })? == 1
+        assert Pruning.prune(keep_none(), 10)? == PruneResult { pruned: 0, failed: [] }
+        assert dispatch_due(.{ filter: first })? == 1
+        assert Pruning.prune(keep_none(), 10)?.pruned == 1
+        Clock.Control.advance(100)
+        assert dispatch_due(.{})? == 1
+        assert result_of("f")? == "\"7\""
+    }
+}
+
+test "the checker tries a target that was pruned, but not after a wait for it" {
+    provide { Checker } {
+        let first = explore(.{ crashes: 0, cancels: false }, { => follows.run("p") }, { _path, end =>
+            if end is .Done(text) && text.contains("pruned") { .Some("found") } else { .None }
+        })
+        assert first.text() == "found\n  join packs p -> it was pruned\n  100 ms pass"
+        check(.{ cancels: false }, { => follows.run("p") }, { path, _end =>
+            let story = std.text.join(path.story, "\n")
+            if story.contains("it still runs") && story.contains("it was pruned") { .Some("pruned while it was needed") } else { .None }
+        })
+    }
+}
+
+test "a late delivery of a pruned execution doesn't begin again" {
+    provide { durable_sqlite.Memory, Clock.Manual, Random.Sequence, Stored } {
+        trigger_as("x", "packs", "{}")?
+        let lease = Leases.claim_due(.{})?.deliveries[0].lease.clone()
+        let record = StepRecord { position: "1", kind: "call", request: "", attempt: 1, done: true, result: "ok:1", wake_at: .None }
+        let _ = Heap.write_step(lease, record)?
+        let _ = Executions.cancel("x", .{ force: true })?
+        assert Pruning.prune(keep_none(), 10)?.pruned == 1
+        assert (try Heap.read_steps("x")) is .Err(_)
+        let late: Option<StepRecord> = try Heap.write_step(lease, record)
+        assert late.is_none()
+        // An execution without steps, or an ID that was never used, has none.
+        assert Heap.read_steps("y")?.is_empty()
+    }
+}
+
+@derive(sql.Row)
+priv struct CountRow {
+    n: u64
+}
+
+priv fn rows_of(id: str) -> u64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT (SELECT count(*) FROM steps WHERE execution_id = $id) + (SELECT count(*) FROM waiters WHERE execution_id = $id OR topic = ${ended_topic(id)}) AS n".query_one<CountRow>()?.n
+}
+
+test "an execution that can't be pruned stays as it was, and doesn't stop the others" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, durable_sqlite.Memory, durable_db.Over, Clock.Manual, Random.Sequence, Stored, Step.Live, PackWorkflows } {
+        for id in ["a", "b", "c"] {
+            trigger_as(id, "packs", "{}")?
+        }
+        assert dispatch_due(.{})? == 3
+        let steps = rows_of("b")?
+        assert steps > 0
+        // The trigger fails after the tombstone was written.
+        sql.exec_script("CREATE TRIGGER broken BEFORE DELETE ON steps WHEN OLD.execution_id = 'b' BEGIN SELECT RAISE(ABORT, 'broken'); END;")?
+        let result = Pruning.prune(keep_none(), 10)?
+        assert result.pruned == 2 && result.failed.len() == 1 && result.failed[0].execution_id == "b"
+        assert result_of("b")? == "7" && rows_of("b")? == steps
+        assert result_of("a")? == "pruned at 0" && rows_of("a")? == 0
+
+        sql.exec_script("DROP TRIGGER broken;")?
+        assert Pruning.prune(keep_none(), 10)? == PruneResult { pruned: 1, failed: [] }
+        assert rows_of("b")? == 0
+    }
+}
+
+test "a file from a version without pruning gets the column, and its executions are pruned" {
+    provide { durable_sqlite.Memory, durable_db.Over, Clock.Manual, Random.Sequence } {
+        let old = TABLES.replace("next_claim_at INTEGER,\n        pruned_at INTEGER", "next_claim_at INTEGER")
+        assert !old.contains("pruned_at")
+        let _ = prepare_tables_from(old)?
+        let _ = sql"INSERT INTO executions (execution_id, workflow_id, params, context, status, result, admitted_at, updated_at, lease_token, unacknowledged, expired, detached) VALUES ('x', 'w', '{}', '{}', 'completed', '1', 0, 0, 1, 0, 0, 0)".exec()?
+        provide { Stored } {
+            assert result_of("x")? == "1"
+            assert Pruning.prune(keep_none(), 10)?.pruned == 1
+            assert result_of("x")? == "pruned at 0"
+        }
+        // The next process finds the column.
+        provide { Stored } { assert result_of("x")? == "pruned at 0" }
+    }
+}
+
+priv const CROWD: u64 = 60
+
+/// Triggers and ends `CROWD` executions with a step each.
+priv fn fill(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, TriggerError, LeaseLost, Infrastructure } {
+    provide { durable_sqlite.File(path, .{}), Clock.System, Stored } {
+        for i in 0..CROWD {
+            trigger_as("x$i", "packs", "{}")?
+        }
+        for d in Leases.claim_due(.{ limit: CROWD })?.deliveries {
+            let _ = Heap.write_step(d.lease, StepRecord { position: "1", kind: "call", request: "", attempt: 1, done: true, result: "ok:1", wake_at: .None })?
+            Leases.acknowledge(d.lease, .Completed("1"))?
+        }
+    }
+}
+
+/// Prunes until there is nothing left, and answers with the number of executions.
+priv fn prune_file(path: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Infrastructure } {
+    try {
+        provide { durable_sqlite.File(path, .{ busy_ms: 30_000 }), Clock.System, Stored } {
+            let count: u64 = 0
+            loop {
+                let result = Pruning.prune(keep_none(), 7)?
+                if !result.failed.is_empty() {
+                    fail Infrastructure { message: result.failed[0].message.clone() }
+                }
+                count += result.pruned
+                // Another connection can have pruned all that this one found.
+                if result.pruned == 0 && Executions.list(.{ limit: 1 })?.executions.is_empty() {
+                    break
+                }
+            }
+            count
+        }
+    } catch {
+        Infrastructure { message } => fail Infrastructure { message },
+        ListRequestError { message } => fail Infrastructure { message },
+        e => fail storage_failed(e),
+    }
+}
+
+test "several connections prune each execution once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "test.db")
+        fill(path)?
+        let counts = std.tasks.all_n(3, 3) { _ => try prune_file(path) }?
+        let total: u64 = 0
+        for n in counts {
+            total += n
+        }
+        assert total == CROWD
+        provide { durable_sqlite.File(path, .{}), Clock.System, Stored, durable_db.Over } {
+            assert Executions.list_pruned(.{ limit: 1_000 })?.executions.len() == CROWD
+            assert sql"SELECT count(*) FROM steps".scalar<i64>()? == 0
+        }
+    }
+}
+
+priv fn serve_packs(path: str, dispatcher: Dispatcher, task: u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { Infrastructure } {
+    try {
+        provide { durable_sqlite.File(path, .{}), Clock.System, Stored, Step.Live, PackWorkflows } { dispatcher.run(task) }
+    } catch {
+        Infrastructure { message } => fail Infrastructure { message },
+        e => fail storage_failed(e),
+    }
+}
+
+priv fn serve_all_packs(path: str, dispatcher: Dispatcher) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    let _ = std.tasks.all_n(dispatcher.tasks(), dispatcher.tasks()) { task => try serve_packs(path, dispatcher, task) }
+    false
+}
+
+/// Whether the execution is pruned within a minute.
+priv fn see_it_pruned(path: str, id: str) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        provide { durable_sqlite.File(path, .{}), Clock.System, Stored } {
+            trigger_as(id, "packs", "{}")?
+            for _ in 0..6_000 {
+                if result_of(id)?.starts_with("pruned") {
+                    return true
+                }
+                std.tasks.sleep(std.time.millis(10))?
+            }
+        }
+        false
+    } catch { _ => false }
+}
+
+test "a dispatcher prunes in the background, also what its filter leaves out" {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "test.db")
+        fill(path)?
+        let options = DispatcherOptions { concurrency: 1, filter: .{ execution_ids: .Some(["late"]) }, retain: .Some(keep_none()), prune_ms: 20 }
+        let dispatcher = Dispatcher.new(options)
+        assert dispatcher.tasks() == 3
+        let pruned = race { see_it_pruned(path, "late"), serve_all_packs(path, dispatcher) }
+        Dispatcher.close(move dispatcher)
+        assert pruned
+        provide { durable_sqlite.File(path, .{}), Clock.System, Stored } {
+            assert Executions.list(.{})?.executions.is_empty()
+        }
+    }
+}

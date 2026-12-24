@@ -112,7 +112,15 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 | `clearDivergence` | `durable.Executions.clear_divergence(id)` | Works |
 | Leases, fencing, redelivery delays, `DeliveryLimitError` | The same rules in `execution.blood` | Works |
 | No equivalent | A model of the lease protocol | Works |
-| Retention | Not in the runtime yet | Area H |
+| `retain` with `default` and `workflows` | `DispatcherOptions.retain`, a `durable.Retention` | Works |
+| `pruneExecutionStores` | `prune_own_stores` | Works |
+| `pruneInterval` | `DispatcherOptions.prune_ms` | Works |
+| `runtime.prune({ limit })` | `durable.Pruning.prune(retain, limit)` | Works. It prunes each execution in one write, so there is no `cleaned` |
+| The pruned view from `poll`, `wait`, `cancel` | The failure `durable.ExecutionPruned`, with the tombstone | Works |
+| `ExecutionPrunedError` | `durable.ExecutionPruned` | Works |
+| `list({ status: "pruned" })` | `durable.Executions.list_pruned(..)` | Works |
+| `EXECUTION_PRUNED` from an idempotent trigger | The same code | Works |
+| Upgrading a SQLite file | The same | Works |
 
 ## Children
 
@@ -127,7 +135,7 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 | `err.cause` of `JOINED_EXECUTION_FAILED` | The failures in the child's `fails` | Works |
 | `JOINED_EXECUTION_FAILED`, for a failure that isn't declared | `JoinError.Failed` | Works |
 | `JOINED_EXECUTION_CANCELLED`, `JOIN_TARGET_NOT_FOUND`, `JOIN_SELF` | `JoinError.Cancelled`, `.NotFound`, `.Itself` | Works |
-| `JOIN_TARGET_PRUNED` | None | Area H |
+| `JOIN_TARGET_PRUNED` | `JoinError.Pruned` | Works, and the checker tries it |
 | `INVALID_START_PARAMETERS` | The arguments of the function | Not needed |
 | `START_REQUEST_MISMATCH` | The same code, but it parks the execution | Works |
 | The parent in an execution view | `Execution.parent` | Works |
@@ -170,7 +178,8 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 |---|---|---|
 | `registerExecutionClientConformance` | `durable_conformance.executions(.{})` | Works. The cases for stores and child workflows are missing |
 | `registerReplayStabilityClientConformance` | `durable_conformance.replay(.{})` | Works. The cases for cancellation are missing |
-| `registerStoreClientConformance`, `registerEffectClientConformance`, `registerJoinClientConformance`, `registerCancellationClientConformance`, `registerRetentionClientConformance` | None | Missing. All but retention can be written now |
+| `registerStoreClientConformance`, `registerEffectClientConformance`, `registerJoinClientConformance`, `registerCancellationClientConformance` | None | Missing. They can be written now |
+| `registerRetentionClientConformance` | `durable_conformance.retention(.{})` | Works |
 | `create` | A loop in the test that opens the storage that `Suite.next` asks for | Works |
 | `createPeer` | The layer `Peer.Outer` | Works |
 | `restart` | `Suite.next` asks for the same storage again | Works. `Options.restarts` turns it off |

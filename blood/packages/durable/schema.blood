@@ -48,7 +48,8 @@ priv const TABLES: str = """
         parent_id TEXT,
         parent_position TEXT,
         detached INTEGER NOT NULL,
-        next_claim_at INTEGER
+        next_claim_at INTEGER,
+        pruned_at INTEGER
     );
     CREATE INDEX IF NOT EXISTS executions_next_claim ON executions(next_claim_at, execution_id);
     CREATE INDEX IF NOT EXISTS executions_workflow ON executions(workflow_id);
@@ -79,6 +80,9 @@ priv const TABLES: str = """
 /// Creates the tables that are missing. Several processes can do this at once.
 pub fn prepare_tables() -> bool needs { durable_db.Connection } fails { Infrastructure } {
     prepare_tables_from(TABLES)?
+    provide { durable_db.Over } {
+        try { prepare_pruning()? } catch { e => fail storage_failed(e) }
+    }
 }
 
 /// Runs a script of `CREATE ... IF NOT EXISTS` statements. A layer calls it for
@@ -127,7 +131,7 @@ priv fn to_json_text<T: std.Json>(value: Option<T>) -> Option<str> {
 }
 
 priv fn state_columns() -> sql.Query {
-    sql"execution_id, workflow_id, params, context, status, result, failure, admitted_at, updated_at, due_at, claimed_due_at, lease_token, lease_expires_at, unacknowledged, expired, redeliver_at, workflow_version, divergence, cancellation, parent_id, parent_position, detached"
+    sql"execution_id, workflow_id, params, context, status, result, failure, admitted_at, updated_at, due_at, claimed_due_at, lease_token, lease_expires_at, unacknowledged, expired, redeliver_at, workflow_version, divergence, cancellation, parent_id, parent_position, detached, pruned_at"
 }
 
 pub fn load_execution(tx: sql.Tx, execution_id: str) -> Option<ExecutionState> needs { sql.Db } fails { sql.Error } {
@@ -140,8 +144,17 @@ pub fn insert_execution(tx: sql.Tx, e: ExecutionState) -> bool needs { sql.Db } 
     inserted == 1
 }
 
+/// The rowid of an execution. `bsqlite` uses an index to find it, and scans the whole
+/// table for an `UPDATE` with any other condition. The table has every execution that
+/// there ever was, because tombstones stay.
+priv fn sequence_of(tx: sql.Tx, execution_id: str) -> u64 needs { sql.Db } fails { sql.Error } {
+    tx.scalar<u64>(sql"SELECT sequence FROM executions WHERE execution_id = $execution_id")?
+}
+
+/// The execution has to exist.
 pub fn save_execution(tx: sql.Tx, e: ExecutionState) needs { sql.Db } fails { sql.Error } {
-    let _ = tx.exec(sql"UPDATE executions SET status = ${e.status.as_str()}, result = ${e.result}, failure = ${to_json_text(e.failure)}, updated_at = ${e.updated_at}, due_at = ${e.due_at}, claimed_due_at = ${e.claimed_due_at}, lease_token = ${e.lease_token}, lease_expires_at = ${e.lease_expires_at}, unacknowledged = ${e.unacknowledged}, expired = ${e.expired}, redeliver_at = ${e.redeliver_at}, workflow_version = ${e.workflow_version}, divergence = ${to_json_text(e.divergence)}, cancellation = ${to_json_text(e.cancellation)}, next_claim_at = ${e.next_claim_at()} WHERE execution_id = ${e.execution_id}")?
+    let sequence = sequence_of(tx, e.execution_id)?
+    let _ = tx.exec(sql"UPDATE executions SET status = ${e.status.as_str()}, result = ${e.result}, failure = ${to_json_text(e.failure)}, updated_at = ${e.updated_at}, due_at = ${e.due_at}, claimed_due_at = ${e.claimed_due_at}, lease_token = ${e.lease_token}, lease_expires_at = ${e.lease_expires_at}, unacknowledged = ${e.unacknowledged}, expired = ${e.expired}, redeliver_at = ${e.redeliver_at}, workflow_version = ${e.workflow_version}, divergence = ${to_json_text(e.divergence)}, cancellation = ${to_json_text(e.cancellation)}, next_claim_at = ${e.next_claim_at()} WHERE sequence = $sequence")?
 }
 
 @derive(sql.Row)
@@ -248,6 +261,11 @@ pub fn wake_execution(tx: sql.Tx, execution_id: str, at: u64, now: u64) -> bool 
 
 /// The topic that is woken when an execution ends.
 pub fn ended_topic(execution_id: str) -> str { "execution:$execution_id" }
+
+/// The topic of the step that started an execution, until the start is recorded. It is
+/// never woken. It keeps the child from being pruned, because a delivery that repeats
+/// the step has to find it.
+pub fn started_topic(execution_id: str) -> str { "started:$execution_id" }
 
 /// Saves an execution that has just ended. Its own waiters go, and whoever waits
 /// for it wakes.

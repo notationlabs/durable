@@ -81,6 +81,51 @@ test "the suite finds a storage that loses what it stored" {
     }
 }
 
+/// Forgets who still needs an execution, because it clears the waits before it prunes.
+priv layer Hasty: durable.Pruning needs { durable.Pruning, durable_db.Connection } {
+    fn prune(retain: durable.Retention, limit: u64) -> durable.PruneResult fails { durable.Infrastructure } {
+        durable_db.Connection.exec_script("DELETE FROM waiters;") catch { e => fail durable.storage_failed(e) }
+        durable.Pruning.prune(retain, limit)?
+    }
+}
+
+/// Reads no steps where the runtime refuses.
+priv layer Forgetful: durable.Heap needs { durable.Heap } {
+    fn read_steps(execution_id: str) -> Vec<durable.StepRecord> fails { durable.Infrastructure } {
+        try { durable.Heap.read_steps(execution_id)? } catch { durable.Infrastructure { .. } => [] }
+    }
+    ..
+}
+
+test "the suite finds a storage that prunes what is still needed" {
+    provide { std.sys.Host, std.Log.Null } {
+        let suite = retention(.{ restarts: false })
+        while suite.next() is .Some(_) {
+            provide {
+                durable_sqlite.Memory,
+                durable.Clock.Manual,
+                durable.Stored,
+                durable.Stores.Stored,
+                durable.StoreSteps.Stored,
+                durable.Effects.Stored,
+                SqlWakes,
+                Hasty,
+                Forgetful,
+            } {
+                provide { Peer.Outer } { suite.run_retention() }
+            }
+        }
+        assert titles(suite) == [
+            "pruning: the steps are deleted, and a late delivery can't read or write any",
+            "pruning: executions that are kept don't use up the limit",
+            "keeping: an execution that waits for a deleted store wakes",
+            "keeping: a child stays until its parent has recorded the start",
+            "joins: a target stays until the join is recorded",
+            "joins: a target stays while a diverged execution waits for it",
+        ]
+    }
+}
+
 test "a case that didn't run is broken" {
     let suite = replay(.{})
     while suite.next().is_some() {}

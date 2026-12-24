@@ -11,6 +11,7 @@ priv const STORE_TABLES: str = """
         state TEXT NOT NULL,
         PRIMARY KEY (name, id)
     );
+    CREATE INDEX IF NOT EXISTS stores_id ON stores(id);
     """
 
 /// Keeps stores next to the executions of `Stored`, and creates the tables that are

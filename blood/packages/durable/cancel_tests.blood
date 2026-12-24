@@ -18,12 +18,12 @@ priv fn is_due(id: str) -> bool needs { Leases } fails { Infrastructure } {
     !Leases.claim_due(request)?.deliveries.is_empty()
 }
 
-priv fn seen(id: str) -> Execution needs { Executions } fails { Infrastructure } {
+priv fn seen(id: str) -> Execution needs { Executions } fails { ExecutionPruned, Infrastructure } {
     Executions.poll(id)? ?? fail Infrastructure { message: "$id is gone" }
 }
 
 /// The reason, the source, whether it was forced, and whether it was delivered.
-priv fn cancellation_text(id: str) -> str needs { Executions } fails { Infrastructure } {
+priv fn cancellation_text(id: str) -> str needs { Executions } fails { ExecutionPruned, Infrastructure } {
     let .Some(c) = seen(id)?.cancellation else { return "none" }
     "${c.reason ?? "-"} ${c.source ?? "-"} ${c.forced} ${c.delivered_at.is_some()}"
 }

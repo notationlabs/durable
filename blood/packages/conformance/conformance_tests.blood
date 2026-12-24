@@ -39,6 +39,23 @@ test "the runtime on a file keeps the guarantees for replay" {
     }
 }
 
+test "the runtime on a file keeps the guarantees for retention" {
+    provide { std.sys.Host, std.Log.Null } {
+        let dir = std.r#test.TempDir.with_prefix("durable-conformance")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let suite = retention(.{})
+        while suite.next() is .Some(n) {
+            let file = std.path.join(dir.path(), "$n.db")
+            provide { durable_sqlite.File(file, .{}), durable.Clock.Manual, durable.Stored, Peer.Outer } {
+                provide { durable_sqlite.File(file, .{}), durable.Stored, durable.Stores.Stored, durable.StoreSteps.Stored, durable.Effects.Stored, SqlWakes } {
+                    suite.run_retention()
+                }
+            }
+        }
+        suite.check()
+    }
+}
+
 test "the runtime in memory keeps the guarantees" {
     provide { std.sys.Host } {
         let first = executions(.{ restarts: false })
@@ -58,6 +75,19 @@ test "the runtime in memory keeps the guarantees" {
         }
         second.check()
         assert second.skipped().len() == 1
+    }
+}
+
+test "the runtime in memory keeps the guarantees for retention" {
+    provide { std.sys.Host, std.Log.Null } {
+        let suite = retention(.{ restarts: false })
+        while suite.next() is .Some(_) {
+            provide { durable_sqlite.Memory, durable.Clock.Manual, durable.Stored, durable.Stores.Stored, durable.StoreSteps.Stored, durable.Effects.Stored, SqlWakes } {
+                provide { Peer.Outer } { suite.run_retention() }
+            }
+        }
+        suite.check()
+        assert suite.skipped().len() == 1
     }
 }
 
