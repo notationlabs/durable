@@ -1,0 +1,189 @@
+namespace durable
+
+/// A service whose calls Durable records. It writes these layers:
+///
+/// - `<Service>.Recorded` goes in front of the real layer, and records each call.
+/// - `<Service>.Checked` replaces the real layer in `durable.check`.
+///
+/// It also writes `<Service>.<op>_count`, which says how many times a call has
+/// succeeded on a path of the checker.
+///
+/// `@durable.Activity(idempotent)` on an operation says that the other system
+/// recognises a repeated call, and answers it as it did the first time.
+@deriver(
+    derive_activity,
+    attrs: ActivityAttrs,
+    outputs: ["layer {T}.Recorded", "layer {T}.Checked", "fn {T}.{op}_count"],
+    uses: [
+        std.Option,
+        Journal,
+        Explorer,
+        Path,
+        with_arg,
+        ok_record,
+        unit_record,
+        failed_record,
+        failed_as,
+        revive,
+        keep,
+        own,
+        ask,
+        ok_outcomes,
+        unit_outcomes,
+        failed_outcomes,
+        count,
+    ],
+)
+pub trait Activity {}
+
+pub struct ActivityAttrs {
+    pub idempotent: bool = false
+}
+
+pub fn derive_activity(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { activity_items(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn activity_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let ops = match info.shape {
+        .Service { ops, .. } => ops,
+        _ => fail std.meta.Refused { field: "", reason: "this derive goes on a service" },
+    }
+    let b = std.meta.builder(s)
+    let service_ty = std.meta.named_ty(mut b, s.target)
+    let journal = std.meta.declared_use(s, "durable.Journal")?
+    let journal_ty = std.meta.named_ty(mut b, journal)
+    let explorer_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.Explorer")?)
+    let path_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.Path")?)
+
+    let recorded: Vec<std.meta.ImplFn> = []
+    let checked: Vec<std.meta.ImplFn> = []
+    let items: Vec<std.meta.Item> = []
+    for op in ops {
+        let name = op.sig.name.clone()
+        let failures: Vec<std.meta.Def> = []
+        let stops = false
+        for f in op.sig.fails {
+            if std.meta.def_info(s, f).path == "durable.Stopped" { stops = true } else { failures.push(f) }
+        }
+        if !stops {
+            fail std.meta.Refused { field: name, reason: "add `durable.Stopped` to its `fails`, so that Durable can stop the workflow at this call" }
+        }
+        let call_name = "${info.name}.$name"
+        let ret = op.sig.return_type
+        let is_unit = std.meta.ty_node(s, ret) is .Unit
+
+        let call = std.meta.str_lit(mut b, call_name)
+        let args: Vec<std.meta.CallArg> = []
+        for i in 0..op.sig.params.len() {
+            let p = op.sig.params[i]
+            let value = std.meta.param(mut b, i.to_u32())
+            call = generic_call(s, mut b, "durable.with_arg", [p.ty], [call, value])?
+            args.push(std.meta.CallArg { convention: p.convention, value })
+        }
+        let replay = op_call(mut b, journal, "replay", [std.meta.read_arg(call)])
+        let replayed = propagate(mut b, replay)
+
+        // Recorded: make the call, and keep its result or its failure.
+        let made = propagate(mut b, op_call(mut b, s.target, name, args))
+        let record = if is_unit {
+            generic_call(s, mut b, "durable.unit_record", [], [made])?
+        } else {
+            generic_call(s, mut b, "durable.ok_record", [ret], [made])?
+        }
+        let arms: Vec<std.meta.MatchArm> = []
+        for f in failures {
+            let failure_ty = std.meta.named_ty(mut b, f)
+            let failure_name = std.meta.str_lit(mut b, std.meta.def_info(s, f).name)
+            for (pat, value) in failure_patterns(s, mut b, f)? {
+                let failed = generic_call(s, mut b, "durable.failed_record", [failure_ty], [failure_name, value])?
+                arms.push(std.meta.arm(mut b, pat, failed))
+            }
+        }
+        if !arms.is_empty() {
+            record = std.meta.push_expr(mut b, .Try { body: record, arms, pass_on: true })
+        }
+        let kept = propagate(mut b, generic_call(s, mut b, "durable.keep", [], [call, record])?)
+        let first = some_or(s, mut b, replayed, kept)?
+        let recorded_body = answer(s, mut b, first, failures, ret, is_unit)?
+        recorded.push(std.meta.ImplFn { name: name.clone(), overflow: .Default, body: recorded_body })
+
+        // Checked: ask the checker which result to continue with.
+        let outcomes = if is_unit {
+            generic_call(s, mut b, "durable.unit_outcomes", [], [])?
+        } else {
+            generic_call(s, mut b, "durable.ok_outcomes", [ret], [])?
+        }
+        for f in failures {
+            let failure_ty = std.meta.named_ty(mut b, f)
+            let failure_name = std.meta.str_lit(mut b, std.meta.def_info(s, f).name)
+            outcomes = generic_call(s, mut b, "durable.failed_outcomes", [failure_ty], [failure_name, outcomes])?
+        }
+        let idempotent = std.meta.bool_lit(mut b, op_is_idempotent(op)?)
+        let asked = propagate(mut b, generic_call(s, mut b, "durable.ask", [], [call, idempotent, outcomes])?)
+        let chosen = some_or(s, mut b, replayed, asked)?
+        let checked_body = answer(s, mut b, chosen, failures, ret, is_unit)?
+        checked.push(std.meta.ImplFn { name: name.clone(), overflow: .Default, body: checked_body })
+
+        let path = std.meta.param(mut b, 0)
+        let counted_name = std.meta.str_lit(mut b, call_name)
+        items.push(.Fn {
+            name: "${info.name}.${name}_count",
+            params: [read_param("path", path_ty)],
+            return_type: std.meta.u64_ty(mut b),
+            needs: [],
+            overflow: .Default,
+            body: generic_call(s, mut b, "durable.count", [], [path, counted_name])?,
+        })
+    }
+    items.push(.Layer {
+        name: "${info.name}.Recorded",
+        params: [],
+        needs: [service_ty, journal_ty],
+        ops: recorded,
+    })
+    items.push(.Layer {
+        name: "${info.name}.Checked",
+        params: [],
+        needs: [journal_ty, explorer_ty],
+        ops: checked,
+    })
+    std.meta.items(b, items)
+}
+
+/// Turns a record back into a value, or raises the failure in it.
+priv fn answer(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    record: std.meta.Expr,
+    failures: Vec<std.meta.Def>,
+    ret: std.meta.Ty,
+    is_unit: bool,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let r = std.meta.local(mut b, "record")
+    let out = if is_unit {
+        std.meta.unit(mut b)
+    } else {
+        propagate(mut b, generic_call(s, mut b, "durable.revive", [ret], [r])?)
+    }
+    for f in failures {
+        let failure_ty = std.meta.named_ty(mut b, f)
+        let name = std.meta.str_lit(mut b, std.meta.def_info(s, f).name)
+        let is_it = generic_call(s, mut b, "durable.failed_as", [], [r, name])?
+        let value = propagate(mut b, generic_call(s, mut b, "durable.revive", [failure_ty], [r])?)
+        let raise = std.meta.push_expr(mut b, .Fail { value })
+        out = std.meta.if_expr(mut b, is_it, raise, out)
+    }
+    let str_ty = std.meta.push_ty(mut b, .Str)
+    std.meta.let_expr(mut b, "record", str_ty, record, out)
+}
+
+priv fn op_is_idempotent(op: std.meta.OpSig) -> bool fails { std.meta.Refused } {
+    for a in op.attrs {
+        if std.meta.has_attr(a.args, "idempotent")? {
+            return std.meta.attr_bool(a.args, "idempotent")?
+        }
+    }
+    false
+}

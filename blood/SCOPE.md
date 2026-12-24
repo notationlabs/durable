@@ -6,93 +6,136 @@ We should not translate the TypeScript API. In Durable for Blood, a workflow is 
 
 We should build this form first. A second form, where the author writes a transition function, is possible but should wait until someone needs it.
 
-The probes in this folder test the main ideas on Blood 0.0.19. [What the probes show](#what-the-probes-show) separates what we tested from what we only expect.
+The code in this folder is a prototype on Blood 0.0.19. [What we tested](#what-we-tested) separates what works from what we only expect.
 
-## Direct workflows
+| Folder | Contents |
+|---|---|
+| `packages/durable` | The derives, the journal and the checker |
+| `examples/orders` | An order with a refund, planted mistakes, and new versions of the workflow |
+| `examples/expense` | A claim with a manager's decision |
+| `probes/machine` | The second form, with a transition function |
 
-In TypeScript, a workflow is a generator, and the author wraps each action in a step with a key:
+## The programming model
 
-```ts
-const charge = yield* step.run("charge", () => payments.charge(orderId, 1200));
-const parcel = yield* step.run("courier", () => courier.book(orderId));
-```
+The author writes services, workflows and rules.
 
-In Blood, a function already declares the outside services that it uses, in `needs`. Durable can record calls at that boundary, so the workflow has no steps, no keys and no generator:
+### Services
+
+A service lists the calls that Durable records:
 
 ```blood
-@derive(direct.Workflow)
-pub fn place_order(
-    order: str,
-) -> str needs { Payments, Courier } fails { Declined, direct.Stopped } {
-    let charge = Payments.charge(order, 1200)?
-    let parcel = Courier.book(order)?
-    "$charge/$parcel"
+@derive(durable.Activity)
+pub service Payments {
+    @durable.Activity(idempotent)
+    fn charge(order: str, pence: u64) -> str fails { Declined, durable.Stopped }
+
+    @durable.Activity(idempotent)
+    fn refund(charge: str) fails { durable.Stopped }
 }
 ```
 
-A layer in front of each service does the recording:
+`idempotent` says that the payment provider recognises a repeated call, and answers it as it did the first time.
 
-```text
-place_order ──▶ Payments.Recorded ──▶ Payments (the real one)
-                       │
-                       ▼
-                    Journal
+The derive writes two layers. `Payments.Recorded` goes in front of the real service and records each call. `Payments.Checked` replaces the real service in a test.
+
+### Workflows
+
+A workflow is a function. It has no steps, no keys and no generator:
+
+```blood
+@derive(durable.Workflow)
+pub fn place_order(
+    order: str,
+) -> str needs { Payments, Courier } fails { Declined, Cancelled, durable.Stopped } {
+    let charge = Payments.charge(order, 1200)?
+    try { Courier.book(order)? } catch {
+        Lost {} => {
+            Payments.refund(charge)?
+            fail Cancelled {}
+        },
+        _ => ?,
+    }
+}
 ```
 
-1. The workflow calls `Payments.charge`.
-2. `Payments.Recorded` asks the journal for the next recorded call.
-3. If there is a record, the layer returns the recorded result or raises the recorded failure.
-4. If there is no record, the layer calls the real service, records the outcome and returns it.
+When the workflow calls `Payments.charge`:
 
-### What this gives us
+1. `Payments.Recorded` asks the journal for the next recorded call.
+2. If there is a record, the layer returns the recorded result or raises the recorded failure.
+3. If there is no record, the layer calls the real service, records the outcome and returns it.
+
+The derive writes `place_order.run`, which makes one delivery. It refuses a workflow that needs a host service:
+
+```text
+a workflow can't use `std.sys.Clock`, because a replay would get a different answer
+```
+
+### Rules
+
+A test tries every path through the workflow:
+
+```blood
+test "every order keeps the money rules" {
+    provide { durable.Checker, Payments.Checked, Courier.Checked } {
+        durable.check(.{ crashes: 2 }, { => place_order.run("42") }, { path, end =>
+            if Payments.charge_count(path) > 1 { .Some("charged twice") } else { .None }
+        })
+    }
+}
+```
+
+A workflow is deterministic, so the calls in its journal decide what it does next. The checker runs the workflow until it makes a new call. It then continues once for each result that the call can have, and once for a worker that dies before the result is recorded.
+
+The results come from the types. A failure in `fails` is a result, and an enum has a result for each variant. Text and numbers have an example value. `@derive(durable.Sample)` writes this for the author's own types.
+
+If a rule is broken, the test prints the shortest path that breaks it:
+
+```text
+kept the money
+  Payments.charge "42" 1200 -> "example"
+  Courier.book "42" -> Lost:{}
+```
+
+### New versions
+
+Executions can be in progress when new code is deployed. `durable.upgrade` tries a deploy at every point of every path through the old code. It then continues on the new code, with the same rules:
+
+```blood
+durable.upgrade(.{}, { => place_order.run("42") }, { => tries_again.run("42") }, { path, end => .. })
+```
+
+It reports new code that doesn't fit an old journal. It also finds mistakes that neither version has on its own. Here the new version tries the courier again before it refunds:
+
+```text
+sent a refunded order
+  Payments.charge "42" 1200 -> "example"
+  Courier.book "42" -> Lost:{}
+  Payments.refund "example" -> ok, then the worker dies
+  the new code is deployed
+  Courier.book "42" -> "example"
+```
+
+The old code has to be available to the test, so a team has to keep each version that still has executions. This check says that a change is unsafe. The author still needs a way to make it safe, such as a version or a patch, and we haven't designed that.
+
+### Compared with TypeScript
 
 | Problem in TypeScript | In Blood |
 |---|---|
 | A workflow can call `Date.now()` or `fetch`, and replay then gets a different answer | The code does not compile |
 | The author forgets `yield*`, or forgets to wrap an action in a step | There is no step to forget |
 | Custom error classes must be registered, or replay revives them as plain errors | Failures are typed, and are in the function's signature |
-| Some values that cannot be saved, such as class instances, are found only at runtime | The derive can require `std.Json` on each argument and result |
-| Tests need a test runtime | A test provides fake layers |
+| Some values that cannot be saved, such as class instances, are found only at runtime | The code does not compile without `std.Json` |
+| A deploy that breaks executions in progress is found after the deploy | A test can find it before the deploy |
 
-The compiler rejects a host service in two places. A function that reads the clock must say so in `needs`, and every caller must then say so too. The `Workflow` derive reads the list and refuses host services:
+### Limits
 
-```text
-a workflow can't use `std.sys.Clock`, because a replay would get a different answer
-```
-
-### What this does not solve
-
-- **At-least-once calls.** If the worker dies after a charge and before its record, the next delivery charges again. The probe has a test that shows this. A charge still needs the `lookup` and `perform` design of `step.effect`, which would be a different derive on the service.
-- **Changed code.** Without keys, a call is identified by its position and its operation. A new call in the middle of a workflow makes an execution in flight diverge, as it does in TypeScript today. We still need versions or patches.
-- **Stopping a delivery.** Blood has no generators, so a wait has to unwind the function. The probe uses a typed failure, `Stopped`. An author can catch it by mistake with `catch { _ => .. }`. The journal then refuses all further calls in that delivery, and the checker reports the mistake.
-
-## Checking a direct workflow
-
-A direct workflow is already a state machine. It is deterministic, so the calls in its journal decide what it does next. The checker uses the journal as the state:
-
-1. Run the workflow until it makes a call that has no record.
-2. Try each outcome that the call can have. Also try a worker that dies after the call took effect and before it was recorded.
-3. Run the workflow again from each of those journals.
-4. Check the author's rules after every choice.
-
-The author writes the workflow and the rules. For an order that forgets the refund, the checker prints the shortest path that breaks a rule:
-
-```text
-kept the money
-  Payments.charge: charged
-  Courier.book: lost
-```
-
-The workflow and its recording layers are the same code that a real run uses. Only the service behind the recording layer is replaced.
-
-The checker also reports a workflow that catches `Stopped`, and a workflow that diverges from its own journal.
-
-**Limits:**
-
-- Someone has to list the outcomes of each call. A derive could list the failures from `fails`, but successful results need example values.
-- A loop with no end has no full proof. The checker stops at a limit, and says that it found no mistake up to that number of calls.
-- Two different journals are two states, even if the workflow behaves the same after both. A long workflow with many outcomes will be slow to check. We have not measured this.
-- The rules are only checked against what the author listed. The checker does not test the code that calls the real service.
+- **At-least-once calls.** If the worker dies after a call and before its record, the next delivery makes the call again. The checker finds a workflow where that breaks a rule. A safe charge still needs the `lookup` and `perform` design of `step.effect`.
+- **`idempotent` is a claim.** Durable trusts the author. The real service must send an idempotency key, and Durable does not supply one yet.
+- **`durable.Stopped` is visible.** Blood has no generators, so a wait has to unwind the function with a failure. Each operation and workflow must list it. If a workflow catches it, the journal refuses all further calls and the checker reports the mistake.
+- **Hidden host services.** The derive refuses names that start with `std.`. It accepts a service of the author's own that reads the clock and is not an activity.
+- **Example values.** If a workflow branches on a number or on text, the author has to implement `durable.Sample` to supply values for each branch.
+- **Endless loops.** A loop with no end has no full proof. The checker says that it found no broken rule within its limits.
+- **Speed.** Each different history is a separate path. We have not measured a long workflow.
 
 ## Machine workflows
 
@@ -133,7 +176,7 @@ The author also writes the rules, such as "a cancelled order has no unrefunded c
 | Good for | Sequences of calls, loops, agents | Payments, orders, approvals, very long lives |
 | Resumes by | Replaying the journal | Loading the state |
 | A deploy can break | The order of calls | The shape of the state |
-| Checked by | Visiting every journal | Visiting every state |
+| Checked by | Trying every journal | Visiting every state |
 | A loop with no end | Checked up to a limit | Can be proved, if the states repeat |
 
 The machine form is not a replacement for the direct form. Most workflows read better as a function, and a transition function for a simple sequence is longer and harder to follow.
@@ -153,52 +196,42 @@ These parts of Durable carry over as designs. The code is new.
 | Child workflows | A service. A `linear` handle could make the compiler reject a parent that neither joins nor detaches a child |
 | Conformance suite | A `pkg/verify` model that each runtime is tested against |
 
-The lease protocol is the best first use of the model checker. It is small, it has real races, and the result also helps the TypeScript version. If the model finds a bad interleaving, we can add it to `packages/runtime-conformance`.
+The lease protocol is a good use of the model checker in Durable itself. It is small, it has real races, and the result also helps the TypeScript version. If the model finds a bad interleaving, we can add it to `packages/runtime-conformance`.
 
-## What the probes show
+## What we tested
 
-Run them with `blood test` in this folder. All of the tests pass on Blood 0.0.19.
+Run `blood test` in this folder. All of the tests pass.
 
-**Tested in `probes/direct`:**
+- An order with a refund keeps its rules on every path, with up to two crashes.
+- The checker finds a missing refund, and a payment that is not idempotent and is made twice.
+- The checker tries each variant of a decision, and each value of a field in it.
+- With the generated `Recorded` layers and fake services, a run that dies continues without repeating a recorded call. It repeats a call that was not recorded.
+- `durable.upgrade` finds calls in another order, a changed argument, and a retry that sends a refunded order. It accepts a new call at the end.
+- The transition function form finds the same kinds of mistake.
 
-- A workflow with no steps or keys replays its recorded calls after the worker dies.
-- A typed failure, `Declined`, is recorded and raised again on replay.
-- A worker that dies between a charge and its record charges twice.
-- The compiler refuses a function that reads the clock without declaring it, and the derive refuses a workflow that declares it. We ran these cases by hand, because code that does not compile cannot be a test here.
+We checked the messages of the derives by hand, because code that does not compile cannot be a test here.
 
-- The checker proves the rules of an order with a refund, with up to two crashes. It visited 26 states and 34 transitions.
-- The checker finds a missing refund, a charge that is not idempotent, and a workflow that catches `Stopped`.
-- A workflow that books couriers forever is reported as checked up to a limit, and not as proved.
+**Not tested:** calls in parallel, waits, stores, child workflows, SQLite, leases, and more than one worker.
 
-**Tested in `probes/machine`:**
-
-- The order workflow keeps its rules in every reachable state, with up to two worker crashes. The checker visited 138 states and 144 transitions.
-- If the order forgets the refund when the courier loses the parcel, the checker reports "kept the money".
-- If the charge is not idempotent, the checker reports "charged twice".
-- A small in-memory runner uses the same `on` function as the checker.
-
-**Not tested:**
-
-- Generating the recording layers. The probe's layers are written by hand. The Blood port of Notation generates layers with a derive, so we expect this to work.
-- Calls in parallel, waits, stores, SQLite, leases, and more than one worker.
-- Checking a workflow that has timers, signals or cancellation.
-
-**A limit that we found:** Blood 0.0.19 treats a clone of a generic value as a borrow, so the generic checker cannot copy the state itself. Each machine workflow has to supply a `snapshot` method that returns `s.clone()`. A derive could write it.
+**A limit of Blood that we found:** a clone of a generic value counts as a borrow of it. The transition function form needs a `snapshot` method in each workflow because of this. The main form does not, because its journal is not generic.
 
 ## Plan
 
-1. **Generate the layers.** Replace the recording and checking layers written by hand in the probe with a derive on the service. Decide how a record identifies its call, including its arguments.
-2. **Model the lease protocol** with claims, renewals, expiry, late writes and cancellation. Check that a worker with an old token cannot change an execution, and that an execution that is due is eventually claimed.
-3. **Build the in-memory runtime** with delays, retries and stores. Move the checker from the probe into the library.
-4. **Build the SQLite runtime** on `sql.sqlite`. First test whether its transactions and file locks are safe with several worker processes.
-5. **Add effects, branches and child workflows.**
-6. **Build the machine form**, if someone needs it, on the same leases and stores.
+First we finish the programming model:
 
-Step 1 is the point where we learn whether the direct form works in practice, so we should decide there whether to continue with it.
+1. **Waits.** Delays, deadlines, and messages from outside, with the checker trying each order in which they can arrive.
+2. **Safe changes.** A way to keep old behaviour for executions in progress, checked by `durable.upgrade`.
+3. **Exactly-once calls.** Durable supplies the idempotency key, and a service can look up an earlier call.
+4. **Branches and child workflows.** Each branch needs its own part of the journal.
+
+Then we build the runtime:
+
+5. **Model the lease protocol**, and check that a worker with an old token cannot change an execution.
+6. **Build the in-memory and SQLite runtimes.** First test whether `sql.sqlite` is safe with several worker processes.
 
 ## Open questions
 
-- Can a derive on a workflow check that each service in `needs` has a recording layer? The probe only refuses names that start with `std.`, so a service of the author's own that hides the clock is accepted.
+- Can a derive on a workflow check that each service in `needs` is an activity?
 - Can we find changed workflows from Blood's store? The compiler caches tests by a digest of the code that they reach. If a program can read that digest for a workflow, Durable could warn before a deploy that executions in flight run different code.
 - Should a Blood worker and a TypeScript worker share a SQLite file? That would need the same tables and the same value codec. I suggest that they do not share one at first.
 - Blood is at 0.0.19 and makes no compatibility promise before 1.0. We should pin a version, and expect to rewrite the derives, which use `std.meta`.

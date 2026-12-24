@@ -1,0 +1,88 @@
+namespace durable
+
+/// How a delivery of a workflow ended. `Failed` has the name of the failure.
+@derive(Eq)
+pub enum End<R> {
+    Done(R)
+    Failed(str)
+    Stopped
+}
+
+pub fn end_done<R>(move value: R) -> End<R> { .Done(move value) }
+
+pub fn end_failed<R>(name: str) -> End<R> { .Failed(name.clone()) }
+
+pub fn end_stopped<R>() -> End<R> { .Stopped }
+
+/// Marks a function as a workflow, and writes `<fn>.run`. It takes the same
+/// arguments, runs one delivery, and returns how that ended.
+///
+/// It refuses a function that needs a host service, such as the clock or the
+/// network, because a replay would get a different answer from it.
+@deriver(derive_workflow, outputs: ["fn {T}.run"], uses: [End, end_done, end_failed, end_stopped])
+pub trait Workflow {}
+
+pub fn derive_workflow(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { workflow_items(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn workflow_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let sig = match info.shape {
+        .Fn { sig, .. } => sig,
+        _ => fail std.meta.Refused { field: "", reason: "this derive goes on a function" },
+    }
+    let b = std.meta.builder(s)
+    let needs: Vec<std.meta.Ty> = []
+    for need in sig.needs {
+        let path = std.meta.def_info(s, need).path.clone()
+        if path.starts_with("std.") {
+            fail std.meta.Refused { field: "", reason: "a workflow can't use `$path`, because a replay would get a different answer" }
+        }
+        needs.push(std.meta.named_ty(mut b, need))
+    }
+    let args: Vec<std.meta.CallArg> = []
+    for i in 0..sig.params.len() {
+        args.push(std.meta.CallArg { convention: sig.params[i].convention, value: std.meta.param(mut b, i.to_u32()) })
+    }
+    let made = std.meta.fn_call(mut b, s.target, args)
+    if !sig.fails.is_empty() {
+        made = propagate(mut b, made)
+    }
+    let ret = sig.return_type
+    let body = generic_call(s, mut b, "durable.end_done", [ret], [])?
+    body = std.meta.push_expr(mut b, .Call {
+        callee: std.meta.declared_use(s, "durable.end_done")?,
+        type_args: [ret],
+        has_member: false,
+        member: "",
+        args: [std.meta.CallArg { convention: .Move, value: made }],
+    })
+    let arms: Vec<std.meta.MatchArm> = []
+    for f in sig.fails {
+        let failure = std.meta.def_info(s, f)
+        let name = std.meta.str_lit(mut b, failure.name)
+        let end = if failure.path == "durable.Stopped" {
+            generic_call(s, mut b, "durable.end_stopped", [ret], [])?
+        } else {
+            generic_call(s, mut b, "durable.end_failed", [ret], [name])?
+        }
+        for (pat, _) in failure_patterns(s, mut b, f)? {
+            arms.push(std.meta.arm(mut b, pat, end))
+        }
+    }
+    if !arms.is_empty() {
+        body = std.meta.push_expr(mut b, .Try { body, arms, pass_on: false })
+    }
+    let end_ty = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "durable.End")?, args: [ret] })
+    std.meta.items(b, [
+        .Fn {
+            name: "${info.name}.run",
+            params: sig.params.clone(),
+            return_type: end_ty,
+            needs,
+            overflow: .Default,
+            body,
+        },
+    ])
+}

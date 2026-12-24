@@ -1,0 +1,37 @@
+namespace durable
+
+// The functions that generated layers call. A record is `ok:` or the name of
+// the failure and `:`, and then the value as JSON.
+
+pub fn with_arg<T: std.Json>(call: str, arg: T) -> str {
+    "$call ${std.json.encode(arg)}"
+}
+
+pub fn ok_record<T: std.Json>(value: T) -> str {
+    "ok:${std.json.encode(value)}"
+}
+
+pub fn unit_record(_value: ()) -> str {
+    "ok:"
+}
+
+pub fn failed_record<E: std.Json>(name: str, error: E) -> str {
+    "$name:${std.json.encode(error)}"
+}
+
+pub fn failed_as(record: str, name: str) -> bool {
+    record.starts_with("$name:")
+}
+
+/// The value in a record. A value that the code can no longer read stops the
+/// delivery.
+pub fn revive<T: std.Json>(record: str) -> T fails { Stopped } {
+    let colon = record.find(":") ?? return fail Stopped {}
+    std.json.decode<T>(record[colon + 1..record.len()]) ?? fail Stopped {}
+}
+
+/// Records the result of a new call, and returns the record.
+pub fn keep(call: str, record: str) -> str needs { Journal } fails { Stopped } {
+    Journal.record(call, record)?
+    record.clone()
+}
