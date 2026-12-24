@@ -250,7 +250,7 @@ test "the runtime in memory keeps the guarantees for retention" {
 priv const TASKS: u64 = 4
 
 /// The tasks share a connection, as the threads of a worker do.
-priv fn enter_together(contest: Contest) needs { durable_db.Connection, std.sys.Random } fails { durable.Infrastructure } {
+priv fn enter_together(contest: Contest) needs { durable_db.Connection, std.sys.Clock, std.sys.Random } fails { durable.Infrastructure } {
     provide { durable.Clock.System, durable.Stored } { contest.enter() }
 }
 
@@ -258,11 +258,11 @@ test "tasks that share a connection share out the work" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("durable-conformance")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let contest = Contest.new(TASKS)
         provide { durable_sqlite.File(std.path.join(dir.path(), "contest.db"), .{}) } {
+            let contest = Contest.new(TASKS)
             let _ = std.tasks.all_n(TASKS, TASKS) { _ => try enter_together(contest) }
+            Contest.check(move contest)
         }
-        Contest.check(move contest)
     }
 }
 
@@ -281,7 +281,7 @@ test "several connections to a file share out the work" {
     }
 }
 
-priv fn enter_state_together(contest: StateContest) needs { durable_db.Connection, std.sys.Random } fails { durable.Infrastructure } {
+priv fn enter_state_together(contest: StateContest) needs { durable_db.Connection, std.sys.Clock, std.sys.Random } fails { durable.Infrastructure } {
     provide { durable.Clock.System, std.Log.Null, durable.Stored, durable.Stores.Stored, durable.StoreSteps.Stored, durable.Effects.Stored } { contest.enter() }
 }
 
@@ -289,11 +289,11 @@ test "tasks that share a connection share stores, effects and children" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("durable-conformance")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let contest = StateContest.new(TASKS)
         provide { durable_sqlite.File(std.path.join(dir.path(), "contest.db"), .{}) } {
+            let contest = StateContest.new(TASKS)
             let _ = std.tasks.all_n(TASKS, TASKS) { _ => try enter_state_together(contest) }
+            StateContest.check(move contest)
         }
-        StateContest.check(move contest)
     }
 }
 
