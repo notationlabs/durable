@@ -24,7 +24,8 @@ pub fn end_stopped<R>() -> End<R> { .Stopped }
 ///   returned, or raises its failure.
 ///
 /// It refuses a function that needs a host service, such as the clock or the
-/// network, because a replay would get a different answer from it.
+/// network, because a replay would get a different answer from it. It can't tell
+/// whether a service of the app is an activity.
 @deriver(
     derive_workflow,
     outputs: ["fn {T}.run", "fn {T}.deliver", "fn {T}.params", "fn {T}.result"],
@@ -70,8 +71,11 @@ priv fn workflow_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
     let needs: Vec<std.meta.Ty> = []
     let has_step = false
     for need in sig.needs {
-        assert_replayable(s, need)?
-        has_step = has_step || std.meta.def_info(s, need).path == "durable.Step"
+        let path = std.meta.def_info(s, need).path.clone()
+        if path.starts_with("std.") {
+            fail std.meta.Refused { field: "", reason: "a workflow can't use `$path`, because a replay would get a different answer" }
+        }
+        has_step = has_step || path == "durable.Step"
         needs.push(std.meta.named_ty(mut b, need))
     }
     let deliver_needs = needs.clone()
@@ -238,26 +242,4 @@ priv fn workflow_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
             body: result,
         },
     ])
-}
-
-/// Refuses a service that would answer differently in a replay. Every operation
-/// of an activity can stop the workflow, so a service without that isn't one.
-priv fn assert_replayable(s: std.meta.Schema, need: std.meta.Def) fails { std.meta.Refused } {
-    let service = std.meta.def_info(s, need)
-    if service.path.starts_with("std.") {
-        fail std.meta.Refused { field: "", reason: "a workflow can't use `${service.path}`, because a replay would get a different answer" }
-    }
-    if service.path.starts_with("durable.") {
-        return
-    }
-    let .Service { ops, .. } = service.shape else { return }
-    for op in ops {
-        let stops = false
-        for f in op.sig.fails {
-            stops = stops || std.meta.def_info(s, f).path == "durable.Stopped"
-        }
-        if !stops {
-            fail std.meta.Refused { field: "", reason: "a workflow can't use `${service.path}`, because Durable doesn't record it. Add `@derive(durable.Activity)` to it" }
-        }
-    }
 }
