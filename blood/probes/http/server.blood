@@ -5,14 +5,12 @@ namespace http_probe.server
 
 pub fn main() needs { std.sys.Env } {
     let port = std.num.parse_u64(std.os.args().get_cloned(0) ?? "0") ?? 0
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, durable.Shutdown.Never } {
         try {
             provide { durable_sqlite.Memory, FrozenClock, durable.Stored, durable_http.Trigger.Admit, OwnersOnly } {
                 run(port.to_u16())?
             }
         } catch {
-            std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("I/O error: $path"),
-            durable_http.BadRouteOptions { message } => std.sys.Stdio.eprintln(message),
             durable.Infrastructure { message } => std.sys.Stdio.eprintln(message),
         }
     }
@@ -34,26 +32,19 @@ layer OwnersOnly: durable_http.Observation {
 }
 
 fn run(port: u16) needs {
-    durable.Executions,
+    durable_http.Server,
     durable.Leases,
     durable.Pruning,
-    durable_http.Trigger,
-    durable_http.Observation,
-    std.sys.Net,
-    std.sys.Poll,
-    std.sys.Clock,
     std.sys.Stdio,
     std.tasks.Tasks,
-    std.Log,
-} fails { std.sys.IoError, durable_http.BadRouteOptions } {
+} fails { durable.Infrastructure } {
     let options = durable_http.RouteOptions { base_path: "/durable", max_wait: 300, poll_interval: 5 }
     scope {
         let worker = fork { deliver_all() }
         defer std.tasks.Task.cancel(move worker)
-        durable_http.serve_with_handle(options, http.ServerConfig { port }) { handle =>
-            std.sys.Stdio.write_out("listening ${handle.port()}\n") catch {
-                std.sys.IoError { .. } => handle.shutdown(),
-            }
+        durable_http.serve_with_port(options, http.ServerConfig { port }) { port =>
+            // `interop.ts` waits for this line, and stops if it doesn't come.
+            let _ = try std.sys.Stdio.write_out("listening $port\n")
         }?
     }
 }

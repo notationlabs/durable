@@ -5,6 +5,7 @@ priv bundle Server = {
     http.LiteralLookup,
     std.tasks.PoolTasks,
     std.Log.Null,
+    durable.Shutdown.Never,
     durable_sqlite.Memory,
     durable.Clock.Manual,
     durable.Stored,
@@ -12,24 +13,11 @@ priv bundle Server = {
     durable_http.Observation.Open,
 }
 
-priv fn run_server(ready: std.sync.Channel<http.ServerHandle>) needs {
-    durable.Executions,
-    durable_http.Trigger,
-    durable_http.Observation,
-    std.sys.Net,
-    std.sys.Poll,
-    std.sys.Clock,
-    std.Log,
-} {
-    durable_http.serve_with_handle(.{ base_path: "/durable" }, http.ServerConfig { drain_ms: 200 }) { handle =>
-        match ready.send(handle.share()) {
-            .Ok(_) => {},
-            .Err(.Closed { item }) => item.release(),
-            .Err(.Full { item }) => item.release(),
-        }
+priv fn run_server(ready: std.sync.Channel<u16>) needs { durable_http.Server } {
+    durable_http.serve_with_port(.{ base_path: "/durable" }, http.ServerConfig { drain_ms: 200 }) { port =>
+        let _ = ready.send(port)
     } catch {
-        durable_http.BadRouteOptions { message } => std.Log.error(message),
-        std.sys.IoError { path, .. } => std.Log.error("I/O error: $path"),
+        durable.Infrastructure { message } => std.Log.error(message),
     }
     std.sync.Channel.close(ready)
 }
@@ -44,17 +32,13 @@ priv fn end_export(id: str, outcome: durable.RunOutcome) needs { durable.Leases 
 test "an export is started, read and cancelled over HTTP" {
     let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     provide { Server, http.ClientFetch(config) } {
-        let ready: std.sync.Channel<http.ServerHandle> = std.sync.Channel.new(1)
-        defer std.sync.Channel.close_drain(move ready) { move left => left.release() }
+        let ready: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move ready)
         scope {
             let server = fork { run_server(ready) }
             defer std.tasks.Task.cancel(move server)
-            let handle = ready.recv()?
-            defer {
-                handle.shutdown()
-                handle.release()
-            }
-            let client = client_for_user("http://127.0.0.1:${handle.port()}/durable", "token-ada")
+            let port = ready.recv()?
+            let client = client_for_user("http://127.0.0.1:$port/durable", "token-ada")
 
             let id = start_export(client, "acme", "2026-11")?
             assert start_export(client, "acme", "2026-11")? == id

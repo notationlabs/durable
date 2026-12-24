@@ -2,12 +2,13 @@ namespace refused
 
 fn serve_without_a_policy() needs {
     durable.Executions,
+    durable.Shutdown,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
     std.Log,
-} fails { durable_http.BadRouteOptions, std.sys.IoError } {
+} fails { durable.Infrastructure } {
     provide { durable_http.Trigger.Admit } {
-        durable_http.serve_with_handle(.{ base_path: "/durable" }, http.ServerConfig { port: 8080 }) { _ => {} }?
+        durable_http.serve(.{ base_path: "/durable" }, http.ServerConfig { port: 8080 })?
     }
 }
