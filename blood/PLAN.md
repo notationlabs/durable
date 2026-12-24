@@ -67,7 +67,7 @@ An area is done when:
 
 1. Call `Step.begin(kind, request)?`. If it returns `.Settled(result)`, return that result.
 2. For `.Open(step)`, do the work. `step.position` identifies the step in the execution. `step.state` and `step.wake_at` are what the last attempt recorded.
-3. Call `Step.settle(step, result)?` to record the result. To wait, call `Step.hold(step, state, wake)?`, which records an attempt and ends the delivery. If a recorded wait isn't over, call `Step.suspend(step.wake_at)?`, which records nothing.
+3. If the result has to be stored together with a change of your own tables, call `Step.attempt(..)?`, store its lease and record in your transaction with `write_step`, and then call `Step.stored(..)?`. `store_steps.blood` does this. Otherwise call `Step.settle(step, result)?` to record the result. To wait, call `Step.hold(step, state, wake)?`, which records an attempt and ends the delivery. If a recorded wait isn't over, call `Step.suspend(step.wake_at)?`, which records nothing.
 4. If the runtime fails, call `Step.abort(message)?`. The delivery then has no outcome.
 
 `Step.begin` also raises a cancellation, so a kind of step needs no code for it. A step that writes to tables of its own gets the lease from `Step.lease()`, and calls `Step.lose()?` if another worker has the execution.
@@ -79,6 +79,7 @@ Put what the step needs from outside in a service. The runtime has a layer for i
 - The checker cancels the execution before each step, and after each record.
 - A delivery that waits with `Wake.Never` is made again after it has recorded something, because something else can wake it.
 - `Checker.Trial` has a clock. When a delivery waits, the checker moves the clock to the end of the wait.
+- A layer that has a state of its own keeps it as text in the service `World`. The checker goes back to the right state on each path, and gives it to the rules in `path.world`.
 - Add the layer to the bundle `durable.Checker` if every test needs it.
 
 ### Steps in branches
@@ -230,6 +231,28 @@ What the combinators of area G have to do:
 - `JOIN_TARGET_PRUNED` belongs to area H.
 - `std.sys.Random.Fixed` gives the same bytes to each call, so two executions without an ID get the same one. A test that starts children needs `durable.Random.Sequence`.
 
+### Stores
+
+The files are `store.blood` (the type), `store_steps.blood` (in a workflow), `stores.blood` (outside one), `stored_stores.blood` (SQLite) and `checked_stores.blood` (the checker).
+
+- **An operation reads, runs the closure, and writes if nothing has changed.** The write changes the store, wakes the waiters and stores the step record in one transaction. So a claim, a wait or a timeout is never recorded for a state that has changed. `store_model_tests.blood` shows that each of these checks is needed, including the one for the instance.
+- **A timeout is checked in the same way.** An item that is in the store when the timeout is recorded is seen. TypeScript doesn't check this, so there an update between the selector and the timeout record isn't seen.
+- **The checker needs to know what can change a store.** An app says so with a layer for `durable.Outside`, which calls the functions that it has outside the workflow. The checker tries each event before each operation on a store, during a wait, with its deadline and never. It runs an event as a whole, so it doesn't find a mistake in an event that reads and then writes.
+- **The checker finds the mistake in the last example of `waiting-on-state.md`.** A message that arrives between the timeout and the update that closes the conversation stays unread. `examples/conversation` has this mistake as a test, and a version without it. We should correct the TypeScript page.
+
+These differences from TypeScript come from the language:
+
+- A workflow has no clock, so a deadline is `.After(ms)`, counted from the first delivery that waits. `.At(time)` is for a time in the arguments.
+- `when` has two forms, because a condition and a value have different types. `take` has one closure, because it can change the state and return the item.
+- A workflow's `update` returns nothing, and `update_returning` returns what the closure does. `()` has no `std.Json`, and a package can't add it, so one function can't do both.
+- The type is the schema, so `StoreValidationError` has no equivalent. An updater that finds a problem leaves the state alone and returns a value that says so. Outside a workflow it can also raise a failure. In a workflow it can't, because the failure of a closure can't be recorded.
+- A state that no longer fits its type parks the workflow with the code `STORE_SCHEMA_CHANGED`. Outside a workflow it is an `Infrastructure` failure.
+- A struct field that is new needs a default, and the states that are stored already then get it.
+- The derive uses the path of the type as the name of the store. Renaming the type starts new stores, unless the attribute gives a name.
+- A workflow lists `durable.StoreSteps` in `needs`, and other code lists `durable.Stores`. The derive for workflows refuses `durable.Stores`, because its calls aren't recorded.
+- An operation on a missing store makes it in a write of its own. If the operation then fails, the store stays, in its first state.
+- A change that leaves the state equal doesn't wake anything, but counts as a version.
+
 ### HTTP
 
 The package is `packages/http`. [`probes/http/interop.ts`](probes/http/interop.ts) runs the real TypeScript SDK against a Blood server, and the Blood client against the real TypeScript routes.
@@ -248,6 +271,9 @@ The server differs from `createRoutes` in these ways:
 - If storage fails while a `/wait` is open, the response is `timed-out` with the last known view, and the error is logged. The status `200` was sent before the wait. The client repeats the request, and gets the `500` if storage still fails.
 - An open wait only sees an outcome when it next reads the execution, after `poll_interval` at most. The equivalent of passing `invoker` needs a signal from the runtime.
 - Middleware is a layer that wraps `Trigger` or `Observation`. A program that doesn't choose an `Observation` layer doesn't compile, so the startup warning isn't needed. A policy calls `Executions.get` instead of `load()`.
+- `packages/server` connects the routes to the runtime. `durable_sqlite.Connection` is a shareable service with one connection, and the layer `Over` makes a `sql.Db` of it wherever one is needed. Each operation of `durable_server.Runtime` provides `Over` and `durable.OpenStored`, which do nothing when they are provided. It is a package of its own, so that a program with only the HTTP client doesn't depend on SQLite.
+- `/cancel` answers `500` for an active execution of the runtime. `cancel_in_runtime` in `packages/server` is the place for area F.
+- The params of an execution have to be an object in the runtime. A trigger without params gets `{}`, and one with a list or a number gets `400`.
 - Policies and storage calls run on the server's only thread, so a slow call delays all requests.
 - The server closes the connection after each wait that it held open. It refuses a body larger than 1 MiB with `413`, unless `ServerConfig` says otherwise.
 - The client takes a workflow ID as text, and params as JSON. A typed client can be built on the workflow router.

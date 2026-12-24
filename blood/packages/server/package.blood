@@ -1,0 +1,13 @@
+/// The HTTP routes of `durable_http`, over the runtime of `durable` in SQLite.
+Package {
+    name: "durable_server"
+    version: "0.1.0"
+    test_caps: [.Env, .Fs, .Scheduler]
+    deps: [
+        Dep { name: "durable", caps: [.Clock] }
+        Dep { name: "durable_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "durable_sqlite", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}
