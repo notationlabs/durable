@@ -46,6 +46,14 @@ Workflows don't compile to WebAssembly yet, so Cloudflare support is blocked.
 - If that is solved, there is a second problem. A call from WebAssembly to JavaScript is synchronous, and `fetch` is not. The delivery could end at each call, let JavaScript make it, record the result and deliver again. This is untested.
 - The storage and the dispatcher would also need layers over the Durable Object's API. This is untested too.
 
+### Docs: how the pages are checked
+
+The pages are in `docs`, with the same names as in `/docs`. The page for retention is missing until area H is done.
+
+- Each page's examples are in `docs/code/<page>` or `examples`, and `blood test` runs them.
+- `bun docs/check.ts` checks that every code block on a page is still in the file that its title names. Run it after each change of an example.
+- `bun docs/check.ts refused quickstart` also checks that the wrong examples in `docs/refused` are refused with the message on the page, and that the quickstart prints what its page says.
+
 ## Done
 
 An area is done when:

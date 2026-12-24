@@ -141,7 +141,7 @@ This rule also applies to polling. See [Steps](./steps.md#polling).
 
 ## Traps
 
-A trap, such as an index outside a list, isn't a failure. It ends the whole program, and Durable delivers the execution again when its [lease]{term} expires. If it happens again and again, the execution fails with `DeliveryLimitError`. In TypeScript, an unexpected error in a worker only fails the workflow. See [Running a program](../environments/running-a-program.md#traps).
+A trap, such as an index outside a list, isn't a failure. It ends the whole program, and Durable delivers the execution again when its [lease]{term} expires. This has no limit, unless you set `max_expired_deliveries` on the dispatcher. The execution then fails with `DeliveryLimitError`. In TypeScript, an unexpected error in a worker only fails the workflow. See [Running a program](../environments/running-a-program.md#traps).
 
 ## Compared with TypeScript
 

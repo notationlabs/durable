@@ -26,7 +26,7 @@ priv fn run_server(ready: std.sync.Channel<http.ServerHandle>) needs {
             .Err(.Full { item }) => item.release(),
         }
     } catch {
-        e => std.Log.error("the server stopped"),
+        e => std.Log.error("the server stopped: $e"),
     }
     std.sync.Channel.close(ready)
 }
