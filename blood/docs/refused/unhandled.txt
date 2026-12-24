@@ -1,0 +1,1 @@
+`refused.InvalidContact` is not handled here — add `refused.InvalidContact` to this function's `fails { ... }` clause

@@ -1,0 +1,41 @@
+namespace introduction
+
+test "a new customer gets both emails" {
+    provide { durable.Checker, Email.Checked } {
+        durable.check(.{}, { => onboarding.run("ada@example.com") }, { path, end =>
+            if end is .Done(_) && Email.send_count(path) < 2 { .Some("forgot an email") } else { .None }
+        })
+    }
+}
+
+test "the tips come three days after the welcome" {
+    provide { durable.Checker, Email.Checked } {
+        durable.check(.{ crashes: 0 }, { => onboarding.run("ada@example.com") }, { path, end =>
+            if end is .Done(_) && (Email.send_count(path) != 2 || path.now != THREE_DAYS) {
+                .Some("didn't send both emails in time")
+            } else {
+                .None
+            }
+        })
+    }
+}
+
+priv layer Manager: durable.Outside needs { durable.Stores } {
+    fn events() -> Vec<str> { ["the manager approves"] }
+    fn happen(_event: str) fails { durable.Infrastructure } { approve_expense("7")? }
+}
+
+test "the employee gets an email only after the approval" {
+    provide { durable.Checker, durable.CheckedStores, Manager, Email.Checked } {
+        durable.check(.{}, { => expense.run("7", "ada@example.com") }, { path, end =>
+            let is_approved = if path.store<Approval>("7") is .Some(a) { a.approved } else { false }
+            if Email.send_count(path) > 0 && !is_approved {
+                .Some("sent an email without an approval")
+            } else if end is .Done(_) && Email.send_count(path) == 0 {
+                .Some("didn't send the email")
+            } else {
+                .None
+            }
+        })
+    }
+}

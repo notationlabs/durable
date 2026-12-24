@@ -1,0 +1,88 @@
+namespace executions
+
+priv layer Reports.Fake: Reports {
+    fn export(account_id: str, month: str) -> str fails { QuotaExceeded } {
+        if account_id == "big" {
+            fail QuotaExceeded { limit: 5 }
+        }
+        "https://example.com/$account_id/$month.csv"
+    }
+}
+
+priv layer Workflows: durable.Router needs { durable.Step, Reports } {
+    fn deliver(delivery: durable.Delivery) -> durable.RunOutcome fails { durable.LeaseLost, durable.Infrastructure } {
+        match delivery.workflow_id {
+            "export-report" => export_report.deliver(delivery)?,
+            _ => durable.unknown_workflow(delivery),
+        }
+    }
+}
+
+priv bundle Runtime = {
+    durable.Random.Sequence,
+    std.Log.Null,
+    durable_sqlite.Memory,
+    durable.Clock.Manual,
+    durable.Stored,
+    durable.Step.Live,
+    Reports.Fake,
+    Reports.Recorded,
+    Workflows,
+}
+
+/// Runs everything that is due, now and a second later.
+priv fn run_all() needs { durable.Leases, durable.Router, durable.Clock.Control, std.Log } fails { durable.Infrastructure } {
+    let _ = durable.dispatch_due(.{})?
+    durable.Clock.Control.advance(1_000)
+    let _ = durable.dispatch_due(.{})?
+}
+
+test "a second request gets the same export" {
+    provide { std.sys.Clock.Fixed, Runtime } {
+        let id = start_export("acme", "2026-11")?
+        assert id == "export:acme:2026-11" && get_export(id)? is .Active(.Admitted)
+        run_all()?
+        assert start_export("acme", "2026-11")? == id
+        assert get_export(id)? is .Ready(url) && url == "https://example.com/acme/2026-11.csv"
+        assert get_export("export:nobody")? is .NotFound
+    }
+}
+
+test "without idempotent, a second request with the same ID is refused" {
+    provide { std.sys.Clock.Fixed, Runtime } {
+        let _ = start_export("acme", "2026-11")?
+        let message = try {
+            let _ = durable.Executions.trigger(durable.Trigger {
+                workflow_id: "export-report",
+                execution_id: .Some("export:acme:2026-11"),
+                params: export_report.params("acme", "2026-11"),
+            })?
+            ""
+        } catch {
+            durable.TriggerError { code, message } => "${code.as_str()}: $message",
+            _ => ?,
+        }
+        assert message == "EXECUTION_ID_CONFLICT: Execution \"export:acme:2026-11\" already exists"
+    }
+}
+
+test "exports are listed from the newest, and a failure has its name" {
+    provide { std.sys.Clock.Fixed, Runtime } {
+        let _ = start_export("acme", "2026-11")?
+        let big = start_export("big", "2026-11")?
+        let late = start_export("late", "2026-11")?
+        let _ = cancel_export(late)?
+        run_all()?
+        assert [e.execution_id.clone() for e in list_exports()?] == [late.clone(), big.clone(), "export:acme:2026-11"]
+        assert [e.execution_id.clone() for e in failed_exports()?] == [big.clone()]
+        assert get_export(big)? is .Failed("QuotaExceeded") && get_export(late)? is .Cancelled
+    }
+}
+
+test "a wait ends when the export has" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, Runtime } {
+        let id = start_export("acme", "2026-11")?
+        run_all()?
+        assert is_exported(id)? && !is_exported("nobody")?
+    }
+}

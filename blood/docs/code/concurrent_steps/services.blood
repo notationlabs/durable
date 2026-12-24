@@ -1,0 +1,39 @@
+namespace concurrent_steps
+
+@derive(Eq, std.Json, durable.Sample)
+pub struct Order {
+    pub id: str
+    pub items: str
+    pub card: str
+    pub address: str
+}
+
+@derive(durable.Activity)
+pub shareable service Orders {
+    @durable.Activity(idempotent)
+    fn get(order_id: str) -> Order fails { durable.Stopped }
+}
+
+@derive(durable.Activity)
+pub shareable service Warehouse {
+    @durable.Activity(idempotent)
+    fn check_stock(items: str) -> bool fails { durable.Stopped }
+
+    @durable.Activity(idempotent)
+    fn release(order_id: str) fails { durable.Stopped }
+}
+
+@derive(durable.Activity)
+pub shareable service Fraud {
+    @durable.Activity(idempotent)
+    fn score(card: str) -> u64 fails { durable.Stopped }
+}
+
+@derive(durable.Activity)
+pub shareable service Courier {
+    @durable.Activity(idempotent)
+    fn quote(address: str) -> u64 fails { durable.Stopped }
+
+    @durable.Activity(idempotent)
+    fn cancel(order_id: str) fails { durable.Stopped }
+}

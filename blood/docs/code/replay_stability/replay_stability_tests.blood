@@ -1,0 +1,77 @@
+namespace replay_stability
+
+priv layer Shop: stability.Warehouse, stability.Payments {
+    fn reserve(_order: str) {}
+    fn charge(_order: str) {}
+    fn charge_with_tax(_order: str) {}
+}
+
+/// The code before the deploy, or after it.
+priv layer Workflows(is_new: bool): durable.Router needs { stability.Warehouse, stability.Payments, durable.Step } {
+    fn deliver(delivery: durable.Delivery) -> durable.RunOutcome fails { durable.LeaseLost, durable.Infrastructure } {
+        if is_new { stability.charges_tax.deliver(delivery)? } else { stability.place_order.deliver(delivery)? }
+    }
+}
+
+priv fn deliver(is_new: bool) -> u64 needs {
+    durable.Leases,
+    durable.Step,
+    stability.Warehouse,
+    stability.Payments,
+    std.Log,
+} fails { durable.Infrastructure } {
+    provide { Workflows(is_new) } { durable.dispatch_due(.{})? }
+}
+
+test "a diverged order is found, and runs again after its divergence is cleared" {
+    provide {
+        std.sys.Clock.Fixed,
+        durable.Random.Sequence,
+        std.Log.Null,
+        durable_sqlite.Memory,
+        durable.Clock.Manual,
+        durable.Stored,
+        durable.Step.Live,
+        Shop,
+        stability.Warehouse.Recorded,
+        stability.Payments.Recorded,
+    } {
+        let _ = durable.Executions.trigger(durable.Trigger {
+            workflow_id: "place-order",
+            execution_id: .Some("42"),
+            params: stability.place_order.params("42"),
+        })?
+        assert deliver(false)? == 1 && diverged_orders()?.is_empty()
+        assert clear_order("42")? is .Some(false) && clear_order("43")?.is_none()
+
+        durable.Clock.Control.advance(2 * 24 * 60 * 60_000)
+        assert deliver(true)? == 1
+        let found = diverged_orders()?
+        assert found.len() == 1 && found[0].status == .Suspended && found[0].divergence is .Some(d)
+            && d.code == "NONDETERMINISTIC_REPLAY"
+        assert deliver(false)? == 0
+
+        assert clear_order("42")? is .Some(true)
+        assert deliver(false)? == 1 && diverged_orders()?.is_empty()
+        assert durable.Executions.poll("42")? is .Some(e) && e.status == .Completed && e.workflow_version is .Some(2)
+    }
+}
+
+@derive(std.Json)
+priv struct NewDefault {
+    priv id: str
+    priv note: str = "none"
+    priv tag: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct NewField {
+    priv id: str
+    priv note: str
+}
+
+test "an old value fits a type with a new field only if the field has a default" {
+    let old = "{\"id\":\"res-42\"}"
+    assert std.json.decode<NewDefault>(old)?.note == "none"
+    assert (try std.json.decode<NewField>(old)).is_err()
+}

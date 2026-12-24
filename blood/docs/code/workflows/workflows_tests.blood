@@ -1,0 +1,80 @@
+namespace workflows
+
+priv layer Invoices.Fake: Invoices {
+    fn render_pdf(invoice_id: str) -> str { "https://example.com/$invoice_id.pdf" }
+}
+
+priv layer Mailer.Fake: Mailer {
+    fn send(_to: str, _attachment: str) {}
+}
+
+/// A log that a test can read.
+priv layer Lines(move lines: std.sync.Shared<std.sync.Mutex<Vec<str>>>): durable.Log {
+    fn info(message: str) { std.sync.Shared.with_mutex(lines) { mut l => l.push(message.clone()) } }
+    fn warn(_message: str) {}
+    fn error(_message: str) {}
+}
+
+test "a trigger gets a typed result, and the workflow gets the context" {
+    let lines = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move lines)
+    provide {
+        std.sys.Clock.Fixed,
+        durable.Random.Sequence,
+        std.Log.Null,
+        durable_sqlite.Memory,
+        durable.Clock.Manual,
+        durable.Stored,
+        durable.Step.Live,
+        Lines(lines.share()),
+        Invoices.Fake,
+        Invoices.Recorded,
+        Mailer.Fake,
+        Mailer.Recorded,
+        Workflows,
+    } {
+        let reminder = remind("ada@example.com", "user-7")?
+        let invoice = durable.Executions.trigger(durable.Trigger {
+            workflow_id: "send-invoice",
+            params: send_invoice.params("inv-42", "ada@example.com"),
+        })?
+        let lost = durable.Executions.trigger(durable.Trigger { workflow_id: "missing" })?
+        assert durable.dispatch_due(.{})? == 3
+
+        let reminded = durable.Executions.poll(reminder)? ?? fail durable.Infrastructure { message: "gone" }
+        assert reminded.outcome is .Some(o) && send_reminder.result(o)? == "$reminder was requested by user-7"
+        let sent = durable.Executions.poll(invoice.execution_id)? ?? fail durable.Infrastructure { message: "gone" }
+        assert sent.outcome is .Some(o) && send_invoice.result(o)? == Sent { sent_to: "ada@example.com" }
+        assert std.sync.Shared.with_mutex(lines) { mut l => l.clone() } == ["Sent invoice inv-42"]
+
+        let missing = durable.Executions.poll(lost.execution_id)? ?? fail durable.Infrastructure { message: "gone" }
+        assert missing.outcome is .Some(.Failed(f)) && f.name == "UnknownWorkflow"
+            && f.value == "{\"message\":\"No workflow registered for \\\"missing\\\"\"}"
+    }
+}
+
+test "without the layer Recorded, a replay sends the email again" {
+    let sent = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move sent)
+    provide { std.sys.Clock.Fixed, durable.Random.Sequence, std.Log.Null, durable_sqlite.Memory, durable.Clock.Manual, durable.Stored, durable.Step.Live, Unrecorded(sent.share()), Waits } {
+        let _ = durable.Executions.trigger(durable.Trigger { workflow_id: "waits", params: waits.params("ada@example.com") })?
+        let _ = durable.dispatch_due(.{})?
+        durable.Clock.Control.advance(1_000)
+        let _ = durable.dispatch_due(.{})?
+    }
+    assert std.sync.Shared.with_mutex(sent) { mut s => s.len() } == 2
+}
+
+@derive(durable.Workflow)
+priv fn waits(email: str) needs { Mailer, durable.Step } fails { durable.Stopped } {
+    Mailer.send(email, "a.pdf")?
+    durable.Step.delay(1_000)?
+}
+
+priv layer Unrecorded(move sent: std.sync.Shared<std.sync.Mutex<Vec<str>>>): Mailer {
+    fn send(to: str, _attachment: str) { std.sync.Shared.with_mutex(sent) { mut s => s.push(to.clone()) } }
+}
+
+priv layer Waits: durable.Router needs { Mailer, durable.Step } {
+    fn deliver(delivery: durable.Delivery) -> durable.RunOutcome fails { durable.LeaseLost, durable.Infrastructure } { waits.deliver(delivery)? }
+}

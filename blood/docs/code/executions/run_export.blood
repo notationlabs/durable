@@ -1,0 +1,19 @@
+namespace executions
+
+pub fn run_export(
+    account_id: str,
+    month: str,
+) -> str needs { durable.Executions, std.sys.Clock, std.tasks.Tasks } fails {
+    QuotaExceeded,
+    durable.NoResult,
+    durable.TriggerError,
+    durable.ExecutionPruned,
+    durable.Infrastructure,
+    std.tasks.Cancelled,
+} {
+    let outcome = durable.trigger_and_wait(durable.Trigger {
+        workflow_id: "export-report",
+        params: export_report.params(account_id, month),
+    })?
+    export_report.result(outcome)?
+}

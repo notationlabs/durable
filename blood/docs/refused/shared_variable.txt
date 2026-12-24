@@ -1,0 +1,1 @@
+call mutably borrows `reserved` while another argument also uses it

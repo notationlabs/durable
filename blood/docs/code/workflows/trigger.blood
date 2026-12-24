@@ -1,0 +1,10 @@
+namespace workflows
+
+pub fn remind(email: str, user: str) -> str needs { durable.Executions } fails { durable.TriggerError, durable.Infrastructure } {
+    let ack = durable.Executions.trigger(durable.Trigger {
+        workflow_id: "send-reminder",
+        params: send_reminder.params(email),
+        context: durable.with_param("{}", "requestedBy", user),
+    })?
+    ack.execution_id
+}

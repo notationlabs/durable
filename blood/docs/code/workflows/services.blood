@@ -1,0 +1,13 @@
+namespace workflows
+
+@derive(durable.Activity)
+pub service Invoices {
+    /// Returns the URL of the PDF.
+    @durable.Activity(idempotent)
+    fn render_pdf(invoice_id: str) -> str fails { durable.Stopped }
+}
+
+@derive(durable.Activity)
+pub service Mailer {
+    fn send(to: str, attachment: str) fails { durable.Stopped }
+}

@@ -1,0 +1,18 @@
+namespace steps
+
+@derive(durable.Activity)
+pub service Codes {
+    /// Returns a new random code.
+    fn create() -> str fails { durable.Stopped }
+    fn send(email: str, code: str) fails { durable.Stopped }
+    fn save(email: str, code: str) fails { durable.Stopped }
+}
+
+@derive(durable.Workflow)
+pub fn verify_email(email: str) needs { Codes, durable.Step } fails { durable.Stopped } {
+    let code = Codes.create()?
+
+    Codes.send(email, code)?
+    durable.Step.delay(60_000)?
+    Codes.save(email, code)?
+}

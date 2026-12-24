@@ -1,0 +1,5 @@
+Package {
+    name: "executions"
+    deps: [Dep { name: "durable", caps: [.Clock] }]
+    test_deps: [Dep { name: "durable_sqlite", caps: [.Clock, .Fs, .Stdio] }]
+}

@@ -1,0 +1,22 @@
+namespace stores
+
+@derive(Eq, std.Json)
+pub enum Role {
+    User
+    Assistant
+}
+
+@derive(Eq, std.Json)
+pub struct Message {
+    pub id: str
+    pub role: Role
+    pub text: str
+}
+
+@derive(durable.Store, std.Json)
+@durable.Store(name: "conversation")
+pub struct Conversation {
+    pub is_open: bool = true
+    pub inbox: Vec<Message> = []
+    pub messages: Vec<Message> = []
+}

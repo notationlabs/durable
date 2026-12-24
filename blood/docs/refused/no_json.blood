@@ -1,0 +1,11 @@
+namespace refused
+
+struct StockHold {
+    id: str
+    expires_at: u64
+}
+
+@derive(durable.Activity)
+service Stock {
+    fn reserve(sku: str) -> StockHold fails { durable.Stopped }
+}

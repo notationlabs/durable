@@ -1,0 +1,7 @@
+namespace introduction
+
+pub fn approve_expense(expense_id: str) needs { durable.Stores } fails { durable.Infrastructure } {
+    let approval = durable.Stores.store<Approval>(expense_id)
+
+    approval.update { mut state => state.approved = true }?
+}

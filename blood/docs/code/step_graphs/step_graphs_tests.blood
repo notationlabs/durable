@@ -1,0 +1,56 @@
+namespace step_graphs
+
+test "an order that is reserved is shipped" {
+    provide { durable.Checker, Warehouse.Checked, Courier.Checked } {
+        durable.check(.{}, { => reserve_and_ship.run("42") }, { path, end =>
+            if end is .Done(_) && Courier.ship_count(path) != 1 { .Some("didn't ship") } else { .None }
+        })
+    }
+}
+
+test "the server comes after what it depends on" {
+    provide { durable.Checker } {
+        durable.check(.{ crashes: 0 }, { => deploy_all.run() }, { path, _end =>
+            if deploy_resource.start_count(path) == 3 && deploy_resource.completed_count(path) < 2 {
+                .Some("deployed the server too early")
+            } else {
+                .None
+            }
+        })
+    }
+}
+
+/// What the second node does depends on whether `reserve` has returned.
+@derive(durable.Workflow)
+priv fn without_an_edge(
+    order_id: str,
+) needs { Warehouse, Courier, durable.Step, durable.Branches } fails { durable.Stopped } {
+    durable.Step.graph() { g =>
+        let reserved = false
+
+        let _ = g.node { =>
+            Warehouse.reserve(order_id)?
+            reserved = true
+        }?
+        let _ = g.node { =>
+            Courier.label(order_id)?
+            if reserved {
+                Courier.ship(order_id)?
+            } else {
+                Courier.postpone(order_id)?
+            }
+        }?
+    }?
+}
+
+test "the checker finds a missing edge" {
+    let report = provide { durable.Checker, Warehouse.Checked, Courier.Checked } {
+        durable.explore(.{ cancels: false }, { => without_an_edge.run("42") }, { _path, _end => .None })
+    }
+    assert report.text() == """
+        the workflow took another path when it was replayed
+          Courier.label "42" -> ok
+          Courier.postpone "42" -> ok
+          Warehouse.reserve "42" -> ok
+        """
+}

@@ -1,0 +1,12 @@
+namespace workflows
+
+@derive(durable.Workflow)
+pub fn send_reminder(
+    email: str,
+) -> str needs { Mailer, durable.Step } fails { durable.Stopped } {
+    let event = durable.Step.event()
+    let requested_by = event.text("requestedBy") ?? "nobody"
+
+    Mailer.send(email, "reminder.pdf")?
+    "${event.execution_id} was requested by $requested_by"
+}
