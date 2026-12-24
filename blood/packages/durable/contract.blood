@@ -94,7 +94,7 @@ pub struct Delivery {
 pub struct LeaseLost {}
 
 /// The step records of executions.
-pub service Heap {
+pub shareable service Heap {
     /// The latest attempt of each step, in the order in which the steps began.
     fn read_steps(execution_id: str) -> Vec<StepRecord> fails { Infrastructure }
     /// Stores an attempt and returns the stored one, which is an earlier write if
@@ -103,7 +103,7 @@ pub service Heap {
 }
 
 /// The time of the runtime, in milliseconds since the epoch.
-pub service Clock default Clock.System {
+pub shareable service Clock default Clock.System {
     fn now() -> u64
 }
 

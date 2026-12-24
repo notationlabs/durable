@@ -9,6 +9,9 @@ pub fn Step.delay(ms: u64) needs { Step } fails { Stopped } {
     if step.wake_at is .Some(at) && !step.is_due() {
         Step.suspend(.Some(at))?
     }
+    if step.wake_at.is_some() {
+        Step.give_way(step)?
+    }
     if step.state.is_none() && ms > 0 {
         Step.hold(step, "", .After(ms))?
     }

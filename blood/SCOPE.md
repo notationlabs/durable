@@ -15,6 +15,8 @@ The code in this folder is a prototype on Blood 0.0.19. [What we tested](#what-w
 | `examples/expense` | A claim with a manager's decision |
 | `examples/contact` | The Blood version of `syncContact` from the TypeScript docs, with its retry |
 | `examples/deploy` | The Blood version of `deploySite`, with a poll and a delay |
+| `examples/checkout` | The branches in the TypeScript docs: calls that run together, races and deadlines |
+| `examples/cloud` | The step graphs in the TypeScript docs |
 | `examples/stability` | The versions and patches of `placeOrder` from the TypeScript docs |
 | `probes/machine` | The second form, with a transition function |
 
@@ -75,6 +77,18 @@ When the workflow calls `Payments.charge`:
 3. If there is no record, the layer calls the real service, records the outcome and returns it.
 
 Waits, versions and patches are calls to `durable.Step`, such as `durable.Step.delay(60_000)?`.
+
+Branches run together, and return typed results:
+
+```blood
+let (in_stock, fraud, shipping) = durable.Step.all3(
+    { => Warehouse.check_stock(order)? },
+    { => Fraud.score(order)? },
+    { => Courier.quote("dhl", order)? },
+)?
+```
+
+`durable.Step.race2` returns the branch that finishes first, and `durable.Step.graph` runs nodes that depend on each other. The calls are made at the same time, on threads. A workflow with branches lists `durable.Branches` in `needs`, and its services are declared with `pub shareable service`.
 
 The derive writes `place_order.deliver`, which makes a delivery for a worker, and `place_order.run`, which does so for the checker. It refuses a workflow that needs a host service:
 
@@ -204,7 +218,7 @@ These parts of Durable carry over as designs. The code is new.
 | Dispatcher | `std.tasks`, with `Tasks.Deterministic` in tests |
 | `step.delay`, `when`, `take` | Operations on a `Time` service and on store services |
 | `step.effect` | A derive for services that can look up an earlier call |
-| `step.all`, `step.race` | A Durable combinator. Position is not a stable identity when calls run in parallel, so each branch needs its own part of the journal |
+| `step.all`, `step.race`, `step.dag` | Done, in `branches.blood`. Each branch has its own positions, below that of the combinator |
 | Child workflows | A service. A `linear` handle could make the compiler reject a parent that neither joins nor detaches a child |
 | Conformance suite | A `pkg/verify` model that each runtime is tested against |
 
@@ -225,7 +239,9 @@ We checked the messages of the derives by hand, because code that does not compi
 
 - Delays, retries, versions and patches work in deliveries on an in-memory heap, and in the checker.
 
-**Not tested:** calls in parallel, stores, child workflows, SQLite, leases, and more than one worker.
+- Calls in branches overlap in real time, and a delivery after a crash repeats only the calls without a record.
+
+**Not tested:** stores, child workflows, SQLite, leases, and more than one worker.
 
 **A limit of Blood that we found:** a clone of a generic value counts as a borrow of it. The transition function form needs a `snapshot` method in each workflow because of this. The main form does not, because its journal is not generic.
 

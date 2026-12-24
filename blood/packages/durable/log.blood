@@ -2,7 +2,7 @@ namespace durable
 
 /// Logging from a workflow. A line is logged again on every delivery that
 /// reaches it.
-pub service Log {
+pub shareable service Log {
     fn info(message: str)
     fn warn(message: str)
     fn error(message: str)
