@@ -128,29 +128,38 @@ priv layer Workflows(tally: std.sync.Mutex<Tally>): durable.Router needs { Work,
     }
 }
 
+/// Runs one task of the dispatcher on the connection that all of them share.
 priv fn serve(
+    dispatcher: durable.Dispatcher,
+    tally: std.sync.Mutex<Tally>,
+    task: u64,
+) needs { durable_db.Connection, std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.Log } fails { durable.Infrastructure } {
+    provide {
+        durable.Clock.System,
+        durable.Stored,
+        durable.Step.Live,
+        durable.Branches.Live,
+        Work.Idle,
+        Work.Recorded,
+        durable.StoreSteps.Stored,
+        durable.Effects.Stored,
+        Bank.Idle,
+        Bank.Recorded,
+        Workflows(tally),
+    } {
+        dispatcher.run(task)
+    }
+}
+
+/// Runs one task on a connection of its own, as each process has one.
+priv fn serve_alone(
     file: str,
     dispatcher: durable.Dispatcher,
     tally: std.sync.Mutex<Tally>,
     task: u64,
 ) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { durable.Infrastructure } {
     try {
-        provide {
-            durable_sqlite.File(file, .{}),
-            durable.Clock.System,
-            durable.Stored,
-            durable.Step.Live,
-            durable.Branches.Live,
-            Work.Idle,
-            Work.Recorded,
-            durable.StoreSteps.Stored,
-            durable.Effects.Stored,
-            Bank.Idle,
-            Bank.Recorded,
-            Workflows(tally),
-        } {
-            dispatcher.run(task)
-        }
+        provide { durable_sqlite.File(file, .{}) } { serve(dispatcher, tally, task)? }
     } catch {
         durable.Infrastructure { message } => fail durable.Infrastructure { message },
         e => fail durable.storage_failed(e),
@@ -159,13 +168,22 @@ priv fn serve(
 
 priv fn serve_all(
     file: str,
+    shares: bool,
     dispatcher: durable.Dispatcher,
     tally: std.sync.Mutex<Tally>,
 ) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
-    let ended = std.tasks.all_n(dispatcher.tasks(), dispatcher.tasks()) { task => try serve(file, dispatcher, tally, task) }
-    match move ended {
-        .Ok(_) => "the dispatcher stopped",
-        .Err(e) => e.message.clone(),
+    try {
+        if shares {
+            provide { durable_sqlite.File(file, .{}) } {
+                let _ = std.tasks.all_n(dispatcher.tasks(), dispatcher.tasks()) { task => try serve(dispatcher, tally, task) }?
+            }
+        } else {
+            let _ = std.tasks.all_n(dispatcher.tasks(), dispatcher.tasks()) { task => try serve_alone(file, dispatcher, tally, task) }?
+        }
+        "the dispatcher stopped"
+    } catch {
+        durable.Infrastructure { message } => message.clone(),
+        e => durable.storage_failed(e).message.clone(),
     }
 }
 
@@ -208,13 +226,14 @@ priv fn run(
     params: str,
     count: u64,
     workers: u64,
+    shares: bool = true,
 ) -> Measured needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { durable.Infrastructure, durable.TriggerError, sql.Error } {
     let began = std.sys.Clock.now()
     trigger_all(file, workflow, params, count)?
     let triggered = std.sys.Clock.now()
     let tally: std.sync.Mutex<Tally> = std.sync.Mutex.new(Tally {})
     let dispatcher = durable.Dispatcher.new(.{ concurrency: workers })
-    let said = race { wait_for(tally, count), serve_all(file, dispatcher, tally) }
+    let said = race { wait_for(tally, count), serve_all(file, shares, dispatcher, tally) }
     durable.Dispatcher.close(move dispatcher)
     let t = std.sync.Mutex.into_inner(move tally)
     if !said.is_empty() {
@@ -332,6 +351,8 @@ priv fn measure(
         let m = run(file, "chain", chain.params(1), 200, 10)?
         say("burst: trigger, $label", per_s(200, m.trigger_ms), "triggers/s")
         say("burst: 1 step, 10 at a time, $label", per_s(200, m.run_ms), "executions/s")
+        let alone = run(file, "chain", chain.params(1), 100, 4, false)?
+        say("burst: 1 step, 4 connections, $label", per_s(100, alone.run_ms), "executions/s")
         let three = run(file, "chain", chain.params(3), 100, 10)?
         say("burst: 3 steps, 10 at a time, $label", per_s(100, three.run_ms), "executions/s")
     }
