@@ -264,7 +264,7 @@ pub fn list_exports() -> Vec<durable.Execution> needs { durable.Executions } fai
 | `limit` | The size of a page. The default is `50`, and the maximum is `1000` |
 | `cursor` | Continues after the page that returned it |
 
-An execution that starts after the first page isn't in the later pages. A wrong limit or cursor raises `durable.ListRequestError`.
+An execution that starts after the first page isn't in the later pages. A larger limit counts as `1000`. A limit of `0` or a cursor that Durable didn't return raises `durable.ListRequestError`.
 
 For example, this function finds the latest failures:
 

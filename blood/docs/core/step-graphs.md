@@ -208,7 +208,7 @@ pub fn reserve_and_ship(
 
 ::
 
-When `reserve` returns later, Durable runs the workflow again from the top. `reserved` is then `true`, so the second node calls `ship` at the position where `postpone` is recorded. The delivery [diverges](./replay-stability.md#divergence), and Durable parks the execution. TypeScript doesn't notice this, and runs `ship` too.
+When `reserve` returns later, Durable runs the workflow again from the top. `reserved` is then `true`, so the second node calls `ship` at the position where `postpone` is recorded. The delivery [diverges](./replay-stability.md#divergence), and Durable parks the execution. TypeScript parks it too, because replay doesn't reach the recorded `postpone`.
 
 The compiler accepts both graphs. The [checker](./testing.md) finds the missing edge, because it tries each order in which the calls can return. It doesn't need a rule for this:
 

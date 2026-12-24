@@ -38,8 +38,13 @@ function findLines(lines: string[], wanted: string[], from: number): number {
   return -1;
 }
 
-function isExcerpt(file: string, code: string): boolean {
-  const lines = trimmedLines(readFileSync(file, "utf8"));
+/// The texts between `"""` in a test, which are the reports that it expects.
+function expectedTexts(source: string): string[] {
+  return source.split('"""').filter((_, i) => i % 2 === 1);
+}
+
+function isExcerpt(source: string, code: string): boolean {
+  const lines = trimmedLines(source);
   let at = 0;
   let part: string[] = [];
   for (const line of [...trimmedLines(code), "// ..."]) {
@@ -52,6 +57,11 @@ function isExcerpt(file: string, code: string): boolean {
     part = [];
   }
   return true;
+}
+
+function sources(file: string, language: string): string[] {
+  const source = readFileSync(file, "utf8");
+  return language === "text" && file.endsWith(".blood") ? expectedTexts(source) : [source];
 }
 
 function checkPage(page: string) {
@@ -70,7 +80,7 @@ function checkPage(page: string) {
     const line = text.slice(0, match.index).split("\n").length;
     const file = title && dirs.map((dir) => join(dir, title)).find((path) => existsSync(path));
     if (!file) problems.push(`${name}:${line} has code without a file: ${label ?? "no title"}`);
-    else if (!isExcerpt(file, code!)) problems.push(`${name}:${line} differs from ${file.slice(workspace.length + 1)}`);
+    else if (!sources(file, language!).some((source) => isExcerpt(source, code!))) problems.push(`${name}:${line} differs from ${file.slice(workspace.length + 1)}`);
   }
 
   for (const [, target] of text.matchAll(/\]\((\.[^)#]*)(?:#[^)]*)?\)/g)) {

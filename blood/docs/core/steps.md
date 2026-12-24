@@ -171,7 +171,7 @@ pub fn verify_email(email: str) needs { Codes, durable.Step } fails { durable.St
 
 ::
 
-[Workflows](./workflows.md#services-that-a-workflow-can-t-use) shows the message of the compiler, and what the compiler can't find.
+[Workflows](./workflows.md#forbidden-services) shows the message of the compiler, and what the compiler can't find.
 
 A workflow with [concurrent steps](./concurrent-steps.md) runs from the top several times in the same delivery, once for each result. Code outside steps therefore runs more often there.
 
