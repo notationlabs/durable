@@ -91,7 +91,7 @@ Mailer.send(email, "reminder.pdf")?
 
 ::
 
-### Services that a workflow can't use
+### Forbidden services
 
 The result of the clock, a random number or a file can be different in each delivery. The compiler refuses a workflow that uses the services of the standard library for them:
 

@@ -30,12 +30,9 @@ The worker can die or lose its [lease]{term} after the customer is charged, but 
 The [checker](./testing.md) finds this path. Its report shows what happened:
 
 ```text [external_effects_tests.blood]
-test "the checker finds a customer who is charged twice" {
-    let report = provide { durable.Checker, Payments.Checked } {
-        durable.explore(.{}, { => unsafe_checkout.run("42", 1200) }, { path, _end =>
-            if Payments.charge_count(path) > 1 { .Some("charged twice") } else { .None }
-        })
-    }
+charged twice
+  Payments.charge "42" 1200 -> "example", then the worker dies
+  Payments.charge "42" 1200 -> "example"
 ```
 
 ## Defining an effect
@@ -144,13 +141,10 @@ Durable prevents a double execution only if the external system gives these guar
 The marks `idempotent` and `strict` don't change how Durable runs the effect. They tell the checker what it can rely on. Without them, the checker shows you how the customer can be charged twice. This is its report for a lookup that isn't strict and a payment that isn't idempotent:
 
 ```text [charge/unsafe_tests.blood]
-    if charges > 1 { .Some("charged twice") } else { .None }
-}
-
-test "a lookup that can't see a recent payment yet leads to a second one" {
-    let report = provide { durable.Checker, Slow.Checked } {
-        durable.explore(.{}, { => charge_slow.run("42") }, { path, _end => twice(Slow.charge_count(path)) })
-    }
+charged twice
+  Slow.charge "42" -> 1, then the worker dies
+  Slow.find "acme:slow:order-42" -> not made, because it can't see it yet
+  Slow.charge "42" -> 1
 ```
 
 > [!WARNING]

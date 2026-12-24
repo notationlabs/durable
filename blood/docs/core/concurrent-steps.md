@@ -153,7 +153,7 @@ The variable `reserved` is safe here for these reasons:
 - That branch sets it after a recorded step, so a replay sets it again.
 - The other code reads it only after `all2` has ended.
 
-Another branch must not read the variable. Which value it finds would depend on the call that returns first, and Durable doesn't record that. TypeScript can't detect this mistake. In Blood, `all2` and `race2` with such branches don't compile:
+Another branch must not read the variable. Which value it finds would depend on the call that returns first, and Durable doesn't record that. In TypeScript, such a branch compiles, and you notice the mistake when an execution runs. In Blood, `all2` and `race2` with such branches don't compile:
 
 ::dont[The second branch reads a variable that the first one can still change]
 
