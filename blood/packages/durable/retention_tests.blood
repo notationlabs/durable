@@ -137,7 +137,7 @@ test "the checker tries a target that was pruned, but not after a wait for it" {
             if end is .Done(text) && text.contains("pruned") { .Some("found") } else { .None }
         })
         assert first.text() == "found\n  join packs p -> it was pruned\n  100 ms pass"
-        check(.{ cancels: false }, { => follows.run("p") }, { path, _end =>
+        check(.{ crashes: 0, cancels: false }, { => follows.run("p") }, { path, _end =>
             let story = std.text.join(path.story, "\n")
             if story.contains("it still runs") && story.contains("it was pruned") { .Some("pruned while it was needed") } else { .None }
         })
@@ -192,7 +192,7 @@ test "an execution that can't be pruned stays as it was, and doesn't stop the ot
 
 test "a file from a version without pruning gets the column, and its executions are pruned" {
     provide { durable_sqlite.Memory, durable_db.Over, Clock.Manual, Random.Sequence } {
-        let old = TABLES.replace("next_claim_at INTEGER,\n        pruned_at INTEGER", "next_claim_at INTEGER")
+        let old = std.text.join([line.clone() for line in TABLES.lines() if !line.contains("pruned_at")], "\n").replace("next_claim_at INTEGER,", "next_claim_at INTEGER")
         assert !old.contains("pruned_at")
         let _ = prepare_tables_from(old)?
         let _ = sql"INSERT INTO executions (execution_id, workflow_id, params, context, status, result, admitted_at, updated_at, lease_token, unacknowledged, expired, detached) VALUES ('x', 'w', '{}', '{}', 'completed', '1', 0, 0, 1, 0, 0, 0)".exec()?
