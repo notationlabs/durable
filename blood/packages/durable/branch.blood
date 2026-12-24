@@ -176,25 +176,36 @@ pub fn Group.note(mut g: Group, why: Wait) {
     }
 }
 
+/// The branch that the step at `position` is in. The step has to be inside the group.
+pub fn Group.branch_at(g: Group, position: str) -> u64 {
+    let start = g.step.position.len() + 1
+    let end = position.find_from(".", start) ?? position.len()
+    std.num.parse_u64(position[start..end]) ?? 0
+}
+
 /// The order in which a run enters the branches. The branch that failed comes
 /// first, so that its failure is the one that is raised. A branch of a race
 /// whose delay gave way comes last.
 pub fn Group.arrange(mut g: Group, progress: Progress) {
+    let failed: Option<u64> = if g.decision is .Some(d) && d.how is .Failed { .Some(d.index) } else { .None }
     let late: Vec<u64> = []
     g.order = []
-    if g.decision is .Some(d) && d.how is .Failed {
-        g.order.push(d.index)
+    if failed is .Some(index) {
+        g.order.push(index)
     }
+    let can_be_late = g.combinator is .Race && !progress.gave_way.is_empty()
     for i in 0..g.size {
-        if g.order.contains(i) {
+        if failed == .Some(i) {
             continue
         }
-        let prefix = g.prefix(i)
-        if g.combinator is .Race && progress.gave_way.any({ p => p.starts_with(prefix) }) {
-            late.push(i)
-        } else {
-            g.order.push(i)
+        if can_be_late {
+            let prefix = g.prefix(i)
+            if progress.gave_way.any({ p => p.starts_with(prefix) }) {
+                late.push(i)
+                continue
+            }
         }
+        g.order.push(i)
     }
     for i in late {
         g.order.push(i)

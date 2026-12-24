@@ -18,7 +18,7 @@ pub struct ExecutionState {
     pub params: str
     pub context: str
     pub status: Status
-    /// The JSON that a completed execution returned.
+    /// What a completed execution returned, as in `RunOutcome.Completed`.
     pub result: Option<str>
     pub failure: Option<Failure>
     pub admitted_at: u64

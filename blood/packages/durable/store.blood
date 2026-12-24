@@ -89,7 +89,11 @@ pub fn StoredState.is_missing(s: StoredState) -> bool { s.instance.is_empty() }
 
 /// Whether nothing has changed the store between the two reads.
 pub fn StoredState.is_same(a: StoredState, b: StoredState) -> bool {
-    a.instance == b.instance && a.version == b.version
+    a.is_at(b.instance, b.version)
+}
+
+priv fn StoredState.is_at(s: StoredState, instance: str, version: u64) -> bool {
+    s.instance == instance && s.version == version
 }
 
 /// What to do to a store that hasn't changed since it was read.
@@ -120,7 +124,7 @@ pub struct StoreChanged {
 }
 
 priv fn changed_since<T>(s: Snapshot<T>, found: StoredState) -> Option<StoreChanged> {
-    if s.instance == found.instance && s.version == found.version {
+    if found.is_at(s.instance, s.version) {
         return .None
     }
     .Some(StoreChanged {

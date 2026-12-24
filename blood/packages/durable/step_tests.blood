@@ -13,14 +13,12 @@ priv fn went(
     history: std.sync.Shared<std.sync.Mutex<History>>,
     now: u64,
     body: Body,
-    hand_over_at: Option<u64> = .None,
     cancellation: Option<Cancellation> = .None,
 ) -> Went {
     std.sync.Shared.with_mutex(history) { mut h => h.now = now }
     provide { History.Store(history.share()), Step.Live } {
         let delivery = delivery_of("workflow", "{}")
         delivery.context = "{\"by\":\"user-7\",\"n\":1}"
-        delivery.hand_over_at = hand_over_at
         delivery.cancellation = cancellation.clone()
         Step.start(delivery)
         let log: Vec<str> = []
@@ -192,10 +190,10 @@ test "a cancellation ends a wait, and the cleanup goes on over several deliverie
     let h = std.sync.Shared.new_mutex<History>(History.new())
     defer std.sync.Shared.release_mutex(move h)
     assert went(h, 0, .CleansUp).log == ["a runs", "received false", "stopped"]
-    let second = went(h, 40, .CleansUp, .None, request_delivered(.None))
+    let second = went(h, 40, .CleansUp, request_delivered(.None))
     assert second.log == ["a was ok:", "received false", "received true", "undo a runs", "stopped"]
     assert wakes_at(second.ending, 90)
-    let third = went(h, 90, .CleansUp, .None, request_delivered(.Some(40)))
+    let third = went(h, 90, .CleansUp, request_delivered(.Some(40)))
     assert third.log == ["a was ok:", "received false", "received true", "undo a was ok:", "stopped"]
     assert third.ending is .Ran
 }
@@ -204,24 +202,16 @@ test "a cancellation goes past a delay that is over" {
     let h = std.sync.Shared.new_mutex<History>(History.new())
     defer std.sync.Shared.release_mutex(move h)
     went(h, 0, .Waits)
-    assert went(h, 100, .Waits, .None, request_delivered(.None)).log == ["a was ok:", "stopped"]
+    assert went(h, 100, .Waits, request_delivered(.None)).log == ["a was ok:", "stopped"]
     assert [r.cancelled for r in records(h)] == [false, false, true]
 }
 
 test "a cancellation doesn't change the answer of a patch" {
     let h = std.sync.Shared.new_mutex<History>(History.new())
     defer std.sync.Shared.release_mutex(move h)
-    assert went(h, 0, .PatchTwice, .None, request_delivered(.None)).log == ["stopped"]
+    assert went(h, 0, .PatchTwice, request_delivered(.None)).log == ["stopped"]
     assert [r.kind.clone() for r in records(h)] == ["patch", "call"]
     assert [r.cancelled for r in records(h)] == [false, true]
-}
-
-test "a delivery hands over after one step" {
-    let h = std.sync.Shared.new_mutex<History>(History.new())
-    defer std.sync.Shared.release_mutex(move h)
-    let first = went(h, 1000, .Waits, .Some(5))
-    assert first.log == ["a runs", "stopped"] && wakes_at(first.ending, 1000)
-    assert records(h).len() == 1
 }
 
 test "branches have their own positions, and one can wait while another runs" {

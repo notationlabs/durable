@@ -163,6 +163,8 @@ pub shareable service Step {
     fn give_way(step: OpenStep) fails { Stopped }
     /// Parks the execution, because the code doesn't fit what is recorded.
     fn diverge(code: str, message: str) fails { Stopped }
+    /// Whether the execution has recorded a step.
+    fn has_records() -> bool
     /// Ends the delivery without an outcome, because the runtime failed.
     fn abort(message: str) fails { Stopped }
     /// Ends the delivery, because another worker has the execution.
@@ -277,8 +279,6 @@ priv struct Replay {
     priv progress: Progress = Progress {}
     /// How many calls have returned in this delivery.
     priv returns: u64 = 0
-    /// Whether a step without a result has begun in this delivery.
-    priv progressed: bool = false
     /// Set when the whole delivery is over, whatever the other threads do.
     priv fatal: Option<Ending> = .None
     /// How many calls of branches are made on threads at once. With 0, a branch
@@ -329,12 +329,17 @@ priv fn Replay.focus(mut r: Replay) {
     }
 }
 
-/// Starts to replay from the first step.
-priv fn Replay.restart(mut r: Replay) {
+/// Starts to replay from the first step. With `only`, the run is for that call.
+priv fn Replay.restart(mut r: Replay, only: Option<Plan>) {
     let fresh = Run { returns: r.returns }
-    for record in r.records {
-        fresh.expected.insert(record.position.clone())
+    // Turn 0 checks that every recorded step is reached. A run for one call leaves most of
+    // them out, and has to stay cheap, because there is one for each call.
+    if only.is_none() {
+        for record in r.records {
+            fresh.expected.insert(record.position.clone())
+        }
     }
+    fresh.only = only.clone()
     r.run = move fresh
 }
 
@@ -414,6 +419,9 @@ priv fn Replay.first_unreached(r: Replay, position: str) -> Option<str> {
 
 /// Takes the steps below `prefix` as asked for.
 priv fn Replay.pass_over(mut r: Replay, prefix: str) {
+    if r.run.expected.is_empty() {
+        return
+    }
     for record in r.records {
         if record.position.starts_with(prefix) {
             r.run.expected.remove(record.position)
@@ -498,12 +506,7 @@ priv fn Replay.begin(mut r: Replay, now: u64, kind: str, request: str, has_branc
                 r.pause(.Until(wake_at))?
             }
         }
-        let hand_over_at = r.delivery.hand_over_at ?? std.u64.MAX
-        if r.progressed && hand_over_at <= now && !r.progress.is_flying(position) {
-            r.pause(.Until(.Some(now)))?
-        }
     }
-    r.progressed = true
     .Open(move step)
 }
 
@@ -616,7 +619,7 @@ priv fn Replay.before_call(mut r: Replay, step: OpenStep) fails { Stopped } {
     // Another thread can have recorded the step since this run asked for it. The next
     // run finds the record.
     let is_new = r.next_attempt(step.position) == step.attempt
-    if is_new && !r.progress.is_flying(step.position) && r.progress.flying.len() < r.threads && r.has_place() {
+    if is_new && r.progress.flying.len() < r.threads && !r.progress.is_flying(step.position) && r.has_place() {
         r.progress.flying.push(Flying { position: step.position.clone(), reads: false })
         r.plans.push(Plan { position: step.position.clone(), skipped: r.run.skipped.clone() })
     }
@@ -705,7 +708,12 @@ priv fn Replay.open_group(
     } else {
         group.is_ending = r.is_marked(position) || r.is_cancelling()
     }
-    group.arrange(r.progress)
+    // The other branches of a graph can have values that the call needs.
+    if r.run.only is .Some(plan) && group.decision.is_none() && !(combinator is .Graph) {
+        group.order = [group.branch_at(plan.position)]
+    } else {
+        group.arrange(r.progress)
+    }
     move group
 }
 
@@ -976,10 +984,7 @@ priv fn Replay.finish(mut r: Replay, now: u64, failure: Option<str>) -> Ending {
 
 priv fn Replay.start_turn(mut r: Replay, turn: u64) {
     r.focus()
-    r.restart()
-    if turn > 0 {
-        r.run.only = .Some(r.plans[turn - 1].clone())
-    }
+    r.restart(if turn > 0 { .Some(r.plans[turn - 1].clone()) } else { .None })
 }
 
 priv fn Replay.end_turn(mut r: Replay, now: u64, turn: u64, record: str) -> Turn {
@@ -1049,7 +1054,7 @@ pub layer Step.Live: Step needs { Heap, Clock } {
         for i in 0..fresh.records.len() {
             fresh.found.insert(fresh.records[i].position.clone(), i)
         }
-        fresh.restart()
+        fresh.restart(.None)
         std.sync.Shared.with_mutex(state) { mut r => std.mem.swap(mut r, mut fresh) }
     }
 
@@ -1176,6 +1181,10 @@ pub layer Step.Live: Step needs { Heap, Clock } {
             let position = r.last_position()
             r.diverge(now, code, position, message)?
         }
+    }
+
+    fn has_records() -> bool {
+        std.sync.Shared.with_mutex(state) { mut r => !r.records.is_empty() }
     }
 
     fn abort(message: str) fails { Stopped } {

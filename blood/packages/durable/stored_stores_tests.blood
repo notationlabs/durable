@@ -129,7 +129,7 @@ test "an update wakes the workflow that waits for it" {
 
         Stores.store<Queue>("q").update { mut q => q.is_open = false }?
         assert dispatch_due(.{})? == 1
-        assert answer_of("x")? == "null"
+        assert answer_of("x")? == ""
         put_item("q", "b")?
         assert dispatch_due(.{})? == 0
     }
@@ -143,7 +143,7 @@ test "several changes before a delivery wake a workflow once" {
         put_item("q", "b")?
         Stores.store<Queue>("q").update { mut q => q.is_open = false }?
         assert dispatch_due(.{})? == 1
-        assert answer_of("x")? == "null"
+        assert answer_of("x")? == ""
     }
 }
 
@@ -212,7 +212,7 @@ test "deleting a store wakes the workflows that wait for it" {
         assert Stores.list<Queue>()? == ["q"]
         Stores.store<Queue>("q").update { mut q => q.is_open = false }?
         assert dispatch_due(.{})? == 1
-        assert answer_of("x")? == "null"
+        assert answer_of("x")? == ""
     }
 }
 

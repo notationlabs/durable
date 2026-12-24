@@ -12,11 +12,21 @@ priv fn waits() needs { durable.Step } fails { durable.Stopped } {
     durable.Step.delay(1_000_000)?
 }
 
+@derive(durable.Workflow)
+priv fn finds_none() -> Option<str> {
+    .None
+}
+
+@derive(durable.Workflow)
+priv fn returns_nothing() {}
+
 priv layer Workflows: durable.Router needs { durable.Step } {
     fn deliver(delivery: durable.Delivery) -> durable.RunOutcome fails { durable.LeaseLost, durable.Infrastructure } {
         match delivery.workflow_id {
             "greet" => greet.deliver(delivery)?,
             "waits" => waits.deliver(delivery)?,
+            "finds-none" => finds_none.deliver(delivery)?,
+            "returns-nothing" => returns_nothing.deliver(delivery)?,
             _ => durable.unknown_workflow(delivery),
         }
     }
@@ -64,6 +74,13 @@ test "the routes serve the executions that a worker runs from the same file" {
             assert work(file)? == 1
             let ended = post("poll", "{\"executionId\":\"g\"}")
             assert ended.contains("\"completed\"") && ended.contains("Ada greets Bo")
+
+            for id in ["finds-none", "returns-nothing"] {
+                let _ = post("trigger", "{\"executionId\":\"$id\",\"workflowId\":\"$id\"}")
+            }
+            assert work(file)? == 2
+            assert post("poll", "{\"executionId\":\"finds-none\"}").contains("\"result\":null")
+            assert post("poll", "{\"executionId\":\"returns-nothing\"}").contains("\"result\":{\"$$type\":\"undefined\"}")
 
             assert post("trigger", "{\"executionId\":\"w\",\"workflowId\":\"waits\",\"params\":{}}").starts_with("202 ")
             assert work(file)? == 1

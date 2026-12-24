@@ -184,8 +184,8 @@ priv fn start_shipping(lease: durable.Lease, position: str) -> Option<str> needs
 }
 
 /// What a step that joins `target` sees.
-priv fn join_shipping(lease: durable.Lease, target: str) -> str needs { durable.Children } fails { Broken } {
-    let request = durable.JoinRequest { execution_id: target.clone(), workflow_id: "ship-order" }
+priv fn join_target(lease: durable.Lease, target: str) -> str needs { durable.Children } fails { Broken } {
+    let request = durable.JoinRequest { execution_id: target.clone(), workflow_id: "workflow" }
     let seen = try { durable.Children.look(lease, "1", request)? } catch {
         durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
         _ => fail Broken { detail: "a join was refused" },
@@ -200,7 +200,7 @@ priv fn join_shipping(lease: durable.Lease, target: str) -> str needs { durable.
 }
 
 priv fn expect_joined(lease: durable.Lease, target: str, want: str) needs { durable.Children } fails { Broken } {
-    expect_text(join_shipping(lease, target)?, want, "what a join of `$target` sees")?
+    expect_text(join_target(lease, target)?, want, "what a join of `$target` sees")?
 }
 
 /// Suspends `joiner` while it waits for `target`, which is then completed.
@@ -625,7 +625,7 @@ priv fn ended_joiner_does_not_keep() needs { Runtime, Retained } fails { Broken 
 }
 
 priv fn pruned_target() needs { Runtime, Retained } fails { Broken } {
-    let _ = complete("target", "ship-order")?
+    let _ = complete("target", "workflow")?
     expect_pruned(keep_nothing(), 1)?
     admit("joiner")?
     let lease = claim_one("joiner")?

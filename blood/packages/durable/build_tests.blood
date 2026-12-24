@@ -1,0 +1,66 @@
+namespace durable
+
+// The derives refuse failures that a record can't tell apart. Code that doesn't compile
+// can't be a test, so these call the derives with a schema that is made by hand.
+
+priv fn failure_info(path: str) -> std.meta.DefInfo {
+    let parts = path.split(".")
+    std.meta.DefInfo {
+        name: parts[parts.len() - 1].clone(),
+        has_origin: true,
+        shape: .Struct { linear: false, fields: [] },
+        path: path.clone(),
+        generic_path: "",
+        type_args: [],
+    }
+}
+
+/// A schema whose target is a function or a service that can raise `failures`.
+priv fn schema_of(failures: Vec<str>, is_service: bool) -> std.meta.Schema {
+    let fails: Vec<std.meta.Def> = []
+    let defs: Vec<std.meta.DefInfo> = []
+    for path in failures {
+        fails.push(std.meta.Def { id: defs.len() })
+        defs.push(failure_info(path))
+    }
+    let sig = std.meta.FnSig { name: "book", params: [], return_type: std.meta.Ty { id: 0 }, fails, needs: [] }
+    let shape: std.meta.DefShape = if is_service {
+        .Service { ops: [std.meta.OpSig { sig, suspends: false, attrs: [], doc: "" }], mounts: [], attrs: [], doc: "" }
+    } else {
+        .Fn { sig, doc: "" }
+    }
+    let target = std.meta.Def { id: defs.len() }
+    defs.push(std.meta.DefInfo { name: "book", has_origin: true, shape, path: "app.book", generic_path: "", type_args: [] })
+    // What the derives name before they look at the failures.
+    let uses: Vec<std.meta.Def> = []
+    for path in ["durable.Step", "durable.Begun", "durable.Explorer", "durable.Path"] {
+        uses.push(std.meta.Def { id: defs.len() })
+        defs.push(failure_info(path))
+    }
+    std.meta.Schema { target, trait_def: target, defs, types: [.Unit], implemented: [], uses }
+}
+
+priv fn refusal(plan: std.meta.DerivePlan) -> str {
+    if plan is .Refuse { reason, .. } { reason.clone() } else { "accepted" }
+}
+
+test "each derive refuses two failures with the same short name" {
+    let failures: Vec<str> = ["shipping.Lost", "durable.Stopped", "app.Lost"]
+    let reason = "it can raise both `app.Lost` and `shipping.Lost`, and a record has only the name `Lost`. Rename one of them"
+    assert refusal(derive_activity(schema_of(failures, true))) == reason
+    assert refusal(derive_workflow(schema_of(failures, false))) == reason
+    assert refusal(derive_child(schema_of(failures, false))) == reason
+}
+
+test "a failure can't have the name of one that Durable raises" {
+    let failures: Vec<str> = ["durable.Stopped", "app.Stopped"]
+    assert refusal(derive_workflow(schema_of(failures, false))).contains("both `app.Stopped` and `durable.Stopped`")
+}
+
+test "the failures of a record are sorted, without Stopped" {
+    let failures: Vec<str> = ["shipping.Lost", "durable.Stopped", "app.Refused"]
+    let s = schema_of(failures, false)
+    let all: Vec<std.meta.Def> = [std.meta.Def { id: i } for i in 0..3]
+    let found = recorded_failures(s, "book", all)?
+    assert [std.meta.def_info(s, f).path.clone() for f in found] == ["app.Refused", "shipping.Lost"]
+}

@@ -31,10 +31,11 @@ priv fn DispatcherOptions.renewal(o: DispatcherOptions) -> u64 {
     o.renew_ms ?? std.num.max(o.lease_ms / 3, 1)
 }
 
-priv fn DispatcherOptions.is_valid(o: DispatcherOptions) -> bool {
+/// Whether `Dispatcher.new` accepts the options.
+pub fn DispatcherOptions.is_valid(o: DispatcherOptions) -> bool {
     let limit_is_valid = !(o.max_expired_deliveries is .Some(0))
     let can_match = !is_empty_list(o.filter.execution_ids) && !is_empty_list(o.filter.workflow_ids)
-    o.concurrency > 0 && o.renewal() > 0 && o.renewal() < o.lease_ms && limit_is_valid && can_match && o.prune_ms > 0
+    o.concurrency > 0 && o.poll_ms > 0 && o.prune_ms > 0 && o.renewal() > 0 && o.renewal() < o.lease_ms && limit_is_valid && can_match
 }
 
 priv fn is_empty_list(ids: Option<Vec<str>>) -> bool {
@@ -70,8 +71,8 @@ pub struct Dispatcher {
     priv never: std.sync.WaitFlag
 }
 
-/// `options` with a `concurrency` of 0, a renewal that isn't shorter than the
-/// lease, a delivery limit of 0, a `prune_ms` of 0, or a filter with an empty list trap.
+/// `options` trap with a `concurrency`, `poll_ms` or `prune_ms` of 0, a renewal that
+/// isn't shorter than the lease, a delivery limit of 0, or a filter with an empty list.
 pub fn Dispatcher.new(options: DispatcherOptions) -> Dispatcher requires options.is_valid() {
     Dispatcher {
         options: options.clone(),
