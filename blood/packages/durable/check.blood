@@ -719,6 +719,19 @@ priv fn walk<R>(
         }
         if after.path.records.any({ r => r.cancelled }) {
             after.cancel = .Delivered
+            if point.cancel is .Requested && point.crashes < options.crashes {
+                // Each branch has a record of its own that it received the
+                // cancellation, and the worker can die between two of them.
+                for state in writes {
+                    if state.records.any({ r => r.cancelled && !r.done }) {
+                        let died = after.next_delivery()
+                        died.have_state(state)
+                        died.crashes += 1
+                        died.path.story.push("the worker dies while it cancels")
+                        frontier.add(died)
+                    }
+                }
+            }
         }
         after.flying = asked.clone()
         for a in abandoned {
