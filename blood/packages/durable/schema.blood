@@ -192,8 +192,7 @@ pub fn write_step(tx: sql.Tx, lease: Lease, record: StepRecord) -> StepRecord ne
     let id = lease.execution_id.clone()
     let inserted = tx.exec(sql"INSERT INTO steps (execution_id, position, attempt, kind, request, done, result, wake_at, workflow_version, cancelled) VALUES ($id, ${record.position}, ${record.attempt}, ${record.kind}, ${record.request}, ${record.done}, ${record.result}, ${record.wake_at}, ${record.workflow_version}, ${record.cancelled}) ON CONFLICT (execution_id, position, attempt) DO NOTHING")?
     if inserted == 0 {
-        let row = tx.query_one<StepRow>(sql"SELECT position, kind, request, attempt, done, result, wake_at, workflow_version, cancelled FROM steps WHERE execution_id = $id AND position = ${record.position} AND attempt = ${record.attempt}")?
-        return row_record(move row)
+        return find_attempt(tx, id, record)? ?? fail sql.Error.Decode
     }
     let after = before.clone()
     after.stored_step(record)
@@ -206,6 +205,12 @@ pub fn write_step(tx: sql.Tx, lease: Lease, record: StepRecord) -> StepRecord ne
         remove_waiters(tx, id, record.position)?
     }
     record.clone()
+}
+
+/// The record that is stored for the same attempt at the same step.
+priv fn find_attempt(tx: sql.Tx, execution_id: str, record: StepRecord) -> Option<StepRecord> needs { sql.Db } fails { sql.Error } {
+    let row = tx.query_opt<StepRow>(sql"SELECT position, kind, request, attempt, done, result, wake_at, workflow_version, cancelled FROM steps WHERE execution_id = $execution_id AND position = ${record.position} AND attempt = ${record.attempt}")? ?? return .None
+    .Some(row_record(move row))
 }
 
 /// Whether a step with branches, of which the step at `position` is a part, is done.

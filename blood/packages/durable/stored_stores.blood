@@ -86,24 +86,35 @@ priv fn create_store(key: StoreKey, state: str) -> StoredState needs { sql.Db, s
     let instance = random_id()?
     try {
         sql.tx_write { tx =>
-            let _ = tx.exec(sql"INSERT INTO stores (name, id, instance, version, state) VALUES (${key.name}, ${key.id}, $instance, 0, $state) ON CONFLICT (name, id) DO NOTHING")?
+            let _ = insert_store(tx, key, instance, state)?
             let row = tx.query_one<StoreRow>(store_query(key))?
             StoredState { state: row.state.clone(), instance: row.instance.clone(), version: row.version }
         }?
     } catch { e => fail storage_failed(e) }
 }
 
+/// Answers `false` if there is a store already, and does nothing then.
+priv fn insert_store(tx: sql.Tx, key: StoreKey, instance: str, state: str) -> bool needs { sql.Db } fails { sql.Error } {
+    tx.exec(sql"INSERT INTO stores (name, id, instance, version, state) VALUES (${key.name}, ${key.id}, $instance, 0, $state) ON CONFLICT (name, id) DO NOTHING")? == 1
+}
+
 /// Changes the store if it is as it was in `seen`, and wakes what waits for it. It
-/// answers `false` otherwise.
+/// answers `false` otherwise. `instance` is for a store that is missing.
 priv fn change_store(
     tx: sql.Tx,
     key: StoreKey,
     seen: StoredState,
     change: StoreChange,
+    instance: str,
     now: u64,
 ) -> bool needs { sql.Db } fails { sql.Error } {
+    if seen.is_missing() {
+        if !insert_store(tx, key, instance, seen.state)? {
+            return false
+        }
+    }
     let found = stored_state(tx.query_opt<StoreRow>(store_query(key))?) ?? return false
-    if !found.is_same(seen) {
+    if !seen.is_missing() && !found.is_same(seen) {
         return false
     }
     match change {
@@ -123,8 +134,9 @@ priv fn change_store(
     true
 }
 
-priv fn write_store(key: StoreKey, seen: StoredState, change: StoreChange) -> bool needs { sql.Db, Clock } fails { Infrastructure } {
-    try { sql.tx_write { tx => change_store(tx, key, seen, change, Clock.now())? }? } catch { e => fail storage_failed(e) }
+priv fn write_store(key: StoreKey, seen: StoredState, change: StoreChange) -> bool needs { sql.Db, Clock, std.sys.Random } fails { Infrastructure } {
+    let instance = random_id()?
+    try { sql.tx_write { tx => change_store(tx, key, seen, change, instance, Clock.now())? }? } catch { e => fail storage_failed(e) }
 }
 
 /// Another delivery has recorded the attempt with another result.
@@ -135,21 +147,28 @@ priv fn write_store_step(
     key: StoreKey,
     seen: StoredState,
     change: StoreChange,
-) -> bool needs { sql.Db, Clock } fails { LeaseLost, Infrastructure } {
+) -> bool needs { sql.Db, Clock, std.sys.Random } fails { LeaseLost, Infrastructure } {
+    let instance = random_id()?
     try {
         sql.tx_write { tx =>
             // First the lease, so that a worker that lost it can't change the store.
             let held = load_held(tx, attempt.lease)?
-            let changed = change_store(tx, key, seen, change, Clock.now())?
-            if changed {
-                if write_step(tx, attempt.lease, attempt.record)? != attempt.record {
+            if find_attempt(tx, held.execution_id, attempt.record)? is .Some(earlier) {
+                // The change was stored with the attempt.
+                if earlier != attempt.record {
                     fail AttemptTaken {}
                 }
-                if change is .Watch {
-                    add_waiter(tx, store_topic(key), held.execution_id, attempt.record.position)?
+                true
+            } else {
+                let changed = change_store(tx, key, seen, change, instance, Clock.now())?
+                if changed {
+                    let _ = write_step(tx, attempt.lease, attempt.record)?
+                    if change is .Watch {
+                        add_waiter(tx, store_topic(key), held.execution_id, attempt.record.position)?
+                    }
                 }
+                changed
             }
-            changed
         }?
     } catch {
         LeaseLost {} => fail LeaseLost {},

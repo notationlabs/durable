@@ -22,6 +22,8 @@ namespace durable_conformance
 /// - The outer storage is the peer, which is a second connection to the same data. A
 ///   storage that has only one connection provides `Peer.Outer` inside its own layer.
 /// - `MyWakes` is a layer for `Wakes`.
+/// - The suites for stores, effects, children and cancellation also need a layer for
+///   `Faults`, and those for the services in `SharedState`.
 /// - The storage needs random bytes that differ between calls, so
 ///   `std.sys.Random.Fixed` doesn't work.
 pub struct Suite {
@@ -43,6 +45,10 @@ pub struct Suite {
 pub enum Area {
     Executions
     Replay
+    Stores
+    Effects
+    Children
+    Cancellation
 }
 
 @derive(Copy, Eq)

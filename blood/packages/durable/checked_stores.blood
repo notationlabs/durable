@@ -79,9 +79,16 @@ priv fn create_checked(key: StoreKey, state: str) -> StoredState needs { World }
 }
 
 priv fn write_checked(key: StoreKey, seen: StoredState, change: StoreChange) -> bool needs { World } {
+    let expected = if !seen.is_missing() {
+        seen.clone()
+    } else if read_checked(key).is_none() {
+        create_checked(key, seen.state)
+    } else {
+        return false
+    }
     let w = parse_world(World.world())
     let at = w.find(key) ?? return false
-    if !w.stores[at].stored.is_same(seen) {
+    if !w.stores[at].stored.is_same(expected) {
         return false
     }
     match change {

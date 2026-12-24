@@ -18,7 +18,9 @@ pub shareable service StoreSteps {
     /// first, it answers with the state of that one.
     fn create(key: StoreKey, state: str) -> StoredState fails { Stopped, Infrastructure }
     /// Changes the store and stores the attempt, in one write. Answers `false` and
-    /// does neither if the store isn't as it was in `seen`.
+    /// does neither if the store isn't as it was in `seen`. If that is a
+    /// `StoredState.missing`, the write makes the store first. An attempt that is stored
+    /// already doesn't change the store again.
     fn write(attempt: Attempt, key: StoreKey, seen: StoredState, change: StoreChange) -> bool fails { Stopped, LeaseLost, Infrastructure }
 }
 
@@ -53,13 +55,17 @@ priv fn begin_store(key: StoreKey, op: str) -> Begun needs { Step } fails { Stop
     Step.begin("store", "$op ${key.name} ${std.json.encode(key.id)}")?
 }
 
-/// Reads a store, and makes it if there is none.
-priv fn read_or_create<T: Store + std.Json>(key: StoreKey) -> StoredState needs { StoreSteps, Step } fails { Stopped } {
+/// Reads a store, and makes it if there is none. If the caller is about to change it,
+/// the write of the change makes it instead.
+priv fn read_or_create<T: Store + std.Json>(key: StoreKey, to_change: bool = false) -> StoredState needs { StoreSteps, Step } fails { Stopped } {
     try {
         if StoreSteps.read(key)? is .Some(found) {
             return found.clone()
         }
         let first: T = Store.initial(key.id)
+        if to_change {
+            return StoredState.missing(std.json.encode(first))
+        }
         StoreSteps.create(key, std.json.encode(first))?
     } catch {
         Infrastructure { message } => {
@@ -162,7 +168,7 @@ pub fn WorkflowStore.update_returning<T: Store + std.Json, R: std.Json>(
         .Open(step) => step.clone(),
     }
     loop {
-        let seen = read_or_create<T>(s.key)?
+        let seen = read_or_create<T>(s.key, to_change: true)?
         let state = fit_state<T>(s.key, seen)?
         let record = ok_record<R>(change(mut state))
         if write_with_step(step, true, record, .None, s.key, seen, .Replace(std.json.encode(state)))? {
