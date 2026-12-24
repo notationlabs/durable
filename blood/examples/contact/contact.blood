@@ -33,14 +33,12 @@ pub enum Status {
 pub fn sync_contact(
     customer: str,
 ) -> Status needs { Crm, Mailer } fails { Unavailable, durable.Stopped } {
-    try {
-        Crm.upsert_contact(customer)?
-        .Synced
-    } catch {
+    Crm.upsert_contact(customer) catch {
         InvalidContact { field } => {
             Mailer.send_invalid_contact(customer, field)?
-            .Invalid
+            return .Invalid
         },
         _ => ?,
     }
+    .Synced
 }

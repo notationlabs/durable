@@ -49,7 +49,7 @@ pub fn place_order(
     order: str,
 ) -> str needs { Payments, Courier } fails { Declined, Cancelled, durable.Stopped } {
     let charge = Payments.charge(order, 1200)?
-    try { Courier.book(order)? } catch {
+    Courier.book(order) catch {
         Lost {} => {
             Payments.refund(charge)?
             fail Cancelled {}
