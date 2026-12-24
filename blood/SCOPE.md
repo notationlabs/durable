@@ -13,6 +13,7 @@ The code in this folder is a prototype on Blood 0.0.19. [What we tested](#what-w
 | `packages/durable` | The derives, the journal and the checker |
 | `examples/orders` | An order with a refund, planted mistakes, and new versions of the workflow |
 | `examples/expense` | A claim with a manager's decision |
+| `examples/charge` | The Blood version of `chargeOrder`, which looks up a payment before it makes it again |
 | `examples/contact` | The Blood version of `syncContact` from the TypeScript docs, with its retry |
 | `examples/deploy` | The Blood version of `deploySite`, with a poll and a delay |
 | `examples/checkout` | The branches in the TypeScript docs: calls that run together, races and deadlines |
@@ -49,6 +50,18 @@ fn upsert_contact(customer: str) fails { InvalidContact, Unavailable, durable.St
 `idempotent` says that the payment provider recognises a repeated call, and answers it as it did the first time.
 
 The derive writes two layers. `Payments.Recorded` goes in front of the real service and records each call. `Payments.Checked` replaces the real service in a test.
+
+A payment that must not happen twice is an effect. The service says so, and names the operation that looks it up:
+
+```blood
+@durable.Activity(idempotent, effect: "acme:charge:order-{order}", lookup: "find_charge", fails_on: "Declined", interval: 60000, attempts: 5)
+fn charge(order: str, pence: u64) -> str fails { Declined, durable.OutcomeUnknown, durable.RequestMismatch, durable.Stopped }
+
+@durable.Activity(strict)
+fn find_charge(effect_id: str) -> str fails { Declined, durable.NotMade, durable.OutcomeUnknown, durable.Stopped }
+```
+
+After a crash, Durable calls `find_charge`. It makes the payment again only if `find_charge` raises `NotMade`. The workflow still only calls `Payments.charge`.
 
 ### Workflows
 
@@ -155,8 +168,8 @@ The old code has to be available to the test, so a team has to keep each version
 
 ### Limits
 
-- **At-least-once calls.** If the worker dies after a call and before its record, the next delivery makes the call again. The checker finds a workflow where that breaks a rule. A safe charge still needs the `lookup` and `perform` design of `step.effect`.
-- **`idempotent` is a claim.** Durable trusts the author. The real service must send an idempotency key, and Durable does not supply one yet.
+- **At-least-once calls.** If the worker dies after a call and before its record, the next delivery makes the call again. The checker finds a workflow where that breaks a rule. An operation that must not happen twice has to be an effect.
+- **`idempotent` is a claim.** Durable trusts the author. The real service must send an idempotency key. Durable supplies one for effects, such as `Payments.charge_id(order, pence)`, and not yet for other calls.
 - **`durable.Stopped` is visible.** Blood has no generators, so a wait has to unwind the function with a failure. Each operation and workflow must list it. If a workflow catches it, the journal refuses all further calls and the checker reports the mistake.
 - **Hidden host services.** The derive refuses names that start with `std.`. It accepts a service of the author's own that reads the clock and is not an activity.
 - **Example values.** If a workflow branches on a number or on text, the author has to implement `durable.Sample` to supply values for each branch.
@@ -219,6 +232,8 @@ These parts of Durable carry over as designs. The code is new.
 | `step.delay`, `when`, `take` | Operations on a `Time` service and on store services |
 | `step.effect` | A derive for services that can look up an earlier call |
 | `step.all`, `step.race`, `step.dag` | Done, in `branches.blood`. Each branch has its own positions, below that of the combinator |
+| `step.effect` | Done. `effect:` and `lookup:` on an operation of a service |
+| `step.all`, `step.race` | A Durable combinator. Position is not a stable identity when calls run in parallel, so each branch needs its own part of the journal |
 | Child workflows | A service. A `linear` handle could make the compiler reject a parent that neither joins nor detaches a child |
 | Conformance suite | A `pkg/verify` model that each runtime is tested against |
 
