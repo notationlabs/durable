@@ -4,7 +4,7 @@ namespace durable
 
 /// How long to keep the executions of a workflow, in milliseconds from the moment when
 /// their outcome was stored. Executions with an outcome that has no period are kept.
-@derive(Eq)
+@derive(Copy, Eq)
 pub struct RetentionPolicy {
     pub completed: Option<u64> = .None
     pub failed: Option<u64> = .None
@@ -41,10 +41,10 @@ pub struct Retention {
 pub fn Retention.policy_for(r: Retention, workflow_id: str) -> RetentionPolicy {
     for entry in r.workflows {
         if entry.workflow_id == workflow_id {
-            return entry.policy.clone()
+            return entry.policy
         }
     }
-    r.default.clone()
+    r.default
 }
 
 /// The time at which an execution must have ended to be pruned at `now`, or `.None` if
