@@ -57,3 +57,25 @@ An area is done when:
 - A clone of a generic value counts as a borrow of it, so generic code that returns owned values has to move them.
 - Blood cannot pass the same closure to a call twice, or keep a closure in a field or a local.
 - A `catch` arm cannot bind a whole failure and also check its type. `failure_patterns` in `build.blood` works around this in generated code.
+
+### HTTP
+
+The package is `packages/http`. [`probes/http/interop.ts`](probes/http/interop.ts) runs the real TypeScript SDK against a Blood server, and the Blood client against the real TypeScript routes.
+
+The routes, status codes, error codes and privacy rules are the same in both languages. The languages differ in the values that they can represent:
+
+- Blood JSON has no undefined value, bigint, date, map, set or error. Blood reads a tagged bigint as a number, a date as ISO text, a set as a list, and a map as a list of pairs. It leaves out undefined members. A value that goes from TypeScript to Blood and back returns in that simpler form.
+- A Blood integer beyond ±(2^53 − 1) is sent as a tagged bigint, because JavaScript would round it. A `u64` field can therefore arrive in TypeScript as a `number` or a `bigint`, depending on its value.
+- A Blood `None` is sent as `null`. A completed workflow without a result is sent as undefined, as in TypeScript.
+- A Blood failure is sent as a tagged error, so `registerErrorClass` works in the TypeScript client. The failure's name is also the message when it has no `message` field. A failure field called `name` replaces the error's name in TypeScript. Blood has no stack to send, and a TypeScript stack only reaches a Blood failure that has a `stack` field.
+- Blood refuses JSON that is nested deeper than 128 levels, and replaces a lone surrogate in text with U+FFFD.
+
+The server differs from `createRoutes` in these ways:
+
+- `/events` answers `503` with the code `EXECUTION_ACTIVE` while the execution is active. TypeScript keeps the request open. The status of `/events` depends on the outcome, but Blood's HTTP server sends the status before it waits. The route is deprecated, and `/wait` doesn't have this problem.
+- If storage fails while a `/wait` is open, the response is `timed-out` with the last known view, and the error is logged. The status `200` was sent before the wait. The client repeats the request, and gets the `500` if storage still fails.
+- An open wait only sees an outcome when it next reads the execution, after `poll_interval` at most. The equivalent of passing `invoker` needs a signal from the runtime.
+- Middleware is a layer that wraps `Trigger` or `Observation`. A program that doesn't choose an `Observation` layer doesn't compile, so the startup warning isn't needed. A policy calls `Executions.get` instead of `load()`.
+- Policies and storage calls run on the server's only thread, so a slow call delays all requests.
+- The server closes the connection after each wait that it held open. It refuses a body larger than 1 MiB with `413`, unless `ServerConfig` says otherwise.
+- The client takes a workflow ID as text, and params as JSON. A typed client can be built on the workflow router.

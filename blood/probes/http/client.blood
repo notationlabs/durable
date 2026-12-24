@@ -105,8 +105,8 @@ fn check_all(client: durable_http.Client) needs { http.Client, std.sys.Clock, st
     say(client.poll("unknown")? is .None, "an unknown ID is None")
     let page = client.list(durable_http.ListRequest { limit: .Some(2) })?
     say(page.executions.len() == 2 && page.cursor is .Some(_), "a page has a cursor")
-    let rest = client.list(durable_http.ListRequest { cursor: page.cursor.clone(), status: .Some(.Is(.Failed)) })?
-    say(rest.executions.len() == 1, "a cursor and a filter work together")
+    let rest = client.list(durable_http.ListRequest { cursor: page.cursor.clone(), status: .Some(.Is(.Completed)) })?
+    say(rest.executions.len() == 3, "a cursor and a filter work together")
     let refused = try { client.list(durable_http.ListRequest { limit: .Some(0) })?; false } catch {
         durable_http.BadListRequest { .. } => true,
         _ => ?,
