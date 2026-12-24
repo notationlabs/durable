@@ -1,38 +1,25 @@
 namespace durable_server
 
-// The executions of the runtime, for the routes. The routes need a shareable service,
-// and those of `durable` aren't, because `sql.Db` isn't. So each operation provides
-// them again, over a connection that is shareable.
-
-/// The executions in the database that workers use. It creates the tables that are
-/// missing.
-///
-/// Give it a connection of its own. A dispatcher in the same program opens the file
-/// again for each of its tasks.
-pub layer Runtime: durable_http.Executions needs { durable_sqlite.Connection, std.sys.Clock, std.sys.Random } fails { durable.Infrastructure } {
-    let _ready: bool = prepare_runtime()?
-
+/// The executions of the runtime, for the routes. They are in the database that
+/// the workers use.
+pub layer Runtime: durable_http.Executions needs { durable.Executions } {
     fn admit(request: durable_http.Admission) -> durable_http.Admitted fails { durable_http.Rejected, durable.Infrastructure } {
-        provide { durable_sqlite.Over, durable.Clock.System, durable.OpenStored } { admit_to_runtime(request)? }
+        admit_to_runtime(request)?
     }
     fn get(execution_id: str) -> Option<durable_http.Found> fails { durable.Infrastructure } {
-        provide { durable_sqlite.Over, durable.Clock.System, durable.OpenStored } { get_from_runtime(execution_id)? }
+        let found = durable.Executions.poll(execution_id)? ?? return .None
+        .Some(found_of(found))
     }
     fn list(workflow_id: Option<str>, query: durable_http.ListQuery) -> durable_http.Page fails { durable.Infrastructure } {
-        provide { durable_sqlite.Over, durable.Clock.System, durable.OpenStored } { list_runtime(workflow_id, query)? }
+        list_runtime(workflow_id, query)?
     }
     fn cancel(execution_id: str, reason: Option<str>, force: bool) fails { durable_http.UnknownExecution, durable.Infrastructure } {
-        provide { durable_sqlite.Over, durable.Clock.System, durable.OpenStored } { cancel_in_runtime(execution_id, reason, force)? }
+        let options = durable.CancelOptions { reason: reason.clone(), force }
+        let _ = durable.Executions.cancel(execution_id, options)? ?? fail durable_http.UnknownExecution {}
     }
     fn clear_divergence(execution_id: str) -> bool fails { durable_http.UnknownExecution, durable.Infrastructure } {
-        provide { durable_sqlite.Over, durable.Clock.System, durable.OpenStored } {
-            durable.Executions.clear_divergence(execution_id)? ?? fail durable_http.UnknownExecution {}
-        }
+        durable.Executions.clear_divergence(execution_id)? ?? fail durable_http.UnknownExecution {}
     }
-}
-
-priv fn prepare_runtime() -> bool needs { durable_sqlite.Connection } fails { durable.Infrastructure } {
-    provide { durable_sqlite.Over } { durable.create_tables()? }
 }
 
 priv fn admit_to_runtime(request: durable_http.Admission) -> durable_http.Admitted needs { durable.Executions } fails { durable_http.Rejected, durable.Infrastructure } {
@@ -67,11 +54,6 @@ priv fn rejection_of(code: durable.TriggerErrorCode) -> durable_http.RejectionCo
     }
 }
 
-priv fn get_from_runtime(execution_id: str) -> Option<durable_http.Found> needs { durable.Executions } fails { durable.Infrastructure } {
-    let found = durable.Executions.poll(execution_id)? ?? return .None
-    .Some(found_of(found))
-}
-
 priv fn list_runtime(workflow_id: Option<str>, query: durable_http.ListQuery) -> durable_http.Page needs { durable.Executions } fails { durable.Infrastructure } {
     let status: Option<durable.Status> = match query.status {
         .None => .None,
@@ -94,20 +76,6 @@ priv fn list_runtime(workflow_id: Option<str>, query: durable_http.ListQuery) ->
     durable_http.Page { executions: [found_of(e) for e in page.executions], next }
 }
 
-/// The runtime can't cancel yet, so a request for an active execution fails. The
-/// function that records a cancellation request in `durable` belongs here, and
-/// `found_of` has to fill in `cancellation` and the reason of a cancelled execution.
-priv fn cancel_in_runtime(
-    execution_id: str,
-    _reason: Option<str>,
-    _force: bool,
-) needs { durable.Executions } fails { durable_http.UnknownExecution, durable.Infrastructure } {
-    let found = durable.Executions.poll(execution_id)? ?? fail durable_http.UnknownExecution {}
-    if !found.status.is_terminal() {
-        fail durable.Infrastructure { message: "the runtime can't cancel executions yet" }
-    }
-}
-
 priv fn found_of(e: durable.Execution) -> durable_http.Found {
     .Live(durable_http.Record {
         execution: durable_http.Execution {
@@ -117,11 +85,27 @@ priv fn found_of(e: durable.Execution) -> durable_http.Found {
             admitted_at: e.admitted_at,
             updated_at: e.updated_at,
             workflow_version: e.workflow_version,
+            parent: if e.parent is .Some(p) { .Some(parent_of(p)) } else { .None },
             divergence: e.divergence.clone(),
+            cancellation: if e.cancellation is .Some(c) { .Some(request_of(c)) } else { .None },
         },
         params: .Some(e.params.clone()),
         context: context_of(e.context),
     })
+}
+
+priv fn parent_of(p: durable.Parent) -> durable_http.Parent {
+    durable_http.Parent { execution_id: p.execution_id.clone(), position: p.position.clone(), detached: p.detached }
+}
+
+priv fn request_of(c: durable.Cancellation) -> durable_http.Cancellation {
+    durable_http.Cancellation {
+        reason: c.reason.clone(),
+        source: c.source.clone(),
+        forced: c.forced,
+        requested_at: c.requested_at,
+        delivered_at: c.delivered_at,
+    }
 }
 
 priv fn state_of(e: durable.Execution) -> durable_http.State {
@@ -129,7 +113,7 @@ priv fn state_of(e: durable.Execution) -> durable_http.State {
         // The runtime stores `null` for a workflow that returns nothing.
         .Some(.Completed(result)) => .Completed { result: if result == "null" { .None } else { .Some(result.clone()) } },
         .Some(.Failed(failure)) => .Failed { failure: failure.clone() },
-        .Some(.Cancelled) => .Cancelled { reason: .None, source: .None },
+        .Some(.Cancelled { reason, source }) => .Cancelled { reason: reason.clone(), source: source.clone() },
         _ => match e.status {
             .Running => .Running,
             .Suspended => .Suspended,

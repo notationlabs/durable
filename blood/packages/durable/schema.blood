@@ -77,14 +77,14 @@ priv const TABLES: str = """
     """
 
 /// Creates the tables that are missing. Several processes can do this at once.
-pub fn create_tables() -> bool needs { sql.Db } fails { Infrastructure } {
-    create_tables_from(TABLES)?
+pub fn prepare_tables() -> bool needs { durable_db.Connection } fails { Infrastructure } {
+    prepare_tables_from(TABLES)?
 }
 
 /// Runs a script of `CREATE ... IF NOT EXISTS` statements. A layer calls it for
 /// its own tables in a `let` step.
-pub fn create_tables_from(script: str) -> bool needs { sql.Db } fails { Infrastructure } {
-    try { sql.exec_script("BEGIN IMMEDIATE; $script COMMIT;")? } catch { e => fail storage_failed(e) }
+pub fn prepare_tables_from(script: str) -> bool needs { durable_db.Connection } fails { Infrastructure } {
+    try { durable_db.Connection.exec_script("BEGIN IMMEDIATE; $script COMMIT;")? } catch { e => fail storage_failed(e) }
     true
 }
 
@@ -200,10 +200,20 @@ pub fn write_step(tx: sql.Tx, lease: Lease, record: StepRecord) -> StepRecord ne
     if after != before {
         save_execution(tx, after)?
     }
-    if record.done {
+    // A step with branches takes the waits of its abandoned branches with it. A call
+    // that was being made then can still record a wait, which must not wake anything.
+    if record.done || is_abandoned(tx, id, record.position)? {
         remove_waiters(tx, id, record.position)?
     }
     record.clone()
+}
+
+/// Whether a step with branches, of which the step at `position` is a part, is done.
+priv fn is_abandoned(tx: sql.Tx, execution_id: str, position: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if !position.contains(".") {
+        return false
+    }
+    tx.scalar<i64>(sql"SELECT count(*) FROM steps WHERE execution_id = $execution_id AND done = 1 AND substr($position, 1, length(position) + 1) = position || '.'")? > 0
 }
 
 /// Makes `wake_waiters` on `topic` wake the execution, until the step at
@@ -212,11 +222,9 @@ pub fn add_waiter(tx: sql.Tx, topic: str, execution_id: str, position: str) need
     let _ = tx.exec(sql"INSERT INTO waiters (topic, execution_id, position) VALUES ($topic, $execution_id, $position) ON CONFLICT (topic, execution_id, position) DO NOTHING")?
 }
 
-/// Removes what the step waits for. `write_step` does this for a step that is
-/// done, so it is only for a step that ends in another way, such as the branch
-/// that loses a race.
-pub fn remove_waiters(tx: sql.Tx, execution_id: str, position: str) needs { sql.Db } fails { sql.Error } {
-    let _ = tx.exec(sql"DELETE FROM waiters WHERE execution_id = $execution_id AND position = $position")?
+/// Removes what the step and its branches wait for.
+priv fn remove_waiters(tx: sql.Tx, execution_id: str, position: str) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM waiters WHERE execution_id = $execution_id AND (position = $position OR substr(position, 1, length($position) + 1) = $position || '.')")?
 }
 
 /// Makes each execution that waits for `topic` due now. The waiters stay, because

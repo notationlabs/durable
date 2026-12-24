@@ -74,7 +74,8 @@ priv fn deadline_first() -> End<str> needs { Step, Branches, Post } {
         }
     } catch {
         AllBranchesFailed {} => .Failed("AllBranchesFailed"),
-        Stopped {} => .Stopped,
+        Stopped.Waiting => .Stopped,
+        Stopped.Cancelled => .Cancelled,
     }
 }
 
@@ -101,7 +102,7 @@ priv fn two_waits() -> End<u64> needs { Step, Branches, Post } {
             !first.is_empty() || !second.is_empty()
         })?
         .Done(if !a.is_empty() { 1 } else { 0 } + if b { 1 } else { 0 })
-    } catch { Stopped {} => .Stopped }
+    } catch { Stopped.Waiting => .Stopped, Stopped.Cancelled => .Cancelled }
 }
 
 test "waits in branches overlap" {
@@ -124,7 +125,8 @@ priv fn pays_with_the_first() -> End<()> needs { Step, Branches, Explorer } {
         .Done(())
     } catch {
         Declined {} | AllBranchesFailed {} => .Failed("Declined"),
-        Stopped {} => .Stopped,
+        Stopped.Waiting => .Stopped,
+        Stopped.Cancelled => .Cancelled,
     }
 }
 
@@ -143,7 +145,8 @@ priv fn pays_both() -> End<()> needs { Step, Branches, Explorer } {
         .Done(())
     } catch {
         Declined {} => .Failed("Declined"),
-        Stopped {} => .Stopped,
+        Stopped.Waiting => .Stopped,
+        Stopped.Cancelled => .Cancelled,
     }
 }
 
@@ -194,7 +197,8 @@ priv fn nested() -> End<str> needs { Step, Branches, Post, Explorer } {
         .Done(text)
     } catch {
         AllBranchesFailed {} => .Failed("AllBranchesFailed"),
-        Stopped {} => .Stopped,
+        Stopped.Waiting => .Stopped,
+        Stopped.Cancelled => .Cancelled,
     }
 }
 
@@ -219,7 +223,8 @@ priv fn both_orders(swapped: bool) -> End<()> needs { Step, Branches, Explorer }
         .Done(())
     } catch {
         Declined {} => .Failed("Declined"),
-        Stopped {} => .Stopped,
+        Stopped.Waiting => .Stopped,
+        Stopped.Cancelled => .Cancelled,
     }
 }
 
@@ -241,7 +246,8 @@ priv fn empty() -> End<str> needs { Step, Branches } {
         .Done("${won.index}")
     } catch {
         AllBranchesFailed {} => .Failed("AllBranchesFailed"),
-        Stopped {} => .Stopped,
+        Stopped.Waiting => .Stopped,
+        Stopped.Cancelled => .Cancelled,
     }
 }
 

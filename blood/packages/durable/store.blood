@@ -111,7 +111,7 @@ pub struct StoreChanged {
     pub actual_version: u64
 }
 
-priv fn Snapshot.compare<T>(s: Snapshot<T>, found: StoredState) -> Option<StoreChanged> {
+priv fn changed_since<T>(s: Snapshot<T>, found: StoredState) -> Option<StoreChanged> {
     if s.instance == found.instance && s.version == found.version {
         return .None
     }

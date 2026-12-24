@@ -33,7 +33,7 @@ test "a store has a name and a first state" {
 }
 
 /// Two messages, and the end of the day.
-priv layer Post: Outside needs { Stores } {
+priv layer Mail: Outside needs { Stores } {
     fn events() -> Vec<str> { ["a arrives", "b arrives"] }
     fn happen(event: str) fails { Infrastructure } {
         Stores.store<Desk>("7").update { mut d => d.inbox.push(event[0..1].clone()) }?
@@ -52,12 +52,12 @@ priv fn next_message(within: Option<u64>) -> End<str> needs { Step, StoreSteps }
         let desk = Step.store<Desk>("7")
         let ms = within ?? return .Done(desk.take { mut d => pop_message(mut d) }?)
         .Done(desk.when_some_by(.After(ms), { d => first_message(d) })? ?? "late")
-    } catch { Stopped {} => .Stopped }
+    } catch { Stopped.Waiting => .Stopped, Stopped.Cancelled => .Cancelled }
 }
 
 /// The shortest path on which `next_message` returns `wanted`, at `at` or later.
 priv fn path_to(within: Option<u64>, wanted: str, at: u64 = 0) -> str {
-    provide { Checker, CheckedStores, Post } {
+    provide { Checker, CheckedStores, Mail } {
         explore(.{}, { => next_message(within) }, { path, end =>
             if end is .Done(got) && got == wanted && path.now >= at { .Some("found") } else { .None }
         })
@@ -77,7 +77,7 @@ test "a message can come before the deadline, with it, and never" {
 }
 
 test "a rule can look at the stores" {
-    let text = provide { Checker, CheckedStores, Post } {
+    let text = provide { Checker, CheckedStores, Mail } {
         explore(.{}, { => next_message(.None) }, { path, end =>
             if end is .Done(_) && path.store<Desk>("7") is .Some(desk) && desk.inbox.len() == 1 { .Some("one left") } else { .None }
         })
@@ -86,12 +86,12 @@ test "a rule can look at the stores" {
 }
 
 priv fn sees_message(deadline: Wake) -> End<str> needs { Step, StoreSteps } {
-    try { .Done(Step.store<Desk>("7").when_some_by(deadline, { d => d.inbox.get_cloned(1) })? ?? "late") } catch { Stopped {} => .Stopped }
+    try { .Done(Step.store<Desk>("7").when_some_by(deadline, { d => d.inbox.get_cloned(1) })? ?? "late") } catch { Stopped.Waiting => .Stopped, Stopped.Cancelled => .Cancelled }
 }
 
 /// The shortest path on which the new code times out.
 priv fn deploy_deadline(old: Wake, new: Wake) -> str {
-    provide { Checker, CheckedStores, Post } {
+    provide { Checker, CheckedStores, Mail } {
         upgrade(.{}, { => sees_message(old) }, { => sees_message(new) }, { path, end =>
             if end is .Done("late") { .Some("${path.now} ms") } else { .None }
         })
@@ -100,13 +100,13 @@ priv fn deploy_deadline(old: Wake, new: Wake) -> str {
 
 test "a deadline can be added to a wait that has begun, and doesn't move after that" {
     assert deploy_deadline(.Never, .After(50)) == "50 ms\n  the new code is deployed\n  50 ms pass"
-    let added = provide { Checker, CheckedStores, Post } {
+    let added = provide { Checker, CheckedStores, Mail } {
         upgrade(.{}, { => sees_message(.Never) }, { => sees_message(.After(50)) }, { path, end =>
             if end is .Done("late") && path.story[0] == "a arrives" && path.records[0].attempt == 1 { .Some("late") } else { .None }
         })
     }.text()
     assert added == "late\n  a arrives\n  the new code is deployed\n  50 ms pass"
-    let moved = provide { Checker, CheckedStores, Post } {
+    let moved = provide { Checker, CheckedStores, Mail } {
         upgrade(.{}, { => sees_message(.After(100)) }, { => sees_message(.After(50)) }, { path, end =>
             if end is .Done("late") && path.now != 100 && path.now != 50 { .Some("moved") } else { .None }
         })

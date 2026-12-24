@@ -4,7 +4,7 @@ namespace durable
 
 /// The stores of a runtime. Open one with `Stores.store`. The operations of the
 /// service are what the storage has to offer.
-pub service Stores {
+pub shareable service Stores {
     /// `.None` if there is no such store yet.
     fn read(key: StoreKey) -> Option<StoredState> fails { Infrastructure }
     /// Makes the store with this state, and answers with it. If another caller was
@@ -89,7 +89,7 @@ pub fn RuntimeStore.update_from<T: Store + std.Json, R>(
 ) -> R needs { Stores } fails { Infrastructure, StoreChanged, E } {
     loop {
         let seen = s.read()?
-        if snapshot.compare(seen) is .Some(conflict) {
+        if changed_since(snapshot, seen) is .Some(conflict) {
             fail conflict.clone()
         }
         let state = state_of<T>(s.key, seen)?
@@ -108,7 +108,7 @@ pub fn RuntimeStore.delete_from<T: Store + std.Json>(
 ) needs { Stores } fails { Infrastructure, StoreChanged } {
     loop {
         let seen = s.read()?
-        if snapshot.compare(seen) is .Some(conflict) {
+        if changed_since(snapshot, seen) is .Some(conflict) {
             fail conflict.clone()
         }
         if Stores.write(s.key, seen, .Delete)? {

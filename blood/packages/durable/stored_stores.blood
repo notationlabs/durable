@@ -1,6 +1,6 @@
 namespace durable
 
-// Stores in a `sql.Db`, in the same database as the executions.
+// Stores in SQLite, in the same database as the executions.
 
 priv const STORE_TABLES: str = """
     CREATE TABLE IF NOT EXISTS stores (
@@ -15,30 +15,44 @@ priv const STORE_TABLES: str = """
 
 /// Keeps stores next to the executions of `Stored`, and creates the tables that are
 /// missing.
-pub layer Stores.Stored: Stores needs { sql.Db, Clock, std.sys.Random } fails { Infrastructure } {
-    let _ready: bool = create_store_tables()?
+pub layer Stores.Stored: Stores needs { durable_db.Connection, Clock, std.sys.Random } fails { Infrastructure } {
+    let _ready: bool = prepare_store_tables()?
 
-    fn read(key: StoreKey) -> Option<StoredState> fails { Infrastructure } { read_store(key)? }
-    fn create(key: StoreKey, state: str) -> StoredState fails { Infrastructure } { create_store(key, state)? }
-    fn write(key: StoreKey, seen: StoredState, change: StoreChange) -> bool fails { Infrastructure } { write_store(key, seen, change)? }
-    fn ids(name: str) -> Vec<str> fails { Infrastructure } { store_ids(name)? }
-    fn remove(key: StoreKey) fails { Infrastructure } { remove_store(key)? }
-}
-
-/// The same stores, for the steps of a workflow.
-pub layer StoreSteps.Stored: StoreSteps needs { sql.Db, Clock, std.sys.Random } fails { Infrastructure } {
-    let _ready: bool = create_store_tables()?
-
-    fn read(key: StoreKey) -> Option<StoredState> fails { Infrastructure } { read_store(key)? }
-    fn create(key: StoreKey, state: str) -> StoredState fails { Infrastructure } { create_store(key, state)? }
-    fn write(attempt: Attempt, key: StoreKey, seen: StoredState, change: StoreChange) -> bool fails { LeaseLost, Infrastructure } {
-        write_store_step(attempt, key, seen, change)?
+    fn read(key: StoreKey) -> Option<StoredState> fails { Infrastructure } {
+        provide { durable_db.Over } { read_store(key)? }
+    }
+    fn create(key: StoreKey, state: str) -> StoredState fails { Infrastructure } {
+        provide { durable_db.Over } { create_store(key, state)? }
+    }
+    fn write(key: StoreKey, seen: StoredState, change: StoreChange) -> bool fails { Infrastructure } {
+        provide { durable_db.Over } { write_store(key, seen, change)? }
+    }
+    fn ids(name: str) -> Vec<str> fails { Infrastructure } {
+        provide { durable_db.Over } { store_ids(name)? }
+    }
+    fn remove(key: StoreKey) fails { Infrastructure } {
+        provide { durable_db.Over } { remove_store(key)? }
     }
 }
 
-priv fn create_store_tables() -> bool needs { sql.Db } fails { Infrastructure } {
+/// The same stores, for the steps of a workflow.
+pub layer StoreSteps.Stored: StoreSteps needs { durable_db.Connection, Clock, std.sys.Random } fails { Infrastructure } {
+    let _ready: bool = prepare_store_tables()?
+
+    fn read(key: StoreKey) -> Option<StoredState> fails { Infrastructure } {
+        provide { durable_db.Over } { read_store(key)? }
+    }
+    fn create(key: StoreKey, state: str) -> StoredState fails { Infrastructure } {
+        provide { durable_db.Over } { create_store(key, state)? }
+    }
+    fn write(attempt: Attempt, key: StoreKey, seen: StoredState, change: StoreChange) -> bool fails { LeaseLost, Infrastructure } {
+        provide { durable_db.Over } { write_store_step(attempt, key, seen, change)? }
+    }
+}
+
+priv fn prepare_store_tables() -> bool needs { durable_db.Connection } fails { Infrastructure } {
     // A change of a store wakes executions, so it needs their tables too.
-    create_tables()? && create_tables_from(STORE_TABLES)?
+    prepare_tables()? && prepare_tables_from(STORE_TABLES)?
 }
 
 /// The topic that each change of the store wakes.

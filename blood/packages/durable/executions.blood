@@ -122,7 +122,7 @@ pub struct ListRequestError {
     pub message: str
 }
 
-pub service Executions {
+pub shareable service Executions {
     /// Stores a new execution, which is due at once.
     fn trigger(trigger: Trigger) -> TriggerAck fails { TriggerError, Infrastructure }
     fn poll(execution_id: str) -> Option<Execution> fails { Infrastructure }
@@ -170,7 +170,7 @@ pub struct Claimed {
     pub exhausted: Vec<Exhausted>
 }
 
-pub service Leases {
+pub shareable service Leases {
     /// Leases executions that are due. An execution has one live lease at a time,
     /// however many processes share the storage.
     fn claim_due(request: ClaimRequest) -> Claimed fails { Infrastructure }

@@ -11,7 +11,7 @@ namespace durable
 
 /// The stores as a step uses them. A workflow that calls `Step.store` lists it in
 /// `needs`.
-pub service StoreSteps {
+pub shareable service StoreSteps {
     /// `.None` if there is no such store yet.
     fn read(key: StoreKey) -> Option<StoredState> fails { Stopped, Infrastructure }
     /// Makes the store with this state, and answers with it. If another caller was
@@ -64,9 +64,10 @@ priv fn read_or_create<T: Store + std.Json>(key: StoreKey) -> StoredState needs 
     } catch {
         Infrastructure { message } => {
             Step.abort(message)?
-            fail Stopped {}
+            fail Stopped.Waiting
         },
-        Stopped {} => fail Stopped {},
+        Stopped.Waiting => fail Stopped.Waiting,
+        Stopped.Cancelled => fail Stopped.Cancelled,
     }
 }
 
@@ -74,7 +75,7 @@ priv fn fit_state<T: std.Json>(key: StoreKey, found: StoredState) -> T needs { S
     try { std.json.decode<T>(found.state)? } catch {
         std.json.Bad { .. } => {
             Step.diverge(STORE_SCHEMA_CHANGED, "The state of store ${key.name} ${std.json.encode(key.id)} doesn't fit its type any more")?
-            fail Stopped {}
+            fail Stopped.Waiting
         },
     }
 }
@@ -90,17 +91,20 @@ priv fn write_with_step(
     change: StoreChange,
 ) -> bool needs { StoreSteps, Step } fails { Stopped } {
     let attempt = Step.attempt(step, done, result, wake_at)?
-    let written = true
-    let problem: Option<Ending> = try {
-        written = StoreSteps.write(attempt, key, seen, change)?
-        .None
-    } catch {
-        LeaseLost {} => .Some(.Lost),
-        Infrastructure { message } => .Some(.Aborted(message.clone())),
-        Stopped {} => fail Stopped {},
+    let written = try { StoreSteps.write(attempt, key, seen, change)? } catch {
+        LeaseLost {} => {
+            Step.lose()?
+            false
+        },
+        Infrastructure { message } => {
+            Step.abort(message)?
+            false
+        },
+        Stopped.Waiting => fail Stopped.Waiting,
+        Stopped.Cancelled => fail Stopped.Cancelled,
     }
     if written {
-        Step.stored(attempt, problem)?
+        Step.stored(attempt)
     }
     written
 }
@@ -179,7 +183,7 @@ pub fn WorkflowStore.update_from<T: Store + std.Json>(
     }
     loop {
         let seen = read_or_create<T>(s.key)?
-        if snapshot.compare(seen) is .Some(conflict) {
+        if changed_since(snapshot, seen) is .Some(conflict) {
             return settle_changed(step, conflict)?
         }
         let state = fit_state<T>(s.key, seen)?
@@ -202,7 +206,7 @@ pub fn WorkflowStore.delete_from<T: Store + std.Json>(
     }
     loop {
         let seen = read_or_create<T>(s.key)?
-        if snapshot.compare(seen) is .Some(conflict) {
+        if changed_since(snapshot, seen) is .Some(conflict) {
             return settle_changed(step, conflict)?
         }
         if write_with_step(step, true, "ok:", .None, s.key, seen, .Delete)? {
@@ -235,8 +239,9 @@ pub fn WorkflowStore.when<T: Store + std.Json>(
 /// Like `when`, but returns `false` if `deadline` passes first.
 ///
 /// The first delivery that waits decides when the deadline is, so `.After(ms)` counts
-/// from then, and a new `ms` in the code doesn't change a wait that has begun. The state counts more than the time: if it matches when the workflow
-/// looks, the answer is `true`, even after the deadline.
+/// from then, and a new `ms` in the code doesn't change a wait that has begun. If the
+/// state matches when the workflow looks, the answer is `true`, even after the
+/// deadline.
 pub fn WorkflowStore.when_by<T: Store + std.Json>(
     s: WorkflowStore<T>,
     deadline: Wake,
@@ -255,7 +260,7 @@ pub fn WorkflowStore.when_some<T: Store + std.Json, R: std.Json>(
         .None => {
             // The deadline was in the code when the wait was recorded.
             Step.diverge(STEP_SCHEMA_CHANGED, "The recorded wait passed its deadline, and it has no deadline in the code any more")?
-            fail Stopped {}
+            fail Stopped.Waiting
         },
     }
 }
@@ -296,6 +301,7 @@ priv fn WorkflowStore.wait_for<T: Store + std.Json, R: std.Json>(
         if !keep_waiting(step, deadline, s.key, seen)? {
             continue
         }
+        Step.give_way(step)?
         // The deadline has passed. A change since `seen` counts, however late it is.
         if write_with_step(step, true, "$TIMED_OUT:", .None, s.key, seen, .Keep)? {
             return .None

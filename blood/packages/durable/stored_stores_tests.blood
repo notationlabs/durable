@@ -248,14 +248,16 @@ test "code outside a workflow reads and changes stores" {
         assert conflict == "0 1"
         queue.update_from(second) { mut q => q.is_open = false }?
 
-        assert (try queue.delete_from(second)).is_err()
+        let late_delete: Option<()> = try queue.delete_from(second)
+        assert late_delete.is_none()
         queue.delete_from(queue.get()?)?
         assert Stores.list<Queue>()?.is_empty()
         // Deleting doesn't make a store.
         Stores.delete<Queue>("b")?
         assert Stores.list<Queue>()?.is_empty()
         // A store that was made again isn't the one in an old snapshot.
-        assert (try queue.update_from(first) { mut q => q.items.clear() }).is_err()
+        let late_update: Option<()> = try queue.update_from(first) { mut q => q.items.clear() }
+        assert late_update.is_none()
 
         put_item("a", "x")?
         assert Stores.list<Queue>()? == ["a", "b"]

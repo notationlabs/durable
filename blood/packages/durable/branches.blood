@@ -195,10 +195,19 @@ pub fn Step.graph<R>(
     let group = open(.Graph, 0, at_once)?
     let out = {
         errdefer Step.interrupt_group(mut group)
-        build(mut group)?
+        build_graph(mut group, build)?
     }
     Step.close_group(mut group)?
     out
+}
+
+priv fn build_graph<R>(mut group: Group, build: (mut Group) -> R from {} fails E) -> R needs { Step } fails { E, Stopped } {
+    if group.is_cancelled() {
+        // What is raised first counts, whatever the nodes raise.
+        defer { let _ = build(mut group)? }
+        fail Stopped.Cancelled
+    }
+    build(mut group)?
 }
 
 /// Declares a node that depends on no other.
@@ -214,7 +223,9 @@ pub fn Group.node<T>(
             errdefer Step.branch_raised(mut g, index)
             node.value = .Some(run()?)
         }
-        Step.branch_returned(mut g, index)?
+        if !Step.branch_returned(mut g, index)? {
+            node.value = .None
+        }
     }
     node
 }
@@ -262,7 +273,7 @@ pub fn Group.after_all<D: std.Clone, T>(
 /// The value of a node. `build` ends with it, after it has declared every node,
 /// because the nodes that come later wait for this one.
 pub fn Node.get<T: std.Clone>(node: Node<T>) -> T fails { Stopped } {
-    if node.value is .Some(value) { value.clone() } else { fail Stopped {} }
+    if node.value is .Some(value) { value.clone() } else { fail Stopped.Waiting }
 }
 
 /// Counts a node that can't start yet.
@@ -279,9 +290,19 @@ priv fn open(combinator: Combinator, size: u64, at_once: u64) -> Group needs { S
 priv fn run_group(mut group: Group, run: u64 -> () fails E) needs { Step } fails { E, Stopped } {
     {
         errdefer Step.interrupt_group(mut group)
-        run_from(mut group, 0, run)?
+        run_branches(mut group, run)?
     }
     Step.close_group(mut group)?
+}
+
+priv fn run_branches(mut group: Group, run: u64 -> () fails E) needs { Step } fails { E, Stopped } {
+    if group.is_cancelled() {
+        // The branches still run, for the variables that they set. What is raised
+        // first counts, whatever the branches raise.
+        defer run_from(mut group, 0, run)?
+        fail Stopped.Cancelled
+    }
+    run_from(mut group, 0, run)?
 }
 
 /// Runs the branches from number `k` of the order. A closure's failure can't be
@@ -298,7 +319,7 @@ priv fn run_from(mut group: Group, k: u64, run: u64 -> () fails E) needs { Step 
             errdefer Step.branch_raised(mut group, branch)
             run(branch)?
         }
-        Step.branch_returned(mut group, branch)?
+        let _ = Step.branch_returned(mut group, branch)?
     }
 }
 
@@ -312,6 +333,6 @@ priv fn winner<R>(group: Group, move won: Option<R>) -> R fails { AllBranchesFai
 priv fn returned<T>(move value: Option<T>) -> T fails { Stopped } {
     match move value {
         .Some(v) => move v,
-        .None => fail Stopped {},
+        .None => fail Stopped.Waiting,
     }
 }
