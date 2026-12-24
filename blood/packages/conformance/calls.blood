@@ -1,0 +1,344 @@
+namespace durable_conformance
+
+// The calls that the cases are written with. Each of them breaks the case if the
+// storage answers in a way that no case expects, such as with an error.
+
+priv const LEASE_MS: u64 = 30_000
+
+/// How long after a claim an execution can be claimed again, if its holder is gone.
+priv const REDELIVER_AFTER: u64 = LEASE_MS + durable.REDELIVERY_DELAY_BASE
+
+/// After this time, no wake, lease or redelivery delay of a case is still to come.
+priv const LONG_AFTER: u64 = 10 * (LEASE_MS + durable.REDELIVERY_DELAY_MAX)
+
+priv fn expect(ok: bool, what: str) fails { Broken } {
+    if !ok {
+        fail Broken { detail: what.clone() }
+    }
+}
+
+priv fn expect_text(got: str, want: str, what: str) fails { Broken } {
+    if got != want {
+        fail Broken { detail: "$what should be `$want`, and is `$got`" }
+    }
+}
+
+priv fn expect_number(got: u64, want: u64, what: str) fails { Broken } {
+    expect_text("$got", "$want", what)?
+}
+
+priv fn failed(e: durable.Infrastructure) -> Broken {
+    Broken { detail: "the storage failed: ${e.message}" }
+}
+
+priv fn advance(ms: u64) needs { durable.Clock.Control } { durable.Clock.Control.advance(ms) }
+
+priv fn event(execution_id: str, workflow_id: str) -> durable.Trigger {
+    durable.Trigger {
+        execution_id: .Some(execution_id.clone()),
+        workflow_id: workflow_id.clone(),
+        params: "{\"id\":\"$execution_id\"}",
+    }
+}
+
+/// `accepted`, `existing`, or the code of the refusal.
+priv fn answer_to(trigger: durable.Trigger) -> str needs { durable.Executions } fails { Broken } {
+    let ack = try { durable.Executions.trigger(trigger)? } catch {
+        durable.TriggerError { code, .. } => return code.as_str(),
+        durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
+    }
+    answer_of(ack, trigger)?
+}
+
+priv fn answer_on_peer(trigger: durable.Trigger) -> str needs { Peer } fails { Broken } {
+    let ack = try { Peer.trigger(trigger)? } catch {
+        durable.TriggerError { code, .. } => return code.as_str(),
+        durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
+    }
+    answer_of(ack, trigger)?
+}
+
+priv fn answer_of(ack: durable.TriggerAck, trigger: durable.Trigger) -> str fails { Broken } {
+    if trigger.execution_id is .Some(id) {
+        expect_text(ack.execution_id, id, "the ID in the acknowledgement")?
+    }
+    if ack.existing { "existing" } else { "accepted" }
+}
+
+priv fn expect_answer(trigger: durable.Trigger, want: str, what: str) needs { durable.Executions } fails { Broken } {
+    expect_text(answer_to(trigger)?, want, "the answer to $what")?
+}
+
+priv fn admit(id: str) needs { durable.Executions } fails { Broken } { admit_to(id, "workflow")? }
+
+priv fn admit_to(id: str, workflow_id: str) needs { durable.Executions } fails { Broken } {
+    expect_answer(event(id, workflow_id), "accepted", "the trigger of `$id`")?
+}
+
+priv fn find(id: str) -> Option<durable.Execution> needs { durable.Executions } fails { Broken } {
+    durable.Executions.poll(id) catch { e => fail failed(e) }
+}
+
+/// The execution, which has to exist.
+priv fn look(id: str) -> durable.Execution needs { durable.Executions } fails { Broken } {
+    find(id)? ?? fail Broken { detail: "the execution `$id` is missing" }
+}
+
+priv fn look_on_peer(id: str) -> durable.Execution needs { Peer } fails { Broken } {
+    let found = Peer.poll(id) catch { e => fail failed(e) }
+    found ?? fail Broken { detail: "the execution `$id` is missing for the peer" }
+}
+
+/// All that a user can see of an execution, as text that can be compared and printed.
+priv fn shown(e: durable.Execution) -> str {
+    let outcome = match e.outcome {
+        .None => "none",
+        .Some(.Completed(result)) => "completed $result",
+        .Some(.Failed(failure)) => "failed ${failure.name} ${failure.value}",
+        .Some(_) => "other",
+    }
+    let version = if e.workflow_version is .Some(v) { "$v" } else { "none" }
+    let divergence = if e.divergence is .Some(d) { std.json.encode(d) } else { "none" }
+    "${e.execution_id} of ${e.workflow_id}, params ${e.params}, context ${e.context}, ${e.status.as_str()}, outcome $outcome, admitted ${e.admitted_at}, updated ${e.updated_at}, unacknowledged ${e.unacknowledged_deliveries}, expired ${e.expired_deliveries}, version $version, divergence $divergence"
+}
+
+priv fn expect_status(id: str, want: str) needs { durable.Executions } fails { Broken } {
+    expect_text(look(id)?.status.as_str(), want, "the status of `$id`")?
+}
+
+priv fn expect_unchanged(before: durable.Execution) needs { durable.Executions } fails { Broken } {
+    expect_text(shown(look(before.execution_id)?), shown(before), "the execution")?
+}
+
+priv fn expect_counts(id: str, unacknowledged: u64, expired: u64) needs { durable.Executions } fails { Broken } {
+    let e = look(id)?
+    expect_number(e.unacknowledged_deliveries, unacknowledged, "the number of unacknowledged deliveries of `$id`")?
+    expect_number(e.expired_deliveries, expired, "the number of expired deliveries of `$id`")?
+}
+
+priv fn claim_with(request: durable.ClaimRequest) -> durable.Claimed needs { durable.Leases } fails { Broken } {
+    durable.Leases.claim_due(durable.ClaimRequest { lease_ms: LEASE_MS, ..request.clone() }) catch { e => fail failed(e) }
+}
+
+priv fn leases_of(claimed: durable.Claimed) -> Vec<durable.Lease> {
+    [d.lease.clone() for d in claimed.deliveries]
+}
+
+priv fn claim(limit: u64) -> Vec<durable.Lease> needs { durable.Leases } fails { Broken } {
+    leases_of(claim_with(.{ limit })?)
+}
+
+priv fn ids_of(leases: Vec<durable.Lease>) -> str {
+    std.text.join([l.execution_id.clone() for l in leases], " ")
+}
+
+/// The IDs in alphabetical order, for executions that are due at the same time.
+priv fn sorted_ids_of(leases: Vec<durable.Lease>) -> str {
+    let ids: Vec<str> = [l.execution_id.clone() for l in leases]
+    ids.sort()
+    std.text.join(ids, " ")
+}
+
+/// Claims everything that is due. `ids` are in alphabetical order.
+priv fn expect_due(ids: str) needs { durable.Leases } fails { Broken } {
+    expect_text(sorted_ids_of(claim(100)?), ids, "what a claim returned")?
+}
+
+priv fn expect_nothing_due() needs { durable.Leases } fails { Broken } { expect_due("")? }
+
+/// Checks that nothing is due until `ms` have passed, and that `id` is due then.
+priv fn expect_due_in(ms: u64, id: str) -> durable.Lease needs { durable.Leases, durable.Clock.Control } fails { Broken } {
+    advance(ms - 1)
+    expect_nothing_due()?
+    advance(1)
+    claim_one(id)?
+}
+
+/// Claims `id`, which has to be the only execution that is due.
+priv fn claim_one(id: str) -> durable.Lease needs { durable.Leases } fails { Broken } {
+    let leases = claim(100)?
+    expect_text(ids_of(leases), id, "what a claim returned")?
+    leases[0].clone()
+}
+
+priv fn claim_one_on_peer(id: str) -> durable.Lease needs { Peer } fails { Broken } {
+    let claimed = Peer.claim_due(.{ limit: 100, lease_ms: LEASE_MS }) catch { e => fail failed(e) }
+    let leases = leases_of(claimed)
+    expect_text(ids_of(leases), id, "what a claim of the peer returned")?
+    leases[0].clone()
+}
+
+/// Whether the storage took the outcome. Otherwise the lease was lost.
+priv fn acknowledge(lease: durable.Lease, outcome: durable.RunOutcome) -> bool needs { durable.Leases } fails { Broken } {
+    try { durable.Leases.acknowledge(lease, outcome)? } catch {
+        durable.LeaseLost {} => return false,
+        durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
+    }
+    true
+}
+
+priv fn settle(lease: durable.Lease, outcome: durable.RunOutcome) needs { durable.Leases } fails { Broken } {
+    expect(acknowledge(lease, outcome)?, "the holder of a lease lost it when it acknowledged")?
+}
+
+priv fn suspend(lease: durable.Lease) needs { durable.Leases } fails { Broken } { settle(lease, .Suspended(.None))? }
+
+priv fn boom() -> durable.RunOutcome { .Failed(durable.Failure { name: "Boom", value: "{}" }) }
+
+priv fn diverged(code: str, position: Option<str>) -> durable.RunOutcome {
+    .Diverged(durable.Divergence { code: code.clone(), position: position.clone(), message: "Replay diverged", detected_at: 0 })
+}
+
+/// The lease as it is after the renewal, or `.None` if it was lost.
+priv fn renew(lease: durable.Lease) -> Option<durable.Lease> needs { durable.Leases } fails { Broken } {
+    try { .Some(durable.Leases.renew(lease, LEASE_MS)?) } catch {
+        durable.LeaseLost {} => .None,
+        durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
+    }
+}
+
+/// Whether the lease was released. Otherwise it was lost.
+priv fn release(lease: durable.Lease) -> bool needs { durable.Leases } fails { Broken } {
+    try { durable.Leases.release(lease)? } catch {
+        durable.LeaseLost {} => return false,
+        durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
+    }
+    true
+}
+
+priv fn give_back(lease: durable.Lease) needs { durable.Leases } fails { Broken } {
+    expect(release(lease)?, "the holder of a lease lost it when it released it")?
+}
+
+priv fn step(position: str, result: str) -> durable.StepRecord {
+    durable.StepRecord {
+        position: position.clone(),
+        kind: "call",
+        request: "Shop.buy",
+        attempt: 1,
+        done: true,
+        result: result.clone(),
+        wake_at: .None,
+    }
+}
+
+/// The stored record, or `.None` if the lease was lost.
+priv fn write(lease: durable.Lease, record: durable.StepRecord) -> Option<durable.StepRecord> needs { durable.Heap } fails { Broken } {
+    try { .Some(durable.Heap.write_step(lease, record)?) } catch {
+        durable.LeaseLost {} => .None,
+        durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
+    }
+}
+
+/// Writes a record and checks that `want` is stored.
+priv fn expect_written(lease: durable.Lease, record: durable.StepRecord, want: durable.StepRecord) needs { durable.Heap } fails { Broken } {
+    let stored = write(lease, record)? ?? fail Broken { detail: "the holder of a lease lost it when it wrote a step" }
+    expect_text(std.json.encode(stored), std.json.encode(want), "the answer to the write of a step")?
+}
+
+priv fn store(lease: durable.Lease, record: durable.StepRecord) needs { durable.Heap } fails { Broken } {
+    expect_written(lease, record, record)?
+}
+
+priv fn expect_steps(id: str, want: Vec<durable.StepRecord>) needs { durable.Heap } fails { Broken } {
+    let got = durable.Heap.read_steps(id) catch { e => fail failed(e) }
+    expect_text(records_text(got), records_text(want), "the steps of `$id`")?
+}
+
+priv fn expect_steps_on_peer(id: str, want: Vec<durable.StepRecord>) needs { Peer } fails { Broken } {
+    let got = Peer.read_steps(id) catch { e => fail failed(e) }
+    expect_text(records_text(got), records_text(want), "the steps of `$id` for the peer")?
+}
+
+priv fn records_text(records: Vec<durable.StepRecord>) -> str {
+    std.text.join([std.json.encode(r) for r in records], ", ")
+}
+
+/// Checks that the storage refuses every write that needs the lease.
+priv fn expect_lost(lease: durable.Lease) needs { durable.Leases, durable.Heap } fails { Broken } {
+    expect(write(lease, step("lost", "stale"))?.is_none(), "a step was stored with a lease that had ended")?
+    expect(renew(lease)?.is_none(), "a lease that had ended was renewed")?
+    expect(!release(lease)?, "a lease that had ended was released")?
+    for outcome in [durable.RunOutcome.Completed("\"stale\""), boom(), .Suspended(.Some(0)), diverged("NONDETERMINISTIC_REPLAY", .None)] {
+        expect(!acknowledge(lease, outcome)?, "an outcome was stored with a lease that had ended")?
+    }
+}
+
+/// Whether the execution took the wake.
+priv fn wake(id: str, at: u64) -> bool needs { Wakes } fails { Broken } {
+    Wakes.request_wake(id, at) catch { e => fail failed(e) }
+}
+
+priv fn wake_at(id: str, at: u64) needs { Wakes } fails { Broken } {
+    expect(wake(id, at)?, "`$id` didn't take a wake")?
+}
+
+priv fn wake_now(id: str) needs { Wakes, durable.Clock } fails { Broken } { wake_at(id, durable.Clock.now())? }
+
+/// Triggers an execution whose first delivery suspends it.
+priv fn admit_suspended(id: str) needs { durable.Executions, durable.Leases } fails { Broken } {
+    admit(id)?
+    suspend(claim_one(id)?)?
+}
+
+/// Triggers an execution whose first delivery ends it. Answers with its old lease.
+priv fn admit_ended(id: str, outcome: durable.RunOutcome) -> durable.Lease needs { durable.Executions, durable.Leases } fails { Broken } {
+    admit(id)?
+    let lease = claim_one(id)?
+    settle(lease, outcome)?
+    lease
+}
+
+/// Wakes a suspended execution and claims it.
+priv fn deliver_again(id: str) -> durable.Lease needs { durable.Leases, Wakes, durable.Clock } fails { Broken } {
+    wake_now(id)?
+    claim_one(id)?
+}
+
+/// Lets a delivery of `id` lose its lease to the next one. Answers with both leases.
+priv fn take_over(id: str) -> (durable.Lease, durable.Lease) needs { durable.Leases, durable.Clock.Control } fails { Broken } {
+    let stale = claim_one(id)?
+    advance(REDELIVER_AFTER)
+    let current = claim_one(id)?
+    expect(current.token > stale.token, "a later lease should have a higher token")?
+    (move stale, move current)
+}
+
+priv fn page(request: durable.ListRequest) -> durable.ExecutionPage needs { durable.Executions } fails { Broken } {
+    try { durable.Executions.list(request)? } catch {
+        durable.ListRequestError { message } => fail Broken { detail: "a list was refused: $message" },
+        durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
+    }
+}
+
+priv fn page_on_peer(request: durable.ListRequest) -> durable.ExecutionPage needs { Peer } fails { Broken } {
+    try { Peer.list(request)? } catch {
+        durable.ListRequestError { message } => fail Broken { detail: "a list of the peer was refused: $message" },
+        durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
+    }
+}
+
+priv fn ids_on(page: durable.ExecutionPage) -> str {
+    std.text.join([e.execution_id.clone() for e in page.executions], " ")
+}
+
+priv fn expect_listed(request: durable.ListRequest, ids: str) needs { durable.Executions } fails { Broken } {
+    expect_text(ids_on(page(request)?), ids, "the list")?
+}
+
+/// Checks the IDs on all pages together.
+priv fn expect_all_listed(request: durable.ListRequest, ids: str) needs { durable.Executions } fails { Broken } {
+    let pages: Vec<str> = []
+    let cursor: Option<str> = .None
+    loop {
+        let found = page(durable.ListRequest { cursor: cursor.clone(), ..request.clone() })?
+        if !found.executions.is_empty() {
+            pages.push(ids_on(found))
+        }
+        cursor = found.cursor.clone()
+        if cursor.is_none() {
+            break
+        }
+    }
+    expect_text(std.text.join(pages, " "), ids, "the pages of the list")?
+}

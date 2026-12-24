@@ -220,9 +220,9 @@ test "an execution fails when its deliveries reach the limit" {
     provide { durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored } {
         let _ = Executions.trigger(order("x"))?
         let _ = Executions.trigger(order("waits"))?
-        let request = ClaimRequest { lease_ms: 1_000, max_expired_deliveries: .Some(2), filter: ClaimFilter { execution_ids: ["x"] } }
+        let request = ClaimRequest { lease_ms: 1_000, max_expired_deliveries: .Some(2), filter: ClaimFilter { execution_ids: .Some(["x"]) } }
         // Someone waits for the end of the execution, as a join does.
-        let joiner = Leases.claim_due(ClaimRequest { lease_ms: 1_000, filter: ClaimFilter { execution_ids: ["waits"] } })?.deliveries[0].lease.clone()
+        let joiner = Leases.claim_due(ClaimRequest { lease_ms: 1_000, filter: ClaimFilter { execution_ids: .Some(["waits"]) } })?.deliveries[0].lease.clone()
         sql.tx_write { tx => add_waiter(tx, ended_topic("x"), "waits", "1")? }?
         Leases.acknowledge(joiner, .Suspended(.None))?
 
@@ -247,7 +247,7 @@ test "a claim takes what was due first, up to its limit, and only what matches" 
             Clock.Control.advance(1)
         }
         let _ = Executions.trigger(Trigger { workflow_id: "refund", ..order("r") })?
-        let refunds = Leases.claim_due(ClaimRequest { limit: 9, filter: ClaimFilter { workflow_ids: ["refund", "other"] } })?.deliveries
+        let refunds = Leases.claim_due(ClaimRequest { limit: 9, filter: ClaimFilter { workflow_ids: .Some(["refund", "other"]) } })?.deliveries
         assert [d.lease.execution_id.clone() for d in refunds] == ["r"]
         assert [l.execution_id.clone() for l in claim(2)?] == ["c", "a"]
         assert [l.execution_id.clone() for l in claim(2)?] == ["b"]
@@ -326,7 +326,7 @@ test "a list has the newest execution first, in pages that don't move" {
         assert last.cursor.is_none()
         assert listed(ListRequest { workflow_id: .Some("refund") })? == "r"
 
-        let lease = Leases.claim_due(ClaimRequest { lease_ms: 1_000, filter: ClaimFilter { execution_ids: ["b"] } })?.deliveries[0].lease.clone()
+        let lease = Leases.claim_due(ClaimRequest { lease_ms: 1_000, filter: ClaimFilter { execution_ids: .Some(["b"]) } })?.deliveries[0].lease.clone()
         assert listed(ListRequest { status: .Some(.Running) })? == "b"
         assert listed(ListRequest { status: .Some(.Admitted), workflow_id: .Some("order") })? == "new d c a"
         Clock.Control.advance(1_000)

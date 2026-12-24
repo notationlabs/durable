@@ -115,11 +115,12 @@ pub service Executions {
     fn clear_divergence(execution_id: str) -> Option<bool> fails { Infrastructure }
 }
 
-/// Which executions a dispatcher delivers. A filter that is empty matches all.
+/// Which executions a dispatcher delivers. A list that is `.None` matches all, and an
+/// empty list matches none.
 @derive(Eq)
 pub struct ClaimFilter {
-    pub execution_ids: Vec<str> = []
-    pub workflow_ids: Vec<str> = []
+    pub execution_ids: Option<Vec<str>> = .None
+    pub workflow_ids: Option<Vec<str>> = .None
 }
 
 @derive(Eq)
