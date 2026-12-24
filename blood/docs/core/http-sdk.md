@@ -45,7 +45,41 @@ pub fn cancel_export(
 | `with_bearer(token)` | Sends the header `Authorization: Bearer ..` |
 | `with_header(name, value)` | Sends another header |
 
-Creating a client sends no request. The functions that send one need `http.Client`, which is a service of Blood's HTTP package. The program provides its layer `http.ClientFetch`, where it also sets timeouts.
+Creating a client sends no request. The functions that send one need `http.Client`, which is a service of Blood's HTTP package. This program provides a layer for it:
+
+```blood [main.blood]
+const URL: str = "https://durable.example.com/durable"
+
+pub fn main() {
+    provide { std.sys.SystemEnv, durable_host.Live, http.DnsLookup, http.ClientFetch(.{}) } {
+        let client = client_for_user(URL, std.os.env("SESSION_TOKEN") ?? "")
+        std.sys.Stdio.eprintln(wait_for_export(client, "export:acct-1:2026-10"))
+    }
+}
+```
+
+| Layer | What it does |
+| :--- | :--- |
+| `durable_host.Live` | The network, the clock and the certificates that the computer trusts |
+| `http.DnsLookup` | Finds the address of a host name |
+| `http.ClientFetch(.{})` | Sends the requests |
+
+### Servers without TLS or in a private network
+
+`http.ClientFetch(.{})` refuses a URL that starts with `http://`, and a server with a private address, such as `127.0.0.1` or `10.0.0.5`. Every request then raises `durable_http.RequestError`. Pass this config to `http.ClientFetch` to allow both, for example for a server on your own computer:
+
+```blood [internal.blood]
+/// For a server in a private network without TLS.
+pub fn internal_network() -> http.ClientFetchConfig {
+    http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+}
+```
+
+`allow_http` sends tokens and results without encryption, so don't use it on a network that you don't trust.
+
+### Timeouts
+
+The timeouts are part of the client, because a request to `/wait` can take long. A request fails if the client can't connect within 10 seconds, or if the server sends nothing for 5 minutes. To limit a whole wait, pass a timeout to [`wait`](#operations).
 
 > [!WARNING]
 > The HTTP package of Blood says that its TLS isn't ready for production.
@@ -89,9 +123,7 @@ pub fn wait_for_export(
         durable.NoResult.Cancelled { .. } => "The export was cancelled",
         durable.NoResult.Unfinished => "The export needs more time",
         durable.ExecutionPruned { .. } => "The export is too old",
-        durable_http.RequestError.Refused { status, .. } => if status == 401 { "Your session has expired" } else { "HTTP $status" },
-        durable_http.RequestError.BadResponse { message } => message.clone(),
-        durable_http.RequestError.Unreachable { message } => message.clone(),
+        durable_http.RequestError { status, message, .. } => if status == .Some(401u16) { "Your session has expired" } else { message.clone() },
     }
 }
 ```
@@ -119,7 +151,7 @@ pub fn abort_export(
 
 `durable.wait` and `durable.trigger_and_wait` work with this layer too. They use `/wait`, so they don't send a request for every read.
 
-The functions of `durable.Executions` can't raise `RouteError`, `BadResponse` or `Unreachable`. The layer raises `durable.Infrastructure` instead, and the message says what happened. Use the client itself if your program has to tell a denial from a lost connection.
+The functions of `durable.Executions` can't raise `RequestError`. The layer raises `durable.Infrastructure` instead, and the message says what happened. Use the client itself if your program has to tell a denial from a lost connection.
 
 ## Failures of a request
 
@@ -127,13 +159,18 @@ The functions of `durable.Executions` can't raise `RouteError`, `BadResponse` or
 | :--- | :--- |
 | `durable.TriggerError` | The server refused the trigger. `code` says why |
 | `durable.ListRequestError` | The server refused the arguments of `list` |
-| `durable_http.RouteError` | Any other error response, with `status`, `code` and `message` |
-| `durable_http.BadResponse` | The response isn't what a Durable server sends |
-| `durable_http.Unreachable` | The request couldn't be sent, or no complete response came back |
+| `durable_http.RequestError` | Every other problem, with a `message` |
 
-After `Unreachable`, you don't know whether a trigger was saved. Choose the ID and set `idempotent`, as `start_export` does. You can then send the same trigger again.
+The `status` of a `RequestError` says what kind of problem it is:
 
-A `404` from a proxy is a `RouteError`. Only the answer of a Durable server that the execution doesn't exist becomes `.None`.
+| `status` | Cause |
+| :--- | :--- |
+| `.Some(401)` or another number | An error response, such as a denial. It can also have a `code` |
+| `.None` | The request couldn't be sent, no complete response came back, or the response isn't what a Durable server sends |
+
+If there is no `status`, or it comes from a proxy, such as `502`, you don't know whether a trigger was saved. Choose the ID and set `idempotent`, as `start_export` does. You can then send the same trigger again.
+
+A `404` from a proxy is a `RequestError`. Only the answer of a Durable server that the execution doesn't exist becomes `.None`.
 
 ## Compared with TypeScript
 

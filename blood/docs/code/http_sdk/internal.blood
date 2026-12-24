@@ -1,0 +1,6 @@
+namespace http_sdk
+
+/// For a server in a private network without TLS.
+pub fn internal_network() -> http.ClientFetchConfig {
+    http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+}
