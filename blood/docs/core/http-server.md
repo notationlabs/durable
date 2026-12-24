@@ -177,6 +177,7 @@ If everyone who can reach the server may see and cancel every execution, provide
 Follow these rules when you write a policy:
 
 - **Don't say which IDs exist.** Answer `.Forbidden` for an unknown ID too, as `OwnExecutionsOnly` does.
+- **Name what you allow, and refuse the rest.** `/list` makes two kinds of request, `List` and `ListPruned`. A policy that refuses only `List` still shows the executions that were pruned.
 - **Separate reading from changing.** The policy also decides about `Cancel` and `ClearDivergence`. Match on the request if a user may read an execution but not cancel it.
 - **Protect chosen IDs.** The policy doesn't apply to `/trigger`, which says that an ID exists if a caller chooses one that is taken.
 
