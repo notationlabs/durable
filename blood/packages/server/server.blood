@@ -1,4 +1,4 @@
-namespace durable_http
+namespace durable_server
 
 // The executions of the runtime, for the routes. The routes need a shareable service,
 // and those of `durable` aren't, because `sql.Db` isn't. So each operation provides
@@ -9,24 +9,24 @@ namespace durable_http
 ///
 /// Give it a connection of its own. A dispatcher in the same program opens the file
 /// again for each of its tasks.
-pub layer Executions.Runtime: Executions needs { durable_sqlite.Connection, std.sys.Clock, std.sys.Random } fails { durable.Infrastructure } {
+pub layer Runtime: durable_http.Executions needs { durable_sqlite.Connection, std.sys.Clock, std.sys.Random } fails { durable.Infrastructure } {
     let _ready: bool = prepare_runtime()?
 
-    fn admit(request: Admission) -> Admitted fails { Rejected, durable.Infrastructure } {
+    fn admit(request: durable_http.Admission) -> durable_http.Admitted fails { durable_http.Rejected, durable.Infrastructure } {
         provide { durable_sqlite.Over, durable.Clock.System, durable.OpenStored } { admit_to_runtime(request)? }
     }
-    fn get(execution_id: str) -> Option<Found> fails { durable.Infrastructure } {
+    fn get(execution_id: str) -> Option<durable_http.Found> fails { durable.Infrastructure } {
         provide { durable_sqlite.Over, durable.Clock.System, durable.OpenStored } { get_from_runtime(execution_id)? }
     }
-    fn list(workflow_id: Option<str>, query: ListQuery) -> Page fails { durable.Infrastructure } {
+    fn list(workflow_id: Option<str>, query: durable_http.ListQuery) -> durable_http.Page fails { durable.Infrastructure } {
         provide { durable_sqlite.Over, durable.Clock.System, durable.OpenStored } { list_runtime(workflow_id, query)? }
     }
-    fn cancel(execution_id: str, reason: Option<str>, force: bool) fails { UnknownExecution, durable.Infrastructure } {
+    fn cancel(execution_id: str, reason: Option<str>, force: bool) fails { durable_http.UnknownExecution, durable.Infrastructure } {
         provide { durable_sqlite.Over, durable.Clock.System, durable.OpenStored } { cancel_in_runtime(execution_id, reason, force)? }
     }
-    fn clear_divergence(execution_id: str) -> bool fails { UnknownExecution, durable.Infrastructure } {
+    fn clear_divergence(execution_id: str) -> bool fails { durable_http.UnknownExecution, durable.Infrastructure } {
         provide { durable_sqlite.Over, durable.Clock.System, durable.OpenStored } {
-            durable.Executions.clear_divergence(execution_id)? ?? fail UnknownExecution {}
+            durable.Executions.clear_divergence(execution_id)? ?? fail durable_http.UnknownExecution {}
         }
     }
 }
@@ -35,20 +35,20 @@ priv fn prepare_runtime() -> bool needs { durable_sqlite.Connection } fails { du
     provide { durable_sqlite.Over } { durable.create_tables()? }
 }
 
-priv fn admit_to_runtime(request: Admission) -> Admitted needs { durable.Executions } fails { Rejected, durable.Infrastructure } {
-    let context: Vec<Member> = []
+priv fn admit_to_runtime(request: durable_http.Admission) -> durable_http.Admitted needs { durable.Executions } fails { durable_http.Rejected, durable.Infrastructure } {
+    let context = std.json.object()
     for entry in request.context.entries() {
-        add(mut context, entry.key, entry.json)
+        context.push(entry.key, std.json.Value.parse(entry.json) ?? std.json.Value.Null)
     }
     let trigger = durable.Trigger {
         workflow_id: request.workflow_id.clone(),
         params: request.params.clone() ?? "{}",
-        context: object(move context),
+        context: std.json.ObjectBuilder.finish(move context).encode(),
         execution_id: request.execution_id.clone(),
         idempotent: request.idempotent,
     }
     let ack = durable.Executions.trigger(trigger) catch {
-        durable.TriggerError { code, message } => fail Rejected { code: rejection_of(code), message: message.clone() },
+        durable.TriggerError { code, message } => fail durable_http.Rejected { code: rejection_of(code), message: message.clone() },
         _ => ?,
     }
     if ack.existing {
@@ -58,7 +58,7 @@ priv fn admit_to_runtime(request: Admission) -> Admitted needs { durable.Executi
     }
 }
 
-priv fn rejection_of(code: durable.TriggerErrorCode) -> RejectionCode {
+priv fn rejection_of(code: durable.TriggerErrorCode) -> durable_http.RejectionCode {
     match code {
         .ExecutionIdConflict => .IdConflict,
         .ExecutionRequestMismatch => .RequestMismatch,
@@ -67,17 +67,17 @@ priv fn rejection_of(code: durable.TriggerErrorCode) -> RejectionCode {
     }
 }
 
-priv fn get_from_runtime(execution_id: str) -> Option<Found> needs { durable.Executions } fails { durable.Infrastructure } {
+priv fn get_from_runtime(execution_id: str) -> Option<durable_http.Found> needs { durable.Executions } fails { durable.Infrastructure } {
     let found = durable.Executions.poll(execution_id)? ?? return .None
     .Some(found_of(found))
 }
 
-priv fn list_runtime(workflow_id: Option<str>, query: ListQuery) -> Page needs { durable.Executions } fails { durable.Infrastructure } {
+priv fn list_runtime(workflow_id: Option<str>, query: durable_http.ListQuery) -> durable_http.Page needs { durable.Executions } fails { durable.Infrastructure } {
     let status: Option<durable.Status> = match query.status {
         .None => .None,
         .Some(.Is(status)) => .Some(status),
         // The runtime doesn't prune executions yet.
-        .Some(.Pruned) => return Page { executions: [], next: .None },
+        .Some(.Pruned) => return durable_http.Page { executions: [], next: .None },
     }
     let page = durable.Executions.list(.{
         workflow_id: workflow_id.clone(),
@@ -87,11 +87,11 @@ priv fn list_runtime(workflow_id: Option<str>, query: ListQuery) -> Page needs {
         limit: query.limit,
     }) catch {
         // A sequence that is too large to store. No execution comes after it.
-        durable.ListRequestError { .. } => return Page { executions: [], next: .None },
+        durable.ListRequestError { .. } => return durable_http.Page { executions: [], next: .None },
         _ => ?,
     }
     let next: Option<u64> = if page.cursor is .Some(text) { try std.num.parse_u64(text) } else { .None }
-    Page { executions: [found_of(e) for e in page.executions], next }
+    durable_http.Page { executions: [found_of(e) for e in page.executions], next }
 }
 
 /// The runtime can't cancel yet, so a request for an active execution fails. The
@@ -101,16 +101,16 @@ priv fn cancel_in_runtime(
     execution_id: str,
     _reason: Option<str>,
     _force: bool,
-) needs { durable.Executions } fails { UnknownExecution, durable.Infrastructure } {
-    let found = durable.Executions.poll(execution_id)? ?? fail UnknownExecution {}
+) needs { durable.Executions } fails { durable_http.UnknownExecution, durable.Infrastructure } {
+    let found = durable.Executions.poll(execution_id)? ?? fail durable_http.UnknownExecution {}
     if !found.status.is_terminal() {
         fail durable.Infrastructure { message: "the runtime can't cancel executions yet" }
     }
 }
 
-priv fn found_of(e: durable.Execution) -> Found {
-    .Live(Record {
-        execution: Execution {
+priv fn found_of(e: durable.Execution) -> durable_http.Found {
+    .Live(durable_http.Record {
+        execution: durable_http.Execution {
             execution_id: e.execution_id.clone(),
             workflow_id: e.workflow_id.clone(),
             state: state_of(e),
@@ -124,7 +124,7 @@ priv fn found_of(e: durable.Execution) -> Found {
     })
 }
 
-priv fn state_of(e: durable.Execution) -> State {
+priv fn state_of(e: durable.Execution) -> durable_http.State {
     match e.outcome {
         // The runtime stores `null` for a workflow that returns nothing.
         .Some(.Completed(result)) => .Completed { result: if result == "null" { .None } else { .Some(result.clone()) } },
@@ -139,8 +139,8 @@ priv fn state_of(e: durable.Execution) -> State {
 }
 
 /// `json` is the JSON object that the runtime stores.
-priv fn context_of(json: str) -> Context {
-    let context = Context.new()
+priv fn context_of(json: str) -> durable_http.Context {
+    let context = durable_http.Context.new()
     if (try std.json.Value.parse(json)).ok() is .Some(.Object { keys, values }) {
         for i in 0..keys.len() {
             context.set(keys.get(i), values.get(i).encode())

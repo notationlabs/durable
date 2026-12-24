@@ -235,7 +235,7 @@ pub fn WorkflowStore.when<T: Store + std.Json>(
 /// Like `when`, but returns `false` if `deadline` passes first.
 ///
 /// The first delivery that waits decides when the deadline is, so `.After(ms)` counts
-/// from then. The state counts more than the time: if it matches when the workflow
+/// from then, and a new `ms` in the code doesn't change a wait that has begun. The state counts more than the time: if it matches when the workflow
 /// looks, the answer is `true`, even after the deadline.
 pub fn WorkflowStore.when_by<T: Store + std.Json>(
     s: WorkflowStore<T>,
@@ -311,8 +311,9 @@ priv fn keep_waiting(
     key: StoreKey,
     seen: StoredState,
 ) -> bool needs { StoreSteps, Step } fails { Stopped } {
-    if step.state.is_some() {
-        // The attempt that recorded the wait has registered it too.
+    // The attempt that recorded the wait has registered it too. If the wait had no
+    // deadline then and the code has one now, the wait is recorded again.
+    if step.state.is_some() && (step.wake_at.is_some() || deadline is .Never) {
         if step.wake_at.is_some() && step.is_due() {
             return true
         }

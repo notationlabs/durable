@@ -1,0 +1,82 @@
+namespace durable_server
+
+@derive(durable.Workflow)
+priv fn greet(name: str) -> str needs { durable.Step } fails { durable.Stopped } {
+    durable.Step.delay(0)?
+    let user = durable.Step.event().text("user") ?? "nobody"
+    "$user greets $name"
+}
+
+@derive(durable.Workflow)
+priv fn waits() needs { durable.Step } fails { durable.Stopped } {
+    durable.Step.delay(1_000_000)?
+}
+
+priv layer Workflows: durable.Router needs { durable.Step } {
+    fn deliver(delivery: durable.Delivery) -> durable.RunOutcome fails { durable.LeaseLost, durable.Infrastructure } {
+        match delivery.workflow_id {
+            "greet" => greet.deliver(delivery)?,
+            "waits" => waits.deliver(delivery)?,
+            _ => durable.unknown_workflow(delivery),
+        }
+    }
+}
+
+priv layer AllowAll: durable_http.Observation {
+    fn decide(_req: http.Request, _request: durable_http.ObservationRequest) -> durable_http.Decision { .Allow }
+}
+
+/// The status and the body of a response.
+priv fn post(route: str, body: str) -> str needs { http.Exchange } {
+    let server = http.TestServer.new() catch { e => return "$e" }
+    let got = server.call(http.TestReq.post("/$route").body_json(body))
+    "${got.status} ${std.bytes.to_str(got.body) ?? "not UTF-8"}"
+}
+
+/// Delivers what is due, over another connection to the file.
+priv fn work(file: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { sql.Error, durable.Infrastructure } {
+    provide { durable_sqlite.File(file, .{}), durable.Clock.System, durable.Stored, durable.Step.Live, Workflows } {
+        durable.dispatch_due(.{})?
+    }
+}
+
+test "the routes serve the executions that a worker runs from the same file" {
+    provide { std.sys.Host, std.Log.Null } {
+        let dir = std.r#test.TempDir.with_prefix("durable-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = std.path.join(dir.path(), "test.db")
+        provide {
+            durable_sqlite.Connection.File(file, .{}),
+            Runtime,
+            durable_http.Trigger.Admit,
+            AllowAll,
+            durable_http.Routes(.{}),
+        } {
+            let trigger = "{\"executionId\":\"g\",\"workflowId\":\"greet\",\"params\":{\"name\":\"Bo\"},\"context\":{\"user\":\"Ada\"},\"idempotent\":true}"
+            assert post("trigger", trigger).starts_with("202 ")
+            assert post("trigger", trigger).starts_with("200 ")
+            assert post("trigger", trigger.replace("Bo", "Cy")).starts_with("409 ")
+            assert post("poll", "{\"executionId\":\"g\"}").contains("\"admitted\"")
+            assert post("poll", "{\"executionId\":\"nobody\"}").starts_with("404 ")
+
+            assert work(file)? == 1
+            let ended = post("poll", "{\"executionId\":\"g\"}")
+            assert ended.contains("\"completed\"") && ended.contains("Ada greets Bo")
+
+            assert post("trigger", "{\"executionId\":\"w\",\"workflowId\":\"waits\",\"params\":{}}").starts_with("202 ")
+            assert work(file)? == 1
+            assert post("wait", "{\"executionId\":\"w\",\"timeout\":0}").contains("timed-out")
+            assert post("clear-divergence", "{\"executionId\":\"w\"}").contains("not-diverged")
+
+            let first = post("list", "{\"limit\":1}")
+            assert first.contains("\"w\"") && !first.contains("\"g\"") && first.contains("cursor")
+            assert post("list", "{\"status\":\"completed\"}").contains("\"g\"")
+            assert post("list", "{\"status\":\"pruned\"}") == "200 {\"executions\":[]}"
+
+            // The runtime can't cancel yet.
+            assert post("cancel", "{\"executionId\":\"w\"}").starts_with("500 ")
+            assert post("cancel", "{\"executionId\":\"g\"}").starts_with("200 ")
+            assert post("cancel", "{\"executionId\":\"nobody\"}").starts_with("404 ")
+        }
+    }
+}

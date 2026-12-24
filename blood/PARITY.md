@@ -26,10 +26,33 @@
 | Step keys, keyless steps, `requireStepKeys` | Positions | Not needed |
 | Hand-over at a delivery's deadline | `Delivery.hand_over_at` | Works |
 
+## Stores
+
+| TypeScript | Blood | Status |
+|---|---|---|
+| `defineStore(name, schema, { initial })` | `@derive(durable.Store, std.Json)` on a struct, whose defaults are the first state | Works. `@durable.Store(name: "..")` sets the name |
+| `initial: (id) => ..` | An `impl durable.Store` by hand | Works |
+| `step.store(definition, { id })` | `durable.Step.store<Conversation>(id)` | Works |
+| `step.store(definition)` | `durable.Step.own_store<Conversation>()` | Works |
+| `get`, `select` | The same | Works |
+| `update` | `update`, or `update_returning` for a value | Works. It doesn't return the state or the versions |
+| `updateFrom`, `deleteFrom` | `update_from`, `delete_from` | Works. A conflict is the failure `StoreChanged` |
+| `when` | `when` for a condition, `when_some` for a value | Works |
+| `when` with a `deadline` | `when_by`, `when_some_by`, with `.After(ms)` or `.At(time)` | Works |
+| `take(key, selector, claim)` | `take`, with one closure that selects and claims | Works |
+| Path tracking | Each change of a store wakes its waiters | Different. The workflow looks again and waits on |
+| `runtime.stores.store(definition, id)` | `durable.Stores.store<Conversation>(id)` | Works |
+| `RuntimeStore.get`, `update`, `updateFrom`, `deleteFrom` | `get`, `update`, `update_from`, `delete_from` | Works. A closure can raise a failure |
+| `listStores`, `deleteStore` | `durable.Stores.list<T>()`, `durable.Stores.delete<T>(id)` | Works |
+| `StoreValidationError`, `WorkflowValueError` | The type of the state | Not needed |
+| `Date`, `Map` and `Set` in a state | `u64` for a time, and the types that have `std.Json` | See the findings |
+| `deleteExecutionData` | None | Area H |
+
 ## Checking
 
 | TypeScript | Blood | Status |
 |---|---|---|
+| No equivalent | A layer for `durable.Outside` says what changes the stores, and `durable.check` tries it at every point | Works |
 | No equivalent | `durable.check` tries every path | Works for calls, retries, delays, patches and versions |
 | No equivalent | `durable.upgrade` tries a deploy at every point | Works for the same steps |
 
@@ -55,7 +78,7 @@
 
 | TypeScript | Blood | Status |
 |---|---|---|
-| `createRoutes` | `durable_http.serve`, or the layer `durable_http.Routes` | Works with executions in memory. The adapter to the runtime is missing |
+| `createRoutes` | `durable_http.serve`, or the layer `durable_http.Routes` | Works. The layer `durable_server.Runtime` connects them to the runtime |
 | `/trigger`, `/poll`, `/wait`, `/list`, `/cancel`, `/clear-divergence` | The same routes, bodies and codes | Works, also between the languages |
 | `/events` (deprecated) | The same route | Works for ended executions. Answers `503` for an active one |
 | `createMiddleware` | A layer that wraps `durable_http.Trigger` | Works |
