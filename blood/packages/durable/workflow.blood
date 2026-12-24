@@ -5,14 +5,26 @@ namespace durable
 pub enum End<R> {
     Done(R)
     Failed(str)
+    /// The delivery ended, and the workflow goes on in a later one.
     Stopped
+    /// The workflow raised `Stopped.Cancelled`.
+    Cancelled
 }
+
+/// Whether the execution has ended, and not only the delivery. A cancelled
+/// execution has ended too.
+pub fn End.is_over<R>(end: End<R>) -> bool { !(end is .Stopped) }
 
 pub fn end_done<R>(move value: R) -> End<R> { .Done(move value) }
 
 pub fn end_failed<R>(name: str) -> End<R> { .Failed(name.clone()) }
 
-pub fn end_stopped<R>() -> End<R> { .Stopped }
+pub fn end_stopped<R>(why: Stopped) -> End<R> {
+    match why {
+        .Waiting => .Stopped,
+        .Cancelled => .Cancelled,
+    }
+}
 
 /// Marks a function as a workflow, and writes these functions:
 ///
@@ -122,12 +134,12 @@ priv fn workflow_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
     for f in sig.fails {
         let failure = std.meta.def_info(s, f)
         let name = std.meta.str_lit(mut b, failure.name)
-        let end = if failure.path == "durable.Stopped" {
-            generic_call(s, mut b, "durable.end_stopped", [ret], [])?
-        } else {
-            generic_call(s, mut b, "durable.end_failed", [ret], [name])?
-        }
-        for (pat, _) in failure_patterns(s, mut b, f)? {
+        for (pat, value) in failure_patterns(s, mut b, f)? {
+            let end = if failure.path == "durable.Stopped" {
+                generic_call(s, mut b, "durable.end_stopped", [ret], [value])?
+            } else {
+                generic_call(s, mut b, "durable.end_failed", [ret], [name])?
+            }
             ends.push(std.meta.arm(mut b, pat, end))
         }
     }
@@ -164,7 +176,7 @@ priv fn workflow_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         let failure_ty = std.meta.named_ty(mut b, f)
         for (pat, value) in failure_patterns(s, mut b, f)? {
             let failed = if failure.path == "durable.Stopped" {
-                generic_call(s, mut b, "durable.stopped_record", [], [])?
+                generic_call(s, mut b, "durable.stopped_record", [], [value])?
             } else {
                 generic_call(s, mut b, "durable.failed_record", [failure_ty], [name, value])?
             }

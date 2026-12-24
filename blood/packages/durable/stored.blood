@@ -6,13 +6,14 @@ namespace durable
 /// Another part of Durable that has tables of its own is another layer over the
 /// same `sql.Db`. It uses the functions in schema.blood to change an execution in
 /// the same transaction as its own tables.
-pub layer Stored: Executions, Leases, Heap needs { sql.Db, Clock, std.sys.Random } fails { Infrastructure } {
+pub layer Stored: Executions, Leases, Heap, Children needs { sql.Db, Clock, std.sys.Random } fails { Infrastructure } {
     let _ready: bool = create_tables()?
 
     fn trigger(trigger: Trigger) -> TriggerAck fails { TriggerError, Infrastructure } { store_trigger(trigger)? }
     fn poll(execution_id: str) -> Option<Execution> fails { Infrastructure } { read_execution(execution_id)? }
     fn list(request: ListRequest) -> ExecutionPage fails { ListRequestError, Infrastructure } { read_page(request)? }
     fn clear_divergence(execution_id: str) -> Option<bool> fails { Infrastructure } { store_cleared(execution_id)? }
+    fn cancel(execution_id: str, options: CancelOptions) -> Option<Execution> fails { Infrastructure } { store_cancellation(execution_id, options)? }
 
     fn claim_due(request: ClaimRequest) -> Claimed fails { Infrastructure } { store_claims(request)? }
     fn renew(lease: Lease, lease_ms: u64) -> Lease fails { LeaseLost, Infrastructure } { store_renewal(lease, lease_ms)? }
@@ -21,6 +22,10 @@ pub layer Stored: Executions, Leases, Heap needs { sql.Db, Clock, std.sys.Random
 
     fn read_steps(execution_id: str) -> Vec<StepRecord> fails { Infrastructure } { read_latest_steps(execution_id)? }
     fn write_step(lease: Lease, record: StepRecord) -> StepRecord fails { LeaseLost, Infrastructure } { store_step(lease, record)? }
+
+    fn start_child(lease: Lease, position: str, child: ChildRequest) -> str fails { StartMismatch, LeaseLost, Infrastructure } { store_child(lease, position, child)? }
+    fn look(lease: Lease, position: str, join: JoinRequest) -> JoinTarget fails { LeaseLost, Infrastructure } { look_at_target(lease, position, join.execution_id)? }
+    fn is_checked() -> bool { false }
 }
 
 /// The JSON object in `text` with its keys sorted, at each level, and without
@@ -103,8 +108,17 @@ priv fn seen_at(e: ExecutionState, now: u64) -> Execution {
     let outcome: Option<RunOutcome> = match e.status {
         .Completed => .Some(.Completed(e.result.clone() ?? "null")),
         .Failed => .Some(.Failed(e.failure.clone() ?? Failure { name: "Unknown", value: "null" })),
-        .Cancelled => .Some(.Cancelled),
+        .Cancelled => .Some(if e.cancellation is .Some(c) {
+            RunOutcome.Cancelled { reason: c.reason.clone(), source: c.source.clone() }
+        } else {
+            RunOutcome.Cancelled { reason: .None, source: .None }
+        }),
         _ => .None,
+    }
+    let parent: Option<Parent> = if e.parent_id is .Some(id) {
+        .Some(Parent { execution_id: id.clone(), position: e.parent_position.clone() ?? "", detached: e.detached })
+    } else {
+        .None
     }
     Execution {
         execution_id: e.execution_id.clone(),
@@ -119,6 +133,8 @@ priv fn seen_at(e: ExecutionState, now: u64) -> Execution {
         expired_deliveries: e.expired_at(now),
         workflow_version: e.workflow_version,
         divergence: e.divergence.clone(),
+        parent,
+        cancellation: e.cancellation.clone(),
     }
 }
 
@@ -202,6 +218,17 @@ priv fn store_cleared(execution_id: str) -> Option<bool> needs { sql.Db, Clock }
     } catch { e => fail storage_failed(e) }
 }
 
+priv fn store_cancellation(execution_id: str, options: CancelOptions) -> Option<Execution> needs { sql.Db, Clock } fails { Infrastructure } {
+    let request = CancelRequest { reason: options.reason.clone(), force: options.force }
+    try {
+        sql.tx_write { tx =>
+            let now = Clock.now()
+            cancel_execution(tx, execution_id, request, now)?
+            if load_execution(tx, execution_id)? is .Some(e) { Option<Execution>.Some(seen_at(e, now)) } else { .None }
+        }?
+    } catch { e => fail storage_failed(e) }
+}
+
 priv fn due_executions(request: ClaimRequest, now: u64) -> sql.Query {
     let filters: Vec<sql.Query> = [sql"next_claim_at <= $now"]
     if !request.filter.execution_ids.is_empty() {
@@ -240,6 +267,7 @@ priv fn claim_in(tx: sql.Tx, request: ClaimRequest) -> Claimed needs { sql.Db, C
                     lease: lease.clone(),
                     params: e.params.clone(),
                     context: e.context.clone(),
+                    cancellation: e.cancellation.clone(),
                 })
             },
             .Exhausted { deliveries: count } => {
@@ -298,7 +326,7 @@ priv fn store_outcome(lease: Lease, outcome: RunOutcome) needs { sql.Db, Clock }
 
 priv fn read_latest_steps(execution_id: str) -> Vec<StepRecord> needs { sql.Db } fails { Infrastructure } {
     let rows = try {
-        sql"SELECT position, kind, request, attempt, done, result, wake_at, workflow_version FROM steps WHERE execution_id = $execution_id ORDER BY sequence".query_as<StepRow>()?
+        sql"SELECT position, kind, request, attempt, done, result, wake_at, workflow_version, cancelled FROM steps WHERE execution_id = $execution_id ORDER BY sequence".query_as<StepRow>()?
     } catch { e => fail storage_failed(e) }
     let latest: Vec<StepRecord> = []
     let index: Map<str, u64> = Map.new()
@@ -319,11 +347,22 @@ priv fn read_latest_steps(execution_id: str) -> Vec<StepRecord> needs { sql.Db }
     latest
 }
 
-priv fn store_step(lease: Lease, record: StepRecord) -> StepRecord needs { sql.Db } fails { LeaseLost, Infrastructure } {
+priv fn store_step(lease: Lease, record: StepRecord) -> StepRecord needs { sql.Db, Clock } fails { LeaseLost, Infrastructure } {
     try {
-        sql.tx_write { tx => write_step(tx, lease, record)? }?
+        sql.tx_write { tx =>
+            let stored = write_step(tx, lease, record)?
+            if record.cancelled && stored == record {
+                let e = load_held(tx, lease)?
+                if !e.deliver_cancellation(Clock.now()) {
+                    fail Infrastructure { message: "nobody has cancelled execution \"${lease.execution_id}\"" }
+                }
+                save_execution(tx, e)?
+            }
+            stored
+        }?
     } catch {
         LeaseLost {} => fail LeaseLost {},
+        Infrastructure { message } => fail Infrastructure { message },
         e => fail storage_failed(e),
     }
 }

@@ -43,6 +43,12 @@ pub struct ExecutionState {
     pub workflow_version: Option<u64>
     /// While it is set, wakes stay pending and don't deliver the execution.
     pub divergence: Option<Divergence>
+    pub cancellation: Option<Cancellation>
+    /// The execution that started this one, and the position of the step that did.
+    pub parent_id: Option<str>
+    pub parent_position: Option<str>
+    /// Whether this child goes on when its parent is cancelled.
+    pub detached: bool
 }
 
 /// The delay after one delivery that wasn't acknowledged. It doubles with each
@@ -89,7 +95,86 @@ pub fn ExecutionState.admitted(execution_id: str, workflow_id: str, params: str,
         redeliver_at: .None,
         workflow_version: .None,
         divergence: .None,
+        cancellation: .None,
+        parent_id: .None,
+        parent_position: .None,
+        detached: false,
     }
+}
+
+/// Makes a new execution a child of `parent`, which started it at `position`. The
+/// child of a cancelled parent is cancelled too, unless it is detached or the
+/// parent has received the cancellation, so that its cleanup can start children.
+pub fn ExecutionState.become_child(mut e: ExecutionState, parent: ExecutionState, position: str, detached: bool, now: u64) {
+    e.parent_id = .Some(parent.execution_id.clone())
+    e.parent_position = .Some(position.clone())
+    e.detached = detached
+    if !detached && parent.cancellation is .Some(c) && c.delivered_at.is_none() {
+        let _ = e.cancel(parent.inherited_request(), now)
+    }
+}
+
+/// Asks an execution to stop.
+@derive(Eq)
+pub struct CancelRequest {
+    pub reason: Option<str> = .None
+    pub source: Option<str> = .None
+    pub force: bool = false
+}
+
+/// The request that the children of a cancelled execution get.
+pub fn ExecutionState.inherited_request(e: ExecutionState) -> CancelRequest {
+    let .Some(c) = e.cancellation else { return CancelRequest {} }
+    CancelRequest {
+        reason: c.reason.clone(),
+        source: .Some(c.source.clone() ?? e.execution_id.clone()),
+        force: c.forced,
+    }
+}
+
+/// Records a cancellation. Answers whether it changed the execution, and the
+/// children then have to be cancelled too.
+///
+/// Without `force` the execution becomes due, and its next delivery raises the
+/// cancellation. With `force` it ends at once, and its lease with it.
+pub fn ExecutionState.cancel(mut e: ExecutionState, request: CancelRequest, now: u64) -> bool {
+    if e.status.is_terminal() {
+        return false
+    }
+    if e.cancellation is .Some(earlier) {
+        if !request.force {
+            return false
+        }
+        e.cancellation = .Some(Cancellation { forced: true, ..earlier.clone() })
+    } else {
+        e.cancellation = .Some(Cancellation {
+            reason: request.reason.clone(),
+            source: request.source.clone(),
+            forced: request.force,
+            requested_at: now,
+            delivered_at: .None,
+        })
+    }
+    if !request.force {
+        return e.wake(now, now)
+    }
+    end_delivery(mut e, now)
+    e.due_at = .None
+    // No lease has this token, so a write of the current holder is refused.
+    e.lease_token += 1
+    e.status = .Cancelled
+    true
+}
+
+/// Notes that the workflow has received the cancellation. Answers `false` if
+/// nobody has cancelled the execution.
+pub fn ExecutionState.deliver_cancellation(mut e: ExecutionState, now: u64) -> bool {
+    let .Some(c) = e.cancellation else { return false }
+    if c.delivered_at.is_none() {
+        e.cancellation = .Some(Cancellation { delivered_at: .Some(now), ..c.clone() })
+        e.updated_at = now
+    }
+    true
 }
 
 pub fn Status.is_terminal(s: Status) -> bool {
@@ -264,7 +349,14 @@ pub fn ExecutionState.acknowledge(mut e: ExecutionState, lease: Lease, outcome: 
             e.status = .Failed
             e.failure = .Some(failure.clone())
         },
-        _ => e.status = .Cancelled,
+        _ => {
+            if e.cancellation.is_some() {
+                e.status = .Cancelled
+            } else {
+                e.status = .Failed
+                e.failure = .Some(Failure { name: "Stopped", value: "{}" })
+            }
+        },
     }
 }
 

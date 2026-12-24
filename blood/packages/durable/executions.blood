@@ -74,6 +74,25 @@ pub struct Execution {
     pub workflow_version: Option<u64>
     /// Set while the execution is parked, because its history doesn't fit the code.
     pub divergence: Option<Divergence>
+    /// The step that started the execution, if a workflow did.
+    pub parent: Option<Parent> = .None
+    /// Set from the first request to cancel the execution on.
+    pub cancellation: Option<Cancellation> = .None
+}
+
+@derive(Eq)
+pub struct Parent {
+    pub execution_id: str
+    pub position: str
+    /// A detached child goes on when its parent is cancelled.
+    pub detached: bool
+}
+
+@derive(Eq)
+pub struct CancelOptions {
+    pub reason: Option<str> = .None
+    /// Ends the execution at once. Its cleanup steps don't run.
+    pub force: bool = false
 }
 
 /// Which executions to list. A filter that is `.None` matches all.
@@ -113,6 +132,13 @@ pub service Executions {
     /// Makes a parked execution due again. Answers `.Some(false)` if it wasn't
     /// parked, and `.None` if there is no such execution.
     fn clear_divergence(execution_id: str) -> Option<bool> fails { Infrastructure }
+    /// Cancels an execution and its children, except the detached ones, and answers
+    /// with its state after that. `.None` means that there is no such execution.
+    ///
+    /// The workflow receives the cancellation at its next step without a result, so
+    /// that it can clean up. This doesn't wait for it. An execution that has ended
+    /// doesn't change, and a repeated request keeps the first reason.
+    fn cancel(execution_id: str, options: CancelOptions) -> Option<Execution> fails { Infrastructure }
 }
 
 /// Which executions a dispatcher delivers. A filter that is empty matches all.
