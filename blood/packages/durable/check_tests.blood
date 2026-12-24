@@ -1,0 +1,146 @@
+namespace durable
+
+// A new kind of step, written as another part of Durable would write it. It
+// waits for a message until a deadline.
+
+/// Where messages come from.
+priv service Inbox {
+    fn read() -> Option<str> fails { Stopped }
+}
+
+/// The message has arrived, or it hasn't yet.
+priv layer Inbox.Checked: Inbox needs { Step, Explorer } {
+    fn read() -> Option<str> fails { Stopped } {
+        let record = ask(Question {
+            call: "Inbox.read",
+            takes_effect: false,
+            idempotent: false,
+            outcomes: [
+                Outcome { name: "a message", record: "hello" },
+                Outcome { name: "nothing yet", record: "" },
+            ],
+        })?
+        if record.is_empty() { .None } else { .Some(record) }
+    }
+}
+
+/// Returns `.None` if the deadline passes first.
+priv fn message_within(ms: u64) -> Option<str> needs { Step, Inbox } fails { Stopped } {
+    let step = match Step.begin("message", "")? {
+        .Settled(result) => return if result.is_empty() { .None } else { .Some(result.clone()) },
+        .Open(step) => step.clone(),
+    }
+    if Inbox.read()? is .Some(message) {
+        Step.settle(step, message)?
+        return .Some(message.clone())
+    }
+    if step.state.is_none() {
+        Step.hold(step, "", .After(ms))?
+    }
+    if !step.is_due() {
+        Step.suspend(step.wake_at)?
+    }
+    Step.settle(step, "")?
+    .None
+}
+
+priv fn waits_twice() -> End<u64> needs { Step, Inbox } {
+    try {
+        let first = message_within(100)?
+        let second = message_within(50)?
+        .Done(if first.is_some() { 1 } else { 0 } + if second.is_some() { 1 } else { 0 })
+    } catch { Stopped {} => .Stopped }
+}
+
+priv fn story_of(messages: u64) -> str {
+    provide { Checker, Inbox.Checked } {
+        explore(.{}, { => waits_twice() }, { path, end =>
+            if end is .Done(n) && n == messages { .Some("${path.now} ms") } else { .None }
+        })
+    }.text()
+}
+
+test "the checker tries a message before the deadline, at the deadline and never" {
+    assert story_of(2) == "0 ms\n  Inbox.read -> a message\n  Inbox.read -> a message"
+    assert story_of(0) == """
+        150 ms
+          Inbox.read -> nothing yet
+          100 ms pass
+          Inbox.read -> nothing yet
+          Inbox.read -> nothing yet
+          50 ms pass
+          Inbox.read -> nothing yet
+        """
+    assert story_of(3).starts_with("proved")
+}
+
+/// Asks twice before it records anything.
+priv fn asks_twice() -> End<str> needs { Step, Inbox } {
+    try {
+        match Step.begin("pair", "")? {
+            .Settled(result) => .Done(result.clone()),
+            .Open(step) => {
+                let first = Inbox.read()? ?? "-"
+                let second = Inbox.read()? ?? "-"
+                Step.settle(step, "$first $second")?
+                .Done("$first $second")
+            },
+        }
+    } catch { Stopped {} => .Stopped }
+}
+
+test "a step can ask more than once before its record" {
+    let text = provide { Checker, Inbox.Checked } {
+        explore(.{}, { => asks_twice() }, { _path, end =>
+            if end is .Done("- hello") { .Some("found") } else { .None }
+        })
+    }.text()
+    assert text == "found\n  Inbox.read -> nothing yet\n  Inbox.read -> a message"
+}
+
+test "the checker finds a workflow that catches Stopped" {
+    let text = provide { Checker, Inbox.Checked } {
+        explore(.{}, { => End.Done(message_within(5) ?? .None) }, { _path, _end => .None })
+    }.text()
+    assert text.starts_with("the workflow caught durable.Stopped")
+}
+
+/// Whether a recorded result makes the execution diverge when it is read.
+priv fn no_longer_fits(result: str) -> bool {
+    provide { Checker } {
+        Trials.begin([], 0, [])
+        Step.start(delivery_of("workflow", "{}"))
+        let read = try {
+            revive_ok<u64>(result)?
+            true
+        } catch { Stopped {} => false }
+        let ending = Step.finish(.None)
+        !read && ending is .Diverged(d) && d.code == STEP_SCHEMA_CHANGED
+    }
+}
+
+test "a recorded value that no longer fits its type diverges" {
+    assert !no_longer_fits("ok:12")
+    assert no_longer_fits("ok:\"twelve\"")
+    assert no_longer_fits("Lost:{}")
+    assert no_longer_fits("")
+}
+
+/// A kind of step can have a type parameter.
+priv fn Step.constant<T: std.Json>(value: T) -> T needs { Step } fails { Stopped } {
+    match Step.begin("constant", "")? {
+        .Settled(result) => revive_ok<T>(result)?,
+        .Open(step) => {
+            Step.settle(step, ok_record<T>(value))?
+            revive_ok<T>(ok_record<T>(value))?
+        },
+    }
+}
+
+test "a kind of step can be generic" {
+    provide { Checker } {
+        Trials.begin([], 0, [])
+        Step.start(delivery_of("workflow", "{}"))
+        assert Step.constant(7u64)? == 7 && Step.constant("text")? == "text"
+    }
+}

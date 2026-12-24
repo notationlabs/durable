@@ -121,12 +121,6 @@ priv fn branches(mut log: Vec<str>) needs { Step } fails { Stopped } {
     quick("after", mut log)?
 }
 
-priv fn with_history(move start: History, test_it: std.sync.Shared<std.sync.Mutex<History>> -> () ) {
-    let history = std.sync.Shared.new_mutex<History>(move start)
-    test_it(history)
-    std.sync.Shared.release_mutex(move history)
-}
-
 priv fn records(history: std.sync.Shared<std.sync.Mutex<History>>) -> Vec<StepRecord> {
     std.sync.Shared.with_mutex(history) { mut h => h.records.clone() }
 }
@@ -140,106 +134,109 @@ priv fn diverged_with(ending: Ending, code: str) -> bool {
 }
 
 test "a delay ends the delivery, and the next one goes past it" {
-    with_history(History.new()) { h =>
-        let first = went(h, 1000, .Waits)
-        assert first.log == ["a runs", "stopped"] && wakes_at(first.ending, 1100)
-        // Something else woke the execution.
-        let early = went(h, 1050, .Waits)
-        assert early.log == ["a was ok:", "stopped"] && wakes_at(early.ending, 1100)
-        let last = went(h, 1100, .Waits)
-        assert last.log == ["a was ok:", "b runs"] && last.ending is .Ran
-        // The delay is recorded as over, so an earlier clock doesn't matter.
-        assert went(h, 0, .Waits).log == ["a was ok:", "b was ok:"]
-    }
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    let first = went(h, 1000, .Waits)
+    assert first.log == ["a runs", "stopped"] && wakes_at(first.ending, 1100)
+    // Something else woke the execution.
+    let early = went(h, 1050, .Waits)
+    assert early.log == ["a was ok:", "stopped"] && wakes_at(early.ending, 1100)
+    let last = went(h, 1100, .Waits)
+    assert last.log == ["a was ok:", "b runs"] && last.ending is .Ran
+    // The delay is recorded as over, so an earlier clock doesn't matter.
+    assert went(h, 0, .Waits).log == ["a was ok:", "b was ok:"]
 }
 
 test "a wait that has begun keeps its end when the code changes" {
-    with_history(History.new()) { h =>
-        went(h, 0, .Waits)
-        assert wakes_at(went(h, 50, .WaitsLonger).ending, 100)
-    }
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    went(h, 0, .Waits)
+    assert wakes_at(went(h, 50, .WaitsLonger).ending, 100)
 }
 
 test "another kind of step diverges" {
-    with_history(History.new()) { h =>
-        went(h, 0, .Waits)
-        assert diverged_with(went(h, 100, .OtherKind).ending, NONDETERMINISTIC_REPLAY)
-    }
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    went(h, 0, .Waits)
+    assert diverged_with(went(h, 100, .OtherKind).ending, NONDETERMINISTIC_REPLAY)
 }
 
 test "code that ends before a recorded step diverges" {
-    with_history(History.new()) { h =>
-        went(h, 0, .Waits)
-        assert went(h, 100, .Short).ending is .Diverged(d) && d.message == "Replay did not reach recorded step 1"
-        assert diverged_with(went(h, 100, .Nothing).ending, NONDETERMINISTIC_REPLAY)
-        assert records(h).len() == 2 && !records(h)[1].done
-    }
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    went(h, 0, .Waits)
+    assert went(h, 100, .Short).ending is .Diverged(d) && d.message == "Replay did not reach recorded step 1"
+    assert diverged_with(went(h, 100, .Nothing).ending, NONDETERMINISTIC_REPLAY)
+    assert records(h).len() == 2 && !records(h)[1].done
 }
 
 test "a workflow that catches Stopped does no more work" {
-    with_history(History.new()) { h =>
-        let first = went(h, 0, .Catches)
-        assert first.log == ["caught", "stopped"] && wakes_at(first.ending, 100)
-        assert records(h).len() == 1
-    }
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    let first = went(h, 0, .Catches)
+    assert first.log == ["caught", "stopped"] && wakes_at(first.ending, 100)
+    assert records(h).len() == 1
 }
 
 test "a delivery hands over after one step" {
-    with_history(History.new()) { h =>
-        let first = went(h, 1000, .Waits, .Some(5))
-        assert first.log == ["a runs", "stopped"] && wakes_at(first.ending, 1000)
-        assert records(h).len() == 1
-    }
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    let first = went(h, 1000, .Waits, .Some(5))
+    assert first.log == ["a runs", "stopped"] && wakes_at(first.ending, 1000)
+    assert records(h).len() == 1
 }
 
 test "branches have their own positions, and one can wait while another runs" {
-    with_history(History.new()) { h =>
-        let first = went(h, 0, .Branches)
-        assert first.log == ["branch 0 stopped", "branch 1 runs", "stopped"] && wakes_at(first.ending, 100)
-        let positions = [r.position.clone() for r in records(h)]
-        assert positions == ["0.0.0", "0.1.0"]
-        let last = went(h, 100, .Branches)
-        assert last.log == ["branch 0 runs", "branch 1 was ok:", "after runs"] && last.ending is .Ran
-    }
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    let first = went(h, 0, .Branches)
+    assert first.log == ["branch 0 stopped", "branch 1 runs", "stopped"] && wakes_at(first.ending, 100)
+    let positions = [r.position.clone() for r in records(h)]
+    assert positions == ["0.0.0", "0.1.0"]
+    let last = went(h, 100, .Branches)
+    assert last.log == ["branch 0 runs", "branch 1 was ok:", "after runs"] && last.ending is .Ran
 }
 
 test "a patch in a branch parks the execution" {
-    with_history(History.new()) { h =>
-        assert diverged_with(went(h, 0, .BranchPatch).ending, PATCH_IN_COMBINATOR)
-        assert records(h).is_empty()
-    }
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    assert diverged_with(went(h, 0, .BranchPatch).ending, PATCH_IN_COMBINATOR)
+    assert records(h).is_empty()
 }
 
 test "a patch gives the same answer twice in a delivery" {
-    with_history(History.new()) { h =>
-        assert went(h, 0, .PatchTwice).log == ["a runs", "true true"]
-        assert went(h, 0, .PatchTwice).log == ["a was ok:", "true true"]
-    }
-    with_history(History.new()) { h =>
-        went(h, 0, .Short)
-        assert went(h, 0, .PatchTwice).log == ["a was ok:", "false false"]
-        assert records(h).len() == 1
-    }
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    assert went(h, 0, .PatchTwice).log == ["a runs", "true true"]
+    assert went(h, 0, .PatchTwice).log == ["a was ok:", "true true"]
+}
+
+test "a patch gives the same answer twice to an execution that passed it" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    went(h, 0, .Short)
+    assert went(h, 0, .PatchTwice).log == ["a was ok:", "false false"]
+    assert records(h).len() == 1
 }
 
 test "the version can't change after a step" {
-    with_history(History.new()) { h =>
-        assert diverged_with(went(h, 0, .LateVersion).ending, VERSION_AFTER_STEP)
-    }
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    assert diverged_with(went(h, 0, .LateVersion).ending, VERSION_AFTER_STEP)
 }
 
 test "a write that fails ends the delivery without an outcome" {
-    with_history(History.dies_at(0)) { h =>
-        assert went(h, 0, .Waits).ending is .Aborted(_)
-        assert records(h).is_empty()
-        assert went(h, 0, .Waits).log == ["a runs", "stopped"]
-    }
+    let h = std.sync.Shared.new_mutex<History>(History.dies_at(0))
+    defer std.sync.Shared.release_mutex(move h)
+    assert went(h, 0, .Waits).ending is .Aborted(_)
+    assert records(h).is_empty()
+    assert went(h, 0, .Waits).log == ["a runs", "stopped"]
 }
 
 test "a workflow that raises Stopped itself fails" {
-    with_history(History.new()) { h =>
-        assert went(h, 0, .Raises).ending is .Ran
-    }
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    assert went(h, 0, .Raises).ending is .Ran
     provide { History.Null, Step.Live } {
         Step.start(delivery_of("workflow", "{}"))
         assert conclude("")? is .Failed(f) && f.name == "Stopped"

@@ -233,7 +233,8 @@ priv fn Replay.begin(mut r: Replay, now: u64, kind: str, request: str) -> Begun 
         let message = "Step $position would run `${named(kind, request)}`, but replay did not reach recorded step $missed"
         r.diverge(now, NONDETERMINISTIC_REPLAY, .Some(position.clone()), message)?
     }
-    if r.progressed && r.delivery.hand_over_at is .Some(at) && at <= now {
+    let hand_over_at = r.delivery.hand_over_at ?? std.u64.MAX
+    if r.progressed && hand_over_at <= now {
         r.wait(.Some(now))?
     }
     r.progressed = true
