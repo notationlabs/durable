@@ -9,12 +9,6 @@ priv enum View {
     Pruned(durable.Tombstone)
 }
 
-/// The response from the server isn't one that these routes give.
-@derive(Eq, std.Show)
-pub struct BadResponse {
-    pub message: str
-}
-
 // Writing
 
 priv fn add(mut members: Vec<Member>, key: str, json: str) {
@@ -152,21 +146,21 @@ priv fn cancelled_failure(reason: Option<str>, source: Option<str>) -> durable.F
 
 // Reading
 
-priv fn missing(key: str) -> BadResponse {
-    BadResponse { message: "the response has no valid $key" }
+priv fn missing(key: str) -> RequestError {
+    no_answer("the response has no valid $key")
 }
 
-priv fn text_in(value: std.json.Value, key: str) -> str fails { BadResponse } {
+priv fn text_in(value: std.json.Value, key: str) -> str fails { RequestError } {
     let found = value.get_view(key) ?? fail missing(key)
     found.as_str() ?? fail missing(key)
 }
 
-priv fn number_in(value: std.json.Value, key: str) -> u64 fails { BadResponse } {
+priv fn number_in(value: std.json.Value, key: str) -> u64 fails { RequestError } {
     let found = value.get_view(key) ?? fail missing(key)
     found.as_u64() ?? fail missing(key)
 }
 
-priv fn flag_in(value: std.json.Value, key: str) -> bool fails { BadResponse } {
+priv fn flag_in(value: std.json.Value, key: str) -> bool fails { RequestError } {
     let found = value.get_view(key) ?? fail missing(key)
     found.as_bool() ?? fail missing(key)
 }
@@ -181,7 +175,7 @@ priv fn optional_number_in(value: std.json.Value, key: str) -> Option<u64> {
     found.as_u64()
 }
 
-priv fn read_view(value: std.json.Value) -> View fails { BadResponse } {
+priv fn read_view(value: std.json.Value) -> View fails { RequestError } {
     if text_in(value, "status")? == "pruned" {
         let ended = text_in(value, "terminalStatus")?
         return .Pruned(durable.Tombstone {
@@ -194,7 +188,7 @@ priv fn read_view(value: std.json.Value) -> View fails { BadResponse } {
     .Live(read_execution(value)?)
 }
 
-priv fn read_execution(value: std.json.Value) -> durable.Execution fails { BadResponse } {
+priv fn read_execution(value: std.json.Value) -> durable.Execution fails { RequestError } {
     let name = text_in(value, "status")?
     let status = durable.Status.parse(name) ?? fail missing("status")
     let execution = durable.Execution {
@@ -234,7 +228,7 @@ priv fn read_execution(value: std.json.Value) -> durable.Execution fails { BadRe
     execution
 }
 
-priv fn read_outcome(value: std.json.Value, status: durable.Status) -> Option<durable.RunOutcome> fails { BadResponse } {
+priv fn read_outcome(value: std.json.Value, status: durable.Status) -> Option<durable.RunOutcome> fails { RequestError } {
     match status {
         .Admitted | .Running | .Suspended => .None,
         .Completed => {
@@ -252,13 +246,13 @@ priv fn read_outcome(value: std.json.Value, status: durable.Status) -> Option<du
     }
 }
 
-priv fn read_json(value: std.json.Value) -> Option<str> fails { BadResponse } {
-    blood_text(value) catch { BadWire { message } => fail BadResponse { message } }
+priv fn read_json(value: std.json.Value) -> Option<str> fails { RequestError } {
+    blood_text(value) catch { BadWire { message } => fail no_answer(message) }
 }
 
 /// Reads an error as a failure with the same name. It undoes `failure_json`. The
 /// error's `stack` is left out.
-priv fn read_failure(error: std.json.Value) -> durable.Failure fails { BadResponse } {
+priv fn read_failure(error: std.json.Value) -> durable.Failure fails { RequestError } {
     if (error.get_view("$$type")) is .None {
         return durable.Failure { name: "Error", value: read_json(error)? ?? "null" }
     }

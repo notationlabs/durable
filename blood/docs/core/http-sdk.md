@@ -17,9 +17,7 @@ pub fn start_export(
     month: str,
 ) -> str needs { http.Client } fails {
     durable.TriggerError,
-    durable_http.RouteError,
-    durable_http.BadResponse,
-    durable_http.Unreachable,
+    durable_http.RequestError,
 } {
     let ack = client.trigger(.{
         workflow_id: executions.export_report.id(),
@@ -35,9 +33,7 @@ pub fn cancel_export(
     execution_id: str,
 ) -> Option<durable.Execution> needs { http.Client } fails {
     durable.ExecutionPruned,
-    durable_http.RouteError,
-    durable_http.BadResponse,
-    durable_http.Unreachable,
+    durable_http.RequestError,
 } {
     client.cancel(execution_id, .{ reason: .Some("cancelled by user") })?
 }
@@ -93,9 +89,9 @@ pub fn wait_for_export(
         durable.NoResult.Cancelled { .. } => "The export was cancelled",
         durable.NoResult.Unfinished => "The export needs more time",
         durable.ExecutionPruned { .. } => "The export is too old",
-        durable_http.RouteError { status, .. } => if status == 401 { "Your session has expired" } else { "HTTP $status" },
-        durable_http.BadResponse { message } => message.clone(),
-        durable_http.Unreachable { message } => message.clone(),
+        durable_http.RequestError.Refused { status, .. } => if status == 401 { "Your session has expired" } else { "HTTP $status" },
+        durable_http.RequestError.BadResponse { message } => message.clone(),
+        durable_http.RequestError.Unreachable { message } => message.clone(),
     }
 }
 ```

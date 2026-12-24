@@ -29,8 +29,16 @@ priv struct OpenWait {
     last: str
 }
 
+/// The response to a wait that is over, while it is sent.
+priv struct Sending {
+    request_id: u64
+    body: Vec<u8>
+    sent: u64
+}
+
 priv struct Waits {
     open: Vec<OpenWait> = []
+    sending: Vec<Sending> = []
     /// The program has to stop, so no wait stays open.
     are_over: bool = false
 }
@@ -40,6 +48,10 @@ priv enum Answer {
     /// The execution is active, and the request can wait for it.
     Wait { execution_id: str, timeout: u64, last: str }
 }
+
+/// The server closes the connection if a pull gives it more than 256 KiB that the caller
+/// isn't ready to read.
+priv const PART_BYTES: u64 = 65_536
 
 priv const TRIGGER: u32 = 1
 priv const POLL: u32 = 2
@@ -97,15 +109,17 @@ pub layer Routes(move options: RouteOptions): http.Exchange, http.Ticker
     }
 
     fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let sent = std.sync.Shared.with_mutex(waits) { mut w => send_part(mut w, meta.request_id, mut out) }
+        if sent is .Some(step) { return step }
         let now = std.sys.Clock.now()
         let found = std.sync.Shared.with_mutex(waits) { mut w => find_wait(w, meta.request_id) }
         let .Some(wait) = found else { return .Abort }
         if now < wait.next_read { return .Wait }
         match continue_wait(wait, now) {
-            .Some(body) => {
-                std.sync.Shared.with_mutex(waits) { mut w => remove_wait(mut w, meta.request_id) }
-                out.push_str(body)
-                .Done
+            .Some(body) => std.sync.Shared.with_mutex(waits) { mut w =>
+                remove_wait(mut w, meta.request_id)
+                w.sending.push(Sending { request_id: meta.request_id, body: std.bytes.of_str(body), sent: 0 })
+                send_part(mut w, meta.request_id, mut out) ?? .Abort
             },
             .None => {
                 let next = std.num.min(now + checked.poll_interval * 1_000_000, wait.deadline)
@@ -169,6 +183,19 @@ priv fn find_wait(w: Waits, request_id: u64) -> Option<OpenWait> {
 
 priv fn remove_wait(mut w: Waits, request_id: u64) {
     w.open.retain { wait => wait.request_id != request_id }
+    w.sending.retain { answer => answer.request_id != request_id }
+}
+
+/// Writes the next part of a response to `out`. It is `.None` if the wait isn't over.
+priv fn send_part(mut w: Waits, request_id: u64, mut out: std.bytes.Bytes) -> Option<http.PullStep> {
+    for answer in mut w.sending {
+        if answer.request_id != request_id { continue }
+        let end = std.num.min(answer.sent + PART_BYTES, answer.body.len())
+        out.push_bytes(answer.body[answer.sent..end])
+        answer.sent = end
+        return .Some(if end == answer.body.len() { .Done } else { .More })
+    }
+    .None
 }
 
 /// Makes the next pull of every open wait answer it.

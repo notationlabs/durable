@@ -31,21 +31,18 @@ pub fn Client.with_header(move c: Client, name: str, value: str) -> Client {
     c
 }
 
-/// An error response with no failure of its own, such as a denial or a wrong
-/// `base_path`.
+/// The request has no answer that can be used.
+///
+/// Without a `status`, or with one of a proxy such as `502`, it isn't known whether the
+/// server did what it was asked to. Repeat a `trigger` with `idempotent`, so that it can't
+/// start a second execution.
 @derive(Eq, std.Show)
-pub struct RouteError {
-    pub status: u16
-    /// The `code` in the response, when it has one.
+pub struct RequestError {
+    /// The status of an error response, such as a denial or a wrong `base_path`. It is
+    /// `.None` if no whole response came back, or one that a Durable server doesn't send.
+    pub status: Option<u16>
+    /// The `code` in the error response, when it has one.
     pub code: Option<str>
-    pub message: str
-}
-
-/// The request couldn't be sent, or no whole response came back. After a `trigger`
-/// it isn't known whether the execution was admitted, so repeat it with
-/// `idempotent`.
-@derive(Eq, std.Show)
-pub struct Unreachable {
     pub message: str
 }
 
@@ -57,13 +54,13 @@ pub struct UnknownExecution {}
 pub fn Client.trigger(
     c: Client,
     request: durable.Trigger,
-) -> durable.TriggerAck needs { http.Client } fails { durable.TriggerError, RouteError, BadResponse, Unreachable } {
+) -> durable.TriggerAck needs { http.Client } fails { durable.TriggerError, RequestError } {
     let body = trigger_json(request) catch {
         BadWire { message } => fail durable.TriggerError { code: .InvalidExecutionEvent, message },
     }
     let response = send(c, "trigger", body)?
     if !response.is_ok() {
-        let error = route_error(response)
+        let error = error_in(response)
         if durable.TriggerErrorCode.parse(error.code.clone() ?? "") is .Some(code) {
             fail durable.TriggerError { code, message: error.message.clone() }
         }
@@ -80,7 +77,7 @@ pub fn Client.trigger(
 pub fn Client.poll(
     c: Client,
     execution_id: str,
-) -> Option<durable.Execution> needs { http.Client } fails { durable.ExecutionPruned, RouteError, BadResponse, Unreachable } {
+) -> Option<durable.Execution> needs { http.Client } fails { durable.ExecutionPruned, RequestError } {
     let value = observe(c, "poll", id_json(execution_id))? ?? return .None
     .Some(live(read_view(value)?)?)
 }
@@ -95,7 +92,7 @@ pub fn Client.wait(
     c: Client,
     execution_id: str,
     timeout: Option<u64>,
-) -> Option<durable.Execution> needs { http.Client, std.sys.Clock } fails { durable.ExecutionPruned, RouteError, BadResponse, Unreachable } {
+) -> Option<durable.Execution> needs { http.Client, std.sys.Clock } fails { durable.ExecutionPruned, RequestError } {
     let start = std.sys.Clock.now()
     loop {
         let remaining: Option<u64> = .None
@@ -114,7 +111,7 @@ priv fn wait_once(
     c: Client,
     execution_id: str,
     timeout: Option<u64>,
-) -> Option<durable.Execution> needs { http.Client } fails { durable.ExecutionPruned, RouteError, BadResponse, Unreachable } {
+) -> Option<durable.Execution> needs { http.Client } fails { durable.ExecutionPruned, RequestError } {
     let m: Vec<Member> = []
     add_text(mut m, "executionId", execution_id)
     add_optional_number(mut m, "timeout", timeout)
@@ -138,14 +135,12 @@ pub fn Client.wait_for_result<T: std.Json>(
     durable.NoResult,
     durable.ExecutionPruned,
     UnknownExecution,
-    RouteError,
-    BadResponse,
-    Unreachable,
+    RequestError,
 } {
     let execution = c.wait(execution_id, .None)? ?? fail UnknownExecution {}
     match execution.outcome {
         .Some(.Completed(result)) => std.json.decode<T>(if result.is_empty() { "null" } else { result.clone() }) catch {
-            bad => fail BadResponse { message: "the result has another type: ${bad.format()}" },
+            bad => fail no_answer("the result has another type: ${bad.format()}"),
         },
         .Some(.Failed(failure)) => fail durable.NoResult.Failed(failure.clone()),
         .Some(.Cancelled { reason, source }) => fail durable.NoResult.Cancelled { reason: reason.clone(), source: source.clone() },
@@ -157,7 +152,7 @@ pub fn Client.wait_for_result<T: std.Json>(
 pub fn Client.list(
     c: Client,
     request: durable.ListRequest,
-) -> durable.ExecutionPage needs { http.Client } fails { durable.ListRequestError, RouteError, BadResponse, Unreachable } {
+) -> durable.ExecutionPage needs { http.Client } fails { durable.ListRequestError, RequestError } {
     let m: Vec<Member> = []
     add_optional_text(mut m, "workflowId", request.workflow_id)
     if request.status is .Some(status) { add_text(mut m, "status", status.as_str()) }
@@ -174,7 +169,7 @@ pub fn Client.list(
 pub fn Client.list_pruned(
     c: Client,
     request: durable.PrunedRequest,
-) -> durable.PrunedPage needs { http.Client } fails { durable.ListRequestError, RouteError, BadResponse, Unreachable } {
+) -> durable.PrunedPage needs { http.Client } fails { durable.ListRequestError, RequestError } {
     let m: Vec<Member> = []
     add_optional_text(mut m, "workflowId", request.workflow_id)
     add_text(mut m, "status", "pruned")
@@ -196,7 +191,7 @@ pub fn Client.cancel(
     c: Client,
     execution_id: str,
     options: durable.CancelOptions,
-) -> Option<durable.Execution> needs { http.Client } fails { durable.ExecutionPruned, RouteError, BadResponse, Unreachable } {
+) -> Option<durable.Execution> needs { http.Client } fails { durable.ExecutionPruned, RequestError } {
     let m: Vec<Member> = []
     add_text(mut m, "executionId", execution_id)
     add_optional_text(mut m, "reason", options.reason)
@@ -214,7 +209,7 @@ pub fn Client.cancel(
 pub fn Client.clear_divergence(
     c: Client,
     execution_id: str,
-) -> Option<bool> needs { http.Client } fails { RouteError, BadResponse, Unreachable } {
+) -> Option<bool> needs { http.Client } fails { RequestError } {
     let value = observe(c, "clear-divergence", id_json(execution_id))? ?? return .None
     .Some(text_in(value, "status")? == "cleared")
 }
@@ -248,12 +243,12 @@ priv fn list_views(
     move m: Vec<Member>,
     cursor: Option<str>,
     limit: u64,
-) -> (Vec<View>, Option<str>) needs { http.Client } fails { durable.ListRequestError, RouteError, BadResponse, Unreachable } {
+) -> (Vec<View>, Option<str>) needs { http.Client } fails { durable.ListRequestError, RequestError } {
     add_optional_text(mut m, "cursor", cursor)
     add(mut m, "limit", "$limit")
     let response = send(c, "list", object(move m))?
     if !response.is_ok() {
-        let error = route_error(response)
+        let error = error_in(response)
         if error.code == .Some("INVALID_LIST_REQUEST") { fail durable.ListRequestError { message: error.message.clone() } }
         fail error
     }
@@ -279,30 +274,36 @@ priv fn send(
     c: Client,
     route: str,
     body: str,
-) -> http.ClientResponse needs { http.Client } fails { Unreachable } {
+) -> http.ClientResponse needs { http.Client } fails { RequestError } {
     let options = http.RequestOptions {
         bearer: c.bearer.clone(),
         headers: c.headers.clone(),
         timeout: .Some(TIMEOUT),
+        // A result can have any size, and so can a page of them.
+        max_response_bytes: .Some(std.u64.MAX),
     }
     let request = http.ClientRequest.post("${c.url}/$route").with_json_body(body).with_options(options) catch {
-        bad => fail Unreachable { message: "a header is not valid: $bad" },
+        bad => fail no_answer("a header is not valid: $bad"),
     }
     http.Client.execute(request) catch {
-        error => fail Unreachable { message: "$error" },
+        error => fail no_answer("$error"),
     }
 }
 
-priv fn read_response(response: http.ClientResponse) -> std.json.Value fails { BadResponse } {
+priv fn no_answer(message: str) -> RequestError {
+    RequestError { status: .None, code: .None, message: message.clone() }
+}
+
+priv fn read_response(response: http.ClientResponse) -> std.json.Value fails { RequestError } {
     std.json.Value.parse_bytes(response.bytes()) catch {
-        bad => fail BadResponse { message: "the response is not JSON: ${bad.format()}" },
+        bad => fail no_answer("the response is not JSON: ${bad.format()}"),
     }
 }
 
-priv fn route_error(response: http.ClientResponse) -> RouteError {
+priv fn error_in(response: http.ClientResponse) -> RequestError {
     let body = std.json.Value.parse_bytes(response.bytes()) ?? std.json.Value.Null
-    RouteError {
-        status: response.status,
+    RequestError {
+        status: .Some(response.status),
         code: optional_text_in(body, "code"),
         message: optional_text_in(body, "message") ?? "HTTP ${response.status}",
     }
@@ -315,10 +316,10 @@ priv fn observe(
     c: Client,
     route: str,
     body: str,
-) -> Option<std.json.Value> needs { http.Client } fails { RouteError, BadResponse, Unreachable } {
+) -> Option<std.json.Value> needs { http.Client } fails { RequestError } {
     let response = send(c, route, body)?
     if response.is_ok() { return .Some(read_response(response)?) }
-    let error = route_error(response)
-    if error.status == 404 && error.code == .Some("EXECUTION_NOT_FOUND") { return .None }
+    let error = error_in(response)
+    if error.status == .Some(404u16) && error.code == .Some("EXECUTION_NOT_FOUND") { return .None }
     fail error
 }
