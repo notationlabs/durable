@@ -48,23 +48,36 @@ priv fn titles(suite: Suite) -> Vec<str> {
     cases
 }
 
-test "the suite finds a storage that doesn't refuse a stale lease or show the stored step" {
-    provide { std.sys.Host } {
-        let suite = executions(.{ restarts: false })
-        while suite.next() is .Some(_) {
-            provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything, Forgiving, Echoing } {
-                provide { Peer.Outer } { suite.run_executions() }
-            }
+/// What a part of the suite finds in a storage that doesn't refuse a stale lease or
+/// show the stored step.
+priv fn found_in_forgiving(part: u64) -> Vec<str> needs { std.sys.Host } fails { sql.Error, durable.Infrastructure } {
+    let suite = executions(.{ restarts: false, part, parts: 2 })
+    while suite.next() is .Some(_) {
+        provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything, Forgiving, Echoing } {
+            provide { Peer.Outer } { suite.run_executions() }
         }
-        assert titles(suite) == [
+    }
+    titles(suite)
+}
+
+test "the suite finds a stale lease or a wrong stored step, part 1 of 2" {
+    provide { std.sys.Host } {
+        assert found_in_forgiving(0)? == [
             "outcomes: the first outcome of an execution stays",
+            "leases: a suspended outcome ends the lease",
+            "fencing: a stale lease can't write an outcome",
+            "fencing: a stored step isn't replaced, and the write returns it",
+        ]
+    }
+}
+
+test "the suite finds a stale lease or a wrong stored step, part 2 of 2" {
+    provide { std.sys.Host } {
+        assert found_in_forgiving(1)? == [
             "leases: a stale lease can't be renewed",
             "leases: a released execution is due after the redelivery delay",
-            "leases: a suspended outcome ends the lease",
             "leases: a lease for an unknown execution is lost",
-            "fencing: a stale lease can't write an outcome",
             "fencing: a holder that paused can't disturb the next one",
-            "fencing: a stored step isn't replaced, and the write returns it",
         ]
     }
 }
