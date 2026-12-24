@@ -140,6 +140,8 @@ priv enum ExecutionCase {
     RepeatIgnoresContext
     @std.Name(text: "idempotent triggers: a repeat can have its params in another order")
     RepeatIgnoresKeyOrder
+    @std.Name(text: "idempotent triggers: a repeat can write its numbers in another form")
+    RepeatIgnoresNumberForm
     @std.Name(text: "idempotent triggers: another workflow or other params are refused")
     OtherRequestIsRefused
     @std.Name(text: "idempotent triggers: a repeat finds an execution that wasn't idempotent")
@@ -263,6 +265,7 @@ priv fn run_execution_case(case: ExecutionCase, mut restart: Restart) needs { Ru
         .RepeatIsExisting => repeat_is_existing()?,
         .RepeatIgnoresContext => repeat_ignores_context()?,
         .RepeatIgnoresKeyOrder => repeat_ignores_key_order()?,
+        .RepeatIgnoresNumberForm => repeat_ignores_number_form()?,
         .OtherRequestIsRefused => other_request_is_refused()?,
         .RepeatOfPlainTrigger => repeat_of_plain_trigger()?,
         .RepeatAfterEnd => repeat_after_end()?,
@@ -1119,6 +1122,12 @@ priv fn repeat_ignores_key_order() needs { Runtime } fails { Broken } {
     expect_answer(charge(), "accepted", "the first idempotent trigger")?
     let reordered = "{ \"order\": 42, \"amount\": { \"value\": 30, \"currency\": \"USD\" } }"
     expect_answer(durable.Trigger { params: reordered, ..charge() }, "existing", "a repeat with its params in another order")?
+}
+
+priv fn repeat_ignores_number_form() needs { Runtime } fails { Broken } {
+    expect_answer(durable.Trigger { params: "{\"amount\":30,\"rate\":0.5,\"tip\":0}", ..charge() }, "accepted", "the first idempotent trigger")?
+    let rewritten = "{\"amount\":30.0,\"rate\":5e-1,\"tip\":-0}"
+    expect_answer(durable.Trigger { params: rewritten, ..charge() }, "existing", "a repeat with its numbers in another form")?
 }
 
 priv fn other_request_is_refused() needs { Runtime } fails { Broken } {
