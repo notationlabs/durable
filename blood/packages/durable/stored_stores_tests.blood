@@ -344,3 +344,42 @@ test "no item is lost between workers and a writer on their own threads" {
         assert got == [std.json.encode("item $i") for i in 0..9]
     }
 }
+
+@derive(Workflow)
+priv fn waits_very_long(ms: u64, for_item: bool) needs { Step, StoreSteps } fails { Stopped } {
+    if for_item {
+        let _ = Step.store<Queue>("q").when_by(.After(ms)) { q => !q.is_open }?
+    } else {
+        Step.delay(ms)?
+    }
+}
+
+test "a wait can be longer than the time that a database can store" {
+    provide { durable_sqlite.Memory, TestWorker, waits_very_long.Route } {
+        Clock.Control.advance(1_000)
+        for ms in [std.i64.MAX.to_u64(), std.u64.MAX] {
+            for for_item in [true, false] {
+                let ack = Executions.trigger(waits_very_long.trigger(ms, for_item))?
+                assert dispatch_due(.{})? == 1
+                assert answer_of(ack.execution_id)? == "suspended"
+                Clock.Control.advance(1_000_000)
+                assert dispatch_due(.{})? == 0
+            }
+        }
+    }
+}
+
+test "a wait in an abandoned branch isn't registered" {
+    provide { StoreWorker } {
+        start_workflow("x", "unknown", "{}")?
+        let claimed = Leases.claim_due(ClaimRequest { limit: 1, lease_ms: 1_000 })?
+        let lease = claimed.deliveries[0].lease.clone()
+        let _ = Heap.write_step(lease, StepRecord { position: "0", kind: "race", request: "", attempt: 0, done: true, result: "", wake_at: .None })?
+        let record = StepRecord { position: "0.1.0", kind: "store", request: "", attempt: 0, done: false, result: "", wake_at: .None }
+        let key = store_key<Queue>("q")
+        let seen = StoreSteps.create(key, std.json.encode(Queue {}))?
+        assert StoreSteps.write(Attempt { lease, record }, key, seen, .Watch)?
+        let waiters = provide { durable_db.Over } { sql.scalar<i64>("SELECT count(*) FROM waiters", [])? }
+        assert waiters == 0
+    }
+}

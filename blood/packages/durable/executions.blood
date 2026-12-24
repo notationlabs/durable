@@ -35,11 +35,6 @@ pub fn Trigger.once(t: Trigger, execution_id: str) -> Trigger {
     Trigger { execution_id: .Some(execution_id.clone()), idempotent: true, ..t.clone() }
 }
 
-/// The same trigger, with one more value in the context.
-pub fn Trigger.with_context<T: std.Json>(t: Trigger, name: str, value: T) -> Trigger {
-    Trigger { context: with_param(t.context, name, value), ..t.clone() }
-}
-
 /// For the triggers that `durable.Workflow` writes.
 pub fn trigger_of(workflow_id: str, params: str) -> Trigger {
     Trigger { workflow_id: workflow_id.clone(), params: params.clone() }

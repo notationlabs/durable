@@ -71,6 +71,7 @@ priv layer App: durable.Router needs { Cloud, durable.Step, durable.Branches, st
             "deploy" => deploy.deliver(delivery)?,
             "one" => one_by_one.deliver(delivery)?,
             "early" => reads_early.deliver(delivery)?,
+            "unready" => reads_unready.deliver(delivery)?,
             "nested" => nested.deliver(delivery)?,
             _ => deploy_all.deliver(delivery)?,
         }
@@ -226,5 +227,95 @@ test "a call in a nested graph gets the values that it depends on" {
             assert nested.result(played.outcome)? == "s a c+s a x y c"
             assert calls.len() == 7
         }
+    }
+}
+
+/// Three calls find that the worker has to stop, starting with call number `from`.
+priv layer Restarts(from: u64): durable.Shutdown {
+    let asked: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+
+    fn is_requested() -> bool {
+        let n = asked.fetch_add(1, std.sync.Ordering.SeqCst)
+        n >= from && n - from < 3
+    }
+    fn give_up() {}
+}
+
+/// Plays `reads_early` while something goes wrong. The execution has to end all the same.
+priv fn play_disturbed(history: durable.History, stops_from: u64) -> durable.Played needs { std.tasks.Tasks } {
+    let world = std.sync.Shared.new_mutex<World>(World {})
+    let store = std.sync.Shared.new_mutex<durable.History>(history.clone())
+    let played = provide {
+        durable.History.Store(store.share()),
+        durable.Step.Live,
+        Restarts(stops_from),
+        durable.Step.HandsOver,
+        durable.Branches.Live,
+        Cloud.Fake(world.share()),
+        Cloud.Recorded,
+        App,
+    } {
+        durable.History.play(store, "early", reads_early.params("shop"))
+    }
+    std.sync.Shared.release_mutex(move world)
+    std.sync.Shared.release_mutex(move store)
+    move played
+}
+
+test "a failed write doesn't park a graph that reads a value early" {
+    provide { std.tasks.PoolTasks } {
+        for _ in 0..20 {
+            for write in 0..5 {
+                let played = play_disturbed(durable.History.dies_at(write), std.u64.MAX)
+                assert reads_early.result(played.outcome)? == "shop 3 other"
+            }
+        }
+    }
+}
+
+test "a shutdown doesn't park a graph that reads a value early" {
+    provide { std.tasks.PoolTasks } {
+        for _ in 0..20 {
+            for call in 0..10 {
+                let played = play_disturbed(durable.History.new(), call)
+                assert reads_early.result(played.outcome)? == "shop 3 other"
+            }
+        }
+    }
+}
+
+/// A node gets the value of another one that still waits, once directly and once in a
+/// graph of its own.
+@derive(durable.Workflow)
+priv fn reads_unready(
+    app: str,
+) -> str needs { Cloud, durable.Step, durable.Branches } fails { durable.Stopped } {
+    durable.Step.graph { g =>
+        let late = g.node { =>
+            durable.Step.delay(100)?
+            Cloud.create("$app late")?
+        }?
+        let direct = g.node { => Cloud.create("${late.get()?} a")? }?
+        let nested = g.node { =>
+            durable.Step.graph { h =>
+                let _ = h.node { => durable.Step.delay(50)? }?
+                let x = h.node { => Cloud.create("${late.get()?} b")? }?
+                x.get()?
+            }?
+        }?
+        "${direct.get()?}+${nested.get()?}"
+    }?
+}
+
+test "a node waits for a value that isn't there yet" {
+    provide { std.tasks.PoolTasks } {
+        let (played, calls) = play("unready", reads_unready.params("s"), 0)
+        assert reads_unready.result(played.outcome)? == "s late a+s late b"
+        assert calls.len() == 3 && played.ended_at == 100
+    }
+    provide { durable.Checker, Cloud.Checked } {
+        durable.check(.{}, { => reads_unready.run("s") }, { path, end =>
+            if end is .Done(_) && Cloud.create_count(path) != 3 { .Some("ended too early") } else { .None }
+        })
     }
 }

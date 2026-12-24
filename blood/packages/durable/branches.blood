@@ -179,6 +179,8 @@ pub fn Step.race_of<T, R>(
 pub struct Node<T> {
     priv value: Option<T>
     priv index: u64
+    /// The position of the graph.
+    priv group: str
 }
 
 /// Runs nodes that can depend on each other. `build` declares them with
@@ -225,7 +227,7 @@ priv fn Group.start<T>(
     run: () -> T from {} fails E,
 ) -> Node<T> needs { Step } fails { E, Stopped } {
     let index = g.size
-    let node: Node<T> = Node { value: .None, index }
+    let node: Node<T> = Node { value: .None, index, group: g.step.position.clone() }
     g.size += 1
     g.depends_on = move deps
     if g.wants(index) && Step.enter_branch(mut g, index) {
@@ -281,16 +283,21 @@ pub fn Group.after_all<D: std.Clone, T>(
 }
 
 /// The value of a node. `build` ends with it, after it has declared every node,
-/// because the nodes that come later wait for this one.
-pub fn Node.get<T: std.Clone>(node: Node<T>) -> T fails { Stopped } {
-    if node.value is .Some(value) { value.clone() } else { fail Stopped.Waiting }
+/// because the nodes that come later wait for this one. In another node, only that
+/// node waits.
+pub fn Node.get<T: std.Clone>(node: Node<T>) -> T needs { Step } fails { Stopped } {
+    if node.value is .Some(value) {
+        return value.clone()
+    }
+    Step.await_node(node.group)
+    fail Stopped.Waiting
 }
 
 /// Counts a node that can't start yet.
 priv fn Group.not_yet<T>(mut g: Group) -> Node<T> {
     let index = g.size
     g.size += 1
-    Node { value: .None, index }
+    Node { value: .None, index, group: g.step.position.clone() }
 }
 
 priv fn open(combinator: Combinator, size: u64, at_once: u64) -> Group needs { Step, Branches } fails { Stopped } {

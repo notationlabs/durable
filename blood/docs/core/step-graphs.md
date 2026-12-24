@@ -92,7 +92,7 @@ Each call returns a `durable.Node<T>`. Use it as a dependency of a later node, o
 Deployed { cdn: cdn.get()?, function: function.get()? }
 ```
 
-Read values only after you have added every node, because a node that you add later has to wait for `get`. Every node runs, also if you don't read its value. A node can only depend on a node that was added before it, so a graph can't have a cycle.
+Read values only after you have added every node, because a node that you add later has to wait for `get`. If you call `get` in the closure of another node, only that node waits. Every node runs, also if you don't read its value. A node can only depend on a node that was added before it, so a graph can't have a cycle.
 
 To build a graph from a list, keep the nodes in a map:
 

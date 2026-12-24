@@ -15,6 +15,9 @@ priv fn mistake(path: durable.Path, end: durable.End<Option<str>>) -> Option<str
     if Insurer.insure_count(path) > 1 {
         return .Some("insured twice")
     }
+    if end is .Cancelled && Warehouse.reserve_count(path) > Warehouse.release_count(path) {
+        return .Some("kept the stock")
+    }
     match end {
         .Done(.Some(_)) => if Insurer.insure_count(path) != 1 { .Some("sent without a policy") } else { .None },
         .Done(.None) => if Warehouse.release_count(path) != 1 { .Some("kept the stock") } else { .None },
@@ -52,7 +55,7 @@ test "the checker reaches the paths where the parts meet" {
     assert late.contains("1800000 ms pass\n  the customer pays\n")
     // The order is cancelled while the child runs and nobody knows about the policy.
     let unknown = story({ path, end => end is .Cancelled && Insurer.revoke_count(path) == 1 && Insurer.insure_count(path) == 1 && deliver_parcel.start_count(path) == 1 && deliver_parcel.completed_count(path) == 0 })
-    assert unknown.contains("Insurer.insure \"42\" -> not known, but it was \"example\"") && unknown.ends_with("the execution is cancelled\n  Insurer.revoke \"42\" -> ok")
+    assert unknown.contains("Insurer.insure \"42\" -> not known, but it was \"example\"") && unknown.ends_with("the execution is cancelled\n  Insurer.revoke \"42\" -> ok\n  Warehouse.release \"42\" -> ok")
     // The insurer never answers, and the order fails while the parcel is on its way.
     let failed = story({ path, end => end is .Failed("OutcomeUnknown") && deliver_parcel.start_count(path) == 1 })
     assert failed.starts_with("found") && failed.ends_with("Insurer.find_policy \"insurer:policy:42\" -> not known")

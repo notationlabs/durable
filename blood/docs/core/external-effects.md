@@ -77,7 +77,7 @@ pub fn charge_order(order: str, pence: u64) -> Receipt needs { Payments } fails 
 | Option | Description |
 | :--- | :--- |
 | `effect` | The effect ID. It identifies this charge in every execution, and in the payment system. `{order}` is replaced by the argument |
-| `lookup` | The operation that asks whether an earlier attempt made the charge |
+| `lookup` | The operation that asks whether an earlier attempt made the charge. It returns the same type as the charge |
 | `fails_on` | The failures that prove that the charge didn't happen and never will |
 | `interval` | The milliseconds to wait before the next attempt, when the result isn't known |
 | `attempts` | The maximum number of attempts. Without it, Durable tries until the result is known |

@@ -331,11 +331,7 @@ priv fn keep_waiting(
         }
         Step.suspend(step.wake_at)?
     }
-    let wake_at: Option<u64> = match deadline {
-        .At(at) => .Some(at),
-        .After(ms) => .Some(step.reached_at + ms),
-        .Never => .None,
-    }
+    let wake_at = deadline.time(step.reached_at)
     if wake_at is .Some(at) && at <= step.reached_at {
         return true
     }

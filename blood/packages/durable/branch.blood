@@ -63,6 +63,9 @@ pub enum Wait {
     Turn
     /// The branch failed, and the other branches go on without it.
     Lost
+    /// A node in the branch needs the value of another node, which has none yet.
+    /// `waits` says whether a step in the branch waits too, and `wake_at` until when.
+    Blocked { waits: bool, wake_at: Option<u64> }
 }
 
 /// A branch that this delivery doesn't enter again before it has news.
@@ -102,7 +105,7 @@ pub struct Progress {
 }
 
 /// Takes in that the call at `position` has a result, so its branch can go on. So can
-/// the branches that waited for a place among the calls.
+/// the branches that waited for a place among the calls, or for the value of a node.
 pub fn Progress.returned(mut p: Progress, position: str) {
     p.flying = p.flying.filter { f => f.position != position }
     let has_calls: Set<str> = Set.new()
@@ -112,7 +115,7 @@ pub fn Progress.returned(mut p: Progress, position: str) {
         }
     }
     p.skipped = p.skipped.filter { s =>
-        s.why is .Lost || (!position.starts_with(s.prefix) && !(s.why is .Call && !has_calls.contains(s.prefix)))
+        s.why is .Lost || (!position.starts_with(s.prefix) && !(s.why is .Blocked { .. }) && !(s.why is .Call && !has_calls.contains(s.prefix)))
     }
 }
 
@@ -170,6 +173,8 @@ pub struct Group {
     pub calls: bool = false
     /// Whether a branch waits for a time, or for something without a time.
     pub waits: bool = false
+    /// Whether a branch needs the value of a node that has none yet.
+    pub blocked: bool = false
     /// Whether the execution is cancelled. Each branch then runs to its end, and the
     /// step is decided after that.
     pub is_ending: bool = false
@@ -196,15 +201,30 @@ pub fn Group.prefix(g: Group, branch: u64) -> str {
 /// Takes in why a branch can't go on.
 pub fn Group.note(mut g: Group, why: Wait) {
     match why {
-        .Until(at) => {
-            g.waits = true
-            if at is .Some(time) {
-                g.wake_at = .Some(if g.wake_at is .Some(other) { std.num.min(other, time) } else { time })
-            }
+        .Until(at) => g.note_wait(at),
+        .Blocked { waits, wake_at } => {
+            g.blocked = true
+            if waits { g.note_wait(wake_at) }
         },
         .Call => g.calls = true,
         .Turn => g.again = true,
         .Lost => g.lost += 1,
+    }
+}
+
+priv fn Group.note_wait(mut g: Group, wake_at: Option<u64>) {
+    g.waits = true
+    g.wake_at = earliest(g.wake_at, wake_at)
+}
+
+/// Why the step around the branches can't go on.
+pub fn Group.why_waiting(g: Group) -> Wait {
+    if g.calls {
+        .Call
+    } else if g.blocked {
+        .Blocked { waits: g.waits, wake_at: g.wake_at }
+    } else {
+        .Until(g.wake_at)
     }
 }
 
