@@ -110,7 +110,7 @@ priv fn run_for(
     order: str,
     loses: bool,
     cancel: Option<Event>,
-) -> Ran needs { std.sys.Clock, std.sys.Random, std.Log } {
+) -> Ran needs { std.sys.Random, std.Log } {
     let world = std.sync.Shared.new_mutex<World>(World { loses })
     let executions: Vec<str> = try {
         provide {

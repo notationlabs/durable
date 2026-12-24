@@ -5,7 +5,7 @@
 
 Blood has no `createLocalSdk`. The service `durable.Executions` has the same operations, and reads and writes [executions]{term} directly in the database. Use it in a server, a command-line tool or a background job that can open the SQLite file.
 
-The service doesn't run workflow code. A `Dispatcher` has to run on the same database, in this process or another one.
+The service doesn't run workflow code. A [worker](../environments/running-a-program.md) has to run on the same database, in this process or another one.
 
 ## Providing the service
 

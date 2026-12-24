@@ -141,9 +141,6 @@ priv fn activity_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
     let items: Vec<std.meta.Item> = []
     let has_effects = false
     check_strict(ops)?
-    if !ops.any({ op => says_recorded(s, op) }) {
-        fail std.meta.Refused { field: "", reason: "add `fn is_recorded() -> bool { false }` to it, so that a workflow can refuse to run without `${info.name}.Recorded`" }
-    }
     for op in ops {
         let name = op.sig.name.clone()
         if says_recorded(s, op) {
@@ -275,6 +272,9 @@ priv fn activity_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         let effects_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.Effects")?)
         recorded_needs.push(effects_ty)
         checked_needs.push(effects_ty)
+    }
+    if !ops.any({ op => says_recorded(s, op) }) {
+        fail std.meta.Refused { field: "", reason: "add `fn is_recorded() -> bool { false }` to it, so that a workflow can refuse to run without `${info.name}.Recorded`" }
     }
     items.push(.Layer {
         name: "${info.name}.Recorded",
