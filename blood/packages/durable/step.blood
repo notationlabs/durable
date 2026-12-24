@@ -215,6 +215,8 @@ pub shareable service Step {
     /// Takes a place among the calls that are being made. `Stopped` means that
     /// the call has to wait for its turn.
     fn claim(reads: bool) fails { Stopped }
+    /// Takes back the claim of this branch, because there is nothing to ask any more.
+    fn drop_claim()
     /// Ends the delivery or the branch until the checker has chosen a result.
     fn await_choice() fails { Stopped }
 }
@@ -630,6 +632,11 @@ priv fn Replay.claim(mut r: Replay, reads: bool) fails { Stopped } {
         r.pause(.Call)?
     }
     r.progress.flying.push(Flying { position, reads })
+}
+
+priv fn Replay.drop_claim(mut r: Replay) {
+    let position = r.here()
+    r.progress.flying = r.progress.flying.filter { f => f.position != position }
 }
 
 priv fn Replay.give_way(mut r: Replay, step: OpenStep) fails { Stopped } {
@@ -1303,6 +1310,13 @@ pub layer Step.Live: Step needs { Heap, Clock } {
         std.sync.Shared.with_mutex(state) { mut r =>
             r.focus()
             r.here()
+        }
+    }
+
+    fn drop_claim() {
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.drop_claim()
         }
     }
 
