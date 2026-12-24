@@ -18,9 +18,8 @@ pub fn serve(port: u16) needs {
     std.sys.Clock,
     std.sys.Stdio,
     std.Log,
-} fails { durable_http.BadRouteOptions, std.sys.IoError, http.RouteConflict } {
+} fails { durable_http.BadRouteOptions, std.sys.IoError } {
     provide {
-        durable_server.Runtime,
         durable_http.Trigger.Admit,
         RequireUser,
         OwnExecutionsOnly,
@@ -42,19 +41,19 @@ pub shareable service Sessions {
 pub layer RequireUser: durable_http.Trigger needs { durable_http.Trigger, Sessions } {
     fn trigger(
         req: http.Request,
-        move event: durable_http.TriggerEvent,
+        move event: durable.Trigger,
     ) -> http.Response fails { durable.Infrastructure } {
         let user = Sessions.user_of(req.bearer() ?? "")
             ?? return http.Response.error_json(401, "UNAUTHORIZED", "Sign in first")
 
-        event.context.clear()
-        event.context.set_text("userId", user)
+        event.context = "{}"
+        event.set_context("userId", user)
         durable_http.Trigger.trigger(req, move event)?
     }
 }
 
 /// Lets a user see and cancel only the executions that they started.
-pub layer OwnExecutionsOnly: durable_http.Observation needs { durable_http.Executions, Sessions } {
+pub layer OwnExecutionsOnly: durable_http.Observation needs { durable.Executions, Sessions } {
     fn decide(
         req: http.Request,
         request: durable_http.ObservationRequest,
@@ -62,9 +61,13 @@ pub layer OwnExecutionsOnly: durable_http.Observation needs { durable_http.Execu
         let user = Sessions.user_of(req.bearer() ?? "") ?? return .Unauthorized
         let id = request.execution_id() ?? return .Forbidden
 
-        if durable_http.Executions.get(id)? is .Some(.Live(record))
-            && record.context.get_text("userId") is .Some(owner)
-            && owner == user {
+        let found = durable.Executions.poll(id) catch {
+            durable.ExecutionPruned { .. } => return .Forbidden,
+            _ => ?,
+        }
+        if found is .Some(execution)
+            && execution.details is .Some(details)
+            && details.text("userId") == .Some(user) {
             return .Allow
         }
         .Forbidden
@@ -80,7 +83,6 @@ pub layer OwnExecutionsOnly: durable_http.Observation needs { durable_http.Execu
 
 | Layer | What it does |
 | :--- | :--- |
-| `durable_server.Runtime` | Connects the routes to `durable.Executions` |
 | `durable_http.Trigger.Admit` | Saves the execution for a request to `/trigger` |
 | `RequireUser` | Your own layer around `Trigger.Admit`. It is the equivalent of `middleware` |
 | `OwnExecutionsOnly` | Your own decision about all other routes. It is the equivalent of `observationMiddleware` |
@@ -110,7 +112,7 @@ The routes, bodies and error codes are the same as in TypeScript, so a client in
 | `max_wait` | `8000` | The longest wait, in milliseconds. Keep it below the idle timeout of a proxy or load balancer |
 | `poll_interval` | `25` | How often an open wait reads the execution, in milliseconds |
 
-`serve` raises `durable_http.BadRouteOptions` if one of them is zero. There is no option like `invoker`, so an outcome is seen after `poll_interval` at the latest.
+`serve` raises `durable_http.BadRouteOptions` if one of them is zero, or if `base_path` isn't a path that starts with `/`. There is no option like `invoker`, so an outcome is seen after `poll_interval` at the latest.
 
 ## Plain JSON clients
 
@@ -138,7 +140,7 @@ Triggers and the other routes have separate layers, because a trigger creates an
 `RequireUser` wraps the layer before it. If it returns a response without calling `durable_http.Trigger.trigger`, no execution is saved.
 
 > [!CAUTION]
-> `event.context` starts with what the caller sent. Clear it, or replace every value that your application trusts. Otherwise a caller can claim to be another user.
+> `event.context` starts with what the caller sent. Clear it, or replace every value that your application trusts with `event.set_context(name, text)`. Otherwise a caller can claim to be another user.
 
 ### All other routes
 
@@ -150,7 +152,9 @@ Triggers and the other routes have separate layers, because a trigger creates an
 | `.Unauthorized` | `401` |
 | `.Forbidden` | `403` |
 
-The request is an enum with the variants `Poll`, `Wait`, `Events`, `List`, `Cancel` and `ClearDivergence`. `request.execution_id()` returns `.None` for `List`.
+The request is an enum with the variants `Poll`, `Wait`, `Events`, `List`, `ListPruned`, `Cancel` and `ClearDivergence`. `request.execution_id()` returns `.None` for the two lists. `ListPruned` is a request to `/list` with the status `pruned`.
+
+A policy reads the execution with `durable.Executions.poll`. The context is in `execution.details`, which the routes never send. A pruned execution has no context any more, so `OwnExecutionsOnly` hides it from everybody.
 
 A program that provides no `Observation` layer doesn't compile. In TypeScript, the routes would be open, with a warning at the start:
 

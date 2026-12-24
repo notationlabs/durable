@@ -95,8 +95,17 @@ priv fn look_on_peer(id: str) -> durable.Execution needs { Peer } fails { Broken
     found ?? fail Broken { detail: "the execution `$id` is missing for the peer" }
 }
 
-/// All that a user can see of an execution, as text that can be compared and printed.
+priv fn details_of(e: durable.Execution) -> durable.ExecutionDetails fails { Broken } {
+    e.details.clone() ?? fail Broken { detail: "the execution `${e.execution_id}` has no details" }
+}
+
+priv fn look_inside(id: str) -> durable.ExecutionDetails needs { durable.Executions } fails { Broken } {
+    details_of(look(id)?)?
+}
+
+/// All that a storage shows of an execution, as text that can be compared and printed.
 priv fn shown(e: durable.Execution) -> str {
+    let details = if e.details is .Some(d) { "params ${d.params}, context ${d.context}, unacknowledged ${d.unacknowledged_deliveries}, expired ${d.expired_deliveries}" } else { "no details" }
     let outcome = match e.outcome {
         .None => "none",
         .Some(.Completed(result)) => "completed $result",
@@ -108,7 +117,7 @@ priv fn shown(e: durable.Execution) -> str {
     let cancellation = if e.cancellation is .Some(c) { std.json.encode(c) } else { "none" }
     let version = if e.workflow_version is .Some(v) { "$v" } else { "none" }
     let divergence = if e.divergence is .Some(d) { std.json.encode(d) } else { "none" }
-    "${e.execution_id} of ${e.workflow_id}, params ${e.params}, context ${e.context}, ${e.status.as_str()}, outcome $outcome, admitted ${e.admitted_at}, updated ${e.updated_at}, unacknowledged ${e.unacknowledged_deliveries}, expired ${e.expired_deliveries}, version $version, divergence $divergence, parent $parent, cancellation $cancellation"
+    "${e.execution_id} of ${e.workflow_id}, $details, ${e.status.as_str()}, outcome $outcome, admitted ${e.admitted_at}, updated ${e.updated_at}, version $version, divergence $divergence, parent $parent, cancellation $cancellation"
 }
 
 priv fn expect_status(id: str, want: str) needs { durable.Executions } fails { Broken } {
@@ -120,9 +129,9 @@ priv fn expect_unchanged(before: durable.Execution) needs { durable.Executions }
 }
 
 priv fn expect_counts(id: str, unacknowledged: u64, expired: u64) needs { durable.Executions } fails { Broken } {
-    let e = look(id)?
-    expect_number(e.unacknowledged_deliveries, unacknowledged, "the number of unacknowledged deliveries of `$id`")?
-    expect_number(e.expired_deliveries, expired, "the number of expired deliveries of `$id`")?
+    let d = look_inside(id)?
+    expect_number(d.unacknowledged_deliveries, unacknowledged, "the number of unacknowledged deliveries of `$id`")?
+    expect_number(d.expired_deliveries, expired, "the number of expired deliveries of `$id`")?
 }
 
 priv fn claim_with(request: durable.ClaimRequest) -> durable.Claimed needs { durable.Leases } fails { Broken } {

@@ -219,8 +219,9 @@ priv fn child_is_admitted() needs { Runtime, SharedState } fails { Broken } {
     let id = start_new(lease, "3.0.1", ship("{\"order\":42,\"items\":[{\"sku\":\"a\"}]}"))?
     let child = look_on_peer(id)?
     expect_text(child.workflow_id, "ship-order", "the workflow of the child")?
-    expect_text(child.params, "{\"items\":[{\"sku\":\"a\"}],\"order\":42}", "the params of the child")?
-    expect_text(child.context, "{\"tenant\":\"acme\"}", "the context of the child")?
+    let inside = details_of(child)?
+    expect_text(inside.params, "{\"items\":[{\"sku\":\"a\"}],\"order\":42}", "the params of the child")?
+    expect_text(inside.context, "{\"tenant\":\"acme\"}", "the context of the child")?
     expect_text(child.status.as_str(), "admitted", "the status of the child")?
     expect_number(child.admitted_at, durable.Clock.now(), "the time when the child was admitted")?
     expect(child.parent == .Some(durable.Parent { execution_id: "a", position: "3.0.1", detached: false }), "the child has another parent")?
@@ -228,7 +229,7 @@ priv fn child_is_admitted() needs { Runtime, SharedState } fails { Broken } {
     let detached = start_new(lease, "4", durable.ChildRequest { detached: true, ..ship("{}") })?
     expect(look(detached)?.parent is .Some(p) && p.detached, "a detached child isn't marked as one")?
     let delivered = claim_with(.{ filter: .{ execution_ids: .Some([id.clone()]) } })?
-    expect_text(delivered.deliveries[0].params, child.params, "the params of the delivery")?
+    expect_text(delivered.deliveries[0].params, inside.params, "the params of the delivery")?
 }
 
 priv fn params_in_other_form() needs { Runtime, SharedState } fails { Broken } {

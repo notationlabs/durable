@@ -1,0 +1,8 @@
+namespace http_sdk
+
+pub fn abort_export(
+    client: durable_http.Client,
+    execution_id: str,
+) -> Option<durable.Execution> needs { http.Client } fails { durable.ExecutionPruned, durable.Infrastructure } {
+    provide { durable_http.Remote(client) } { executions.cancel_if_active(execution_id)? }
+}

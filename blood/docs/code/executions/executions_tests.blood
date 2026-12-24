@@ -84,5 +84,8 @@ test "a wait ends when the export has" {
         let id = start_export("acme", "2026-11")?
         run_all()?
         assert is_exported(id)? && !is_exported("nobody")?
+        assert cancel_if_active(id)? is .Some(ended) && ended.status == .Completed
+        let late = start_export("late", "2026-11")?
+        assert cancel_if_active(late)? is .Some(asked) && asked.cancellation is .Some(_)
     }
 }

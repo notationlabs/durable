@@ -1,24 +1,27 @@
 namespace http_probe.server
 
-// A server with executions in memory, for `interop.ts`. The workflow ID says what
-// happens to an execution 50 ms after its admission.
+// A server with a database in memory, for `interop.ts`. The workflow ID says what
+// happens to an execution 50 ms after its admission. No workflow code runs.
 
 pub fn main() needs { std.sys.Env } {
     let port = std.num.parse_u64(std.os.args().get_cloned(0) ?? "0") ?? 0
-    provide {
-        std.sys.Host,
-        std.tasks.PoolTasks,
-        std.Log.Null,
-        durable_http.Executions.Memory,
-        durable_http.Trigger.Admit,
-        OwnersOnly,
-    } {
-        run(port.to_u16()) catch {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        try {
+            provide { durable_sqlite.Memory, FrozenClock, durable.Stored, durable_http.Trigger.Admit, OwnersOnly } {
+                run(port.to_u16())?
+            }
+        } catch {
             std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("I/O error: $path"),
             durable_http.BadRouteOptions { message } => std.sys.Stdio.eprintln(message),
-            e => std.sys.Stdio.eprintln("$e"),
+            durable.Infrastructure { message } => std.sys.Stdio.eprintln(message),
+            e => std.sys.Stdio.eprintln(durable.storage_failed(e).message),
         }
     }
+}
+
+/// `interop.ts` expects that the divergence was detected at 1.
+layer FrozenClock: durable.Clock {
+    fn now() -> u64 { 1 }
 }
 
 /// Refuses callers whose token is `intruder`.
@@ -32,8 +35,9 @@ layer OwnersOnly: durable_http.Observation {
 }
 
 fn run(port: u16) needs {
-    durable_http.Executions,
-    durable_http.MemoryControl,
+    durable.Executions,
+    durable.Leases,
+    durable.Pruning,
     durable_http.Trigger,
     durable_http.Observation,
     std.sys.Net,
@@ -42,7 +46,7 @@ fn run(port: u16) needs {
     std.sys.Stdio,
     std.tasks.Tasks,
     std.Log,
-} fails { std.sys.IoError, durable_http.BadRouteOptions, http.RouteConflict } {
+} fails { std.sys.IoError, durable_http.BadRouteOptions } {
     let options = durable_http.RouteOptions { base_path: "/durable", max_wait: 300, poll_interval: 5 }
     scope {
         let worker = fork { deliver_all() }
@@ -56,45 +60,57 @@ fn run(port: u16) needs {
 }
 
 /// Runs until the process is killed.
-fn deliver_all() needs { durable_http.Executions, durable_http.MemoryControl, std.sys.Clock } {
-    let admitted = durable_http.ListQuery { status: .Some(.Is(.Admitted)) }
+priv fn deliver_all() needs { durable.Leases, durable.Pruning, std.sys.Clock, std.sys.Stdio } {
     while !std.tasks.scope_cancelled() {
         std.sys.Clock.sleep(std.time.millis(50))
-        let page = durable_http.Executions.list(.None, admitted) catch {
-            durable.Infrastructure { .. } => return,
-        }
-        for found in page.executions {
-            if found is .Live(record) { deliver(record) }
+        deliver_due() catch {
+            durable.Infrastructure { message } => std.sys.Stdio.eprintln(message),
         }
     }
 }
 
-fn deliver(record: durable_http.Record) needs { durable_http.MemoryControl } {
-    let id: str = record.execution.execution_id.clone()
-    let workflow: str = record.execution.workflow_id.clone()
-    if workflow == "echo" {
-        durable_http.MemoryControl.set_state(id, .Completed { result: record.params.clone() })
-    } else if workflow == "context" {
-        durable_http.MemoryControl.set_state(id, .Completed { result: record.context.get("user") })
-    } else if workflow == "large" {
-        durable_http.MemoryControl.set_state(id, .Completed { result: .Some("{\"n\":18446744073709551615}") })
-    } else if workflow == "decline" {
-        let failure = durable.Failure {
+priv fn deliver_due() needs { durable.Leases, durable.Pruning } fails { durable.Infrastructure } {
+    for delivery in durable.Leases.claim_due(.{ limit: 100 })?.deliveries {
+        durable.Leases.acknowledge(delivery.lease, outcome_of(delivery)) catch {
+            // A forced cancellation has ended it.
+            durable.LeaseLost {} => continue,
+            _ => ?,
+        }
+        if delivery.workflow_id == "prune" {
+            // No other execution is deleted, because the default is to keep them.
+            // A wait that reads the execution before this sees `completed`. The check for
+            // a pruned execution then fails, which is rare. Run the script again.
+            let policy = durable.RetentionPolicy { completed: .Some(0) }
+            let _ = durable.Pruning.prune(.{ default: .{}, workflows: [.{ workflow_id: "prune", policy }] }, 100)?
+        }
+    }
+}
+
+priv fn outcome_of(delivery: durable.Delivery) -> durable.RunOutcome {
+    match delivery.workflow_id {
+        // The storage has `{}` for a trigger without params, and it returns nothing.
+        "echo" => .Completed(if delivery.params == "{}" { "" } else { delivery.params.clone() }),
+        "context" => .Completed(user_in(delivery.context)),
+        "large" => .Completed("{\"n\":18446744073709551615}"),
+        "decline" => .Failed(durable.Failure {
             name: "CardDeclinedError",
             value: "{\"message\":\"card declined\",\"code\":\"CARD_DECLINED\",\"pence\":1200}",
-        }
-        durable_http.MemoryControl.set_state(id, .Failed { failure })
-    } else if workflow == "bare-failure" {
-        durable_http.MemoryControl.set_state(id, .Failed { failure: durable.Failure { name: "Declined", value: "{}" } })
-    } else if workflow == "prune" {
-        durable_http.MemoryControl.set_state(id, .Completed { result: .None })
-        durable_http.MemoryControl.prune(id)
-    } else if workflow == "diverge" && record.execution.divergence is .None && record.execution.cancellation is .None {
-        durable_http.MemoryControl.diverge(id, durable.Divergence {
+        }),
+        "bare-failure" => .Failed(durable.Failure { name: "Declined", value: "{}" }),
+        "prune" => .Completed(""),
+        "diverge" if delivery.cancellation is .None => .Diverged(durable.Divergence {
             code: "NONDETERMINISTIC_REPLAY",
             position: .Some("2"),
             message: "Replay diverged",
             detected_at: 1,
-        })
+        }),
+        _ => .Suspended(.None),
     }
+}
+
+/// The JSON of `user` in the context.
+priv fn user_in(context: str) -> str {
+    let value = std.json.Value.parse(context) ?? return ""
+    let user = value.get_view("user") ?? return ""
+    user.encode()
 }

@@ -1,0 +1,10 @@
+namespace executions
+
+/// Cancels the export unless it has ended, and returns how it is now.
+pub fn cancel_if_active(
+    execution_id: str,
+) -> Option<durable.Execution> needs { durable.Executions } fails { durable.ExecutionPruned, durable.Infrastructure } {
+    let execution = durable.Executions.poll(execution_id)? ?? return .None
+    if execution.status.is_terminal() { return .Some(execution) }
+    durable.Executions.cancel(execution_id, .{ reason: .Some("aborted by operator") })?
+}
