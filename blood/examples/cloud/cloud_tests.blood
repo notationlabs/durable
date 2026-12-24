@@ -1,0 +1,124 @@
+namespace cloud
+
+test "a function is never created before its queue, and the CDN is ready at the end" {
+    provide { durable.Checker, Cloud.Checked } {
+        durable.check(.{ crashes: 0 }, { => deploy.run("shop") }, { path, end =>
+            if Cloud.create_function_count(path) > Cloud.create_queue_count(path) {
+                .Some("created the function too early")
+            } else if end is .Done(_) && Cloud.cdn_ready_count(path) != 1 {
+                .Some("ended before the CDN was ready")
+            } else {
+                .None
+            }
+        })
+    }
+}
+
+test "the function doesn't wait for the CDN" {
+    let text = provide { durable.Checker, Cloud.Checked } {
+        durable.explore(.{ crashes: 0 }, { => deploy.run("shop") }, { path, _end =>
+            if Cloud.create_function_count(path) == 1 && Cloud.create_cdn_count(path) == 0 { .Some("early") } else { .None }
+        })
+    }.text()
+    assert text == "early\n  Cloud.create_queue \"shop\" -> \"example\"\n  Cloud.create_function \"shop\" \"example\" -> \"example\""
+}
+
+priv struct World {
+    priv calls: Vec<str> = []
+    /// How many checks find that the CDN isn't ready.
+    priv building: u64 = 0
+}
+
+priv fn note(world: std.sync.Shared<std.sync.Mutex<World>>, call: str) {
+    std.sync.Shared.with_mutex(world) { mut w => w.calls.push(call.clone()) }
+}
+
+priv layer Cloud.Fake(move world: std.sync.Shared<std.sync.Mutex<World>>): Cloud {
+    fn create_queue(app: str) -> str {
+        note(world, "queue")
+        "queue of $app"
+    }
+    fn create_cdn(app: str) -> str {
+        note(world, "cdn")
+        "cdn of $app"
+    }
+    fn cdn_ready(_cdn: str) fails { Building } {
+        let waits = std.sync.Shared.with_mutex(world) { mut w =>
+            let more = w.building > 0
+            if more {
+                w.building -= 1
+            }
+            more
+        }
+        if waits {
+            fail Building {}
+        }
+        note(world, "ready")
+    }
+    fn create_function(_app: str, queue: str) -> str {
+        note(world, "function")
+        "function on $queue"
+    }
+    fn create(resource: str) -> str {
+        note(world, resource)
+        resource.clone()
+    }
+}
+
+priv layer App: durable.Router needs { Cloud, durable.Step, durable.Branches, std.tasks.Tasks } {
+    fn deliver(delivery: durable.Delivery) -> durable.RunOutcome fails { durable.LeaseLost, durable.Infrastructure } {
+        if delivery.workflow_id == "deploy" { deploy.deliver(delivery)? } else { deploy_all.deliver(delivery)? }
+    }
+}
+
+priv fn play(workflow: str, params: str, building: u64) -> (durable.Played, Vec<str>) needs { std.tasks.Tasks } {
+    let world = std.sync.Shared.new_mutex<World>(World { building })
+    let store = std.sync.Shared.new_mutex<durable.History>(durable.History.new())
+    let played = provide {
+        durable.History.Store(store.share()),
+        durable.Step.Live,
+        durable.Branches.Live,
+        Cloud.Fake(world.share()),
+        Cloud.Recorded,
+        App,
+    } {
+        durable.History.play(store, workflow, params)
+    }
+    let calls = std.sync.Shared.with_mutex(world) { mut w => w.calls.clone() }
+    std.sync.Shared.release_mutex(move world)
+    std.sync.Shared.release_mutex(move store)
+    (move played, move calls)
+}
+
+test "a graph polls in one node while the others go on" {
+    provide { std.tasks.PoolTasks } {
+        let (played, calls) = play("deploy", deploy.params("shop"), 2)
+        assert deploy.result(played.outcome)? == Deployed { cdn: "cdn of shop", function: "function on queue of shop" }
+        assert played.ended_at == 2 * 60_000
+        assert calls.len() == 4 && calls[3] == "ready"
+    }
+}
+
+priv fn index_of(calls: Vec<str>, call: str) -> u64 {
+    for i in 0..calls.len() {
+        if calls[i] == call {
+            return i
+        }
+    }
+    calls.len()
+}
+
+test "a graph from a list creates each resource after its dependencies" {
+    provide { std.tasks.PoolTasks } {
+        let resources: Vec<Resource> = [
+            Resource { id: "network", depends_on: [] },
+            Resource { id: "database", depends_on: ["network"] },
+            Resource { id: "bucket", depends_on: [] },
+            Resource { id: "server", depends_on: ["database", "bucket"] },
+        ]
+        let (played, calls) = play("all", deploy_all.params(resources), 0)
+        deploy_all.result(played.outcome)?
+        assert calls.len() == 4 && calls[3] == "server"
+        assert index_of(calls, "network") < index_of(calls, "database")
+    }
+}

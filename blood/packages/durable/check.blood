@@ -1,7 +1,7 @@
 namespace durable
 
 /// A result that a call can have, as a step records it.
-@derive(Eq)
+@derive(Eq, std.Json)
 pub struct Outcome {
     pub name: str
     pub record: str
@@ -47,18 +47,38 @@ pub struct Question {
     pub outcomes: Vec<Outcome>
 }
 
-pub service Explorer {
-    /// The record of the outcome that this path has, or `.None` if the checker
-    /// has to choose one first.
-    fn choose(question: Question) -> Option<str>
+/// A question that a run came to and got no answer for.
+@derive(Eq)
+pub struct Asked {
+    pub position: str
+    pub question: Question
 }
 
-/// Asks the checker how something turns out, and returns the record of it.
+/// The outcome of a question, for the step that asks it.
+@derive(Eq, std.Json)
+pub struct Answer {
+    pub position: str
+    pub record: str
+}
+
+pub shareable service Explorer {
+    /// The next outcome that this path has for the step at `position`, or
+    /// `.None` if the checker has to choose one first.
+    fn answer(position: str) -> Option<str>
+    /// Tells the checker what it has to choose an outcome for.
+    fn wonder(position: str, question: Question)
+}
+
+/// Asks the checker how something turns out, and returns the record of it. In a
+/// branch, the other branches go on while the question is open.
 pub fn ask(question: Question) -> str needs { Explorer, Step } fails { Stopped } {
-    if Explorer.choose(question) is .Some(record) {
+    let position = Step.here()
+    if Explorer.answer(position) is .Some(record) {
         return record.clone()
     }
-    Step.abort("the checker has to choose an outcome")?
+    Step.claim(!question.takes_effect)?
+    Explorer.wonder(position, question)
+    Step.await_choice()?
     ""
 }
 
@@ -80,26 +100,28 @@ pub fn ask_call(
     ask(Question { call: call.clone(), takes_effect: true, idempotent, outcomes: tried })?
 }
 
-/// Starts and ends the deliveries of the checker.
-pub service Trials {
-    fn begin(records: Vec<StepRecord>, now: u64, answers: Vec<str>)
+/// Starts and ends the runs of the checker.
+pub shareable service Trials {
+    fn begin(records: Vec<StepRecord>, now: u64, answers: Vec<Answer>)
     fn end() -> Seen
 }
 
+/// What a run came to.
 pub struct Seen {
-    /// The question that ended the delivery.
-    pub asked: Option<Question>
+    /// The questions without an answer. More than one means that branches wait
+    /// for them at the same time.
+    pub asked: Vec<Asked>
     pub records: Vec<StepRecord>
-    /// Whether the last answer led to a record.
-    pub kept: bool
+    /// The answers that haven't led to a record.
+    pub answers: Vec<Answer>
 }
 
 priv struct Trial {
     priv history: History = History {}
-    priv answers: Vec<str> = []
-    priv used: u64 = 0
-    priv kept: bool = true
-    priv asked: Option<Question> = .None
+    priv answers: Vec<Answer> = []
+    /// Whether the answer with the same index has been given in this run.
+    priv used: Vec<bool> = []
+    priv asked: Vec<Asked> = []
 }
 
 /// A runtime for the checker. The steps run on it as they do in production.
@@ -112,7 +134,16 @@ pub layer Checker.Trial: Heap, Clock, Explorer, Trials {
 
     fn write_step(_lease: Lease, record: StepRecord) -> StepRecord fails { LeaseLost, Infrastructure } {
         std.sync.Shared.with_mutex(trial) { mut t =>
-            t.kept = true
+            let answers: Vec<Answer> = []
+            let used: Vec<bool> = []
+            for i in 0..t.answers.len() {
+                if t.answers[i].position != record.position {
+                    answers.push(t.answers[i].clone())
+                    used.push(t.used[i])
+                }
+            }
+            t.answers = move answers
+            t.used = move used
             t.history.write(record)?
         }
     }
@@ -121,41 +152,46 @@ pub layer Checker.Trial: Heap, Clock, Explorer, Trials {
         std.sync.Shared.with_mutex(trial) { mut t => t.history.now }
     }
 
-    fn choose(question: Question) -> Option<str> {
+    fn answer(position: str) -> Option<str> {
         std.sync.Shared.with_mutex(trial) { mut t =>
-            if t.used < t.answers.len() {
-                t.used += 1
-                t.kept = false
-                .Some(t.answers[t.used - 1].clone())
-            } else {
-                t.asked = .Some(question.clone())
-                .None
+            let found: Option<str> = .None
+            for i in 0..t.answers.len() {
+                if found.is_none() && !t.used[i] && t.answers[i].position == position {
+                    t.used[i] = true
+                    found = .Some(t.answers[i].record.clone())
+                }
             }
+            found
         }
     }
 
-    fn begin(records: Vec<StepRecord>, now: u64, answers: Vec<str>) {
+    fn wonder(position: str, question: Question) {
+        std.sync.Shared.with_mutex(trial) { mut t =>
+            t.asked.push(Asked { position: position.clone(), question: question.clone() })
+        }
+    }
+
+    fn begin(records: Vec<StepRecord>, now: u64, answers: Vec<Answer>) {
         std.sync.Shared.with_mutex(trial) { mut t =>
             t.history = History { records: records.clone(), now }
             t.answers = answers.clone()
-            t.used = 0
-            t.kept = true
-            t.asked = .None
+            t.used = [false for _ in answers]
+            t.asked = []
         }
     }
 
     fn end() -> Seen {
         std.sync.Shared.with_mutex(trial) { mut t =>
-            Seen { asked: t.asked.clone(), records: t.history.records.clone(), kept: t.kept }
+            Seen { asked: t.asked.clone(), records: t.history.records.clone(), answers: t.answers.clone() }
         }
     }
 }
 
 /// What `durable.check` needs, together with the `Checked` layer of each service.
-pub bundle Checker = { Checker.Trial, Step.Live, Log.Silent }
+pub bundle Checker = { Checker.Trial, Step.Live, Branches.Checked, Log.Silent }
 
 /// A call that took effect outside, whether or not it was recorded.
-@derive(Eq)
+@derive(Eq, std.Json)
 pub struct Effect {
     pub call: str
     pub outcome: Outcome
@@ -190,6 +226,14 @@ pub struct CheckOptions {
     pub max_points: u64 = 100_000
     /// What the trigger attached to the execution, as a JSON object.
     pub context: str = "{}"
+    /// How many calls of branches can take effect without a record when a worker
+    /// dies.
+    pub lost_calls: u64 = 1
+    /// Continues only once from points that differ in the order in which calls
+    /// took effect. The rules see every point, but a rule can miss a mistake that
+    /// needs both a certain order and a later step. `false` tries every order,
+    /// which takes much longer when a workflow has more than a few branches.
+    pub merge_orders: bool = true
 }
 
 pub enum Report {
@@ -208,15 +252,136 @@ pub fn Report.text(r: Report) -> str {
     }
 }
 
-priv struct Node {
+/// A point on a path.
+priv struct Point {
     priv path: Path
-    /// The outcomes of the questions that are asked before the next record.
-    priv answers: Vec<str> = []
+    /// The outcomes of questions that haven't led to a record.
+    priv answers: Vec<Answer> = []
+    priv progress: Progress = Progress {}
+    /// The calls that are being made. The run doesn't ask for those of branches
+    /// that have been abandoned since.
+    priv flying: Vec<Asked> = []
     priv crashes: u64 = 0
-    /// The call that the last worker made and didn't record before it died.
-    priv settled: Option<Effect> = .None
+    /// The calls that a worker made and didn't record before it died.
+    priv unrecorded: Vec<Effect> = []
     /// Whether the new code has been deployed.
     priv upgraded: bool = false
+}
+
+/// The parts of a point that decide what can follow.
+@derive(std.Json)
+priv struct Identity {
+    priv records: Vec<StepRecord>
+    priv effects: Vec<Effect>
+    priv answers: Vec<Answer>
+    priv progress: Progress
+    priv flying: Vec<str>
+    priv crashes: u64
+    priv unrecorded: Vec<Effect>
+    priv upgraded: bool
+    priv now: u64
+}
+
+priv fn Point.identity(p: Point, merge_orders: bool) -> str {
+    let id = Identity {
+        records: p.path.records.clone(),
+        effects: p.path.effects.clone(),
+        answers: p.answers.clone(),
+        progress: p.progress.clone(),
+        flying: [f.position.clone() for f in p.flying],
+        crashes: p.crashes,
+        unrecorded: p.unrecorded.clone(),
+        upgraded: p.upgraded,
+        now: p.path.now,
+    }
+    id.records.sort_by { a, b => a.position.cmp(b.position) }
+    id.flying.sort()
+    // Each branch asks for its own answers, so the order only matters within one.
+    id.answers.sort_by { a, b => a.position.cmp(b.position) }
+    id.unrecorded.sort_by { a, b => a.call.cmp(b.call) }
+    id.progress.flying.sort_by { a, b => a.position.cmp(b.position) }
+    id.progress.held.sort_by { a, b => a.position.cmp(b.position) }
+    id.progress.gave_way.sort()
+    id.progress.skipped.sort_by { a, b => a.prefix.cmp(b.prefix) }
+    if merge_orders {
+        id.effects.sort_by { a, b => std.json.encode(a).cmp(std.json.encode(b)) }
+    }
+    std.json.encode(id)
+}
+
+/// The point as the next delivery finds it. Calls that are being made are lost.
+priv fn Point.next_delivery(p: Point) -> Point {
+    let out = p.clone()
+    out.answers = []
+    out.progress = Progress {}
+    out.flying = []
+    out
+}
+
+/// Takes in that `asked` has the outcome `o`. A repeated call that has the same
+/// result as before takes no effect.
+priv fn Point.settle(p: Point, asked: Asked, o: Outcome) -> Point {
+    let out = p.clone()
+    let q = asked.question.clone()
+    if q.takes_effect {
+        let effect = Effect { call: q.call.clone(), outcome: o.clone() }
+        if !(q.idempotent && p.unrecorded.contains(effect)) {
+            out.path.effects.push(move effect)
+        }
+        out.unrecorded = out.unrecorded.filter { e => e.call != q.call }
+    }
+    out.path.story.push("${q.call} -> ${o.name}")
+    out
+}
+
+/// The outcomes that a question can still have. An idempotent call that is
+/// repeated after a crash has the same result.
+priv fn Point.outcomes(p: Point, q: Question) -> Vec<Outcome> {
+    if q.idempotent {
+        for e in p.unrecorded {
+            if e.call == q.call && e.outcome.is_final {
+                return q.outcomes.filter { o => o == e.outcome }
+            }
+        }
+    }
+    q.outcomes.clone()
+}
+
+/// The points after the worker died while it made `calls`. From 1 to `limit` of
+/// them took effect.
+priv fn Point.deaths(p: Point, calls: Vec<Asked>, limit: u64) -> Vec<Point> {
+    let out: Vec<Point> = []
+    let last = p.next_delivery()
+    last.crashes += 1
+    let some: Vec<(Point, u64)> = [(move last, 0)]
+    for asked in calls {
+        if !asked.question.takes_effect {
+            continue
+        }
+        let more: Vec<(Point, u64)> = []
+        for (before, lost) in some {
+            if lost == limit {
+                continue
+            }
+            for o in p.outcomes(asked.question) {
+                let next = before.settle(asked, o)
+                next.unrecorded.push(Effect { call: asked.question.call.clone(), outcome: o.clone() })
+                more.push((move next, lost + 1))
+            }
+        }
+        for point in move more {
+            some.push(move point)
+        }
+    }
+    for (point, lost) in some {
+        if lost > 0 {
+            let died = point.clone()
+            let i = died.path.story.len() - 1
+            died.path.story[i] = "${died.path.story[i]}, then the worker dies"
+            out.push(move died)
+        }
+    }
+    out
 }
 
 /// Tries every path through a workflow, shortest first. `run` makes one delivery
@@ -247,99 +412,132 @@ priv fn walk<R>(
     run: bool -> End<R>,
     rule: (Path, End<R>) -> Option<str>,
 ) -> Report needs { Trials, Step } {
-    let nodes: Vec<Node> = [Node { path: Path {} }]
+    let points: Vec<Point> = [Point { path: Path {} }]
+    let visited: Set<str> = Set.new()
     let bounded = false
     let i: u64 = 0
-    while i < nodes.len() {
-        let node = nodes[i].clone()
+    while i < points.len() {
+        let point = points[i].clone()
         i += 1
-        Trials.begin(node.path.records, node.path.now, node.answers)
-        Step.start(Delivery {
-            workflow_id: "workflow",
-            lease: Lease { execution_id: "execution", token: 1, expires_at: std.u64.MAX },
-            context: options.context.clone(),
-        })
-        let end = run(node.upgraded)
-        let ending = Step.finish(if end is .Failed(name) { .Some(name.clone()) } else { .None })
-        let seen = Trials.end()
-        let fault = fault_in(node, end, ending)
-        if fault.is_none() {
-            fault = rule(node.path, end)
+        // A delivery can need several runs.
+        let after = point.clone()
+        let seen = Seen { asked: [], records: [], answers: [] }
+        let end: End<R> = .Stopped
+        let ending: Ending = .Again
+        let asked: Vec<Asked> = []
+        while ending is .Again {
+            Trials.begin(after.path.records, point.path.now, after.answers)
+            Step.start(Delivery {
+                workflow_id: "workflow",
+                lease: Lease { execution_id: "execution", token: 1, expires_at: std.u64.MAX },
+                context: options.context.clone(),
+            })
+            Step.resume(after.progress)
+            end = run(point.upgraded)
+            ending = Step.finish(if end is .Failed(name) { .Some(name.clone()) } else { .None })
+            after.progress = Step.progress()
+            seen = Trials.end()
+            for a in seen.asked {
+                if !asked.any({ other => other.position == a.position }) {
+                    asked.push(a.clone())
+                }
+            }
+            after.path.records = seen.records.clone()
+            after.answers = seen.answers.clone()
         }
-        if fault is .Some(why) {
-            return .Broken { rule: why.clone(), story: node.path.story.clone() }
-        }
-        // The execution as the next delivery finds it.
-        let after = node.clone()
-        after.path.records = seen.records.clone()
-        after.answers = []
-        let waited = false
-        if ending is .Waiting(.Some(at)) {
-            waited = true
-            if at > node.path.now {
-                after.path.story.push("${at - node.path.now} ms pass")
-                after.path.now = at
+        // A run doesn't ask again for the calls of nodes that it skipped. A call
+        // that isn't asked for otherwise belongs to an abandoned branch. The
+        // delivery only ends when it has returned.
+        let abandoned: Vec<Asked> = []
+        for f in point.flying {
+            if asked.any({ a => a.position == f.position }) {
+                continue
+            }
+            if after.progress.skipped.any({ s => f.position.starts_with(s.prefix) }) {
+                asked.push(f.clone())
+            } else if f.question.takes_effect {
+                abandoned.push(f.clone())
             }
         }
-        if !waited && seen.asked.is_none() {
+        let fault = fault_in(point.upgraded, end, ending)
+        if fault.is_none() {
+            fault = rule(point.path, if abandoned.is_empty() { end } else { .Stopped })
+        }
+        if fault is .Some(why) {
+            return .Broken { rule: why.clone(), story: point.path.story.clone() }
+        }
+        after.flying = asked.clone()
+        for a in abandoned {
+            after.flying.push(a.clone())
+        }
+        let waits_until: Option<u64> = if ending is .Waiting(at) { at } else { .None }
+        if abandoned.is_empty() && asked.is_empty() && waits_until.is_none() {
+            if ending is .Calling {
+                return .Broken { rule: "a branch waits for a call that the checker doesn't know of", story: point.path.story.clone() }
+            }
             continue
         }
-        if node.path.story.len() >= options.max_calls || nodes.len() >= options.max_points {
+        if !visited.insert(after.identity(options.merge_orders)) {
+            continue
+        }
+        if point.path.story.len() >= options.max_calls || points.len() >= options.max_points {
             bounded = true
             continue
         }
-        if deploys && !node.upgraded {
-            let deployed = after.clone()
-            deployed.upgraded = true
-            deployed.path.story.push("the new code is deployed")
-            nodes.push(move deployed)
-        }
-        let .Some(q) = seen.asked else {
-            nodes.push(move after)
+        if !abandoned.is_empty() {
+            // Nothing depends on the result, so the calls end one after another.
+            let first = abandoned[0].clone()
+            after.flying = after.flying.filter { f => f.position != first.position }
+            for o in point.outcomes(first.question) {
+                points.push(after.settle(first, o))
+            }
+            if point.crashes < options.crashes {
+                for died in after.deaths(after.flying, options.lost_calls) {
+                    points.push(died.clone())
+                }
+            }
             continue
         }
-        // An idempotent call that is repeated after a crash has the same result.
-        let before: Option<Outcome> = if node.settled is .Some(e) && q.idempotent && e.call == q.call {
-            .Some(e.outcome.clone())
-        } else {
-            .None
+        if waits_until is .Some(at) {
+            after = after.next_delivery()
+            if at > point.path.now {
+                after.path.story.push("${at - point.path.now} ms pass")
+                after.path.now = at
+            }
         }
-        for o in q.outcomes {
-            if before is .Some(b) && b.is_final && b != o {
-                continue
+        if deploys && !point.upgraded {
+            let deployed = after.next_delivery()
+            deployed.upgraded = true
+            deployed.path.story.push("the new code is deployed")
+            points.push(move deployed)
+        }
+        if asked.is_empty() {
+            points.push(move after)
+            continue
+        }
+        for choice in asked {
+            for o in point.outcomes(choice.question) {
+                let next = after.settle(choice, o)
+                next.flying = after.flying.filter { f => f.position != choice.position }
+                next.progress.returned(choice.position)
+                next.answers.push(Answer { position: choice.position.clone(), record: o.record.clone() })
+                points.push(move next)
             }
-            let next = after.clone()
-            let repeats = before is .Some(b) && b == o
-            if q.takes_effect && !repeats {
-                next.path.effects.push(Effect { call: q.call.clone(), outcome: o.clone() })
+        }
+        if point.crashes < options.crashes {
+            for died in after.deaths(asked, options.lost_calls) {
+                points.push(died.clone())
             }
-            if q.takes_effect && node.crashes < options.crashes {
-                let died = next.clone()
-                died.crashes += 1
-                died.settled = .Some(Effect { call: q.call.clone(), outcome: o.clone() })
-                died.path.story.push("${q.call} -> ${o.name}, then the worker dies")
-                nodes.push(move died)
-            }
-            next.settled = .None
-            if !seen.kept {
-                // The last answer isn't in the records, so the next delivery
-                // starts where this one did.
-                next.path.records = node.path.records.clone()
-                next.answers = node.answers.clone()
-            }
-            next.answers.push(o.record.clone())
-            next.path.story.push("${q.call} -> ${o.name}")
-            nodes.push(move next)
         }
     }
-    if bounded { .Bounded { points: nodes.len() } } else { .Proved { points: nodes.len() } }
+    if bounded { .Bounded { points: points.len() } } else { .Proved { points: points.len() } }
 }
 
 /// A mistake that no workflow may make.
-priv fn fault_in<R>(node: Node, end: End<R>, ending: Ending) -> Option<str> {
+priv fn fault_in<R>(upgraded: bool, end: End<R>, ending: Ending) -> Option<str> {
     match ending {
         .Diverged(d) => .Some(if d.code == NONDETERMINISTIC_REPLAY || d.code == STEP_SCHEMA_CHANGED {
-            if node.upgraded {
+            if upgraded {
                 "the new code doesn't fit the journal"
             } else {
                 "the workflow took another path when it was replayed"

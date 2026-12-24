@@ -68,8 +68,11 @@ pub fn and_retry(others: Vec<Retry>, failure: str, attempts: u64, interval: u64)
 /// Begins a call. A call that waits for its next attempt ends the delivery.
 pub fn begin_call(request: str) -> Begun needs { Step } fails { Stopped } {
     let begun = Step.begin("call", request)?
-    if begun is .Open(step) && !step.is_due() {
-        Step.suspend(step.wake_at)?
+    if begun is .Open(step) {
+        if !step.is_due() {
+            Step.suspend(step.wake_at)?
+        }
+        Step.before_call(step)?
     }
     begun
 }

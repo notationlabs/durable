@@ -16,7 +16,7 @@ priv fn went(
     hand_over_at: Option<u64> = .None,
 ) -> Went {
     std.sync.Shared.with_mutex(history) { mut h => h.now = now }
-    provide { History.Store(history), Step.Live } {
+    provide { History.Store(history.share()), Step.Live } {
         let delivery = delivery_of("workflow", "{}")
         delivery.context = "{\"by\":\"user-7\",\"n\":1}"
         delivery.hand_over_at = hand_over_at
@@ -78,9 +78,9 @@ priv fn run_body(body: Body, mut log: Vec<str>) needs { Step } fails { Stopped }
         },
         .Branches => branches(mut log)?,
         .BranchPatch => {
-            let .Open(step) = Step.begin("all", "")? else { return }
-            Step.enter(step, 0)
-            let _ = Step.patched("p")?
+            provide { Branches.Checked } {
+                let _ = Step.all2({ => Step.patched("p")? }, { => Step.patched("q")? })?
+            }
         },
         .PatchTwice => {
             let first = Step.patched("p")?
@@ -98,27 +98,16 @@ priv fn run_body(body: Body, mut log: Vec<str>) needs { Step } fails { Stopped }
 
 /// Two branches, of which the first waits. It ends when both have ended.
 priv fn branches(mut log: Vec<str>) needs { Step } fails { Stopped } {
-    let .Open(step) = Step.begin("all", "")? else { return }
-    let wake: Option<u64> = .None
-    for i in 0..2 {
-        Step.enter(step, i)
-        try {
+    provide { Branches.Checked } {
+        let numbers: Vec<u64> = [0, 1]
+        Step.all_of(numbers) { i =>
             if i == 0 {
                 Step.delay(100)?
             }
             quick("branch $i", mut log)?
-        } catch {
-            Stopped {} => log.push("branch $i stopped"),
-        }
-        if Step.leave() is .Waiting(at) {
-            wake = at
-        }
+        }?
+        quick("after", mut log)?
     }
-    if wake.is_some() {
-        Step.suspend(wake)?
-    }
-    Step.settle(step, "")?
-    quick("after", mut log)?
 }
 
 priv fn records(history: std.sync.Shared<std.sync.Mutex<History>>) -> Vec<StepRecord> {
@@ -190,7 +179,7 @@ test "branches have their own positions, and one can wait while another runs" {
     let h = std.sync.Shared.new_mutex<History>(History.new())
     defer std.sync.Shared.release_mutex(move h)
     let first = went(h, 0, .Branches)
-    assert first.log == ["branch 0 stopped", "branch 1 runs", "stopped"] && wakes_at(first.ending, 100)
+    assert first.log == ["branch 1 runs", "stopped"] && wakes_at(first.ending, 100)
     let positions = [r.position.clone() for r in records(h)]
     assert positions == ["0.0.0", "0.1.0"]
     let last = went(h, 100, .Branches)

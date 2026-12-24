@@ -1,0 +1,254 @@
+namespace durable
+
+// Branches with kinds of step that `branches.blood` doesn't know of, as other
+// parts of Durable would write them.
+
+/// Where messages come from.
+priv shareable service Post {
+    fn read() -> Option<str> fails { Stopped }
+}
+
+/// The message has arrived, or it hasn't yet.
+priv layer Post.Checked: Post needs { Step, Explorer } {
+    fn read() -> Option<str> fails { Stopped } {
+        let record = ask(Question {
+            call: "Post.read",
+            takes_effect: false,
+            idempotent: false,
+            outcomes: [
+                Outcome { name: "a message", record: "hello" },
+                Outcome { name: "nothing yet", record: "" },
+            ],
+        })?
+        if record.is_empty() { .None } else { .Some(record) }
+    }
+}
+
+/// Waits for a message, and returns an empty text at the deadline.
+priv fn message(within: Option<u64>) -> str needs { Step, Post } fails { Stopped } {
+    let step = match Step.begin("message", "")? {
+        .Settled(result) => return result.clone(),
+        .Open(step) => step.clone(),
+    }
+    if Post.read()? is .Some(text) {
+        Step.settle(step, text)?
+        return text.clone()
+    }
+    if step.state.is_none() {
+        Step.hold(step, "", if within is .Some(ms) { .After(ms) } else { .Never })?
+    }
+    if within.is_none() || !step.is_due() {
+        Step.suspend(step.wake_at)?
+    }
+    Step.settle(step, "")?
+    ""
+}
+
+@derive(Copy, Eq, std.Json, Sample)
+priv struct Declined {}
+
+/// A payment, which can be declined.
+priv fn pay(card: str) needs { Step, Explorer } fails { Declined, Stopped } {
+    let begun = begin_call("pay $card")?
+    let record = if recorded(begun) is .Some(old) {
+        old.clone()
+    } else {
+        let asked = ask(Question {
+            call: "pay $card",
+            takes_effect: true,
+            idempotent: true,
+            outcomes: failed_outcomes<Declined>("Declined", unit_outcomes()),
+        })?
+        keep(begun, asked, no_retries())?
+    }
+    if failed_as(record, "Declined") {
+        fail Declined {}
+    }
+}
+
+priv fn deadline_first() -> End<str> needs { Step, Branches, Post } {
+    try {
+        match Step.race2({ => Step.delay(100)? }, { => message(.None)? })? {
+            .First(_) => .Done("late"),
+            .Second(text) => .Done(text),
+        }
+    } catch {
+        AllBranchesFailed {} => .Failed("AllBranchesFailed"),
+        Stopped {} => .Stopped,
+    }
+}
+
+priv fn deadline_story(result: str, at: u64) -> str {
+    provide { Checker, Post.Checked } {
+        explore(.{}, { => deadline_first() }, { path, end =>
+            if end is .Done(text) && text == result && path.now == at { .Some("found") } else { .None }
+        })
+    }.text()
+}
+
+test "a message that is there when the deadline passes still wins" {
+    assert deadline_story("hello", 0) == "found\n  Post.read -> a message"
+    assert deadline_story("hello", 100) == "found\n  Post.read -> nothing yet\n  100 ms pass\n  Post.read -> a message"
+    assert deadline_story("late", 100) == "found\n  Post.read -> nothing yet\n  100 ms pass\n  Post.read -> nothing yet"
+    assert deadline_story("late", 0).starts_with("proved")
+}
+
+priv fn two_waits() -> End<u64> needs { Step, Branches, Post } {
+    try {
+        let (a, b) = Step.all2({ => message(.Some(100))? }, { =>
+            let first = message(.Some(50))?
+            let second = message(.Some(50))?
+            !first.is_empty() || !second.is_empty()
+        })?
+        .Done(if !a.is_empty() { 1 } else { 0 } + if b { 1 } else { 0 })
+    } catch { Stopped {} => .Stopped }
+}
+
+test "waits in branches overlap" {
+    provide { Checker, Post.Checked } {
+        check(.{}, { => two_waits() }, { path, end =>
+            if path.now > 100 {
+                .Some("the waits came one after another")
+            } else if end is .Done(0) && path.now != 100 {
+                .Some("ended before the deadlines")
+            } else {
+                .None
+            }
+        })
+    }
+}
+
+priv fn pays_with_the_first() -> End<()> needs { Step, Branches, Explorer } {
+    try {
+        let _ = Step.race2({ => pay("a")? }, { => pay("b")? })?
+        .Done(())
+    } catch {
+        Declined {} | AllBranchesFailed {} => .Failed("Declined"),
+        Stopped {} => .Stopped,
+    }
+}
+
+test "the checker finds a race that pays twice" {
+    let text = provide { Checker } {
+        explore(.{ crashes: 0 }, { => pays_with_the_first() }, { path, _end =>
+            if count(path, "pay") > 1 { .Some("paid twice") } else { .None }
+        })
+    }.text()
+    assert text == "paid twice\n  pay a -> ok\n  pay b -> ok"
+}
+
+priv fn pays_both() -> End<()> needs { Step, Branches, Explorer } {
+    try {
+        let _ = Step.all2({ => pay("a")? }, { => pay("b")? })?
+        .Done(())
+    } catch {
+        Declined {} => .Failed("Declined"),
+        Stopped {} => .Stopped,
+    }
+}
+
+priv fn lost_both(lost_calls: u64) -> str {
+    provide { Checker } {
+        explore(.{ lost_calls }, { => pays_both() }, { path, _end =>
+            if path.records.is_empty() && count(path, "pay") == 2 && path.story[path.story.len() - 1].ends_with("dies") { .Some("lost both") } else { .None }
+        })
+    }.text()
+}
+
+test "a crash can lose the records of several calls" {
+    assert lost_both(1).starts_with("proved")
+    assert lost_both(2) == "lost both\n  pay a -> ok\n  pay b -> ok, then the worker dies"
+}
+
+test "a call isn't repeated because another branch went on" {
+    provide { Checker } {
+        check(.{}, { => pays_both() }, { path, end =>
+            if count(path, "pay a") > 1 || count(path, "pay b") > 1 {
+                .Some("paid twice")
+            } else if end is .Done(_) && count(path, "pay") != 2 {
+                .Some("didn't pay")
+            } else {
+                .None
+            }
+        })
+    }
+}
+
+priv fn nested() -> End<str> needs { Step, Branches, Post, Explorer } {
+    try {
+        let (_, text) = Step.all2(
+            { =>
+                let _ = Step.all2({ => pay("a")? }, { => pay("b")? }) catch {
+                    Declined {} => ((), ()),
+                    _ => ?,
+                }
+            },
+            { =>
+                match Step.race2({ => message(.None)? }, { => Step.delay(100)? })? {
+                    .First(text) => text,
+                    .Second(_) => "late",
+                }
+            },
+        )?
+        Step.delay(10)?
+        .Done(text)
+    } catch {
+        AllBranchesFailed {} => .Failed("AllBranchesFailed"),
+        Stopped {} => .Stopped,
+    }
+}
+
+test "combinators can be nested" {
+    provide { Checker, Post.Checked } {
+        check(.{ crashes: 0 }, { => nested() }, { path, end =>
+            if end is .Done(text) && text == "late" && path.now != 110 {
+                .Some("the deadline and the delay took ${path.now} ms")
+            } else if end is .Failed(name) {
+                .Some("failed with $name")
+            } else {
+                .None
+            }
+        })
+    }
+}
+
+priv fn both_orders(swapped: bool) -> End<()> needs { Step, Branches, Explorer } {
+    let cards: Vec<str> = if swapped { ["b", "a"] } else { ["a", "b"] }
+    try {
+        let _ = Step.all_of(cards) { card => pay(card)? }?
+        .Done(())
+    } catch {
+        Declined {} => .Failed("Declined"),
+        Stopped {} => .Stopped,
+    }
+}
+
+test "a deploy that changes the order of branches is found" {
+    let text = provide { Checker } {
+        upgrade(.{}, { => both_orders(false) }, { => both_orders(true) }, { _path, _end => .None })
+    }.text()
+    assert text.starts_with("the new code doesn't fit the journal\n")
+}
+
+priv fn empty() -> End<str> needs { Step, Branches } {
+    let none: Vec<u64> = []
+    try {
+        let nothing = Step.all_of(none) { n => n + 1 }?
+        if !nothing.is_empty() {
+            return .Done("a result")
+        }
+        let won = Step.race_of(none) { n => n + 1 }?
+        .Done("${won.index}")
+    } catch {
+        AllBranchesFailed {} => .Failed("AllBranchesFailed"),
+        Stopped {} => .Stopped,
+    }
+}
+
+test "all of no branches returns, and a race of none fails" {
+    provide { Checker } {
+        check(.{}, { => empty() }, { _path, end =>
+            if end is .Failed(name) && name == "AllBranchesFailed" || end is .Stopped { .None } else { .Some("it had a winner") }
+        })
+    }
+}

@@ -74,7 +74,7 @@ priv fn deliver(move start: durable.History) -> (u64, u64, u64) {
     let world = std.sync.Shared.new_mutex<World>(World {})
     let history = std.sync.Shared.new_mutex<durable.History>(move start)
     let played = provide {
-        durable.History.Store(history),
+        durable.History.Store(history.share()),
         durable.Step.Live,
         Payments.Fake(world),
         Payments.Recorded,
