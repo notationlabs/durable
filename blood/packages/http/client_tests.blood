@@ -29,7 +29,7 @@ priv fn run_server(options: RouteOptions, ready: std.sync.Channel<http.ServerHan
     std.sys.Clock,
     std.Log,
 } {
-    serve(options, http.ServerConfig { drain_ms: 200 }) { handle =>
+    serve_with_handle(options, http.ServerConfig { drain_ms: 200 }) { handle =>
         match ready.send(handle.share()) {
             .Ok(_) => {},
             .Err(.Closed { item }) => item.release(),
@@ -405,7 +405,7 @@ pub layer Counted: http.Client needs { http.Client, Requests } {
 
 test "a base_path that isn't a path is refused before the server starts" {
     provide { Net, Storage, Trigger.Admit, Observation.Open } {
-        let message = try { serve(.{ base_path: "/{" }, http.ServerConfig {}) { handle => handle.shutdown() }?; "" } catch {
+        let message = try { serve_with_handle(.{ base_path: "/{" }, http.ServerConfig {}) { handle => handle.shutdown() }?; "" } catch {
             BadRouteOptions { message } => message.clone(),
             _ => ?,
         }

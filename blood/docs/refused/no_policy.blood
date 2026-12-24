@@ -8,6 +8,6 @@ fn serve_without_a_policy() needs {
     std.Log,
 } fails { durable_http.BadRouteOptions, std.sys.IoError } {
     provide { durable_http.Trigger.Admit } {
-        durable_http.serve(.{ base_path: "/durable" }, http.ServerConfig { port: 8080 }) { _ => {} }?
+        durable_http.serve_with_handle(.{ base_path: "/durable" }, http.ServerConfig { port: 8080 }) { _ => {} }?
     }
 }

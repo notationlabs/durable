@@ -14,7 +14,6 @@ pub fn main() needs { std.sys.Env } {
             std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("I/O error: $path"),
             durable_http.BadRouteOptions { message } => std.sys.Stdio.eprintln(message),
             durable.Infrastructure { message } => std.sys.Stdio.eprintln(message),
-            e => std.sys.Stdio.eprintln(durable.storage_failed(e).message),
         }
     }
 }
@@ -51,7 +50,7 @@ fn run(port: u16) needs {
     scope {
         let worker = fork { deliver_all() }
         defer std.tasks.Task.cancel(move worker)
-        durable_http.serve(options, http.ServerConfig { port }) { handle =>
+        durable_http.serve_with_handle(options, http.ServerConfig { port }) { handle =>
             std.sys.Stdio.write_out("listening ${handle.port()}\n") catch {
                 std.sys.IoError { .. } => handle.shutdown(),
             }

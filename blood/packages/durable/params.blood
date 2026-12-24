@@ -159,3 +159,44 @@ pub fn result_unit(record: str) fails { NoResult } {
         fail NoResult.Failed(Failure { name, value })
     }
 }
+
+/// Why `<fn>.trigger_and_wait` has no result, apart from the failures of the workflow.
+@derive(Eq)
+pub struct NotCompleted {
+    pub message: str
+}
+
+/// Triggers an execution and returns the record of how it ended.
+pub fn completed_record(trigger: Trigger) -> str needs { Executions, std.sys.Clock, std.tasks.Tasks } fails { NotCompleted } {
+    try { outcome_record(trigger_and_wait(trigger)?)? } catch {
+        TriggerError { message, .. } => fail NotCompleted { message },
+        Infrastructure { message } => fail NotCompleted { message },
+        ExecutionPruned { .. } => fail NotCompleted { message: "The execution ended, but its result isn't kept" },
+        std.tasks.Cancelled {} => fail NotCompleted { message: "The program stopped before the execution ended" },
+        NoResult.Failed(failure) => fail not_completed(failure),
+        NoResult.Cancelled { .. } | NoResult.Unfinished => fail NotCompleted { message: "The execution was cancelled" },
+    }
+}
+
+priv fn not_completed(failure: Failure) -> NotCompleted {
+    NotCompleted { message: "The execution failed with ${failure.name}: ${failure.value}" }
+}
+
+pub fn completed_value<T: std.Json>(record: str) -> T fails { NotCompleted } {
+    result_value<T>(record) catch {
+        NoResult.Failed(failure) => fail not_completed(failure),
+        _ => fail NotCompleted { message: "The execution has no result" },
+    }
+}
+
+pub fn completed_ok<T: std.Json>(record: str) -> T fails { NotCompleted } {
+    completed_unit(record)?
+    completed_value<T>(record)?
+}
+
+pub fn completed_unit(record: str) fails { NotCompleted } {
+    if !failed_as(record, "ok") {
+        let (name, value) = split_record(record)
+        fail not_completed(Failure { name, value })
+    }
+}

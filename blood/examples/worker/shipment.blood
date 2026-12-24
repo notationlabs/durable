@@ -5,6 +5,7 @@ pub service Warehouse {
     /// Packs one box, and returns its label.
     @durable.Activity(idempotent)
     fn pack(order: str, box_number: u64) -> str fails { durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 
 /// Packs the boxes of an order, one after another, and waits a moment before the

@@ -35,7 +35,7 @@ priv struct Pool {
 
 /// A database file that several processes can use at once. It is created if
 /// there is none. `durable` has one connection to it for each `File` layer.
-pub layer File(path: str, options: Options): durable_db.Connection needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+pub layer File(path: str, options: Options): durable_db.Connection needs { std.sys.Fs, std.sys.Clock } fails { durable.Infrastructure } {
     let pool: Pool = open_file_pool(path, options)?
     defer close_pool(move pool)
 
@@ -47,7 +47,7 @@ pub layer File(path: str, options: Options): durable_db.Connection needs { std.s
 }
 
 /// A database of its own in memory, for tests.
-pub layer Memory: durable_db.Connection fails { sql.Error } {
+pub layer Memory: durable_db.Connection fails { durable.Infrastructure } {
     let pool: Pool = open_memory()?
     defer close_memory(move pool)
 
@@ -68,16 +68,20 @@ pub layer Memory: durable_db.Connection fails { sql.Error } {
     }
 }
 
-priv fn open_memory() -> Pool fails { sql.Error } {
-    provide { std.sys.Fs.Empty, std.sys.Clock.Fixed } { open_pool(.None, Options {}.busy_ms)? }
+priv fn open_memory() -> Pool fails { durable.Infrastructure } {
+    provide { std.sys.Fs.Empty, std.sys.Clock.Fixed } {
+        open_pool(.None, Options {}.busy_ms) catch { e => fail durable.storage_failed(e) }
+    }
 }
 
 priv fn close_memory(move pool: Pool) {
     provide { std.sys.Fs.Empty } { close_pool(move pool) }
 }
 
-priv fn open_file_pool(path: str, options: Options) -> Pool needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
-    open_pool(.Some(path.clone()), options.busy_ms)?
+priv fn open_file_pool(path: str, options: Options) -> Pool needs { std.sys.Fs, std.sys.Clock } fails { durable.Infrastructure } {
+    open_pool(.Some(path.clone()), options.busy_ms) catch {
+        e => fail durable.Infrastructure { message: "can't open the database \"$path\": $e" },
+    }
 }
 
 priv fn open_pool(path: Option<str>, busy_ms: u64) -> Pool needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {

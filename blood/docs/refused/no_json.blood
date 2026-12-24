@@ -8,4 +8,5 @@ struct StockHold {
 @derive(durable.Activity)
 service Stock {
     fn reserve(sku: str) -> StockHold fails { durable.Stopped }
+    fn is_recorded() -> bool { false }
 }

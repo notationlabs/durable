@@ -124,13 +124,13 @@ pub fn server_config(options: RouteOptions, move config: http.ServerConfig) -> h
 /// ```blood
 /// provide { std.sys.Host, durable_http.Trigger.Admit, RequireOwner } {
 ///     let options = durable_http.RouteOptions { base_path: "/durable" }
-///     durable_http.serve(options, http.ServerConfig { port: 8080 }) { _ => {} }?
+///     durable_http.serve_with_handle(options, http.ServerConfig { port: 8080 }) { _ => {} }?
 /// }
 /// ```
 ///
 /// All requests share one thread, so a policy that calls another service delays
 /// every other request.
-pub fn serve(options: RouteOptions, move config: http.ServerConfig, ready: http.ServerHandle -> ()) needs {
+pub fn serve_with_handle(options: RouteOptions, move config: http.ServerConfig, ready: http.ServerHandle -> ()) needs {
     durable.Executions,
     Trigger,
     Observation,

@@ -3,8 +3,6 @@ namespace durable
 /// Lets other workflows start a workflow, and wait for its result. It goes next to
 /// `durable.Workflow`, and writes these functions:
 ///
-/// - `<fn>.id()` is the ID of the workflow, which is its name with hyphens. The
-///   `Router` has to deliver the workflow under this ID.
 /// - `<fn>.call(..)` starts a child with the arguments of the workflow, waits for it,
 ///   and returns its result.
 /// - `<fn>.call_within(ms, ..)` returns `.None` if the child takes longer. The child
@@ -22,7 +20,6 @@ namespace durable
 @deriver(
     derive_child,
     outputs: [
-        "fn {T}.id",
         "fn {T}.call",
         "fn {T}.call_within",
         "fn {T}.start",
@@ -88,7 +85,7 @@ priv fn child_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
         }
     }
     let shape = ChildShape {
-        id: info.name.replace("_", "-"),
+        id: workflow_id_of(info.name),
         ret: sig.return_type,
         is_unit: std.meta.ty_node(s, sig.return_type) is .Unit,
         failures,
@@ -120,13 +117,11 @@ priv fn child_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
     let join = join_expr(s, mut b, shape, id_arg, .None)?
     let join_within = join_expr(s, mut b, shape, id_arg, .Some(second))?
 
-    let id = std.meta.str_lit(mut b, shape.id)
     let start_call = std.meta.str_lit(mut b, "start ${shape.id}")
     let join_call = std.meta.str_lit(mut b, "join ${shape.id}")
     let id_param = read_param("execution_id", str_ty)
     let path_param = read_param("path", path_ty)
     std.meta.items(b, [
-        child_fn(info.name, "id", [], str_ty, [], generic_call(s, mut b, "durable.own", [], [id])?),
         child_fn(info.name, "call", args, shape.ret, needs, call),
         child_fn(info.name, "call_within", limited_args, limited_ty, needs, call_within),
         child_fn(info.name, "start", args, str_ty, needs, started),

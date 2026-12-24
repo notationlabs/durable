@@ -4,7 +4,12 @@ namespace durable
 // `Leases` is for a dispatcher, as is `Pruning` in retention.blood. `Heap` in contract.blood is for a delivery.
 // stored.blood implements them.
 
-/// Asks for a new execution.
+/// Asks for a new execution. `<fn>.trigger` of a workflow makes one with the right ID and
+/// params:
+///
+/// ```blood
+/// durable.Executions.trigger(onboarding.trigger("ada@example.com").once("user-7"))?
+/// ```
 @derive(Eq)
 pub struct Trigger {
     pub workflow_id: str
@@ -18,6 +23,26 @@ pub struct Trigger {
     /// Makes it safe to repeat the trigger. When an execution has the ID already,
     /// with the same workflow and params, nothing is started.
     pub idempotent: bool = false
+}
+
+/// The same trigger, for an execution with this ID.
+pub fn Trigger.with_id(t: Trigger, execution_id: str) -> Trigger {
+    Trigger { execution_id: .Some(execution_id.clone()), ..t.clone() }
+}
+
+/// Like `with_id`, and safe to repeat.
+pub fn Trigger.once(t: Trigger, execution_id: str) -> Trigger {
+    Trigger { execution_id: .Some(execution_id.clone()), idempotent: true, ..t.clone() }
+}
+
+/// The same trigger, with one more value in the context.
+pub fn Trigger.with_context<T: std.Json>(t: Trigger, name: str, value: T) -> Trigger {
+    Trigger { context: with_param(t.context, name, value), ..t.clone() }
+}
+
+/// For the triggers that `durable.Workflow` writes.
+pub fn trigger_of(workflow_id: str, params: str) -> Trigger {
+    Trigger { workflow_id: workflow_id.clone(), params: params.clone() }
 }
 
 @derive(Eq)

@@ -8,6 +8,16 @@ namespace durable
 /// It also writes `<Service>.<op>_count`, which says how many times a call has
 /// succeeded on a path of the checker.
 ///
+/// The service has to have this operation, which `Recorded` and `Checked` answer with
+/// `true`. Your own layers leave it out:
+///
+/// ```blood
+/// fn is_recorded() -> bool { false }
+/// ```
+///
+/// A workflow asks for it before it runs. If a program provides your layer without
+/// `Recorded`, a replay would repeat every call, so the workflow doesn't start.
+///
 /// `@durable.Activity(idempotent)` on an operation says that the other system
 /// recognises a repeated call, and answers it as it did the first time.
 ///
@@ -133,6 +143,23 @@ priv fn activity_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
     check_strict(ops)?
     for op in ops {
         let name = op.sig.name.clone()
+        if says_recorded(s, op) {
+            let yes = std.meta.bool_lit(mut b, true)
+            recorded.push(std.meta.ImplFn { name: name.clone(), overflow: .Default, body: yes })
+            checked.push(std.meta.ImplFn { name: name.clone(), overflow: .Default, body: yes })
+            // Blood wants each output of the derive for this operation too.
+            for output in ["count", "id"] {
+                items.push(.Fn {
+                    name: "${info.name}.${name}_$output",
+                    params: [],
+                    return_type: std.meta.push_ty(mut b, .Unit),
+                    needs: [],
+                    overflow: .Default,
+                    body: std.meta.unit(mut b),
+                })
+            }
+            continue
+        }
         let failures = recorded_failures(s, name, op.sig.fails)?
         if !fails_with(s, op, "durable.Stopped") {
             fail std.meta.Refused { field: name, reason: "add `durable.Stopped` to its `fails`, so that Durable can stop the workflow at this call" }
@@ -246,6 +273,9 @@ priv fn activity_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         recorded_needs.push(effects_ty)
         checked_needs.push(effects_ty)
     }
+    if !ops.any({ op => says_recorded(s, op) }) {
+        fail std.meta.Refused { field: "", reason: "add `fn is_recorded() -> bool { false }` to it, so that a workflow can refuse to run without `${info.name}.Recorded`" }
+    }
     items.push(.Layer {
         name: "${info.name}.Recorded",
         params: [],
@@ -259,6 +289,11 @@ priv fn activity_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         ops: checked,
     })
     std.meta.items(b, items)
+}
+
+/// Whether `op` is `fn is_recorded() -> bool`.
+priv fn says_recorded(s: std.meta.Schema, op: std.meta.OpSig) -> bool {
+    op.sig.name == IS_RECORDED && op.sig.params.is_empty() && std.meta.ty_node(s, op.sig.return_type) is .Bool
 }
 
 /// Turns a record back into a value, or raises the failure in it.

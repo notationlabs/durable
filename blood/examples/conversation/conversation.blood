@@ -35,6 +35,7 @@ pub fn Conversation.close_if_read(mut c: Conversation) -> bool {
 pub service Replies {
     @durable.Activity(idempotent)
     fn send(conversation: str, message: str) fails { durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 
 /// Answers the messages of a conversation, and closes it after 30 minutes without a

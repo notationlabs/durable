@@ -19,12 +19,14 @@ pub shareable service Warehouse {
 
     @durable.Activity(idempotent)
     fn release(order: str) fails { durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 
 @derive(durable.Activity)
 pub shareable service Fraud {
     @durable.Activity(idempotent)
     fn score(order: str) -> u64 fails { durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 
 @derive(durable.Activity)
@@ -37,12 +39,14 @@ pub shareable service Courier {
 
     @durable.Activity(idempotent, retry: "NotYet", attempts: 100, interval: 60000)
     fn picked_up(order: str) fails { NotYet, durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 
 @derive(durable.Activity)
 pub shareable service Suppliers {
     @durable.Activity(idempotent)
     fn notify(item: str) fails { durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 
 const MINUTE: u64 = 60_000

@@ -25,10 +25,10 @@ pub fn post_message(
 
 ## Getting a handle
 
-`durable.Stores.store<T>(id)` returns a handle for a type and an ID. The layer `durable.Stores.Stored` implements the service, over the same database as the workflows. The example server approves an expense in this way:
+`durable.Stores.store<T>(id)` returns a handle for a type and an ID. The bundle `durable.Client` implements the service, over the same database as the workflows. The example server approves an expense in this way:
 
 ```blood [server/main.blood]
-provide { durable_sqlite.File(file, .{}), durable.Clock.System, durable.Stores.Stored } { approval.approve(id)? }
+provide { durable_sqlite.File(file, .{}), durable.Client } { approval.approve(id)? }
 ```
 
 | Method | Behavior |

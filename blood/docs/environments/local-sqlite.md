@@ -6,7 +6,7 @@ Several processes on the same computer can use the file. Durable for Blood has n
 
 ## Setup
 
-`durable_sqlite.File` opens the file, and `durable.Stored` stores executions in it. This function saves an order for any process that uses the same file:
+`durable_sqlite.File` opens the file, and the bundle `durable.Client` starts and reads executions in it. This function saves an order for any process that uses the same file:
 
 ```blood [start_order.blood]
 /// Saves an order in the database, for any process that shares the file.
@@ -14,18 +14,8 @@ pub fn start_order(
     file: str,
     order: str,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { durable.TriggerError, durable.Infrastructure } {
-    try {
-        provide { durable_sqlite.File(file, .{}), durable.Clock.System, durable.Stored } {
-            let _ = durable.Executions.trigger(durable.Trigger {
-                workflow_id: "ship",
-                execution_id: .Some(order.clone()),
-                params: ship.params(order),
-            })?
-        }
-    } catch {
-        durable.TriggerError { code, message } => fail durable.TriggerError { code, message },
-        durable.Infrastructure { message } => fail durable.Infrastructure { message },
-        e => fail durable.storage_failed(e),
+    provide { durable_sqlite.File(file, .{}), durable.Client } {
+        let _ = durable.Executions.trigger(ship.trigger(order).with_id(order))?
     }
 }
 ```
@@ -33,19 +23,16 @@ pub fn start_order(
 | Layer | What it does |
 | :--- | :--- |
 | `durable_sqlite.File(file, .{})` | Opens the file, and creates it if it doesn't exist. The folder has to exist |
-| `durable.Clock.System` | The clock of the computer |
-| `durable.Stored` | Executions, leases and step records |
-| `durable.Stores.Stored` | Stores, for code outside a workflow |
-| `durable.StoreSteps.Stored` | Stores, for workflows |
-| `durable.Effects.Stored` | [External effects](../core/external-effects.md) |
+| `durable.Client` | Executions, and stores for code outside a workflow |
+| `durable.Worker` | Everything that a [worker](./running-a-program.md) needs from Durable |
 
-Provide the last three layers only if your program uses them.
+The last two are bundles. You can also list the layers in them yourself, such as `durable.Clock.System`, `durable.Stored` and `durable.Stores.Stored`.
 
-The `catch` is needed because opening the file raises `sql.Error`, while Durable's own operations raise `durable.Infrastructure`. `durable.storage_failed(e)` turns the first one into the second one.
+If the file can't be opened, `File` raises `durable.Infrastructure`, like the operations of Durable.
 
 ## Connections
 
-A `File` layer has one connection. A task that writes makes the other tasks with the same layer wait. The tasks of a dispatcher therefore each provide their own `File`, as in the [Quickstart](../core/quickstart.md).
+A `File` layer has one connection. A task that writes makes the other tasks with the same layer wait. Each thread of a worker therefore provides its own `File`, as in the [Quickstart](../core/quickstart.md).
 
 If another process is writing, an operation waits for up to five seconds, and then fails. `.{ busy_ms: 10_000 }` sets another limit.
 
@@ -60,7 +47,7 @@ SQLite keeps two more files next to the database, `durable.sqlite-wal` and `dura
 
 ## Sharing the file between processes
 
-Every process runs its own `Dispatcher`. Any of them can run any execution in the file, also one that another process has started. The [example worker](../../examples/worker/main.blood) can run in several processes at the same time.
+Every process runs its own worker. Any of them can run any execution in the file, also one that another process has started. The [example worker](../../examples/worker/main.blood) can run in several processes at the same time.
 
 A Blood process and a TypeScript process can't share a file, because their tables are different.
 

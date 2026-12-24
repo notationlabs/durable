@@ -1,7 +1,10 @@
 namespace replay_stability
 
-priv layer Shop: stability.Warehouse, stability.Payments {
+priv layer Shelves: stability.Warehouse {
     fn reserve(_order: str) {}
+}
+
+priv layer Till: stability.Payments {
     fn charge(_order: str) {}
     fn charge_with_tax(_order: str) {}
 }
@@ -32,7 +35,8 @@ test "a diverged order is found, and runs again after its divergence is cleared"
         durable.Clock.Manual,
         durable.Stored,
         durable.Step.Live,
-        Shop,
+        Shelves,
+        Till,
         stability.Warehouse.Recorded,
         stability.Payments.Recorded,
     } {

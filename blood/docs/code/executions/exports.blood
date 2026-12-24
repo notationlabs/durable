@@ -4,13 +4,8 @@ pub fn start_export(
     account_id: str,
     month: str,
 ) -> str needs { durable.Executions } fails { durable.TriggerError, durable.Infrastructure } {
-    let ack = durable.Executions.trigger(durable.Trigger {
-        workflow_id: "export-report",
-        execution_id: .Some("export:$account_id:$month"),
-        idempotent: true,
-        params: export_report.params(account_id, month),
-    })?
-    ack.execution_id
+    let trigger = export_report.trigger(account_id, month).once("export:$account_id:$month")
+    durable.Executions.trigger(trigger)?.execution_id
 }
 
 pub enum Export {

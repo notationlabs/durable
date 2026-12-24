@@ -1,0 +1,16 @@
+namespace retention
+
+/// Prunes everything that has expired, and returns how many executions that were.
+pub fn prune_now() -> u64 needs { durable.Pruning, std.Log } fails { durable.Infrastructure } {
+    let total: u64 = 0
+    loop {
+        let result = durable.Pruning.prune(policy(), 500)?
+        for f in result.failed {
+            std.Log.error("Failed to prune ${f.execution_id}: ${f.message}")
+        }
+        if result.pruned == 0 {
+            return total
+        }
+        total += result.pruned
+    }
+}

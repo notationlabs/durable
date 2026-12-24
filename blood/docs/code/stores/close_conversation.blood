@@ -4,6 +4,7 @@ namespace stores
 pub service Assistant {
     @durable.Activity(idempotent)
     fn summarize(messages: Vec<Message>) -> str fails { durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 
 /// Closes the conversation with a summary. Returns `false` if somebody wrote in the

@@ -21,7 +21,7 @@ priv fn run_server(ready: std.sync.Channel<http.ServerHandle>) needs {
     std.sys.Clock,
     std.Log,
 } {
-    durable_http.serve(.{ base_path: "/durable" }, http.ServerConfig { drain_ms: 200 }) { handle =>
+    durable_http.serve_with_handle(.{ base_path: "/durable" }, http.ServerConfig { drain_ms: 200 }) { handle =>
         match ready.send(handle.share()) {
             .Ok(_) => {},
             .Err(.Closed { item }) => item.release(),

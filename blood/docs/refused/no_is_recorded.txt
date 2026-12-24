@@ -1,0 +1,1 @@
+add `fn is_recorded() -> bool { false }` to it, so that a workflow can refuse to run without `Printer.Recorded`

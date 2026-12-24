@@ -1,14 +1,5 @@
 namespace local_sqlite
 
-priv layer Workflows: durable.Router needs { durable.Step } {
-    fn deliver(delivery: durable.Delivery) -> durable.RunOutcome fails { durable.LeaseLost, durable.Infrastructure } {
-        match delivery.workflow_id {
-            "ship" => ship.deliver(delivery)?,
-            _ => durable.unknown_workflow(delivery),
-        }
-    }
-}
-
 test "a dispatcher with a filter leaves the other orders alone" {
     provide { std.sys.Host, std.Log.Null } {
         let dir = std.r#test.TempDir.with_prefix("durable-docs")?
@@ -16,7 +7,7 @@ test "a dispatcher with a filter leaves the other orders alone" {
         let file = std.path.join(dir.path(), "durable.sqlite")
         start_order(file, "order-42")?
         start_order(file, "order-7")?
-        provide { durable_sqlite.File(file, .{}), durable.Clock.System, durable.Stored, durable.Step.Live, Workflows } {
+        provide { durable_sqlite.File(file, .{}), durable.Clock.System, durable.Stored, durable.Step.Live, durable.Router.Empty, ship.Route } {
             assert durable.dispatch_due(only(["order-42", "order-43"]))? == 1
             assert durable.Executions.poll("order-42")? is .Some(e) && e.status == .Completed
             assert durable.Executions.poll("order-7")? is .Some(e) && e.status == .Admitted

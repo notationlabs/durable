@@ -46,6 +46,7 @@ pub struct Account {
 @derive(durable.Activity)
 pub service Email {
     fn send(to: str, subject: str) fails { durable.Stopped }
+    fn is_recorded() -> bool { false }
 }
 ```
 
@@ -162,24 +163,9 @@ The checker finds mistakes in the workflow, and not in your layers. It believes 
 
 ## Running a workflow in memory
 
-A test can also run the workflow with the real runtime, on a SQLite database in memory. This is a bundle with the layers for it:
+A test can also run the workflow with the real runtime, on a SQLite database in memory. `durable.TestWorker` is a bundle with the layers for it. Its clock stands still until the test moves it.
 
-```blood [runtime_tests.blood]
-/// A runtime in memory, whose clock stands still until a test moves it.
-bundle TestRuntime = {
-    durable_sqlite.Memory,
-    durable.Clock.Manual,
-    durable.Random.Sequence,
-    durable.Stored,
-    durable.Stores.Stored,
-    durable.StoreSteps.Stored,
-    durable.Step.Live,
-    std.sys.Clock.Fixed,
-    std.Log.Null,
-}
-```
-
-The router is the same as in the program. `Email.Outbox` keeps the emails for the test:
+The test adds the database, its own layer for `Email`, and the workflow. `Email.Outbox` keeps the emails for the test:
 
 ```blood [runtime_tests.blood]
 /// Keeps the emails for the test.
@@ -198,11 +184,8 @@ layer Email.Outbox(move sent: std.sync.Shared<std.sync.Mutex<Vec<str>>>): Email 
 test "the reminder is sent on day 11" {
     let sent = std.sync.Shared.new_mutex<Vec<str>>([])
     defer std.sync.Shared.release_mutex(move sent)
-    provide { TestRuntime, Email.Outbox(sent.share()), Email.Recorded, Workflows } {
-        let ack = durable.Executions.trigger(durable.Trigger {
-            workflow_id: "trial-ending",
-            params: trial_ending.params("acct-1", "ada@example.com"),
-        })?
+    provide { durable_sqlite.Memory, durable.TestWorker, Email.Outbox(sent.share()), Email.Recorded, trial_ending.Route } {
+        let ack = durable.Executions.trigger(trial_ending.trigger("acct-1", "ada@example.com"))?
 
         let _ = durable.dispatch_due(.{})?
         assert durable.Executions.poll(ack.execution_id)? is .Some(e) && e.status == .Suspended
@@ -228,13 +211,10 @@ There is no dispatcher in the background, so the test doesn't have to wait for a
 test "a customer who has paid gets no reminder" {
     let sent = std.sync.Shared.new_mutex<Vec<str>>([])
     defer std.sync.Shared.release_mutex(move sent)
-    provide { TestRuntime, Email.Outbox(sent.share()), Email.Recorded, Workflows } {
+    provide { durable_sqlite.Memory, durable.TestWorker, Email.Outbox(sent.share()), Email.Recorded, trial_ending.Route } {
         durable.Stores.store<Account>("acct-2").update { mut state => state.plan = .Paid }?
 
-        let ack = durable.Executions.trigger(durable.Trigger {
-            workflow_id: "trial-ending",
-            params: trial_ending.params("acct-2", "ada@example.com"),
-        })?
+        let ack = durable.Executions.trigger(trial_ending.trigger("acct-2", "ada@example.com"))?
         let _ = durable.dispatch_due(.{})?
         durable.Clock.Control.advance(11 * DAY)
         let _ = durable.dispatch_due(.{})?
@@ -261,7 +241,7 @@ test "a customer who has paid gets no reminder" {
 
 | TypeScript | Blood |
 | :--- | :--- |
-| `createTestSdk(router)` | A bundle with layers |
+| `createTestSdk(router)` | The bundle `durable.TestWorker`, with your own layers |
 | `{ clock: () => now }` | `durable.Clock.Manual` and `durable.Clock.Control.advance(ms)` |
 | `spyOn(email, "send")` | A layer for the service, such as `Email.Outbox` |
 | Waiting until the status is `suspended` | `durable.dispatch_due(.{})?` |

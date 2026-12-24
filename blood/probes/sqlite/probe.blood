@@ -33,6 +33,10 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdi
         0
     } catch {
         std.sys.IoError { .. } => 3,
+        durable.Infrastructure { message } => {
+            std.sys.Stdio.eprintln("${args[1]}: $message")
+            1
+        },
         e => {
             std.sys.Stdio.eprintln("${args[1]}: $e")
             1

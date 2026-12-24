@@ -1,0 +1,27 @@
+namespace durable
+
+/// Says when the program has to stop, so that a worker can hand over what it has.
+/// `durable_host.Live` has a layer for it that knows the signals of the system.
+pub shareable service Shutdown {
+    fn is_requested() -> bool
+    /// Ends the program, because a call goes on for too long after the request.
+    fn give_up()
+}
+
+/// For a program that nothing has to stop.
+pub layer Shutdown.Never: Shutdown {
+    fn is_requested() -> bool { false }
+    fn give_up() {}
+}
+
+/// Ends a delivery before its next call when the program has to stop. The execution is
+/// due again at once, and another worker replays its steps and makes the call.
+pub layer Step.HandsOver: Step needs { Step, Clock, Shutdown } {
+    fn before_call(step: OpenStep) fails { Stopped } {
+        if Shutdown.is_requested() {
+            Step.suspend(.Some(Clock.now()))?
+        }
+        Step.before_call(step)?
+    }
+    ..
+}
