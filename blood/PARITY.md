@@ -14,7 +14,7 @@
 | `event.context` | `durable.Step.event().text(name)` | Works for text. Other values are in `context`, as JSON |
 | `event.params` | The arguments of the function | Works |
 | `logger` | The service `durable.Log` | Works |
-| `createWorkflowRouter` | The layer `sync_contact.Route` of each workflow, on `durable.Router.Empty` | Works. The ID is the name of the function. `durable.Router.Renamed` keeps an old ID |
+| `createWorkflowRouter` | The layer `sync_contact.Route` of each workflow, on `durable.Router.Empty` | Works. The ID is the name of the function, and the author can't choose another one. `durable.Router.Renamed` delivers executions with an old ID |
 | No equivalent | A worker without the layer `Recorded` of a service doesn't start | Works |
 | No equivalent | A workflow that uses a service that isn't an activity doesn't compile | Works |
 | Stored params after a deploy | A new param of the type `Option` is `.None`. Other params that don't fit park an execution that has begun, with the code `PARAMS_SCHEMA_CHANGED` | Works |

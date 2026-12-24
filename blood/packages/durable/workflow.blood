@@ -33,7 +33,7 @@ pub fn end_stopped<R>(why: Stopped) -> End<R> {
 /// - `<fn>.deliver` makes a delivery for a worker.
 /// - `<fn>.Route` is a layer that adds the workflow to a worker.
 /// - `<fn>.id` is the ID of the workflow, which is the name of the function with
-///   hyphens. Use `Router.Renamed` when you rename a function that has executions.
+///   hyphens. See `Router.Renamed` before you rename a function that has executions.
 /// - `<fn>.trigger` turns the arguments into a `Trigger`.
 /// - `<fn>.trigger_and_wait` starts an execution, waits for it, and returns or raises
 ///   what the workflow does. Everything else that can go wrong is a `NotCompleted`.
