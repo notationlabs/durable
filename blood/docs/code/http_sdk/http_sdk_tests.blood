@@ -1,0 +1,64 @@
+namespace http_sdk
+
+priv bundle Server = {
+    std.sys.Host,
+    http.LiteralLookup,
+    std.tasks.PoolTasks,
+    std.Log.Null,
+    durable_http.Executions.Memory,
+    durable_http.Trigger.Admit,
+    durable_http.Observation.Open,
+}
+
+priv fn run_server(ready: std.sync.Channel<http.ServerHandle>) needs {
+    durable_http.Executions,
+    durable_http.Trigger,
+    durable_http.Observation,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.Log,
+} {
+    durable_http.serve(.{ base_path: "/durable" }, http.ServerConfig { drain_ms: 200 }) { handle =>
+        match ready.send(handle.share()) {
+            .Ok(_) => {},
+            .Err(.Closed { item }) => item.release(),
+            .Err(.Full { item }) => item.release(),
+        }
+    } catch {
+        e => std.Log.error("the server stopped"),
+    }
+    std.sync.Channel.close(ready)
+}
+
+test "an export is started, read and cancelled over HTTP" {
+    let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { Server, http.ClientFetch(config) } {
+        let ready: std.sync.Channel<http.ServerHandle> = std.sync.Channel.new(1)
+        defer std.sync.Channel.close_drain(move ready) { move left => left.release() }
+        scope {
+            let server = fork { run_server(ready) }
+            defer std.tasks.Task.cancel(move server)
+            let handle = ready.recv()?
+            defer {
+                handle.shutdown()
+                handle.release()
+            }
+            let client = client_for_user("http://127.0.0.1:${handle.port()}/durable", "token-ada")
+
+            let id = start_export(client, "acme", "2026-11")?
+            assert start_export(client, "acme", "2026-11")? == id
+            durable_http.MemoryControl.set_state(id, .Completed { result: .Some("\"https://example.com/a.csv\"") })
+            assert wait_for_export(client, id) == "https://example.com/a.csv"
+
+            let big = start_export(client, "big", "2026-11")?
+            let failure = durable.Failure { name: "QuotaExceeded", value: "{\"limit\":5}" }
+            durable_http.MemoryControl.set_state(big, .Failed { failure })
+            assert wait_for_export(client, big) == "You can export 5 reports a month"
+
+            let late = start_export(client, "late", "2026-11")?
+            assert cancel_export(client, late)? is .Some(.Requested(_))
+            assert wait_for_export(client, "nobody") == "There is no such export"
+        }
+    }
+}

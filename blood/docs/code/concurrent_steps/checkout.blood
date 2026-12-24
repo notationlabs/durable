@@ -1,0 +1,51 @@
+namespace concurrent_steps
+
+const MINUTE: u64 = 60_000
+
+@derive(durable.Store, std.Json)
+@durable.Store(name: "payments")
+pub struct Payment {
+    pub paid_at: Option<u64> = .None
+}
+
+@derive(Eq, std.Json)
+pub enum Checkout {
+    Paid { at: u64 }
+    Expired { in_stock: bool, fraud_score: u64, shipping: u64 }
+}
+
+@derive(durable.Workflow)
+pub fn checkout(
+    order_id: str,
+) -> Checkout needs {
+    Orders,
+    Warehouse,
+    Fraud,
+    Courier,
+    durable.Step,
+    durable.Branches,
+    durable.StoreSteps,
+} fails { durable.AllBranchesFailed, durable.Stopped } {
+    let order = Orders.get(order_id)?
+
+    let (in_stock, fraud_score, shipping) = durable.Step.all3(
+        { => Warehouse.check_stock(order.items)? },
+        { => Fraud.score(order.card)? },
+        { => Courier.quote(order.address)? },
+    )?
+
+    let payment = durable.Step.store<Payment>(order.id)
+
+    let first = durable.Step.race2(
+        { => payment.when_some { state => state.paid_at }? },
+        { => durable.Step.delay(30 * MINUTE)? },
+    )?
+
+    match first {
+        .First(at) => .Paid(at),
+        .Second(_) => {
+            Warehouse.release(order.id)?
+            .Expired { in_stock, fraud_score, shipping }
+        },
+    }
+}

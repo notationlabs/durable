@@ -1,0 +1,22 @@
+namespace step_graphs
+
+@derive(durable.Activity)
+pub shareable service Cloud {
+    @durable.Activity(idempotent)
+    fn create(resource: str) fails { durable.Stopped }
+}
+
+@derive(durable.Workflow, durable.Child)
+pub fn deploy_resource(resource: str) needs { Cloud } fails { durable.Stopped } {
+    Cloud.create(resource)?
+}
+
+/// Deploys two resources at the same time, and then a third one.
+@derive(durable.Workflow)
+pub fn deploy_all() needs { durable.Step, durable.Branches, durable.Children } fails { durable.JoinError, durable.Stopped } {
+    durable.Step.graph() { g =>
+        let network = g.node { => deploy_resource.call("network")? }?
+        let bucket = g.node { => deploy_resource.call("bucket")? }?
+        let _ = g.after2(network, bucket) { _, _ => deploy_resource.call("server")? }?
+    }?
+}

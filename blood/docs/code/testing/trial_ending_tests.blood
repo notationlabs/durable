@@ -1,0 +1,41 @@
+namespace testing
+
+/// The customer can pay at any time.
+layer Customer: durable.Outside needs { durable.Stores } {
+    fn events() -> Vec<str> { ["the customer pays"] }
+
+    fn happen(_event: str) fails { durable.Infrastructure } {
+        durable.Stores.store<Account>("acct-1").update { mut state => state.plan = .Paid }?
+    }
+}
+
+test "a customer who hasn't paid gets one reminder" {
+    provide { durable.Checker, durable.CheckedStores, Customer, Email.Checked } {
+        durable.check(.{ crashes: 0 }, { => trial_ending.run("acct-1", "ada@example.com") }, { path, end =>
+            let sent = Email.send_count(path)
+            if sent > 1 {
+                .Some("sent the reminder twice")
+            } else if end is .Done(.Sent) && (sent != 1 || path.now != 11 * DAY) {
+                .Some("didn't send the reminder on day 11")
+            } else if end is .Done(.Skipped) && sent > 0 {
+                .Some("reminded a customer who has paid")
+            } else {
+                .None
+            }
+        })
+    }
+}
+
+test "a worker that dies can send the reminder twice" {
+    let report = provide { durable.Checker, durable.CheckedStores, Customer, Email.Checked } {
+        durable.explore(.{}, { => trial_ending.run("acct-1", "ada@example.com") }, { path, _end =>
+            if Email.send_count(path) > 1 { .Some("sent the reminder twice") } else { .None }
+        })
+    }
+    assert report.text() == """
+        sent the reminder twice
+          950400000 ms pass
+          Email.send "ada@example.com" "Your trial ends in 3 days" -> ok, then the worker dies
+          Email.send "ada@example.com" "Your trial ends in 3 days" -> ok
+        """
+}

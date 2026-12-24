@@ -1,0 +1,13 @@
+namespace cancellation
+
+pub fn cancel_booking(booking_id: str) -> str needs { durable.Executions } fails { durable.Infrastructure } {
+    let execution = durable.Executions.cancel(booking_id, .{ reason: .Some("abandoned") })? ?? return "no such booking"
+    if execution.status.is_terminal() {
+        return "ended before"
+    }
+    "requested"
+}
+
+pub fn abort_booking(booking_id: str) -> Option<durable.Execution> needs { durable.Executions } fails { durable.Infrastructure } {
+    durable.Executions.cancel(booking_id, .{ reason: .Some("operator-abort"), force: true })?
+}

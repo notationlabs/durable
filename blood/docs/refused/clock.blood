@@ -1,0 +1,13 @@
+namespace refused
+
+@derive(durable.Activity)
+service Codes {
+    fn send(email: str, code: str) fails { durable.Stopped }
+}
+
+@derive(durable.Workflow)
+fn verify_email(email: str) needs { Codes, durable.Step, std.sys.Clock } fails { durable.Stopped } {
+    let code = "${std.sys.Clock.now()}"
+    Codes.send(email, code)?
+    durable.Step.delay(60_000)?
+}

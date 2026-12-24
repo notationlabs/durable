@@ -1,0 +1,28 @@
+namespace stores
+
+@derive(durable.Activity)
+pub service Assistant {
+    @durable.Activity(idempotent)
+    fn summarize(messages: Vec<Message>) -> str fails { durable.Stopped }
+}
+
+/// Closes the conversation with a summary. Returns `false` if somebody wrote in the
+/// meantime.
+@derive(durable.Workflow)
+pub fn close_conversation(
+    conversation_id: str,
+) -> bool needs { Assistant, durable.Step, durable.StoreSteps } fails { durable.Stopped } {
+    let conversation = durable.Step.store<Conversation>(conversation_id)
+
+    let snapshot = conversation.get()?
+    let summary = Assistant.summarize(snapshot.state.messages)?
+
+    conversation.update_from(snapshot) { mut state =>
+        state.is_open = false
+        state.messages.push(Message { id: "summary", role: .Assistant, text: summary.clone() })
+    } catch {
+        durable.StoreChanged { .. } => return false,
+        _ => ?,
+    }
+    true
+}
