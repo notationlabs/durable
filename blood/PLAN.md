@@ -231,7 +231,7 @@ let dispatcher = durable.Dispatcher.new(.{
 - **`bsqlite` scans the whole table for an `UPDATE`, unless its condition is a rowid.** Storing the state of an execution took about 10 ms in a table with 4,000 executions, and more with each one that was added. `save_execution` now looks up the rowid first, and pruning 100 executions in a table of 2,200 went from 4.7 s to 0.2 s. An update of a store still has this problem.
 - A tombstone has the same row as its execution. SQLite uses the freed pages again, but the file doesn't get smaller without `VACUUM`.
 - `Stored` also creates the table of the stores, because pruning can delete from it.
-- A file from an earlier version gets the new column when it is opened. All processes that share the file need the new version before one of them prunes.
+- A file from an earlier version gets the new column when it is opened. All processes that share the file need the new version before one of them prunes. A child whose start wasn't recorded before the upgrade has no waiter, so it isn't kept for its parent.
 
 ### Cancellation
 
