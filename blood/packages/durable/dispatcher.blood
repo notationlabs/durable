@@ -201,7 +201,7 @@ priv fn settle_delivery(lease: Lease, left: Left) needs { Leases, std.Log } fail
 }
 
 priv fn warn_lost(lease: Lease) needs { std.Log } {
-    std.Log.warn("Lease was lost to another claim; this delivery ends without an outcome", [.Str("execution_id", lease.execution_id), .Uint("token", lease.token)])
+    std.Log.warn("Lease was lost to another claim or a forced cancellation; this delivery ends without an outcome", [.Str("execution_id", lease.execution_id), .Uint("token", lease.token)])
 }
 
 priv fn remove_lease(mut leases: Vec<Lease>, lease: Lease) -> bool {

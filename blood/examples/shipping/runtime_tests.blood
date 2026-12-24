@@ -91,16 +91,24 @@ priv struct Ran {
     calls: Vec<str>
 }
 
+priv fn one(text: str) -> Vec<str> { [text.clone()] }
+
+/// What `run_for` needs from the test.
+priv bundle Quiet = { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null }
+
 /// Runs a workflow and its children for `ms`, one second after another.
-priv fn run_for(ms: u64, workflow_id: str, order: str, loses: bool, cancel: Option<Event>) -> Ran {
+priv fn run_for(
+    ms: u64,
+    workflow_id: str,
+    order: str,
+    loses: bool,
+    cancel: Option<Event>,
+) -> Ran needs { std.sys.Clock, std.sys.Random, std.Log } {
     let world = std.sync.Shared.new_mutex<World>(World { loses })
-    let executions = try {
+    let executions: Vec<str> = try {
         provide {
-            std.sys.Clock.Fixed,
-            std.Log.Null,
             durable_sqlite.Memory,
             durable.Clock.Manual,
-            std.sys.Random.Fixed,
             durable.Stored,
             durable.Step.Live,
             Courier.Fake(world),
@@ -110,7 +118,7 @@ priv fn run_for(ms: u64, workflow_id: str, order: str, loses: bool, cancel: Opti
             Workflows,
         } {
             let _ = durable.Executions.trigger(durable.Trigger {
-                workflow_id,
+                workflow_id: workflow_id.clone(),
                 params: ship_order.params(order),
                 execution_id: .Some("x"),
             })?
@@ -137,9 +145,10 @@ priv fn run_for(ms: u64, workflow_id: str, order: str, loses: bool, cancel: Opti
             out
         }
     } catch {
-        durable.Infrastructure { message } => [message.clone()],
-        durable.TriggerError { message, .. } => [message.clone()],
-        e => [durable.storage_failed(e).message.clone()],
+        durable.Infrastructure { message } => one(message),
+        durable.TriggerError { message, .. } => one(message),
+        durable.ListRequestError { message } => one(message),
+        e => one(durable.storage_failed(e).message),
     }
     let calls = std.sync.Shared.with_mutex(world) { mut w => w.calls.clone() }
     std.sync.Shared.release_mutex(move world)
@@ -147,53 +156,53 @@ priv fn run_for(ms: u64, workflow_id: str, order: str, loses: bool, cancel: Opti
 }
 
 test "a parent gets the result of its child" {
-    let ran = run_for(60_000, "place-order", "7", false, .None)
+    let ran = provide { Quiet } { run_for(60_000, "place-order", "7", false, .None) }
     assert ran.executions == ["place-order \"label-7\"", "ship-order \"label-7\""]
     assert ran.calls == ["buy 7", "collect label-7"]
 }
 
 test "a failure of a child has its own type in the parent" {
-    let ran = run_for(60_000, "place-order", "7", true, .None)
+    let ran = provide { Quiet } { run_for(60_000, "place-order", "7", true, .None) }
     assert ran.executions == ["place-order null", "ship-order Lost {}"]
     assert ran.calls == ["buy 7", "collect label-7", "cancel 7"]
-    let raised = run_for(60_000, "with-deadline", "refused", false, .None)
+    let raised = provide { Quiet } { run_for(60_000, "with-deadline", "refused", false, .None) }
     assert raised.executions == ["with-deadline Refused {}", "ship-order Refused {}"]
 }
 
 test "a parent can work while its child runs" {
-    let ran = run_for(60_000, "with-receipt", "7", false, .None)
+    let ran = provide { Quiet } { run_for(60_000, "with-receipt", "7", false, .None) }
     assert ran.executions == ["with-receipt \"label-7\"", "audit-order null", "ship-order \"label-7\""]
     assert ran.calls.len() == 4 && ran.calls.contains("receipt 7")
 }
 
 test "an execution can't wait for itself" {
-    let ran = run_for(0, "joins-itself", "7", false, .None)
+    let ran = provide { Quiet } { run_for(0, "joins-itself", "7", false, .None) }
     assert ran.executions.len() == 1 && ran.executions[0].contains("JoinError") && ran.executions[0].contains("Itself")
 }
 
 test "a cancellation reaches the child, and lets the parent clean up over several deliveries" {
     let event = Event { at: 5_000, options: .{ reason: .Some("rain") } }
-    let ran = run_for(10_000, "cleans-up", "7", false, .Some(event))
+    let ran = provide { Quiet } { run_for(10_000, "cleans-up", "7", false, .Some(event)) }
     assert ran.executions == ["cleans-up cancelled rain -", "ship-order cancelled rain x", "audit-order null"]
     assert ran.calls == ["buy 7", "receipt after rain", "cancel 7"]
 }
 
 test "a detached child goes on when its parent is cancelled" {
-    let ran = run_for(60_000, "with-receipt", "7", false, .Some(Event { at: 5_000 }))
+    let ran = provide { Quiet } { run_for(60_000, "with-receipt", "7", false, .Some(Event { at: 5_000 })) }
     assert ran.executions == ["with-receipt cancelled - -", "audit-order null", "ship-order cancelled - x"]
 }
 
 test "a forced cancellation runs no cleanup" {
     let event = Event { at: 5_000, options: .{ force: true } }
-    let ran = run_for(10_000, "cleans-up", "7", false, .Some(event))
+    let ran = provide { Quiet } { run_for(10_000, "cleans-up", "7", false, .Some(event)) }
     assert ran.executions == ["cleans-up cancelled - -", "ship-order cancelled - x"]
     assert ran.calls == ["buy 7"]
 }
 
 test "a workflow can go on after a cancellation" {
-    let ran = run_for(0, "shrugs", "7", false, .Some(Event { at: 0 }))
+    let ran = provide { Quiet } { run_for(0, "shrugs", "7", false, .Some(Event { at: 0 })) }
     assert ran.executions == ["shrugs \"anyway\""]
     // The delay is over before the cancellation, so there is no step left for it.
-    let late = run_for(1_000, "shrugs", "7", false, .Some(Event { at: 1_000 }))
+    let late = provide { Quiet } { run_for(1_000, "shrugs", "7", false, .Some(Event { at: 1_000 })) }
     assert late.executions == ["shrugs \"on time\""]
 }

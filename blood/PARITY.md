@@ -30,7 +30,7 @@
 
 | TypeScript | Blood | Status |
 |---|---|---|
-| No equivalent | `durable.check` tries every path | Works for calls, retries, delays, patches and versions |
+| No equivalent | `durable.check` tries every path | Works for calls, retries, delays, patches, versions, children and cancellation |
 | No equivalent | `durable.upgrade` tries a deploy at every point | Works for the same steps |
 
 ## Runtime
@@ -49,7 +49,41 @@
 | `clearDivergence` | `durable.Executions.clear_divergence(id)` | Works |
 | Leases, fencing, redelivery delays, `DeliveryLimitError` | The same rules in `execution.blood` | Works |
 | No equivalent | A model of the lease protocol | Works |
-| Cancellation, children, retention | Not in the runtime yet | Areas F and H |
+| Retention | Not in the runtime yet | Area H |
+
+## Children
+
+| TypeScript | Blood | Status |
+|---|---|---|
+| A workflow that others can start | `@derive(durable.Workflow, durable.Child)` | Works |
+| `step.call(key, { workflowId, params })` | `ship_order.call(order)?` | Works, as two steps |
+| `step.start` | `ship_order.start(order)?`, which returns the execution ID | Works |
+| `{ detached: true }` | `ship_order.start_detached(order)?` | Works. Join it to wait for its result |
+| `step.join(key, executionId)` | `ship_order.join(id)?` | Works for any execution of the workflow |
+| `{ deadline }`, `TimedJoinResult` | `ship_order.call_within(ms, order)?`, `ship_order.join_within(id, ms)?` | Works. The deadline is a duration, and the result is an `Option` |
+| `err.cause` of `JOINED_EXECUTION_FAILED` | The failures in the child's `fails` | Works |
+| `JOINED_EXECUTION_FAILED`, for a failure that isn't declared | `JoinError.Failed` | Works |
+| `JOINED_EXECUTION_CANCELLED`, `JOIN_TARGET_NOT_FOUND`, `JOIN_SELF` | `JoinError.Cancelled`, `.NotFound`, `.Itself` | Works |
+| `JOIN_TARGET_PRUNED` | None | Area H |
+| `INVALID_START_PARAMETERS` | The arguments of the function | Not needed |
+| `START_REQUEST_MISMATCH` | The same code, but it parks the execution | Works |
+| The parent in an execution view | `Execution.parent` | Works |
+| No equivalent | The checker tries each result and failure of a child, a cancelled child, and one that takes too long | Works |
+
+## Cancellation
+
+| TypeScript | Blood | Status |
+|---|---|---|
+| `sdk.cancel(id, { reason, force })` | `durable.Executions.cancel(id, .{ reason, force })` | Works |
+| `WorkflowCancelledError` in a workflow | `durable.Stopped.Cancelled` | Works |
+| `err.reason`, `err.source` | `durable.Step.cancellation()` | Works |
+| Cleanup steps that wait or retry | The same | Works |
+| Propagation to children, `source` | The same | Works |
+| `execution.cancellation` | The same | Works |
+| `WorkflowCancelledError` from a wait helper | `RunOutcome.Cancelled` and `NoResult.Cancelled`, with the reason and the source | Works |
+| Cancellation inside `step.all`, `step.race`, `step.dag` | None | Area G. See the plan |
+| No equivalent | The checker cancels at every step, also after a call that wasn't recorded | Works |
+| No equivalent | The model of the lease protocol also cancels, with and without force | Works |
 
 ## HTTP
 
