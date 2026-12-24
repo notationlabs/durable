@@ -74,6 +74,7 @@ priv layer QueueWorkflows: Router needs { Step, StoreSteps } {
 /// A worker on a database in memory, with a clock that the test moves.
 priv bundle StoreWorker = {
     std.sys.Clock.Fixed,
+    std.sys.Random.Live,
     std.Log.Null,
     durable_sqlite.Memory,
     Clock.Manual,
@@ -99,7 +100,7 @@ priv fn put_item(queue: str, item: str) needs { Stores } fails { Infrastructure 
 }
 
 test "each operation takes effect once, and a replay doesn't repeat it" {
-    provide { std.sys.Host, StoreWorker } {
+    provide { StoreWorker } {
         start_workflow("x", "uses", "{}")?
         assert dispatch_due(.{})? == 1
         assert Stores.store<Queue>("x").get()?.state.items == ["a", "b", "c"]
@@ -110,7 +111,7 @@ test "each operation takes effect once, and a replay doesn't repeat it" {
 }
 
 test "an update wakes the workflow that waits for it" {
-    provide { std.sys.Host, StoreWorker } {
+    provide { StoreWorker } {
         start_workflow("x", "waits", waits_for_close.params("q"))?
         assert dispatch_due(.{})? == 1
         assert answer_of("x")? == "suspended"
@@ -135,7 +136,7 @@ test "an update wakes the workflow that waits for it" {
 }
 
 test "several changes before a delivery wake a workflow once" {
-    provide { std.sys.Host, StoreWorker } {
+    provide { StoreWorker } {
         start_workflow("x", "waits", waits_for_close.params("q"))?
         assert dispatch_due(.{})? == 1
         put_item("q", "a")?
@@ -147,7 +148,7 @@ test "several changes before a delivery wake a workflow once" {
 }
 
 test "the state counts more than the deadline, and a timeout is final" {
-    provide { std.sys.Host, StoreWorker } {
+    provide { StoreWorker } {
         for id in ["late", "never", "early"] {
             start_workflow(id, "sees", sees_item.params(id, 100))?
         }
@@ -177,7 +178,7 @@ test "the state counts more than the deadline, and a timeout is final" {
 }
 
 test "a wait with a deadline of no time answers at once" {
-    provide { std.sys.Host, StoreWorker } {
+    provide { StoreWorker } {
         start_workflow("x", "sees", sees_item.params("q", 0))?
         assert dispatch_due(.{})? == 1
         assert answer_of("x")? == "null"
@@ -185,7 +186,7 @@ test "a wait with a deadline of no time answers at once" {
 }
 
 test "each item goes to one of the workflows that wait for it" {
-    provide { std.sys.Host, StoreWorker } {
+    provide { StoreWorker } {
         for id in ["x", "y", "z"] {
             start_workflow(id, "takes", takes_item.params("q"))?
         }
@@ -201,7 +202,7 @@ test "each item goes to one of the workflows that wait for it" {
 }
 
 test "deleting a store wakes the workflows that wait for it" {
-    provide { std.sys.Host, StoreWorker } {
+    provide { StoreWorker } {
         start_workflow("x", "waits", waits_for_close.params("q"))?
         assert dispatch_due(.{})? == 1
         Stores.delete<Queue>("q")?
@@ -219,7 +220,7 @@ test "deleting a store wakes the workflows that wait for it" {
 priv struct QueueClosed {}
 
 test "code outside a workflow reads and changes stores" {
-    provide { std.sys.Host, StoreWorker } {
+    provide { StoreWorker } {
         let queue = Stores.store<Queue>("b")
         let first = queue.get()?
         assert first.version == 0 && first.state == Queue {}
@@ -262,7 +263,7 @@ test "code outside a workflow reads and changes stores" {
 }
 
 test "a worker that lost its lease can't change a store" {
-    provide { std.sys.Host, StoreWorker } {
+    provide { StoreWorker } {
         start_workflow("x", "takes", takes_item.params("q"))?
         put_item("q", "a")?
         let key = store_key<Queue>("q")
@@ -287,7 +288,7 @@ test "a worker that lost its lease can't change a store" {
 }
 
 test "a state that doesn't fit its type any more parks the workflow" {
-    provide { std.sys.Host, StoreWorker } {
+    provide { StoreWorker } {
         let key = store_key<Queue>("q")
         let _ = Stores.create(key, "{\"items\":7}")?
         start_workflow("x", "takes", takes_item.params("q"))?
@@ -295,5 +296,63 @@ test "a state that doesn't fit its type any more parks the workflow" {
         let e = Executions.poll("x")? ?? fail Infrastructure { message: "gone" }
         assert e.divergence is .Some(d) && d.code == STORE_SCHEMA_CHANGED
         assert (try Stores.store<Queue>("q").get()).is_err()
+    }
+}
+
+/// One task of a dispatcher on the file `path`.
+priv fn work_on_queue(
+    path: str,
+    dispatcher: Dispatcher,
+    task: u64,
+) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { Infrastructure } {
+    try {
+        provide { durable_sqlite.File(path, .{}), Clock.System, Stored, StoreSteps.Stored, Step.Live, QueueWorkflows } { dispatcher.run(task) }
+    } catch {
+        Infrastructure { message } => fail Infrastructure { message },
+        e => fail storage_failed(e),
+    }
+}
+
+priv fn work_all_on_queue(
+    path: str,
+    dispatcher: Dispatcher,
+) -> Vec<str> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    let _ = std.tasks.all_n(dispatcher.tasks(), dispatcher.tasks()) { task => try work_on_queue(path, dispatcher, task) }
+    ["the dispatcher stopped"]
+}
+
+/// Starts `count` workflows that each take an item, puts in as many items at the same
+/// time, and returns what the workflows took.
+priv fn feed_takers(path: str, count: u64) -> Vec<str> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        provide { durable_sqlite.File(path, .{}), Clock.System, Stored, Stores.Stored } {
+            for i in 0..count {
+                start_workflow("x$i", "takes", takes_item.params("q"))?
+                put_item("q", "item $i")?
+            }
+            let got: Vec<str> = []
+            for i in 0..count {
+                let ended = wait("x$i", .Some(60_000))? ?? return ["gone"]
+                got.push(if ended.outcome is .Some(.Completed(item)) { item.clone() } else { "still ${ended.status.as_str()}" })
+            }
+            got.sort()
+            got
+        }
+    } catch {
+        TriggerError { message, .. } | Infrastructure { message } => [message.clone()],
+        std.tasks.Cancelled {} => ["cancelled"],
+        e => [storage_failed(e).message.clone()],
+    }
+}
+
+test "no item is lost between workers and a writer on their own threads" {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        let path = std.path.join(dir.path(), "test.db")
+        let dispatcher = Dispatcher.new(.{ concurrency: 3 })
+        let got = race { feed_takers(path, 9), work_all_on_queue(path, dispatcher) }
+        Dispatcher.close(move dispatcher)
+        std.r#test.TempDir.close(move dir)?
+        assert got == [std.json.encode("item $i") for i in 0..9]
     }
 }
