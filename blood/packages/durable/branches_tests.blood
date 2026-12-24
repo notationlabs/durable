@@ -1,23 +1,46 @@
 namespace durable
 
-// Branches with the kinds of step that other parts of Durable would write.
-// `message_within` and `Inbox` are in `check_tests.blood`, and `branches.blood`
-// doesn't know of them.
+// Branches with kinds of step that `branches.blood` doesn't know of, as other
+// parts of Durable would write them.
 
-/// Waits for a message without a deadline of its own.
-priv fn message() -> str needs { Step, Inbox } fails { Stopped } {
-    let step = match Step.begin("message", "forever")? {
+/// Where messages come from.
+priv shareable service Post {
+    fn read() -> Option<str> fails { Stopped }
+}
+
+/// The message has arrived, or it hasn't yet.
+priv layer Post.Checked: Post needs { Step, Explorer } {
+    fn read() -> Option<str> fails { Stopped } {
+        let record = ask(Question {
+            call: "Post.read",
+            takes_effect: false,
+            idempotent: false,
+            outcomes: [
+                Outcome { name: "a message", record: "hello" },
+                Outcome { name: "nothing yet", record: "" },
+            ],
+        })?
+        if record.is_empty() { .None } else { .Some(record) }
+    }
+}
+
+/// Waits for a message, and returns an empty text at the deadline.
+priv fn message(within: Option<u64>) -> str needs { Step, Post } fails { Stopped } {
+    let step = match Step.begin("message", "")? {
         .Settled(result) => return result.clone(),
         .Open(step) => step.clone(),
     }
-    if Inbox.read()? is .Some(text) {
+    if Post.read()? is .Some(text) {
         Step.settle(step, text)?
         return text.clone()
     }
     if step.state.is_none() {
-        Step.hold(step, "", .Never)?
+        Step.hold(step, "", if within is .Some(ms) { .After(ms) } else { .Never })?
     }
-    Step.suspend(.None)?
+    if within.is_none() || !step.is_due() {
+        Step.suspend(step.wake_at)?
+    }
+    Step.settle(step, "")?
     ""
 }
 
@@ -43,9 +66,9 @@ priv fn pay(card: str) needs { Step, Explorer } fails { Declined, Stopped } {
     }
 }
 
-priv fn deadline_first() -> End<str> needs { Step, Branches, Inbox } {
+priv fn deadline_first() -> End<str> needs { Step, Branches, Post } {
     try {
-        match Step.race2({ => Step.delay(100)? }, { => message()? })? {
+        match Step.race2({ => Step.delay(100)? }, { => message(.None)? })? {
             .First(_) => .Done("late"),
             .Second(text) => .Done(text),
         }
@@ -56,7 +79,7 @@ priv fn deadline_first() -> End<str> needs { Step, Branches, Inbox } {
 }
 
 priv fn deadline_story(result: str, at: u64) -> str {
-    provide { Checker, Inbox.Checked } {
+    provide { Checker, Post.Checked } {
         explore(.{}, { => deadline_first() }, { path, end =>
             if end is .Done(text) && text == result && path.now == at { .Some("found") } else { .None }
         })
@@ -64,25 +87,25 @@ priv fn deadline_story(result: str, at: u64) -> str {
 }
 
 test "a message that is there when the deadline passes still wins" {
-    assert deadline_story("hello", 0) == "found\n  Inbox.read -> a message"
-    assert deadline_story("hello", 100) == "found\n  Inbox.read -> nothing yet\n  100 ms pass\n  Inbox.read -> a message"
-    assert deadline_story("late", 100) == "found\n  Inbox.read -> nothing yet\n  100 ms pass\n  Inbox.read -> nothing yet"
+    assert deadline_story("hello", 0) == "found\n  Post.read -> a message"
+    assert deadline_story("hello", 100) == "found\n  Post.read -> nothing yet\n  100 ms pass\n  Post.read -> a message"
+    assert deadline_story("late", 100) == "found\n  Post.read -> nothing yet\n  100 ms pass\n  Post.read -> nothing yet"
     assert deadline_story("late", 0).starts_with("proved")
 }
 
-priv fn two_waits() -> End<u64> needs { Step, Branches, Inbox } {
+priv fn two_waits() -> End<u64> needs { Step, Branches, Post } {
     try {
-        let (a, b) = Step.all2({ => message_within(100)? }, { =>
-            let first = message_within(50)?
-            let second = message_within(50)?
-            first.is_some() || second.is_some()
+        let (a, b) = Step.all2({ => message(.Some(100))? }, { =>
+            let first = message(.Some(50))?
+            let second = message(.Some(50))?
+            !first.is_empty() || !second.is_empty()
         })?
-        .Done(if a.is_some() { 1 } else { 0 } + if b { 1 } else { 0 })
+        .Done(if !a.is_empty() { 1 } else { 0 } + if b { 1 } else { 0 })
     } catch { Stopped {} => .Stopped }
 }
 
 test "waits in branches overlap" {
-    provide { Checker, Inbox.Checked } {
+    provide { Checker, Post.Checked } {
         check(.{}, { => two_waits() }, { path, end =>
             if path.now > 100 {
                 .Some("the waits came one after another")
@@ -127,7 +150,7 @@ priv fn pays_both() -> End<()> needs { Step, Branches, Explorer } {
 priv fn lost_both(lost_calls: u64) -> str {
     provide { Checker } {
         explore(.{ lost_calls }, { => pays_both() }, { path, _end =>
-            if path.records.is_empty() && count(path, "pay") == 2 { .Some("lost both") } else { .None }
+            if path.records.is_empty() && count(path, "pay") == 2 && path.story[path.story.len() - 1].ends_with("dies") { .Some("lost both") } else { .None }
         })
     }.text()
 }
@@ -151,7 +174,7 @@ test "a call isn't repeated because another branch went on" {
     }
 }
 
-priv fn nested() -> End<str> needs { Step, Branches, Inbox, Explorer } {
+priv fn nested() -> End<str> needs { Step, Branches, Post, Explorer } {
     try {
         let (_, text) = Step.all2(
             { =>
@@ -161,7 +184,7 @@ priv fn nested() -> End<str> needs { Step, Branches, Inbox, Explorer } {
                 }
             },
             { =>
-                match Step.race2({ => message()? }, { => Step.delay(100)? })? {
+                match Step.race2({ => message(.None)? }, { => Step.delay(100)? })? {
                     .First(text) => text,
                     .Second(_) => "late",
                 }
@@ -176,7 +199,7 @@ priv fn nested() -> End<str> needs { Step, Branches, Inbox, Explorer } {
 }
 
 test "combinators can be nested" {
-    provide { Checker, Inbox.Checked } {
+    provide { Checker, Post.Checked } {
         check(.{ crashes: 0 }, { => nested() }, { path, end =>
             if end is .Done(text) && text == "late" && path.now != 110 {
                 .Some("the deadline and the delay took ${path.now} ms")
