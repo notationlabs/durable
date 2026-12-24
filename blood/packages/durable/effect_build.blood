@@ -1,0 +1,367 @@
+namespace durable
+
+// The part of the `Activity` derive that is for effects.
+
+/// What the attributes of an operation say about its effect.
+priv struct EffectPlan {
+    priv id: std.meta.Expr
+    priv operation: str
+    /// The arguments, as a JSON object.
+    priv input: std.meta.Expr
+    priv lookup: std.meta.OpSig
+    priv is_strict: bool
+    /// The failures that prove that the operation will never be made.
+    priv fails_on: Vec<str>
+    priv interval: u64
+    priv attempts: u64
+}
+
+priv fn fails_with(s: std.meta.Schema, op: std.meta.OpSig, path: str) -> bool {
+    for f in op.sig.fails {
+        if std.meta.def_info(s, f).path == path {
+            return true
+        }
+    }
+    false
+}
+
+priv fn effect_plan(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    ops: Vec<std.meta.OpSig>,
+    op: std.meta.OpSig,
+    service: str,
+) -> Option<EffectPlan> fails { std.meta.Refused } {
+    let name = op.sig.name.clone()
+    for a in op.attrs {
+        let template = std.meta.attr_str(a.args, "effect", "")?
+        let lookup_name = std.meta.attr_str(a.args, "lookup", "")?
+        let fails_on = std.meta.attr_str(a.args, "fails_on", "")?
+        let operation = std.meta.attr_str(a.args, "operation", "$service.$name")?
+        if template.is_empty() {
+            if !lookup_name.is_empty() || !fails_on.is_empty() || std.meta.has_attr(a.args, "operation")? {
+                fail std.meta.Refused { field: name, reason: "`lookup`, `fails_on` and `operation` are for an effect, so add its ID, such as `effect: \"acme:charge:{order}\"`" }
+            }
+            continue
+        }
+        if operation.is_empty() {
+            fail std.meta.Refused { field: name, reason: "`operation` must not be empty" }
+        }
+        if !std.meta.attr_str(a.args, "retry", "")?.is_empty() {
+            fail std.meta.Refused { field: name, reason: "an effect is always attempted again until its outcome is known, so it can't have a `retry`" }
+        }
+        let interval = std.meta.attr_int(a.args, "interval", -1)?
+        if interval < 0 {
+            fail std.meta.Refused { field: name, reason: "an effect needs `interval`, the milliseconds until the next attempt when the outcome isn't known" }
+        }
+        let attempts = std.meta.attr_int(a.args, "attempts", 0)?
+        if attempts < 0 || (attempts == 0 && std.meta.has_attr(a.args, "attempts")?) {
+            fail std.meta.Refused { field: name, reason: "`attempts` is at least 1. Leave it out for no limit" }
+        }
+        if !fails_with(s, op, "durable.RequestMismatch") {
+            fail std.meta.Refused { field: name, reason: "add `durable.RequestMismatch` to its `fails`, for an effect ID that was used with other arguments" }
+        }
+        if attempts > 0 && !fails_with(s, op, "durable.OutcomeUnknown") {
+            fail std.meta.Refused { field: name, reason: "add `durable.OutcomeUnknown` to its `fails`, for when all `attempts` end without an answer" }
+        }
+        let definite: Vec<str> = []
+        for part in fails_on.split(",") {
+            let one = part.trim()
+            if one.is_empty() {
+                continue
+            }
+            let known = false
+            for f in op.sig.fails {
+                let failure = std.meta.def_info(s, f)
+                known = known || (failure.name == one && !is_ours(failure.path))
+            }
+            if !known {
+                fail std.meta.Refused { field: name, reason: "`$one` in `fails_on` isn't a failure of the service in its `fails`" }
+            }
+            definite.push(one)
+        }
+        let lookup = find_lookup(s, ops, op, lookup_name)?
+        let input = std.meta.str_lit(mut b, "{}")
+        for i in 0..op.sig.params.len() {
+            let p = op.sig.params[i]
+            let field = std.meta.str_lit(mut b, p.name)
+            let value = std.meta.param(mut b, i.to_u32())
+            input = generic_call(s, mut b, "durable.with_param", [p.ty], [input, field, value])?
+        }
+        return .Some(EffectPlan {
+            id: effect_id_expr(s, mut b, op, template)?,
+            operation,
+            input,
+            is_strict: op_flag(lookup, "strict")?,
+            lookup,
+            fails_on: definite,
+            interval: interval.to_u64(),
+            attempts: attempts.to_u64(),
+        })
+    }
+    .None
+}
+
+/// Whether Durable gives this failure a meaning of its own.
+priv fn is_ours(path: str) -> bool {
+    path == "durable.Stopped" || path == "durable.NotMade" || path == "durable.OutcomeUnknown" || path == "durable.RequestMismatch"
+}
+
+priv fn find_lookup(
+    s: std.meta.Schema,
+    ops: Vec<std.meta.OpSig>,
+    op: std.meta.OpSig,
+    lookup_name: str,
+) -> std.meta.OpSig fails { std.meta.Refused } {
+    let name = op.sig.name.clone()
+    if lookup_name.is_empty() {
+        fail std.meta.Refused { field: name, reason: "an effect needs `lookup`, the operation of this service that finds an earlier attempt by its effect ID" }
+    }
+    for l in ops {
+        if l.sig.name != lookup_name || l.sig.name == name {
+            continue
+        }
+        if l.sig.params.len() != 1 || !std.meta.is_str(s, l.sig.params[0].ty) {
+            fail std.meta.Refused { field: lookup_name.clone(), reason: "the lookup of `$name` takes one argument, the effect ID as a `str`" }
+        }
+        if !fails_with(s, l, "durable.NotMade") {
+            fail std.meta.Refused { field: lookup_name.clone(), reason: "add `durable.NotMade` to its `fails`, for when `$name` was not made" }
+        }
+        return l.clone()
+    }
+    fail std.meta.Refused { field: name, reason: "this service has no other operation `$lookup_name` to use as the lookup" }
+}
+
+/// Builds `acme:charge:{order}` from the arguments.
+priv fn effect_id_expr(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    op: std.meta.OpSig,
+    template: str,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let name = op.sig.name.clone()
+    let pieces = template.split("{")
+    let first = pieces[0].clone()
+    if pieces.len() < 2 {
+        fail std.meta.Refused { field: name, reason: "the effect ID has to contain an argument, such as `{order}`. Otherwise the operation could be made only once, ever" }
+    }
+    if first.contains("}") {
+        fail std.meta.Refused { field: name, reason: "the effect ID has a `}` without a `{`" }
+    }
+    let text = first.len()
+    let id = std.meta.str_lit(mut b, first)
+    let str_ty = std.meta.push_ty(mut b, .Str)
+    for k in 1..pieces.len() {
+        let halves = pieces[k].split("}")
+        if halves.len() != 2 {
+            fail std.meta.Refused { field: name, reason: "each argument in the effect ID is written as `{name}`" }
+        }
+        let found = false
+        for i in 0..op.sig.params.len() {
+            let p = op.sig.params[i]
+            if p.name == halves[0] {
+                found = true
+                let value = std.meta.param(mut b, i.to_u32())
+                id = generic_call(s, mut b, "durable.with_id_part", [p.ty], [id, value])?
+            }
+        }
+        if !found {
+            fail std.meta.Refused { field: name, reason: "the effect ID names `${halves[0]}`, which isn't one of the arguments" }
+        }
+        if !halves[1].is_empty() {
+            text += halves[1].len()
+            let more = std.meta.str_lit(mut b, halves[1])
+            id = generic_call(s, mut b, "durable.with_id_part", [str_ty], [id, more])?
+        }
+    }
+    if text == 0 {
+        fail std.meta.Refused { field: name, reason: "the effect ID needs some text that says what it is for, such as `acme:charge:{order}`, because all effects share their IDs" }
+    }
+    id
+}
+
+priv fn op_flag(op: std.meta.OpSig, flag: str) -> bool fails { std.meta.Refused } {
+    for a in op.attrs {
+        if std.meta.has_attr(a.args, flag)? {
+            return std.meta.attr_bool(a.args, flag)?
+        }
+    }
+    false
+}
+
+/// Refuses `strict` on an operation that isn't a lookup.
+priv fn check_strict(ops: Vec<std.meta.OpSig>) fails { std.meta.Refused } {
+    let lookups: Vec<str> = []
+    for op in ops {
+        for a in op.attrs {
+            lookups.push(std.meta.attr_str(a.args, "lookup", "")?)
+        }
+    }
+    for op in ops {
+        if op_flag(op, "strict")? && !lookups.contains(op.sig.name) {
+            fail std.meta.Refused { field: op.sig.name.clone(), reason: "`strict` is for the `lookup` of an effect" }
+        }
+    }
+}
+
+/// The bodies that both layers share. `looked` is the record that the lookup leads
+/// to, and `performed` that of the operation. They can use the locals `call`,
+/// `effect_id` and `reached`.
+priv fn effect_body(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    plan: EffectPlan,
+    call: std.meta.Expr,
+    looked: std.meta.Expr,
+    performed: std.meta.Expr,
+    failures: Vec<std.meta.Def>,
+    ret: std.meta.Ty,
+    is_unit: bool,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let str_ty = std.meta.push_ty(mut b, .Str)
+    let reached_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.ReachedEffect")?)
+    let call_local = std.meta.local(mut b, "call")
+    let id_local = std.meta.local(mut b, "effect_id")
+    let reached = std.meta.local(mut b, "reached")
+    let found = std.meta.local(mut b, "found")
+    let made = std.meta.local(mut b, "made")
+
+    let interval = std.meta.u64_lit(mut b, plan.interval)
+    let attempts = std.meta.u64_lit(mut b, plan.attempts)
+    let ended = propagate(mut b, generic_call(s, mut b, "durable.end_effect", [], [reached, made, interval, attempts])?)
+    let body = answer(s, mut b, ended, failures, ret, is_unit)?
+
+    let performs = generic_call(s, mut b, "durable.has_to_perform", [], [reached, found])?
+    let kept = generic_call(s, mut b, "durable.own", [], [found])?
+    let made_value = std.meta.if_expr(mut b, performs, performed, kept)
+    body = std.meta.let_expr(mut b, "made", str_ty, made_value, body)
+
+    let looks = generic_call(s, mut b, "durable.has_to_look", [], [reached])?
+    let unasked = generic_call(s, mut b, "durable.unknown_outcome", [], [])?
+    let found_value = std.meta.if_expr(mut b, looks, looked, unasked)
+    body = std.meta.let_expr(mut b, "found", str_ty, found_value, body)
+
+    let operation = std.meta.str_lit(mut b, plan.operation)
+    let reach = propagate(mut b, generic_call(s, mut b, "durable.reach_effect", [], [call_local, id_local, operation, plan.input])?)
+    body = std.meta.let_expr(mut b, "reached", reached_ty, reach, body)
+    body = std.meta.let_expr(mut b, "effect_id", str_ty, plan.id, body)
+    std.meta.let_expr(mut b, "call", str_ty, call, body)
+}
+
+/// Calls the real service, and turns what it answers into a record. A failure that
+/// proves nothing leads to an unknown outcome.
+priv fn effect_attempt(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    plan: EffectPlan,
+    op: std.meta.OpSig,
+    args: Vec<std.meta.CallArg>,
+    is_unit: bool,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let made = propagate(mut b, op_call(mut b, s.target, op.sig.name, args))
+    let record = if is_unit {
+        generic_call(s, mut b, "durable.unit_record", [], [made])?
+    } else {
+        generic_call(s, mut b, "durable.ok_record", [op.sig.return_type], [made])?
+    }
+    let is_lookup = op.sig.name == plan.lookup.sig.name
+    let arms: Vec<std.meta.MatchArm> = []
+    for f in op.sig.fails {
+        let failure = std.meta.def_info(s, f)
+        if failure.path == "durable.Stopped" {
+            continue
+        }
+        let failure_ty = std.meta.named_ty(mut b, f)
+        let failure_name = std.meta.str_lit(mut b, failure.name)
+        for (pat, value) in failure_patterns(s, mut b, f)? {
+            let result = if is_certain(plan, failure, is_lookup) {
+                generic_call(s, mut b, "durable.failed_record", [failure_ty], [failure_name, value])?
+            } else {
+                generic_call(s, mut b, "durable.unknown_outcome", [], [])?
+            }
+            arms.push(std.meta.arm(mut b, pat, result))
+        }
+    }
+    if arms.is_empty() {
+        return record
+    }
+    std.meta.push_expr(mut b, .Try { body: record, arms, pass_on: true })
+}
+
+priv fn is_certain(plan: EffectPlan, failure: std.meta.DefInfo, is_lookup: bool) -> bool {
+    if is_ours(failure.path) {
+        is_lookup && failure.path == "durable.NotMade"
+    } else {
+        plan.fails_on.contains(failure.name)
+    }
+}
+
+/// `others`, and the failures that the checker tries for a call of the effect.
+priv fn effect_outcomes(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    plan: EffectPlan,
+    op: std.meta.OpSig,
+    others: std.meta.Expr,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let is_lookup = op.sig.name == plan.lookup.sig.name
+    let failures: Vec<std.meta.Def> = op.sig.fails.clone()
+    failures.sort_by { x, y => std.meta.def_info(s, x).path.cmp(std.meta.def_info(s, y).path) }
+    let outcomes = others
+    let can_be_unknown = false
+    for f in failures {
+        let failure = std.meta.def_info(s, f)
+        if is_certain(plan, failure, is_lookup) {
+            let failure_ty = std.meta.named_ty(mut b, f)
+            let failure_name = std.meta.str_lit(mut b, failure.name)
+            outcomes = generic_call(s, mut b, "durable.failed_outcomes", [failure_ty], [failure_name, outcomes])?
+        } else if failure.path != "durable.Stopped" && failure.path != "durable.RequestMismatch" {
+            can_be_unknown = true
+        }
+    }
+    if can_be_unknown {
+        outcomes = generic_call(s, mut b, "durable.or_unknown", [], [outcomes])?
+    }
+    outcomes
+}
+
+/// The bodies of an effect in `Recorded` and in `Checked`.
+priv fn effect_bodies(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    plan: EffectPlan,
+    service: str,
+    op: std.meta.OpSig,
+    call: std.meta.Expr,
+    args: Vec<std.meta.CallArg>,
+    failures: Vec<std.meta.Def>,
+) -> (std.meta.Expr, std.meta.Expr) fails { std.meta.Refused } {
+    let ret = op.sig.return_type
+    let is_unit = std.meta.ty_node(s, ret) is .Unit
+    let id_local = std.meta.local(mut b, "effect_id")
+    let reached = std.meta.local(mut b, "reached")
+    let call_local = std.meta.local(mut b, "call")
+
+    let looked = effect_attempt(s, mut b, plan, plan.lookup, [std.meta.CallArg { convention: plan.lookup.sig.params[0].convention, value: id_local }], is_unit)?
+    let performed = effect_attempt(s, mut b, plan, op, args, is_unit)?
+    let recorded = effect_body(s, mut b, plan, call, looked, performed, failures, ret, is_unit)?
+
+    let attempts = std.meta.u64_lit(mut b, plan.attempts)
+    let lookup_name = std.meta.str_lit(mut b, "$service.${plan.lookup.sig.name}")
+    let is_strict = std.meta.bool_lit(mut b, plan.is_strict)
+    // The checker knows what a successful lookup returns, because the operation
+    // returned it before.
+    let none = generic_call(s, mut b, "durable.no_outcomes", [], [])?
+    let lookup_outcomes = effect_outcomes(s, mut b, plan, plan.lookup, none)?
+    let asked_lookup = propagate(mut b, generic_call(s, mut b, "durable.ask_lookup", [], [lookup_name, call_local, reached, is_strict, attempts, lookup_outcomes])?)
+    let results = if is_unit {
+        generic_call(s, mut b, "durable.unit_outcomes", [], [])?
+    } else {
+        generic_call(s, mut b, "durable.ok_outcomes", [ret], [])?
+    }
+    let idempotent = std.meta.bool_lit(mut b, op_is_idempotent(op)?)
+    let outcomes = effect_outcomes(s, mut b, plan, op, results)?
+    let asked = propagate(mut b, generic_call(s, mut b, "durable.ask_perform", [], [call_local, reached, idempotent, attempts, outcomes])?)
+    let checked = effect_body(s, mut b, plan, call, asked_lookup, asked, failures, ret, is_unit)?
+    (recorded, checked)
+}
