@@ -45,7 +45,7 @@ pub enum Area {
     Replay
 }
 
-@derive(Eq)
+@derive(Copy, Eq)
 pub struct Options {
     /// Whether the storage can be opened again with what was stored in it. Otherwise
     /// the cases that need this end where they would open it again.
@@ -79,7 +79,7 @@ priv fn new_suite(area: Area, titles: Vec<str>, options: Options) -> Suite {
     Suite {
         area,
         titles: titles.clone(),
-        options: options.clone(),
+        options,
         current: .None,
         ran: true,
         kept: .None,
@@ -129,13 +129,17 @@ pub fn Suite.broken(s: Suite) -> Vec<str> { s.broken.clone() }
 /// The cases that ended early, because the storage can't be opened again.
 pub fn Suite.skipped(s: Suite) -> Vec<str> { s.skipped.clone() }
 
-/// Fails the test if the storage broke a guarantee, and lists all that it broke.
-pub fn Suite.check(s: Suite) needs { std.r#test.Asserts } {
+/// Fails the test if the storage broke a guarantee, and prints all that it broke.
+pub fn Suite.check(s: Suite) needs { std.r#test.Asserts, std.sys.Stdio } {
     if (s.current ?? 0) < s.titles.len() {
         std.r#test.fail_msg("The suite stopped before all of its cases had run")
     }
     if !s.broken.is_empty() {
-        std.r#test.fail_msg("The storage broke ${s.broken.len()} of ${s.titles.len()} guarantees:\n- ${std.text.join(s.broken, "\n- ")}")
+        // A failed test shows only the start of its message.
+        for broken in s.broken {
+            std.sys.Stdio.eprintln("broken: $broken")
+        }
+        std.r#test.fail_msg("The storage broke ${s.broken.len()} of ${s.titles.len()} guarantees")
     }
 }
 

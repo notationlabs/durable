@@ -143,3 +143,39 @@ The server differs from `createRoutes` in these ways:
 - Policies and storage calls run on the server's only thread, so a slow call delays all requests.
 - The server closes the connection after each wait that it held open. It refuses a body larger than 1 MiB with `413`, unless `ServerConfig` says otherwise.
 - The client takes a workflow ID as text, and params as JSON. A typed client can be built on the workflow router.
+
+### Conformance
+
+The package is `packages/conformance`. `conformance_tests.blood` runs it on the runtime, and shows how to run it on another storage. The comment on `Suite` explains the services that a storage has to provide.
+
+- **The test has the loop over the cases.** A layer lives as long as its `provide`, and a closure can't be passed on twice, so the suite can't create a storage itself. `Suite.next` asks for a storage, and the test opens it. To test a restart, `next` asks for the same storage again.
+- **`Contest` tests connections that work at the same moment.** TypeScript only interleaves calls in one thread.
+- `Wakes` is a service of the suite, because the runtime has no public call that wakes an execution. When stores and children are merged, their cases should use the real calls instead.
+- `broken_tests.blood` runs the suite on storages with planted mistakes, and checks that it finds them.
+
+To add the cases of another area:
+
+1. Write `<area>_cases.blood`, like `replay_cases.blood`. It has an enum with the titles, a function that makes the suite, and `Suite.run_<area>`, which lists the services that only this area needs.
+2. Add the area to `Area`, and the calls that several cases use to `calls.blood`.
+3. Add the calls that a second connection makes to `Peer`.
+
+These TypeScript cases wait for the merge of their area:
+
+- **D:** the waiters of stores, and the store update of a stale lease.
+- **F:** `start`, joins, `recordCancellation`, a cancellation of a diverged execution, and lists of cancelled executions.
+- **D, E, F and H:** the suites for stores, effects, joins, cancellation and retention.
+
+The suite found these mistakes in the runtime, which are fixed:
+
+- A claim with an empty list of IDs or workflows claimed every execution. It now claims none, as in TypeScript. `ClaimFilter` has `Option` fields for this, and a dispatcher refuses an empty list.
+- An idempotent trigger was refused if its params had the same number in another form, such as `1.0` for `1`. Params and context are now stored with one form for equal numbers. All digits are kept, which TypeScript doesn't do for a number that isn't a safe integer.
+
+These cases don't apply, because of the types in Blood:
+
+- Values that JSON can't represent, such as `NaN` in params, class instances and cycles. The storage gets text, and refuses text that isn't a JSON object.
+- Undefined values, and the difference between params that are missing and params that are `{}`. Blood stores `{}` for both.
+- Registered error classes, and the failure `INVALID_STEP_VALUE` for a result that can't be stored.
+- Requests with a value of the wrong type, such as a limit that is text.
+- A step record without a kind or a workflow version. Both are required.
+- `onDeliveryLimit`. A claim returns the executions that reached the limit in `Claimed.exhausted`.
+- A lease that doesn't have the event. In Blood a delivery has the params and the context, so the worker doesn't read them again.

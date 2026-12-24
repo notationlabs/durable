@@ -72,10 +72,13 @@ priv fn contend(c: Contest) needs { durable.Executions, durable.Leases, durable.
 }
 
 /// Fails the test if the storage broke a guarantee, or if a task didn't take part.
-pub fn Contest.check(move c: Contest) needs { std.r#test.Asserts } {
+pub fn Contest.check(move c: Contest) needs { std.r#test.Asserts, std.sys.Stdio } {
     let broken = Contest.broken(move c)
     if !broken.is_empty() {
-        std.r#test.fail_msg("With several connections at once:\n- ${std.text.join(broken, "\n- ")}")
+        for what in broken {
+            std.sys.Stdio.eprintln("broken with several connections: $what")
+        }
+        std.r#test.fail_msg("The storage broke ${broken.len()} guarantees with several connections")
     }
 }
 
