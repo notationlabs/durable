@@ -288,6 +288,26 @@ test "a topic wakes who waits for it, until the step is done" {
     }
 }
 
+test "a step with branches ends the waits of its branches, and later ones too" {
+    provide { durable_sqlite.Memory, durable_db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
+        let _ = Executions.trigger(order("x"))?
+        let lease = claim_only()?
+        sql.tx_write { tx =>
+            for position in ["1.0.0", "1.1.2.0.0", "10.0.0"] {
+                add_waiter(tx, "store:$position", "x", position)?
+            }
+            let _ = write_step(tx, lease, step("1", 0, true, "decided"))?
+        }?
+        assert sql.scalar<str>("SELECT group_concat(position) FROM waiters", [])? == "10.0.0"
+        // A call on another thread ends after the decision, and wants to wait.
+        sql.tx_write { tx =>
+            add_waiter(tx, "effect:e", "x", "1.0.0")?
+            let _ = write_step(tx, lease, step("1.0.0", 0, false, ""))?
+        }?
+        assert sql.scalar<str>("SELECT group_concat(position) FROM waiters", [])? == "10.0.0"
+    }
+}
+
 test "a diverged execution is parked until its divergence is cleared" {
     provide { durable_sqlite.Memory, durable_db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
         Clock.Control.advance(7)

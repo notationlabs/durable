@@ -143,6 +143,8 @@ priv fn let_happen() -> bool needs { World, Outside, Explorer, Step } fails { St
         }
     }
     if outcomes.len() == 1 {
+        // Another branch can have used the last event while this one was asking.
+        Step.drop_claim()
         return false
     }
     let chosen = ask(Question { call: "", takes_effect: false, idempotent: false, looks: true, outcomes })?
