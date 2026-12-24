@@ -5,13 +5,15 @@ priv bundle Server = {
     http.LiteralLookup,
     std.tasks.PoolTasks,
     std.Log.Null,
-    durable_http.Executions.Memory,
+    durable_sqlite.Memory,
+    durable.Clock.Manual,
+    durable.Stored,
     durable_http.Trigger.Admit,
     durable_http.Observation.Open,
 }
 
 priv fn run_server(ready: std.sync.Channel<http.ServerHandle>) needs {
-    durable_http.Executions,
+    durable.Executions,
     durable_http.Trigger,
     durable_http.Observation,
     std.sys.Net,
@@ -28,14 +30,15 @@ priv fn run_server(ready: std.sync.Channel<http.ServerHandle>) needs {
     } catch {
         durable_http.BadRouteOptions { message } => std.Log.error(message),
         std.sys.IoError { path, .. } => std.Log.error("I/O error: $path"),
-        http.RouteConflict.Duplicate { .. }
-            | http.RouteConflict.AmbiguousParam { .. }
-            | http.RouteConflict.AmbiguousAffix { .. }
-            | http.RouteConflict.DuplicateRouteId { .. }
-            | http.RouteConflict.InvalidPattern { .. }
-            | http.RouteConflict.BacktrackLimitExceeded { .. } => std.Log.error("the routes don't fit together"),
     }
     std.sync.Channel.close(ready)
+}
+
+/// Ends an export as a worker does.
+priv fn end_export(id: str, outcome: durable.RunOutcome) needs { durable.Leases } fails { durable.LeaseLost, durable.Infrastructure } {
+    for delivery in durable.Leases.claim_due(.{ filter: .{ execution_ids: .Some([id.clone()]) } })?.deliveries {
+        durable.Leases.acknowledge(delivery.lease, outcome)?
+    }
 }
 
 test "an export is started, read and cancelled over HTTP" {
@@ -55,16 +58,18 @@ test "an export is started, read and cancelled over HTTP" {
 
             let id = start_export(client, "acme", "2026-11")?
             assert start_export(client, "acme", "2026-11")? == id
-            durable_http.MemoryControl.set_state(id, .Completed { result: .Some("\"https://example.com/a.csv\"") })
+            end_export(id, .Completed("\"https://example.com/a.csv\""))?
             assert wait_for_export(client, id) == "https://example.com/a.csv"
 
             let big = start_export(client, "big", "2026-11")?
             let failure = durable.Failure { name: "QuotaExceeded", value: "{\"limit\":5}" }
-            durable_http.MemoryControl.set_state(big, .Failed { failure })
+            end_export(big, .Failed(failure))?
             assert wait_for_export(client, big) == "You can export 5 reports a month"
 
             let late = start_export(client, "late", "2026-11")?
-            assert cancel_export(client, late)? is .Some(.Requested(_))
+            assert cancel_export(client, late)? is .Some(asked) && asked.cancellation is .Some(_)
+            assert abort_export(client, late)? is .Some(asked) && asked.status == .Admitted
+            assert abort_export(client, id)? is .Some(ended) && ended.status == .Completed
             assert wait_for_export(client, "nobody") == "There is no such export"
         }
     }

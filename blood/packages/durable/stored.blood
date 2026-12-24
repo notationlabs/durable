@@ -18,6 +18,9 @@ pub layer Stored: Executions, Leases, Heap, Children, Pruning needs { durable_db
     fn poll(execution_id: str) -> Option<Execution> fails { ExecutionPruned, Infrastructure } {
         provide { durable_db.Over } { read_execution(execution_id)? }
     }
+    fn poll_ended(execution_id: str, _timeout_ms: Option<u64>) -> Option<Execution> fails { ExecutionPruned, Infrastructure } {
+        provide { durable_db.Over } { read_execution(execution_id)? }
+    }
     fn list(request: ListRequest) -> ExecutionPage fails { ListRequestError, Infrastructure } {
         provide { durable_db.Over } { read_page(request)? }
     }
@@ -165,18 +168,20 @@ priv fn seen_at(e: ExecutionState, now: u64) -> Execution {
     Execution {
         execution_id: e.execution_id.clone(),
         workflow_id: e.workflow_id.clone(),
-        params: e.params.clone(),
-        context: e.context.clone(),
         status: e.status_at(now),
         outcome,
         admitted_at: e.admitted_at,
         updated_at: e.updated_at,
-        unacknowledged_deliveries: e.unacknowledged_at(now),
-        expired_deliveries: e.expired_at(now),
         workflow_version: e.workflow_version,
         divergence: e.divergence.clone(),
         parent,
         cancellation: e.cancellation.clone(),
+        details: .Some(ExecutionDetails {
+            params: e.params.clone(),
+            context: e.context.clone(),
+            unacknowledged_deliveries: e.unacknowledged_at(now),
+            expired_deliveries: e.expired_at(now),
+        }),
     }
 }
 

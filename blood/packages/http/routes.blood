@@ -11,7 +11,8 @@ pub struct RouteOptions {
     pub max_wait: u64 = 8_000
 }
 
-/// `poll_interval` or `max_wait` is zero, or `base_path` doesn't start with `/`.
+/// `poll_interval` or `max_wait` is zero, or `base_path` isn't a path that starts
+/// with `/`.
 @derive(Eq, std.Show)
 pub struct BadRouteOptions {
     pub message: str
@@ -50,20 +51,13 @@ priv const CLEAR_DIVERGENCE: u32 = 7
 /// execution on the server's tick, so the server needs the `tick_ms` that
 /// `server_config` sets.
 pub layer Routes(move options: RouteOptions): http.Exchange
-    needs { Executions, Trigger, Observation, std.sys.Clock, std.Log }
+    needs { durable.Executions, Trigger, Observation, std.sys.Clock, std.Log }
     fails { BadRouteOptions } {
     let checked: RouteOptions = check_options(move options)?
     let waits: std.sync.Shared<std.sync.Mutex<Waits>> = std.sync.Shared.new_mutex(Waits {})
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        let base = checked.base_path.clone()
-        b.add(.Post, "$base/trigger", TRIGGER)?
-        b.add(.Post, "$base/poll", POLL)?
-        b.add(.Post, "$base/wait", WAIT)?
-        b.add(.Post, "$base/list", LIST)?
-        b.add(.Post, "$base/events", EVENTS)?
-        b.add(.Post, "$base/cancel", CANCEL)?
-        b.add(.Post, "$base/clear-divergence", CLEAR_DIVERGENCE)?
+        add_routes(mut b, checked.base_path)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -137,20 +131,39 @@ pub fn server_config(options: RouteOptions, move config: http.ServerConfig) -> h
 /// All requests share one thread, so a policy that calls another service delays
 /// every other request.
 pub fn serve(options: RouteOptions, move config: http.ServerConfig, ready: http.ServerHandle -> ()) needs {
-    Executions,
+    durable.Executions,
     Trigger,
     Observation,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
     std.Log,
-} fails { BadRouteOptions, std.sys.IoError, http.RouteConflict } {
+} fails { BadRouteOptions, std.sys.IoError } {
     provide { Routes(options.clone()), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
         let (server, handle) = http.BoundServer.bind(server_config(options, move config))?
         defer handle.release()
         ready(handle)
-        server.run()?
+        server.run() catch {
+            // The layer `Routes` has checked the paths, so this doesn't happen.
+            http.RouteConflict.Duplicate { .. }
+                | http.RouteConflict.AmbiguousParam { .. }
+                | http.RouteConflict.AmbiguousAffix { .. }
+                | http.RouteConflict.DuplicateRouteId { .. }
+                | http.RouteConflict.InvalidPattern { .. }
+                | http.RouteConflict.BacktrackLimitExceeded { .. } => fail BadRouteOptions { message: "the routes don't fit together" },
+            _ => ?,
+        }
     }
+}
+
+priv fn add_routes(mut b: http.RouterBuilder, base: str) fails { http.RouteConflict } {
+    b.add(.Post, "$base/trigger", TRIGGER)?
+    b.add(.Post, "$base/poll", POLL)?
+    b.add(.Post, "$base/wait", WAIT)?
+    b.add(.Post, "$base/list", LIST)?
+    b.add(.Post, "$base/events", EVENTS)?
+    b.add(.Post, "$base/cancel", CANCEL)?
+    b.add(.Post, "$base/clear-divergence", CLEAR_DIVERGENCE)?
 }
 
 priv fn check_options(move options: RouteOptions) -> RouteOptions fails { BadRouteOptions } {
@@ -159,6 +172,11 @@ priv fn check_options(move options: RouteOptions) -> RouteOptions fails { BadRou
     if !options.base_path.is_empty() && !options.base_path.starts_with("/") {
         fail BadRouteOptions { message: "base_path must start with /" }
     }
+    try {
+        let b = http.RouterBuilder.new()
+        add_routes(mut b, options.base_path)?
+        let _ = http.RouterBuilder.compile(move b)?
+    } catch { conflict => fail BadRouteOptions { message: "base_path can't be used: $conflict" } }
     options
 }
 
@@ -175,24 +193,32 @@ priv fn delay_wait(mut w: Waits, request_id: u64, next_read: u64) {
     }
 }
 
+priv fn read_stored(execution_id: str) -> Option<View> needs { durable.Executions } fails { durable.Infrastructure } {
+    let found = durable.Executions.poll(execution_id) catch {
+        durable.ExecutionPruned { tombstone } => return .Some(.Pruned(tombstone.clone())),
+        _ => ?,
+    }
+    let execution = found ?? return .None
+    .Some(.Live(execution))
+}
+
 /// Reads the execution of an open wait. It is the response's body once the wait is
 /// over.
 ///
 /// The status `200` has been sent, so a read that fails can't respond `500`. The
 /// wait ends as `timed-out` with the last view instead. A client then repeats the
 /// request, and gets the `500` if the storage still fails.
-priv fn continue_wait(wait: OpenWait, now: u64) -> Option<str> needs { Executions, std.Log } {
-    let found = Executions.get(wait.execution_id) catch {
+priv fn continue_wait(wait: OpenWait, now: u64) -> Option<str> needs { durable.Executions, std.Log } {
+    let found = read_stored(wait.execution_id) catch {
         durable.Infrastructure { message } => {
             std.Log.error(message)
             return .Some(wait.last.clone())
         },
     }
     // A pruned execution leaves a tombstone, so this doesn't happen.
-    let .Some(record) = found else { return .Some(wait.last.clone()) }
-    let view = record.view()
+    let .Some(view) = found else { return .Some(wait.last.clone()) }
     let json = try {
-        if view is .Live(execution) && !execution.state.is_terminal() {
+        if view is .Live(execution) && !execution.status.is_terminal() {
             envelope_json("timed-out", execution)?
         } else {
             return .Some(view_json(view)?)
@@ -215,7 +241,7 @@ priv fn internal_error(message: str) -> http.Response needs { std.Log } {
 priv fn answer_request(
     req: http.Request,
     max_wait: u64,
-) -> Answer needs { Executions, Trigger, Observation, std.Log } fails { durable.Infrastructure } {
+) -> Answer needs { durable.Executions, Trigger, Observation, std.Log } fails { durable.Infrastructure } {
     let route = req.route_id()
     let body = read_body(req) catch {
         BadWire { message } => {
@@ -287,7 +313,7 @@ priv fn id_member(body: std.json.Value, code: str) -> str fails { BadRequest } {
     id
 }
 
-priv fn read_trigger(body: std.json.Value) -> TriggerEvent fails { BadRequest } {
+priv fn read_trigger(body: std.json.Value) -> durable.Trigger fails { BadRequest } {
     let code = "INVALID_EXECUTION_EVENT"
     let workflow_id = text_member(body, "workflowId", code)? ?? ""
     if workflow_id.is_empty() {
@@ -297,19 +323,14 @@ priv fn read_trigger(body: std.json.Value) -> TriggerEvent fails { BadRequest } 
     if execution_id is .Some(id) && id.is_empty() {
         fail BadRequest { code, message: "executionId must be a non-empty string" }
     }
-    let context = Context.new()
+    let context = "{}"
     if body.get_view("context") is .Some(sent) {
-        if sent is .Object { keys, values } {
-            for i in 0..keys.len() {
-                context.entries.push(ContextEntry { key: keys.get(i).clone(), json: values.get(i).encode() })
-            }
-        } else {
-            fail BadRequest { code, message: "context must be an object" }
-        }
+        if !sent.is_object() { fail BadRequest { code, message: "context must be an object" } }
+        context = sent.encode()
     }
     let idempotent = flag_member(body, "idempotent", code)? ?? false
-    let params: Option<str> = if body.get_view("params") is .Some(sent) { .Some(sent.encode()) } else { .None }
-    TriggerEvent { execution_id, workflow_id, params, context, idempotent }
+    let params = if body.get_view("params") is .Some(sent) { sent.encode() } else { "{}" }
+    durable.Trigger { execution_id, workflow_id, params, context, idempotent }
 }
 
 priv fn denial(
@@ -333,7 +354,7 @@ priv fn answer_execution(
     body: std.json.Value,
     route: u32,
     max_wait: u64,
-) -> Answer needs { Executions, Observation } fails { BadRequest, BadWire, durable.Infrastructure } {
+) -> Answer needs { durable.Executions, Observation } fails { BadRequest, BadWire, durable.Infrastructure } {
     let code = "INVALID_OBSERVATION_REQUEST"
     let timeout = if route == WAIT { read_timeout(body, max_wait)? } else { 0 }
     let id = id_member(body, code)?
@@ -348,17 +369,13 @@ priv fn answer_execution(
     }
     if denial(req, request)? is .Some(response) { return .Reply(move response) }
     if route == CLEAR_DIVERGENCE {
-        let cleared = Executions.clear_divergence(id) catch {
-            UnknownExecution {} => return .Reply(not_found(id)),
-            _ => ?,
-        }
+        let .Some(cleared) = durable.Executions.clear_divergence(id)? else { return .Reply(not_found(id)) }
         let status = if cleared { "cleared" } else { "not-diverged" }
         return .Reply(json_response(200, "{\"status\":\"$status\"}"))
     }
-    let .Some(record) = Executions.get(id)? else { return .Reply(not_found(id)) }
-    let view = record.view()
+    let .Some(view) = read_stored(id)? else { return .Reply(not_found(id)) }
     if route == EVENTS { return .Reply(events_response(view)?) }
-    if route == WAIT && view is .Live(execution) && !execution.state.is_terminal() {
+    if route == WAIT && view is .Live(execution) && !execution.status.is_terminal() {
         let last = envelope_json("timed-out", execution)?
         if timeout == 0 { return .Reply(json_response(200, move last)) }
         return .Wait { execution_id: id, timeout, last }
@@ -386,14 +403,14 @@ priv fn events_response(view: View) -> http.Response fails { BadWire } {
         .Pruned(t) => error_response(
             410,
             "EXECUTION_PRUNED",
-            "Execution \"${t.execution_id}\" ended ${status_name(t.terminal_status)} and was pruned; its outcome is no longer kept",
+            "Execution \"${t.execution_id}\" ended ${t.terminal_status.as_str()} and was pruned; its outcome is no longer kept",
         ),
-        .Live(execution) => match execution.state {
-            .Completed { result } => json_response(200, result_json(result)?),
-            .Failed { failure } => json_response(500, failure_json(failure)?),
-            .Cancelled { reason, source } => json_response(500, failure_json(cancelled_failure(reason, source))?),
+        .Live(execution) => match execution.outcome {
+            .Some(.Completed(result)) => json_response(200, result_json(result)?),
+            .Some(.Failed(failure)) => json_response(500, failure_json(failure)?),
+            .Some(.Cancelled { reason, source }) => json_response(500, failure_json(cancelled_failure(reason, source))?),
             _ => {
-                let message = "Execution \"${execution.execution_id}\" is still ${status_name(execution.state.status())}. Use /wait to wait for it"
+                let message = "Execution \"${execution.execution_id}\" is still ${execution.status.as_str()}. Use /wait to wait for it"
                 error_response(503, "EXECUTION_ACTIVE", message).with_header("Retry-After", "1")
             },
         },
@@ -403,22 +420,22 @@ priv fn events_response(view: View) -> http.Response fails { BadWire } {
 priv fn answer_cancel(
     req: http.Request,
     body: std.json.Value,
-) -> http.Response needs { Executions, Observation } fails { BadRequest, BadWire, durable.Infrastructure } {
+) -> http.Response needs { durable.Executions, Observation } fails { BadRequest, BadWire, durable.Infrastructure } {
     let code = "INVALID_CANCEL_REQUEST"
     let id = id_member(body, code)?
     let reason = text_member(body, "reason", code)?
     let force = flag_member(body, "force", code)? ?? false
     if denial(req, .Cancel { execution_id: id.clone(), force })? is .Some(response) { return response }
-    Executions.cancel(id, reason, force) catch {
-        UnknownExecution {} => return not_found(id),
+    let found = durable.Executions.cancel(id, .{ reason, force }) catch {
+        durable.ExecutionPruned { tombstone } => return json_response(200, view_json(.Pruned(tombstone.clone()))?),
         _ => ?,
     }
-    let .Some(record) = Executions.get(id)? else { return not_found(id) }
-    let view = record.view()
-    if view is .Live(execution) && !execution.state.is_terminal() {
-        return json_response(202, envelope_json("requested", execution)?)
+    let .Some(execution) = found else { return not_found(id) }
+    if execution.status.is_terminal() {
+        json_response(200, execution_json(execution)?)
+    } else {
+        json_response(202, envelope_json("requested", execution)?)
     }
-    json_response(200, view_json(view)?)
 }
 
 priv fn bad_list(message: str) -> BadRequest {
@@ -428,50 +445,51 @@ priv fn bad_list(message: str) -> BadRequest {
 priv fn answer_list(
     req: http.Request,
     body: std.json.Value,
-) -> http.Response needs { Executions, Observation } fails { BadRequest, BadWire, durable.Infrastructure } {
+) -> http.Response needs { durable.Executions, Observation } fails { BadRequest, BadWire, durable.Infrastructure } {
     let code = "INVALID_LIST_REQUEST"
     let workflow_id = text_member(body, "workflowId", code)?
-    let status: Option<StatusFilter> = .None
+    let status: Option<durable.Status> = .None
+    let pruned = false
     if text_member(body, "status", code)? is .Some(name) {
-        status = if name == "pruned" {
-            .Some(.Pruned)
-        } else if status_of(name) is .Some(found) {
-            .Some(.Is(found))
-        } else {
+        status = durable.Status.parse(name)
+        pruned = name == "pruned"
+        if status is .None && !pruned {
             fail bad_list("status must be one of admitted, running, suspended, completed, failed, cancelled, pruned")
         }
     }
     let diverged = flag_member(body, "diverged", code)?
-    let query = ListQuery {
-        before: read_cursor(text_member(body, "cursor", code)?)?,
-        limit: read_limit(body)?,
-        status,
-        diverged,
-    }
-    if denial(req, .List { workflow_id: workflow_id.clone(), status, diverged })? is .Some(response) {
-        return response
-    }
-    let page = Executions.list(workflow_id, query)?
-    let Page { executions, next } = move page
-    let views: Vec<str> = []
-    for found in move executions {
-        views.push(view_json(found.view())?)
+    let cursor = text_member(body, "cursor", code)?
+    // A malformed request responds `400` whatever the policy says, so check this here.
+    if cursor is .Some(text) { let _ = std.num.parse_u64(text) ?? fail bad_list("cursor is not a list cursor") }
+    let limit = read_limit(body)?
+    let (views, next) = if pruned {
+        let request = durable.PrunedRequest { workflow_id, cursor, limit }
+        if denial(req, .ListPruned(request.clone()))? is .Some(response) { return response }
+        // A diverged execution hasn't ended, so it is never pruned.
+        if diverged == .Some(true) { return json_response(200, "{\"executions\":[]}") }
+        let page = durable.Executions.list_pruned(request) catch {
+            durable.ListRequestError { message } => fail bad_list(message),
+            _ => ?,
+        }
+        ([view_json(.Pruned(t.clone()))? for t in page.executions], page.cursor.clone())
+    } else {
+        let request = durable.ListRequest { workflow_id, status, diverged, cursor, limit }
+        if denial(req, .List(request.clone()))? is .Some(response) { return response }
+        let page = durable.Executions.list(request) catch {
+            durable.ListRequestError { message } => fail bad_list(message),
+            _ => ?,
+        }
+        ([execution_json(e)? for e in page.executions], page.cursor.clone())
     }
     let m: Vec<Member> = []
     add(mut m, "executions", list(views))
-    if next is .Some(sequence) { add_text(mut m, "cursor", "$sequence") }
+    add_optional_text(mut m, "cursor", next)
     json_response(200, object(move m))
 }
 
-priv fn read_cursor(cursor: Option<str>) -> Option<u64> fails { BadRequest } {
-    let text = cursor.clone() ?? return .None
-    let sequence = std.num.parse_u64(text) ?? fail bad_list("cursor is not a list cursor")
-    .Some(sequence)
-}
-
 priv fn read_limit(body: std.json.Value) -> u64 fails { BadRequest } {
-    let sent = body.get_view("limit") ?? return DEFAULT_LIST_LIMIT
+    let sent = body.get_view("limit") ?? return durable.ListRequest {}.limit
     let limit = sent.as_f64() ?? 0.0
     if limit < 1.0 || limit.floor() != limit { fail bad_list("limit must be a positive integer") }
-    std.num.min(limit.to_u64(), MAX_LIST_LIMIT)
+    limit.to_u64()
 }

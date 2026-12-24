@@ -16,7 +16,7 @@ pub fn start_export(
     account_id: str,
     month: str,
 ) -> str needs { http.Client } fails {
-    durable_http.Rejected,
+    durable.TriggerError,
     durable_http.RouteError,
     durable_http.BadResponse,
     durable_http.Unreachable,
@@ -25,20 +25,21 @@ pub fn start_export(
         workflow_id: "export-report",
         execution_id: .Some("export:$account_id:$month"),
         idempotent: true,
-        params: .Some(executions.export_report.params(account_id, month)),
+        params: executions.export_report.params(account_id, month),
     })?
-    ack.execution_id()
+    ack.execution_id
 }
 
 pub fn cancel_export(
     client: durable_http.Client,
     execution_id: str,
-) -> Option<durable_http.CancelResult> needs { http.Client } fails {
+) -> Option<durable.Execution> needs { http.Client } fails {
+    durable.ExecutionPruned,
     durable_http.RouteError,
     durable_http.BadResponse,
     durable_http.Unreachable,
 } {
-    client.cancel(execution_id, .Some("cancelled by user"))?
+    client.cancel(execution_id, .{ reason: .Some("cancelled by user") })?
 }
 ```
 
@@ -59,19 +60,22 @@ The compiler has no router type to check a trigger with. `executions.export_repo
 
 | Method | Behavior |
 | :--- | :--- |
-| `trigger(admission)?` | Starts an execution, and returns its ID |
+| `trigger(trigger)?` | Starts an execution, and returns its ID |
 | `poll(id)?` | Reads an execution once |
 | `wait(id, timeout)?` | Waits until the execution ends, or the time is over |
 | `wait_for_result<T>(id)?` | Waits without a limit, and returns the result as `T` |
 | `list(request)?` | Returns a page of executions |
-| `cancel(id, reason, force)?` | Requests a cancellation |
+| `list_pruned(request)?` | Returns a page of tombstones |
+| `cancel(id, options)?` | Requests a cancellation |
 | `clear_divergence(id)?` | Makes a parked execution run again |
 
-`poll`, `wait`, `cancel` and `clear_divergence` return `.None` for an unknown ID.
+The arguments and results have the same types as those of [`durable.Executions`](./executions.md), such as `durable.Trigger` and `durable.Execution`. Only `execution.details` is always `.None`, because the server doesn't send the params, the context and the delivery counts.
+
+`poll`, `wait`, `cancel` and `clear_divergence` return `.None` for an unknown ID. `poll`, `wait` and `cancel` raise `durable.ExecutionPruned` for a pruned execution.
 
 ## Waiting for a result
 
-`wait_for_result` returns the result, or raises a failure for each other way in which the execution can turn out:
+`wait` returns the execution. If the program can import the workflow, `<fn>.result` turns the outcome into the result or a failure of the workflow, as it does for a local execution:
 
 ```blood [wait_for_export.blood]
 /// Returns the URL of the file, or a message for the user.
@@ -80,19 +84,15 @@ pub fn wait_for_export(
     execution_id: str,
 ) -> str needs { http.Client, std.sys.Clock } {
     try {
-        client.wait_for_result<str>(execution_id)?
+        let execution = client.wait(execution_id, .Some(60_000))? ?? return "There is no such export"
+        let outcome = execution.outcome ?? return "The export needs more time"
+        executions.export_report.result(outcome)?
     } catch {
-        durable_http.ExecutionFailed { failure } => {
-            let e = durable_http.ExecutionFailed { failure }
-            if e.decode<executions.QuotaExceeded>("QuotaExceeded") is .Some(quota) {
-                "You can export ${quota.limit} reports a month"
-            } else {
-                "The export failed: ${e.failure.name}"
-            }
-        },
-        durable_http.ExecutionCancelled { .. } => "The export was cancelled",
-        durable_http.ExecutionPruned { .. } => "The export is too old",
-        durable_http.UnknownExecution {} => "There is no such export",
+        executions.QuotaExceeded { limit } => "You can export $limit reports a month",
+        durable.NoResult.Failed(failure) => "The export failed: ${failure.name}",
+        durable.NoResult.Cancelled { .. } => "The export was cancelled",
+        durable.NoResult.Unfinished => "The export needs more time",
+        durable.ExecutionPruned { .. } => "The export is too old",
         durable_http.RouteError { status, .. } => if status == 401 { "Your session has expired" } else { "HTTP $status" },
         durable_http.BadResponse { message } => message.clone(),
         durable_http.Unreachable { message } => message.clone(),
@@ -100,18 +100,37 @@ pub fn wait_for_export(
 }
 ```
 
-The server ends each request after its `max_wait`. `wait` and `wait_for_result` then send another one, until the execution has ended or the timeout is over. To stop a wait earlier, cancel the task that waits.
+The server ends each request after its `max_wait`. `wait` then sends another one, until the execution has ended or the timeout is over. In the second case, `execution.outcome` is `.None`. To stop a wait earlier, cancel the task that waits.
 
-### Failures of the workflow
+### Without the workflow
 
-`ExecutionFailed` contains the name of the failure and its fields as JSON. `decode<E>(name)` reads it as a type, and returns `.None` if the failure has another name or shape. TypeScript uses `registerErrorClass` for this.
+`wait_for_result<T>` reads the result as a type that you choose. It raises `durable.NoResult.Failed` or `durable.NoResult.Cancelled` if there is no result, and `durable_http.UnknownExecution` for an unknown ID.
+
+`NoResult.Failed` contains the name of the failure and its fields as JSON. `failure.decode<E>(name)` reads it as a type, and returns `.None` if the failure has another name or shape. TypeScript uses `registerErrorClass` for this.
+
+## Code that works locally and over HTTP
+
+`durable_http.Remote(client)` is a layer for `durable.Executions` that sends requests to the server. A function that needs `durable.Executions`, such as `cancel_if_active` in [Executions](./executions.md#code-that-works-locally-and-over-http), can then use the server:
+
+```blood [remote_queries.blood]
+pub fn abort_export(
+    client: durable_http.Client,
+    execution_id: str,
+) -> Option<durable.Execution> needs { http.Client } fails { durable.ExecutionPruned, durable.Infrastructure } {
+    provide { durable_http.Remote(client) } { executions.cancel_if_active(execution_id)? }
+}
+```
+
+`durable.wait` and `durable.trigger_and_wait` work with this layer too. They use `/wait`, so they don't send a request for every read.
+
+The functions of `durable.Executions` can't raise `RouteError`, `BadResponse` or `Unreachable`. The layer raises `durable.Infrastructure` instead, and the message says what happened. Use the client itself if your program has to tell a denial from a lost connection.
 
 ## Failures of a request
 
 | Failure | Cause |
 | :--- | :--- |
-| `durable_http.Rejected` | The server refused the trigger. `code` says why |
-| `durable_http.BadListRequest` | The server refused the arguments of `list` |
+| `durable.TriggerError` | The server refused the trigger. `code` says why |
+| `durable.ListRequestError` | The server refused the arguments of `list` |
 | `durable_http.RouteError` | Any other error response, with `status`, `code` and `message` |
 | `durable_http.BadResponse` | The response isn't what a Durable server sends |
 | `durable_http.Unreachable` | The request couldn't be sent, or no complete response came back |
@@ -126,5 +145,5 @@ A `404` from a proxy is a `RouteError`. Only the answer of a Durable server that
 | :--- | :--- |
 | `createHttpSdkFactory<Router>()` | `durable_http.Client.new(url)`, without the types of the router |
 | Runs in a browser | Runs in a native program |
-| `execution.waitForResult()` on the handle of a trigger | `client.wait_for_result<T>(id)?` |
+| `execution.waitForResult()` on the handle of a trigger | `client.wait_for_result<T>(id)?`, or `<fn>.result` with the outcome of `client.wait` |
 | `signal` | Cancelling the task |

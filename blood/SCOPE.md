@@ -12,7 +12,7 @@ The code in this folder is a prototype on Blood 0.0.19. [What we tested](#what-w
 |---|---|
 | `packages/durable` | The derives, the steps, the runtime and the checker |
 | `packages/db`, `packages/sqlite` | The connection that threads share, and SQLite behind it |
-| `packages/http`, `packages/server` | The HTTP routes and client, and the routes over the runtime |
+| `packages/http` | The HTTP routes and client |
 | `examples/orders` | An order with a refund, planted mistakes, and new versions of the workflow |
 | `examples/expense` | A claim with a manager's decision |
 | `examples/charge` | The Blood version of `chargeOrder`, which looks up a payment before it makes it again |
