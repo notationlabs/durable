@@ -2,8 +2,8 @@
  * Runs the TypeScript HTTP SDK against the Blood server, and the Blood client
  * against the TypeScript routes. From the repository root:
  *
- *   (cd blood && blood build http_probe.server -o /tmp/probe-server \
- *             && blood build http_probe.client -o /tmp/probe-client)
+ *   (cd blood && blood build http_probe.server.main -o /tmp/probe-server \
+ *             && blood build http_probe.client.main -o /tmp/probe-client)
  *   npx tsx blood/probes/http/interop.ts /tmp/probe-server /tmp/probe-client
  */
 import { spawn } from "node:child_process";

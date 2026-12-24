@@ -299,3 +299,33 @@ test "a denial and a wrong address are failures, and not a missing execution" {
         }
     }
 }
+
+test "a wait ends when its task is cancelled" {
+    provide { Net, http.ClientFetch(fetch_config()), Executions.Memory, Trigger.Admit, Observation.Open } {
+        let options = RouteOptions { max_wait: 60_000, poll_interval: 5 }
+        let ready: std.sync.Channel<http.ServerHandle> = std.sync.Channel.new(1)
+        defer std.sync.Channel.close_drain(move ready) { move left => left.release() }
+        scope {
+            let server = fork { run_server(options, ready) }
+            defer std.tasks.Task.cancel(move server)
+            let handle = ready.recv()?
+            defer {
+                handle.shutdown()
+                handle.release()
+            }
+            let client = client_of(handle, options)
+            let _ = client.trigger(Admission { workflow_id: "w", execution_id: .Some("slow") })?
+            let started = std.sys.Clock.now()
+            let ended = try {
+                with_timeout(std.time.millis(200)) { client.wait("slow", .None)? }
+                false
+            } catch {
+                std.tasks.Timeout { .. } => true,
+                _ => ?,
+            }
+            assert ended
+            let waited = (std.sys.Clock.now() - started) / 1_000_000
+            assert waited < 20_000
+        }
+    }
+}
