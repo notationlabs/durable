@@ -213,7 +213,8 @@ test "a step starts one child, however often it asks" {
         let id = child_of(first, "0", false)?
         assert child_of(first, "0", false)? == id
         let e = seen(id)?
-        assert e.workflow_id == "ship" && e.params == "{\"n\":1}" && e.context == "{\"user\":\"u1\"}"
+        assert e.workflow_id == "ship"
+        assert e.details is .Some(d) && d.params == "{\"n\":1}" && d.context == "{\"user\":\"u1\"}"
         assert e.parent == .Some(Parent { execution_id: "root", position: "0", detached: false })
         assert seen("root")?.parent.is_none()
 

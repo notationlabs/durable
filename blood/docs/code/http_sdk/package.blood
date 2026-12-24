@@ -6,4 +6,5 @@ Package {
         Dep { name: "executions", caps: [.Clock] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
+    test_deps: [Dep { name: "durable_sqlite", caps: [.Clock, .Fs, .Stdio] }]
 }

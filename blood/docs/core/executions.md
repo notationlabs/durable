@@ -115,30 +115,7 @@ let message = try {
 The second trigger fails with this message:
 
 ```blood [executions_tests.blood]
-        assert message == "EXECUTION_ID_CONFLICT: Execution \"export:acme:2026-11\" already exists"
-    }
-}
-
-test "exports are listed from the newest, and a failure has its name" {
-    provide { std.sys.Clock.Fixed, Runtime } {
-        let _ = start_export("acme", "2026-11")?
-        let big = start_export("big", "2026-11")?
-        let late = start_export("late", "2026-11")?
-        let _ = cancel_export(late)?
-        run_all()?
-        assert [e.execution_id.clone() for e in list_exports()?] == [late.clone(), big.clone(), "export:acme:2026-11"]
-        assert [e.execution_id.clone() for e in failed_exports()?] == [big.clone()]
-        assert get_export(big)? is .Failed("QuotaExceeded") && get_export(late)? is .Cancelled
-    }
-}
-
-test "a wait ends when the export has" {
-    provide { std.sys.Clock.Live, std.tasks.PoolTasks, Runtime } {
-        let id = start_export("acme", "2026-11")?
-        run_all()?
-        assert is_exported(id)? && !is_exported("nobody")?
-    }
-}
+assert message == "EXECUTION_ID_CONFLICT: Execution \"export:acme:2026-11\" already exists"
 ```
 
 ::
@@ -182,10 +159,11 @@ The order of the keys in `params` doesn't matter, and Durable doesn't compare th
 | `cancellation` | The request to [cancel](./cancellation.md) it |
 | `workflow_version` | The [version](./replay-stability.md#workflow-versions) that it started with |
 | `divergence` | Why it is [parked](./replay-stability.md#divergence) |
+| `details` | The params, the context, and the number of deliveries that failed |
 
 `outcome` contains JSON. `export_report.result(outcome)?` turns it into the result or the failure of the workflow, with their types. `get_export` above handles every way in which the export can end.
 
-Unlike the view in TypeScript, `Execution` also contains the params and the context. The HTTP routes leave them out.
+The HTTP routes leave the params and the context out, because users could see data in them that isn't for them. `details` is therefore `.None` for an execution that was read over HTTP. The view in TypeScript never has them.
 
 ## Waiting for an outcome
 
@@ -286,4 +264,17 @@ pub fn failed_exports() -> Vec<durable.Execution> needs { durable.Executions } f
 
 ## Code that works locally and over HTTP
 
-In TypeScript, the local SDK and the HTTP SDK have the same interface. In Blood, `durable.Executions` and `durable_http.Client` have similar operations and different types, so a function can't accept both.
+A function that needs `durable.Executions` doesn't know where the executions are:
+
+```blood [export_queries.blood]
+/// Cancels the export unless it has ended, and returns how it is now.
+pub fn cancel_if_active(
+    execution_id: str,
+) -> Option<durable.Execution> needs { durable.Executions } fails { durable.ExecutionPruned, durable.Infrastructure } {
+    let execution = durable.Executions.poll(execution_id)? ?? return .None
+    if execution.status.is_terminal() { return .Some(execution) }
+    durable.Executions.cancel(execution_id, .{ reason: .Some("aborted by operator") })?
+}
+```
+
+The layer that the program provides decides this. `durable.Stored` reads the database, and [`durable_http.Remote(client)`](./http-sdk.md#code-that-works-locally-and-over-http) sends requests to a server. In TypeScript, such a function takes an SDK as `ExecutionObserver & ExecutionControl`.

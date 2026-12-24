@@ -7,8 +7,8 @@ namespace durable_http
 ///
 /// ```blood
 /// let client = durable_http.Client.new("https://durable.example.com/durable").with_bearer(token)
-/// let ack = client.trigger(.{ workflow_id: "export-report", params: .Some(std.json.encode(params)) })?
-/// let url: str = client.wait_for_result<str>(ack.execution_id())?
+/// let ack = client.trigger(.{ workflow_id: "export-report", params: export_report.params("acct-1") })?
+/// let url: str = client.wait_for_result<str>(ack.execution_id)?
 /// ```
 pub struct Client {
     priv url: str
@@ -49,193 +49,164 @@ pub struct Unreachable {
     pub message: str
 }
 
-/// `list` was called with a request that the server refused.
-@derive(Eq, std.Show)
-pub struct BadListRequest {
-    pub message: str
-}
-
-/// The execution failed. `decode` reads the workflow's own failure.
-@derive(Eq)
-pub struct ExecutionFailed {
-    pub failure: durable.Failure
-}
-
-@derive(Eq, std.Show)
-pub struct ExecutionCancelled {
-    pub reason: Option<str>
-    /// The execution where the cancellation began, when it came from a parent.
-    pub source: Option<str>
-}
-
-/// The execution ended, and its outcome is no longer kept.
-@derive(Eq)
-pub struct ExecutionPruned {
-    pub tombstone: Tombstone
-}
-
-/// Reads the failure as `E`, if it has that name and shape.
-pub fn ExecutionFailed.decode<E: std.Json>(f: ExecutionFailed, name: str) -> Option<E> {
-    if f.failure.name != name { return .None }
-    try std.json.decode<E>(f.failure.value)
-}
-
-pub fn Admitted.execution_id(a: Admitted) -> str {
-    match a {
-        .Accepted { execution_id } => execution_id.clone(),
-        .Existing { execution_id } => execution_id.clone(),
-    }
-}
-
-pub struct ListRequest {
-    pub workflow_id: Option<str> = .None
-    pub status: Option<StatusFilter> = .None
-    pub diverged: Option<bool> = .None
-    /// From the page before.
-    pub cursor: Option<str> = .None
-    pub limit: Option<u64> = .None
-}
-
-pub struct ViewPage {
-    pub executions: Vec<View>
-    /// Present when there may be more executions.
-    pub cursor: Option<str>
-}
+/// No execution has this ID.
+@derive(Copy, Eq)
+pub struct UnknownExecution {}
 
 /// Admits an execution. It returns before the workflow runs.
 pub fn Client.trigger(
     c: Client,
-    request: Admission,
-) -> Admitted needs { http.Client } fails { Rejected, RouteError, BadResponse, Unreachable } {
+    request: durable.Trigger,
+) -> durable.TriggerAck needs { http.Client } fails { durable.TriggerError, RouteError, BadResponse, Unreachable } {
     let body = trigger_json(request) catch {
-        BadWire { message } => fail Rejected { code: .InvalidEvent, message },
+        BadWire { message } => fail durable.TriggerError { code: .InvalidExecutionEvent, message },
     }
     let response = send(c, "trigger", body)?
     if !response.is_ok() {
         let error = route_error(response)
-        if rejection_of(error.code.clone() ?? "") is .Some(code) {
-            fail Rejected { code, message: error.message.clone() }
+        if durable.TriggerErrorCode.parse(error.code.clone() ?? "") is .Some(code) {
+            fail durable.TriggerError { code, message: error.message.clone() }
         }
         fail error
     }
     let ack = read_response(response)?
-    let execution_id = text_in(ack, "executionId")?
-    if text_in(ack, "status")? == "existing" { .Existing { execution_id } } else { .Accepted { execution_id } }
+    durable.TriggerAck {
+        execution_id: text_in(ack, "executionId")?,
+        existing: text_in(ack, "status")? == "existing",
+    }
 }
 
-/// The current view, or `.None` for an unknown ID.
+/// The execution as it is now, without its `details`, or `.None` for an unknown ID.
 pub fn Client.poll(
     c: Client,
     execution_id: str,
-) -> Option<View> needs { http.Client } fails { RouteError, BadResponse, Unreachable } {
+) -> Option<durable.Execution> needs { http.Client } fails { durable.ExecutionPruned, RouteError, BadResponse, Unreachable } {
     let value = observe(c, "poll", id_json(execution_id))? ?? return .None
-    .Some(read_view(value)?)
+    .Some(live(read_view(value)?)?)
 }
 
-/// Waits for an outcome, for up to `timeout` milliseconds, or without a limit. It
-/// is `.None` for an unknown ID. The server ends each request after its
-/// `max_wait`, so this repeats them. Cancelling the task ends the wait.
+/// Waits for an outcome, for up to `timeout` milliseconds, or without a limit. If the
+/// time is over, the execution that it returns isn't terminal. It is `.None` for an
+/// unknown ID.
+///
+/// The server ends each request after its `max_wait`, so this repeats them. Cancelling
+/// the task ends the wait.
 pub fn Client.wait(
     c: Client,
     execution_id: str,
     timeout: Option<u64>,
-) -> Option<WaitResult> needs { http.Client, std.sys.Clock } fails { RouteError, BadResponse, Unreachable } {
+) -> Option<durable.Execution> needs { http.Client, std.sys.Clock } fails { durable.ExecutionPruned, RouteError, BadResponse, Unreachable } {
     let start = std.sys.Clock.now()
     loop {
-        let m: Vec<Member> = []
-        add_text(mut m, "executionId", execution_id)
         let remaining: Option<u64> = .None
         if timeout is .Some(limit) {
-            let passed = (std.sys.Clock.now() - start) / 1_000_000
-            let left = if passed < limit { limit - passed } else { 0 }
-            remaining = .Some(left)
-            add(mut m, "timeout", "$left")
+            remaining = .Some(limit - std.num.min(limit, (std.sys.Clock.now() - start) / 1_000_000))
         }
-        let value = observe(c, "wait", object(move m))? ?? return .None
-        if text_in(value, "status")? != "timed-out" {
-            return .Some(.Ended(read_view(value)?))
-        }
-        if remaining == .Some(0) {
-            let execution = value.get_view("execution") ?? fail missing("execution")
-            return .Some(.TimedOut(read_execution(execution)?))
+        let execution = wait_once(c, execution_id, remaining)? ?? return .None
+        if execution.status.is_terminal() || remaining == .Some(0) {
+            return .Some(execution)
         }
     }
 }
 
-/// Waits without a limit, and reads the result as `T`.
+/// Sends one `/wait`, which the server can end before `timeout`.
+priv fn wait_once(
+    c: Client,
+    execution_id: str,
+    timeout: Option<u64>,
+) -> Option<durable.Execution> needs { http.Client } fails { durable.ExecutionPruned, RouteError, BadResponse, Unreachable } {
+    let m: Vec<Member> = []
+    add_text(mut m, "executionId", execution_id)
+    add_optional_number(mut m, "timeout", timeout)
+    let value = observe(c, "wait", object(move m))? ?? return .None
+    if text_in(value, "status")? == "timed-out" {
+        let execution = value.get_view("execution") ?? fail missing("execution")
+        return .Some(read_execution(execution)?)
+    }
+    .Some(live(read_view(value)?)?)
+}
+
+/// Waits without a limit, and reads the result as `T`. It never raises
+/// `durable.NoResult.Unfinished`.
+///
+/// A program that has the workflow can pass the outcome of `wait` to `<fn>.result`
+/// instead, which also raises the workflow's own failures.
 pub fn Client.wait_for_result<T: std.Json>(
     c: Client,
     execution_id: str,
 ) -> T needs { http.Client, std.sys.Clock } fails {
-    ExecutionFailed,
-    ExecutionCancelled,
-    ExecutionPruned,
+    durable.NoResult,
+    durable.ExecutionPruned,
     UnknownExecution,
     RouteError,
     BadResponse,
     Unreachable,
 } {
-    let result = c.wait(execution_id, .None)? ?? fail UnknownExecution {}
-    match move result {
-        .TimedOut(_) => fail missing("outcome"),
-        .Ended(view) => match move view {
-            .Pruned(tombstone) => fail ExecutionPruned { tombstone },
-            .Live(execution) => match execution.state {
-                .Completed { result: json } => std.json.decode<T>(json.clone() ?? "null") catch {
-                    bad => fail BadResponse { message: "the result has another type: ${bad.format()}" },
-                },
-                .Failed { failure } => fail ExecutionFailed { failure: failure.clone() },
-                .Cancelled { reason, source } => fail ExecutionCancelled { reason: reason.clone(), source: source.clone() },
-                _ => fail missing("outcome"),
-            },
+    let execution = c.wait(execution_id, .None)? ?? fail UnknownExecution {}
+    match execution.outcome {
+        .Some(.Completed(result)) => std.json.decode<T>(if result.is_empty() { "null" } else { result.clone() }) catch {
+            bad => fail BadResponse { message: "the result has another type: ${bad.format()}" },
         },
+        .Some(.Failed(failure)) => fail durable.NoResult.Failed(failure.clone()),
+        .Some(.Cancelled { reason, source }) => fail durable.NoResult.Cancelled { reason: reason.clone(), source: source.clone() },
+        _ => fail missing("outcome"),
     }
 }
 
-/// Lists executions, newest first. Pruned executions are left out, unless `status`
-/// asks for them.
+/// Lists executions, newest first. Pruned executions are left out.
 pub fn Client.list(
     c: Client,
-    request: ListRequest,
-) -> ViewPage needs { http.Client } fails { BadListRequest, RouteError, BadResponse, Unreachable } {
-    let response = send(c, "list", list_json(request))?
-    if !response.is_ok() {
-        let error = route_error(response)
-        if error.code == .Some("INVALID_LIST_REQUEST") { fail BadListRequest { message: error.message.clone() } }
-        fail error
+    request: durable.ListRequest,
+) -> durable.ExecutionPage needs { http.Client } fails { durable.ListRequestError, RouteError, BadResponse, Unreachable } {
+    let m: Vec<Member> = []
+    add_optional_text(mut m, "workflowId", request.workflow_id)
+    if request.status is .Some(status) { add_text(mut m, "status", status.as_str()) }
+    if request.diverged is .Some(diverged) { add(mut m, "diverged", std.json.encode(diverged)) }
+    let (views, cursor) = list_views(c, move m, request.cursor, request.limit)?
+    let executions: Vec<durable.Execution> = []
+    for view in move views {
+        executions.push(live(move view) catch { durable.ExecutionPruned { .. } => fail missing("executions") })
     }
-    let value = read_response(response)?
-    let found = value.get_view("executions") ?? fail missing("executions")
-    let executions: Vec<View> = []
-    if found is .List { items } {
-        for i in 0..items.len() {
-            executions.push(read_view(items.get(i))?)
-        }
-    } else {
-        fail missing("executions")
-    }
-    ViewPage { executions, cursor: optional_text_in(value, "cursor") }
+    durable.ExecutionPage { executions, cursor }
 }
 
-/// Requests a cancellation, and doesn't wait for the workflow to stop. With
-/// `force`, the execution ends at once and no more workflow code runs. It is
-/// `.None` for an unknown ID.
+/// Lists the tombstones of pruned executions, in the same order as `list`.
+pub fn Client.list_pruned(
+    c: Client,
+    request: durable.PrunedRequest,
+) -> durable.PrunedPage needs { http.Client } fails { durable.ListRequestError, RouteError, BadResponse, Unreachable } {
+    let m: Vec<Member> = []
+    add_optional_text(mut m, "workflowId", request.workflow_id)
+    add_text(mut m, "status", "pruned")
+    let (views, cursor) = list_views(c, move m, request.cursor, request.limit)?
+    let executions: Vec<durable.Tombstone> = []
+    for view in move views {
+        match move view {
+            .Pruned(tombstone) => executions.push(move tombstone),
+            .Live(_) => fail missing("executions"),
+        }
+    }
+    durable.PrunedPage { executions, cursor }
+}
+
+/// Requests a cancellation, and doesn't wait for the workflow to stop. The execution
+/// that it returns is terminal if it has ended. With `force` it ends at once, and no
+/// more workflow code runs. It is `.None` for an unknown ID.
 pub fn Client.cancel(
     c: Client,
     execution_id: str,
-    reason: Option<str> = .None,
-    force: bool = false,
-) -> Option<CancelResult> needs { http.Client } fails { RouteError, BadResponse, Unreachable } {
+    options: durable.CancelOptions,
+) -> Option<durable.Execution> needs { http.Client } fails { durable.ExecutionPruned, RouteError, BadResponse, Unreachable } {
     let m: Vec<Member> = []
     add_text(mut m, "executionId", execution_id)
-    add_optional_text(mut m, "reason", reason)
-    add(mut m, "force", std.json.encode(force))
+    add_optional_text(mut m, "reason", options.reason)
+    add(mut m, "force", std.json.encode(options.force))
     let value = observe(c, "cancel", object(move m))? ?? return .None
     if text_in(value, "status")? == "requested" {
         let execution = value.get_view("execution") ?? fail missing("execution")
-        return .Some(.Requested(read_execution(execution)?))
+        return .Some(read_execution(execution)?)
     }
-    .Some(.Ended(read_view(value)?))
+    .Some(live(read_view(value)?)?)
 }
 
 /// Removes a divergence, so that the execution runs again on the code that is
@@ -254,34 +225,46 @@ priv fn id_json(execution_id: str) -> str {
     object(move m)
 }
 
-priv fn trigger_json(request: Admission) -> str fails { BadWire } {
+priv fn trigger_json(request: durable.Trigger) -> str fails { BadWire } {
     let m: Vec<Member> = []
     add_text(mut m, "workflowId", request.workflow_id)
     add_optional_text(mut m, "executionId", request.execution_id)
-    if request.params is .Some(params) { add(mut m, "params", to_wire(params)?) }
-    let context: Vec<Member> = []
-    for entry in request.context.entries() {
-        add(mut context, entry.key, to_wire(entry.json)?)
-    }
-    if context.len() > 0 { add(mut m, "context", tagged_if_ambiguous(move context)) }
+    add(mut m, "params", to_wire(request.params)?)
+    if request.context != "{}" { add(mut m, "context", to_wire(request.context)?) }
     if request.idempotent { add(mut m, "idempotent", "true") }
     object(move m)
 }
 
-priv fn list_json(request: ListRequest) -> str {
-    let m: Vec<Member> = []
-    add_optional_text(mut m, "workflowId", request.workflow_id)
-    if request.status is .Some(filter) {
-        let name = match filter {
-            .Is(status) => status_name(status),
-            .Pruned => "pruned",
-        }
-        add_text(mut m, "status", name)
+priv fn live(move view: View) -> durable.Execution fails { durable.ExecutionPruned } {
+    match move view {
+        .Live(execution) => move execution,
+        .Pruned(tombstone) => fail durable.ExecutionPruned { tombstone },
     }
-    if request.diverged is .Some(diverged) { add(mut m, "diverged", std.json.encode(diverged)) }
-    add_optional_text(mut m, "cursor", request.cursor)
-    add_optional_number(mut m, "limit", request.limit)
-    object(move m)
+}
+
+/// Sends `/list` with the filters in `m`. It returns the page and its cursor.
+priv fn list_views(
+    c: Client,
+    move m: Vec<Member>,
+    cursor: Option<str>,
+    limit: u64,
+) -> (Vec<View>, Option<str>) needs { http.Client } fails { durable.ListRequestError, RouteError, BadResponse, Unreachable } {
+    add_optional_text(mut m, "cursor", cursor)
+    add(mut m, "limit", "$limit")
+    let response = send(c, "list", object(move m))?
+    if !response.is_ok() {
+        let error = route_error(response)
+        if error.code == .Some("INVALID_LIST_REQUEST") { fail durable.ListRequestError { message: error.message.clone() } }
+        fail error
+    }
+    let value = read_response(response)?
+    let found = value.get_view("executions") ?? fail missing("executions")
+    let .List { items } = found else { fail missing("executions") }
+    let views: Vec<View> = []
+    for i in 0..items.len() {
+        views.push(read_view(items.get(i))?)
+    }
+    (move views, optional_text_in(value, "cursor"))
 }
 
 /// Longer than a server holds a wait. These are the limits of `fetch` in Node.

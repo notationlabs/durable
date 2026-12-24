@@ -126,6 +126,13 @@ pub enum NoResult {
     Unfinished
 }
 
+/// Reads the failure as `E`, if it has that name and shape. `<fn>.result` does this
+/// for the failures of a workflow, so use it if the program has the workflow.
+pub fn Failure.decode<E: std.Json>(f: Failure, name: str) -> Option<E> {
+    if f.name != name { return .None }
+    try std.json.decode<E>(f.value)
+}
+
 /// The record of a finished execution.
 pub fn outcome_record(outcome: RunOutcome) -> str fails { NoResult } {
     match outcome {

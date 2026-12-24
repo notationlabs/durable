@@ -6,19 +6,15 @@ pub fn wait_for_export(
     execution_id: str,
 ) -> str needs { http.Client, std.sys.Clock } {
     try {
-        client.wait_for_result<str>(execution_id)?
+        let execution = client.wait(execution_id, .Some(60_000))? ?? return "There is no such export"
+        let outcome = execution.outcome ?? return "The export needs more time"
+        executions.export_report.result(outcome)?
     } catch {
-        durable_http.ExecutionFailed { failure } => {
-            let e = durable_http.ExecutionFailed { failure }
-            if e.decode<executions.QuotaExceeded>("QuotaExceeded") is .Some(quota) {
-                "You can export ${quota.limit} reports a month"
-            } else {
-                "The export failed: ${e.failure.name}"
-            }
-        },
-        durable_http.ExecutionCancelled { .. } => "The export was cancelled",
-        durable_http.ExecutionPruned { .. } => "The export is too old",
-        durable_http.UnknownExecution {} => "There is no such export",
+        executions.QuotaExceeded { limit } => "You can export $limit reports a month",
+        durable.NoResult.Failed(failure) => "The export failed: ${failure.name}",
+        durable.NoResult.Cancelled { .. } => "The export was cancelled",
+        durable.NoResult.Unfinished => "The export needs more time",
+        durable.ExecutionPruned { .. } => "The export is too old",
         durable_http.RouteError { status, .. } => if status == 401 { "Your session has expired" } else { "HTTP $status" },
         durable_http.BadResponse { message } => message.clone(),
         durable_http.Unreachable { message } => message.clone(),

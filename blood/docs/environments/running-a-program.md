@@ -86,7 +86,6 @@ priv fn listen(
             durable_sqlite.File(file, .{}),
             durable.Clock.System,
             durable.Stored,
-            durable_server.Runtime,
             durable_http.Trigger.Admit,
             Everybody,
         } {
@@ -98,12 +97,6 @@ priv fn listen(
             } catch {
                 durable_http.BadRouteOptions { message } => message.clone(),
                 std.sys.IoError { path, .. } => "I/O error: $path",
-                http.RouteConflict.Duplicate { .. }
-                    | http.RouteConflict.AmbiguousParam { .. }
-                    | http.RouteConflict.AmbiguousAffix { .. }
-                    | http.RouteConflict.DuplicateRouteId { .. }
-                    | http.RouteConflict.InvalidPattern { .. }
-                    | http.RouteConflict.BacktrackLimitExceeded { .. } => "the routes don't fit together",
             }
             if !served.is_empty() {
                 return served

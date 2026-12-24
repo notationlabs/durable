@@ -1,0 +1,25 @@
+namespace durable
+
+// The context of an execution is a JSON object. The app chooses the names in it.
+
+/// Sets a text in the context, and replaces an earlier value with the same name. The
+/// workflow reads it with `Step.event().text(name)`.
+pub fn Trigger.set_context(mut t: Trigger, name: str, text: str) {
+    let context = std.json.object()
+    if (try std.json.Value.parse(t.context)).ok() is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            if keys.get(i) != name { context.push(keys.get(i), values.get(i).clone()) }
+        }
+    }
+    context.push(name, .Str(text.clone()))
+    t.context = std.json.ObjectBuilder.finish(move context).encode()
+}
+
+/// The text called `name` in the context, or `.None` if there isn't one.
+pub fn ExecutionDetails.text(d: ExecutionDetails, name: str) -> Option<str> {
+    context_text(d.context, name)
+}
+
+priv fn context_text(context: str, name: str) -> Option<str> {
+    try { std.json.Cursor.new(std.bytes.of_str(context)).opt_str(name)? } catch { std.json.Bad { .. } => .None }
+}

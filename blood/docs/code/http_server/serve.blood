@@ -9,9 +9,8 @@ pub fn serve(port: u16) needs {
     std.sys.Clock,
     std.sys.Stdio,
     std.Log,
-} fails { durable_http.BadRouteOptions, std.sys.IoError, http.RouteConflict } {
+} fails { durable_http.BadRouteOptions, std.sys.IoError } {
     provide {
-        durable_server.Runtime,
         durable_http.Trigger.Admit,
         RequireUser,
         OwnExecutionsOnly,

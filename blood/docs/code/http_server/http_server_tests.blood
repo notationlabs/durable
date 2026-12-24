@@ -26,7 +26,6 @@ test "users see only their own executions" {
         durable.Clock.Manual,
         durable.Stored,
         Sessions.Fake,
-        durable_server.Runtime,
         durable_http.Trigger.Admit,
         RequireUser,
         OwnExecutionsOnly,

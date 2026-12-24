@@ -43,8 +43,7 @@ pub struct Event {
 
 /// The text called `name` in the context, or `.None` if there isn't one.
 pub fn Event.text(e: Event, name: str) -> Option<str> {
-    let context = std.json.Cursor.new(std.bytes.of_str(e.context))
-    try { context.opt_str(name)? } catch { std.json.Bad { .. } => .None }
+    context_text(e.context, name)
 }
 
 /// A step that has no result yet.
