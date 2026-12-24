@@ -81,6 +81,18 @@ pub enum Wake {
     Never
 }
 
+/// The last time that a database can store, because its integers are signed.
+priv const LAST_TIME: u64 = 9_223_372_036_854_775_807
+
+/// The time to record. One that is too far away for that becomes the last time.
+fn Wake.time(wake: Wake, now: u64) -> Option<u64> {
+    match wake {
+        .At(at) => .Some(std.num.min(at, LAST_TIME)),
+        .After(ms) => .Some(if ms < LAST_TIME - now { now + ms } else { LAST_TIME }),
+        .Never => .None,
+    }
+}
+
 /// The record of an attempt that a kind of step stores itself, in one write with
 /// tables of its own.
 pub struct Attempt {
@@ -185,6 +197,10 @@ pub shareable service Step {
     fn branch_returned(mut group: Group, branch: u64) -> bool fails { Stopped }
     /// Takes in that the branch raised a failure or `Stopped`.
     fn branch_raised(mut group: Group, branch: u64)
+    /// Says that the workflow needs the value of a node, and that the node has none
+    /// yet. `group` is the position of its graph. If this is in another node of the
+    /// graph, that one waits.
+    fn await_node(group: str)
     /// Ends the step after all of its branches returned or were skipped.
     fn close_group(mut group: Group) fails { Stopped }
     /// Says what a failure or a `Stopped` that leaves the step means for the
@@ -262,7 +278,8 @@ priv struct Run {
     priv returns: u64 = 0
     /// The call that this run is for. It does no other work.
     priv only: Option<Plan> = .None
-    priv made: bool = false
+    /// Whether it got to that call. The call isn't made if the worker has to stop.
+    priv reached: bool = false
     priv ended: Option<Ending> = .None
 }
 
@@ -389,7 +406,7 @@ priv fn Replay.set_waiting(mut r: Replay, why: Wait) {
         return
     }
     r.run.ended = .Some(match why {
-        .Until(at) => .Waiting(at),
+        .Until(at) | .Blocked { wake_at: at, .. } => .Waiting(at),
         .Call => .Calling,
         _ => .Again,
     })
@@ -493,8 +510,14 @@ priv fn Replay.begin(mut r: Replay, now: u64, kind: str, request: str, has_branc
         let message = "Step $position would run `${named(kind, request)}` in a branch that had finished"
         r.diverge(now, NONDETERMINISTIC_REPLAY, .Some(position.clone()), message)?
     }
-    if r.run.only is .Some(plan) && plan.position != position && !(has_branches && plan.position.starts_with("$position.")) {
-        r.run_again()?
+    if r.run.only is .Some(plan) {
+        // A node that depends on what `Node.get` returned can ask for something else if
+        // that node was left out.
+        let is_it = plan.position == position && plan.request == request
+        if !is_it && !(has_branches && plan.position.starts_with("$position.")) {
+            r.run_again()?
+        }
+        r.run.reached = is_it
     }
     // Steps in branches are only checked when the run ends, because the
     // branches don't run in the order in which their steps were recorded.
@@ -630,16 +653,7 @@ pub const VERSION_AFTER_STEP: str = "VERSION_AFTER_STEP"
 
 
 priv fn Replay.before_call(mut r: Replay, step: OpenStep) fails { Stopped } {
-    if r.run.only is .Some(plan) {
-        // A node that depends on what `Node.get` returned can ask for something else if
-        // that node was left out.
-        if plan.request != step.request {
-            r.run_again()?
-        }
-        r.run.made = true
-        return
-    }
-    if r.threads == 0 || r.run.scopes.len() == 1 {
+    if r.run.only.is_some() || r.threads == 0 || r.run.scopes.len() == 1 {
         return
     }
     // Another thread can have recorded the step since this run asked for it. The next
@@ -904,9 +918,9 @@ priv fn Replay.branch_raised(mut r: Replay, mut g: Group, branch: u64) -> Option
         // A graph can't go past a node that raised `Stopped`, so the next run
         // skips the node.
         if g.combinator is .Graph {
-            // A call that returned during this run can have made room for the node,
-            // so the next run tries it again.
-            if !(why is .Turn) && !(why is .Call && r.returns != r.run.returns) {
+            // A call that returned during this run can have made room for the node, or
+            // have the value that it needs, so the next run tries it again.
+            if !(why is .Turn) && !(why is .Call | .Blocked { .. } && r.returns != r.run.returns) {
                 r.progress.skipped.push(Skipped { prefix: g.prefix(branch), why })
             }
             g.again = true
@@ -920,6 +934,13 @@ priv fn Replay.branch_raised(mut r: Replay, mut g: Group, branch: u64) -> Option
         return .None
     }
     .Some(r.decide(mut g, .Failed, branch))
+}
+
+priv fn Replay.await_node(mut r: Replay, group: str) {
+    let i = r.run.scopes.len() - 1
+    if r.run.scopes[i].prefix.starts_with("$group.") && r.run.scopes[i].waits.is_none() {
+        r.set_waiting(.Blocked { waits: false, wake_at: .None })
+    }
 }
 
 /// Decides a combinator that waited for all of its branches, because the execution
@@ -1004,7 +1025,7 @@ priv fn Replay.interrupt_group(mut r: Replay, mut g: Group) -> Option<str> {
     if g.is_ending && r.decide_ending(mut g) is .Some(decision) {
         return .Some(decision)
     }
-    r.set_waiting(if g.calls { .Call } else { .Until(g.wake_at) })
+    r.set_waiting(g.why_waiting())
     .None
 }
 
@@ -1059,7 +1080,9 @@ priv fn Replay.end_turn(mut r: Replay, now: u64, turn: u64, record: str) -> Turn
         }
     } else if r.run.only is .Some(plan) {
         let position = plan.position.clone()
-        if !r.run.made && !(ending is .Diverged(_)) && r.is_undecided(position) {
+        // If the delivery is over, that is why this run stopped early.
+        let is_over = r.fatal.is_some() || r.concluded.is_some()
+        if !r.run.reached && !is_over && r.is_undecided(position) {
             let message = "Replay did not reach step $position again"
             // The next turn 0 finds the call again, and then plans a run with every node.
             if plan.needed.is_some() {
@@ -1197,11 +1220,7 @@ pub layer Step.Live: Step needs { Heap, Clock } {
     }
 
     fn hold(step: OpenStep, state_now: str, wake: Wake) fails { Stopped } {
-        let wake_at: Option<u64> = match wake {
-            .At(at) => .Some(at),
-            .After(ms) => .Some(Clock.now() + ms),
-            .Never => .None,
-        }
+        let wake_at = wake.time(Clock.now())
         write_attempt(state, step, .Waits, state_now, wake_at)?
         std.sync.Shared.with_mutex(state) { mut r =>
             r.focus()
@@ -1328,6 +1347,13 @@ pub layer Step.Live: Step needs { Heap, Clock } {
                 // `write_attempt` has stored why the delivery ends.
                 return
             }
+        }
+    }
+
+    fn await_node(group: str) {
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.await_node(group)
         }
     }
 
