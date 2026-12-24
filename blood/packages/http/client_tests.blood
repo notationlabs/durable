@@ -1,0 +1,331 @@
+namespace durable_http
+
+// The client against the routes, over a real socket. probes/http checks both
+// against the TypeScript library.
+
+@derive(Copy, std.Json, Eq, std.Show)
+priv struct Receipt {
+    total: u64
+}
+
+@derive(std.Json, Eq, std.Show)
+priv struct Declined {
+    code: str
+    pence: u64
+}
+
+priv fn fetch_config() -> http.ClientFetchConfig {
+    http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+}
+
+/// Serves until the handle in `ready` is shut down. It closes `ready` if the server
+/// doesn't start.
+priv fn run_server(options: RouteOptions, ready: std.sync.Channel<http.ServerHandle>) needs {
+    Executions,
+    Trigger,
+    Observation,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.Log,
+} {
+    serve(options, http.ServerConfig { drain_ms: 200 }) { handle =>
+        match ready.send(handle.share()) {
+            .Ok(_) => {},
+            .Err(.Closed { item }) => item.release(),
+            .Err(.Full { item }) => item.release(),
+        }
+    } catch {
+        BadRouteOptions { message } => std.Log.error(message),
+        std.sys.IoError { path, .. } => std.Log.error(path),
+        e => std.Log.error("$e"),
+    }
+    std.sync.Channel.close(ready)
+}
+
+priv fn client_of(handle: http.ServerHandle, options: RouteOptions) -> Client {
+    Client.new("http://127.0.0.1:${handle.port()}${options.base_path}")
+}
+
+priv fn sleep_ms(ms: i64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms))
+}
+
+priv fn complete_later(id: str, ms: i64) needs { MemoryControl, std.sys.Clock } {
+    sleep_ms(ms)
+    MemoryControl.set_state(id, .Completed { result: .Some("{\"total\":7}") })
+}
+
+pub bundle Net = {
+    std.sys.Host,
+    http.LiteralLookup,
+    std.tasks.PoolTasks,
+    std.Log.Null,
+}
+
+test "the client starts, reads, lists and cancels executions" {
+    provide { Net, http.ClientFetch(fetch_config()), Executions.Memory, Trigger.Admit, Observation.Open } {
+        let options = RouteOptions { base_path: "/durable" }
+        let ready: std.sync.Channel<http.ServerHandle> = std.sync.Channel.new(1)
+        defer std.sync.Channel.close_drain(move ready) { move left => left.release() }
+        scope {
+            let server = fork { run_server(options, ready) }
+            defer std.tasks.Task.cancel(move server)
+            let handle = ready.recv()?
+            defer {
+                handle.shutdown()
+                handle.release()
+            }
+            let client = client_of(handle, options)
+            let context = Context.new()
+            context.set_text("userId", "ada")
+            let order = Admission {
+                execution_id: .Some("order-42"),
+                workflow_id: "charge-order",
+                params: .Some("{\"pence\":18446744073709551615}"),
+                context,
+                idempotent: true,
+            }
+            assert client.trigger(order)? == Admitted.Accepted { execution_id: "order-42" }
+            assert client.trigger(order)? == Admitted.Existing { execution_id: "order-42" }
+            let found = Executions.get("order-42")?
+            assert found is .Some(.Live(record))
+                && record.params == order.params
+                && record.context == order.context
+
+            let conflict: Option<RejectionCode> = try { client.trigger(Admission { workflow_id: "other", ..order })?; .None } catch {
+                Rejected { code, .. } => .Some(code),
+                _ => ?,
+            }
+            assert conflict == .Some(RejectionCode.RequestMismatch)
+
+            assert client.poll("order-42")? is .Some(.Live(execution)) && execution.state == .Admitted
+            assert client.poll("unknown")? is .None
+
+            let page = client.list(ListRequest { limit: .Some(1) })?
+            assert page.executions.len() == 1 && page.cursor is .None
+            let bad = try { client.list(ListRequest { limit: .Some(0) })?; false } catch {
+                BadListRequest { .. } => true,
+                _ => ?,
+            }
+            assert bad
+
+            assert client.clear_divergence("order-42")? == .Some(false)
+            assert client.clear_divergence("unknown")? == .None
+            assert client.cancel("order-42", .Some("abandoned"))? is .Some(.Requested(asked))
+                && asked.cancellation is .Some(request)
+                && request.reason == .Some("abandoned")
+            assert client.cancel("order-42", .None, true)? is .Some(.Ended(.Live(ended)))
+                && ended.state == .Cancelled { reason: .Some("abandoned"), source: .None }
+            assert client.cancel("unknown")? is .None
+        }
+    }
+}
+
+test "wait_for_result reads the result, and raises each other outcome" {
+    provide { Net, http.ClientFetch(fetch_config()), Executions.Memory, Trigger.Admit, Observation.Open } {
+        let options = RouteOptions {}
+        let ready: std.sync.Channel<http.ServerHandle> = std.sync.Channel.new(1)
+        defer std.sync.Channel.close_drain(move ready) { move left => left.release() }
+        scope {
+            let server = fork { run_server(options, ready) }
+            defer std.tasks.Task.cancel(move server)
+            let handle = ready.recv()?
+            defer {
+                handle.shutdown()
+                handle.release()
+            }
+            let client = client_of(handle, options)
+            for id in ["done", "failed", "cancelled", "pruned"] {
+                client.trigger(Admission { workflow_id: "w", execution_id: .Some(id.clone()) })?
+            }
+            MemoryControl.set_state("done", .Completed { result: .Some("{\"total\":9007199254740993}") })
+            assert client.wait_for_result<Receipt>("done")? == Receipt { total: 9_007_199_254_740_993 }
+
+            let failure = durable.Failure { name: "Declined", value: "{\"code\":\"CARD_DECLINED\",\"pence\":1200}" }
+            MemoryControl.set_state("failed", .Failed { failure })
+            let declined: Option<Declined> = try { client.wait_for_result<Receipt>("failed")?; .None } catch {
+                ExecutionFailed { failure } => ExecutionFailed { failure: failure.clone() }.decode<Declined>("Declined"),
+                _ => ?,
+            }
+            assert declined == .Some(Declined { code: "CARD_DECLINED", pence: 1200 })
+
+            MemoryControl.set_state("cancelled", .Cancelled { reason: .Some("late"), source: .Some("parent") })
+            let cancelled: Option<(Option<str>, Option<str>)> = try { client.wait_for_result<Receipt>("cancelled")?; .None } catch {
+                ExecutionCancelled { reason, source } => .Some((reason.clone(), source.clone())),
+                _ => ?,
+            }
+            assert cancelled == .Some((Option.Some("late"), Option.Some("parent")))
+
+            MemoryControl.set_state("pruned", .Completed { result: .None })
+            MemoryControl.prune("pruned")
+            let pruned = try { client.wait_for_result<Receipt>("pruned")?; false } catch {
+                ExecutionPruned { tombstone } => tombstone.terminal_status == .Completed,
+                _ => ?,
+            }
+            assert pruned
+
+            let unknown = try { client.wait_for_result<Receipt>("unknown")?; false } catch {
+                UnknownExecution {} => true,
+                _ => ?,
+            }
+            assert unknown
+        }
+    }
+}
+
+test "a wait outlasts max_wait, and other requests are answered meanwhile" {
+    provide { Net, http.ClientFetch(fetch_config()), Executions.Memory, Trigger.Admit, Observation.Open } {
+        let options = RouteOptions { max_wait: 60, poll_interval: 5 }
+        let ready: std.sync.Channel<http.ServerHandle> = std.sync.Channel.new(1)
+        defer std.sync.Channel.close_drain(move ready) { move left => left.release() }
+        scope {
+            let server = fork { run_server(options, ready) }
+            defer std.tasks.Task.cancel(move server)
+            let handle = ready.recv()?
+            defer {
+                handle.shutdown()
+                handle.release()
+            }
+            let client = client_of(handle, options)
+            client.trigger(Admission { workflow_id: "w", execution_id: .Some("later") })?
+            let started = std.sys.Clock.now()
+            assert client.wait("later", .Some(150))? is .Some(.TimedOut(execution)) && execution.state == .Admitted
+            let waited = (std.sys.Clock.now() - started) / 1_000_000
+            assert waited >= 150
+            scope {
+                let task = fork { complete_later("later", 200) }
+                defer std.tasks.Task.cancel(move task)
+                assert client.wait_for_result<Receipt>("later")? == Receipt { total: 7 }
+            }
+        }
+    }
+}
+
+test "a storage failure during a wait ends the wait, and the repeated request responds 500" {
+    provide { Net, http.ClientFetch(fetch_config()), Executions.Memory, Trigger.Admit, Observation.Open } {
+        let options = RouteOptions { max_wait: 5_000, poll_interval: 5 }
+        let ready: std.sync.Channel<http.ServerHandle> = std.sync.Channel.new(1)
+        defer std.sync.Channel.close_drain(move ready) { move left => left.release() }
+        scope {
+            let server = fork { run_server(options, ready) }
+            defer std.tasks.Task.cancel(move server)
+            let handle = ready.recv()?
+            defer {
+                handle.shutdown()
+                handle.release()
+            }
+            let client = client_of(handle, options)
+            client.trigger(Admission { workflow_id: "w", execution_id: .Some("later") })?
+            scope {
+                let task = fork { fail_later(100) }
+                defer std.tasks.Task.cancel(move task)
+                let error: Option<(u16, Option<str>)> = try { client.wait("later", .None)?; .None } catch {
+                    RouteError { status, code, .. } => .Some((status, code.clone())),
+                    _ => ?,
+                }
+                assert error == .Some((500u16, Option.Some("INTERNAL_ERROR")))
+            }
+        }
+    }
+}
+
+priv fn fail_later(ms: i64) needs { MemoryControl, std.sys.Clock } {
+    sleep_ms(ms)
+    MemoryControl.set_down(true)
+}
+
+test "a wait stops reading once the caller disconnects" {
+    provide { Net, http.ClientFetch(fetch_config()), Executions.Memory, Trigger.Admit, Observation.Open } {
+        let options = RouteOptions { max_wait: 60_000, poll_interval: 5 }
+        let ready: std.sync.Channel<http.ServerHandle> = std.sync.Channel.new(1)
+        defer std.sync.Channel.close_drain(move ready) { move left => left.release() }
+        let _ = Executions.admit(Admission { workflow_id: "w", execution_id: .Some("slow") })?
+        scope {
+            let server = fork { run_server(options, ready) }
+            defer std.tasks.Task.cancel(move server)
+            let handle = ready.recv()?
+            defer {
+                handle.shutdown()
+                handle.release()
+            }
+            let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), handle.port())
+            let socket = std.sys.Net.connect(address, .None)?
+            errdefer std.sys.Net.close_quiet(move socket)
+            let body = "{\"executionId\":\"slow\"}"
+            std.sys.Net.send(socket, "POST /wait HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+            sleep_ms(200)
+            std.sys.Net.close_quiet(move socket)
+            sleep_ms(200)
+            assert MemoryControl.take_calls().len() > 3
+            sleep_ms(200)
+            assert MemoryControl.take_calls().len() == 0
+        }
+    }
+}
+
+test "a denial and a wrong address are failures, and not a missing execution" {
+    provide { Net, http.ClientFetch(fetch_config()), Executions.Memory, Trigger.Admit, Observation.Owner } {
+        let options = RouteOptions { base_path: "/durable" }
+        let ready: std.sync.Channel<http.ServerHandle> = std.sync.Channel.new(1)
+        defer std.sync.Channel.close_drain(move ready) { move left => left.release() }
+        scope {
+            let server = fork { run_server(options, ready) }
+            defer std.tasks.Task.cancel(move server)
+            let handle = ready.recv()?
+            defer {
+                handle.shutdown()
+                handle.release()
+            }
+            let client = client_of(handle, options)
+            client.trigger(Admission { workflow_id: "w", execution_id: .Some("a") })?
+            let denied: Option<u16> = try { client.poll("a")?; .None } catch {
+                RouteError { status, .. } => .Some(status),
+                _ => ?,
+            }
+            assert denied == .Some(401u16)
+            let bob = Client.new(client.url).with_bearer("bob")
+            let hidden: Option<u16> = try { bob.poll("a")?; .None } catch {
+                RouteError { status, .. } => .Some(status),
+                _ => ?,
+            }
+            assert hidden == .Some(403u16)
+            let astray = Client.new("${client.url}/v2")
+            let missed: Option<u16> = try { astray.poll("a")?; .None } catch {
+                RouteError { status, .. } => .Some(status),
+                _ => ?,
+            }
+            assert missed == .Some(404u16)
+        }
+    }
+}
+
+test "a wait ends when its task is cancelled" {
+    provide { Net, http.ClientFetch(fetch_config()), Executions.Memory, Trigger.Admit, Observation.Open } {
+        let options = RouteOptions { max_wait: 60_000, poll_interval: 5 }
+        let ready: std.sync.Channel<http.ServerHandle> = std.sync.Channel.new(1)
+        defer std.sync.Channel.close_drain(move ready) { move left => left.release() }
+        scope {
+            let server = fork { run_server(options, ready) }
+            defer std.tasks.Task.cancel(move server)
+            let handle = ready.recv()?
+            defer {
+                handle.shutdown()
+                handle.release()
+            }
+            let client = client_of(handle, options)
+            let _ = client.trigger(Admission { workflow_id: "w", execution_id: .Some("slow") })?
+            let started = std.sys.Clock.now()
+            let ended = try {
+                with_timeout(std.time.millis(200)) { client.wait("slow", .None)? }
+                false
+            } catch {
+                std.tasks.Timeout { .. } => true,
+                _ => ?,
+            }
+            assert ended
+            let waited = (std.sys.Clock.now() - started) / 1_000_000
+            assert waited < 20_000
+        }
+    }
+}

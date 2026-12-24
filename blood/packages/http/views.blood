@@ -1,0 +1,317 @@
+namespace durable_http
+
+// Views as the routes send them and the client reads them. The shapes are in
+// packages/core/src/base/observation.ts.
+
+pub enum WaitResult {
+    /// Terminal or pruned.
+    Ended(View)
+    /// The wait ended first. The execution isn't terminal.
+    TimedOut(Execution)
+}
+
+pub enum CancelResult {
+    /// The request is recorded, and the workflow hasn't stopped yet.
+    Requested(Execution)
+    /// Terminal or pruned.
+    Ended(View)
+}
+
+/// The response from the server isn't one that these routes give.
+@derive(Eq, std.Show)
+pub struct BadResponse {
+    pub message: str
+}
+
+// Writing
+
+priv fn add(mut members: Vec<Member>, key: str, json: str) {
+    members.push(Member { key: key.clone(), json: json.clone() })
+}
+
+priv fn add_text(mut members: Vec<Member>, key: str, text: str) {
+    add(mut members, key, std.json.encode(text))
+}
+
+priv fn add_optional_text(mut members: Vec<Member>, key: str, text: Option<str>) {
+    if text is .Some(t) { add_text(mut members, key, t) }
+}
+
+priv fn add_optional_number(mut members: Vec<Member>, key: str, number: Option<u64>) {
+    if number is .Some(n) { add(mut members, key, "$n") }
+}
+
+/// The name of a status in the TypeScript library.
+pub fn status_name(status: durable.Status) -> str {
+    match status {
+        .Admitted => "admitted",
+        .Running => "running",
+        .Suspended => "suspended",
+        .Completed => "completed",
+        .Failed => "failed",
+        .Cancelled => "cancelled",
+    }
+}
+
+priv fn status_of(name: str) -> Option<durable.Status> {
+    let all: [durable.Status; 6] = [.Admitted, .Running, .Suspended, .Completed, .Failed, .Cancelled]
+    for status in all {
+        if status_name(status) == name { return .Some(status) }
+    }
+    .None
+}
+
+priv fn view_json(view: View) -> str fails { BadWire } {
+    match view {
+        .Live(execution) => execution_json(execution)?,
+        .Pruned(tombstone) => {
+            let m: Vec<Member> = []
+            add_text(mut m, "status", "pruned")
+            add_text(mut m, "executionId", tombstone.execution_id)
+            add_text(mut m, "workflowId", tombstone.workflow_id)
+            add_text(mut m, "terminalStatus", status_name(tombstone.terminal_status))
+            add(mut m, "prunedAt", "${tombstone.pruned_at}")
+            object(move m)
+        },
+    }
+}
+
+priv fn execution_json(e: Execution) -> str fails { BadWire } {
+    let m: Vec<Member> = []
+    add_text(mut m, "executionId", e.execution_id)
+    add_text(mut m, "workflowId", e.workflow_id)
+    add_text(mut m, "status", status_name(e.state.status()))
+    add(mut m, "admittedAt", "${e.admitted_at}")
+    add(mut m, "updatedAt", "${e.updated_at}")
+    add_optional_number(mut m, "workflowVersion", e.workflow_version)
+    if e.parent is .Some(parent) {
+        let p: Vec<Member> = []
+        add_text(mut p, "executionId", parent.execution_id)
+        add_text(mut p, "stepKey", parent.position)
+        add(mut p, "detached", std.json.encode(parent.detached))
+        add(mut m, "parent", object(move p))
+    }
+    if e.cancellation is .Some(cancellation) {
+        let c: Vec<Member> = []
+        add_optional_text(mut c, "reason", cancellation.reason)
+        add_optional_text(mut c, "source", cancellation.source)
+        add(mut c, "forced", std.json.encode(cancellation.forced))
+        add(mut c, "requestedAt", "${cancellation.requested_at}")
+        add_optional_number(mut c, "deliveredAt", cancellation.delivered_at)
+        add(mut m, "cancellation", object(move c))
+    }
+    if e.divergence is .Some(divergence) {
+        let d: Vec<Member> = []
+        add_text(mut d, "code", divergence.code)
+        add_optional_text(mut d, "stepKey", divergence.position)
+        add_text(mut d, "message", divergence.message)
+        add(mut d, "detectedAt", "${divergence.detected_at}")
+        add(mut m, "divergence", object(move d))
+    }
+    match e.state {
+        .Admitted | .Running | .Suspended => (),
+        .Completed { result } => add(mut m, "result", result_json(result)?),
+        .Failed { failure } => add(mut m, "error", failure_json(failure)?),
+        .Cancelled { reason, source } => {
+            add_optional_text(mut m, "reason", reason)
+            add_optional_text(mut m, "source", source)
+        },
+    }
+    object(move m)
+}
+
+priv fn result_json(result: Option<str>) -> str fails { BadWire } {
+    match result {
+        .Some(json) => to_wire(json)?,
+        .None => "{\"$$type\":\"undefined\"}",
+    }
+}
+
+/// `{ status, execution }`, for an execution that isn't terminal.
+priv fn envelope_json(status: str, execution: Execution) -> str fails { BadWire } {
+    let m: Vec<Member> = []
+    add_text(mut m, "status", status)
+    add(mut m, "execution", execution_json(execution)?)
+    object(move m)
+}
+
+/// The member that holds a failure whose value isn't an object, such as an enum.
+/// A Blood field can't have this name.
+priv const WHOLE_VALUE: str = "$$value"
+
+/// Writes a failure as a JavaScript error with the same name, so that a TypeScript
+/// client revives it as the class that is registered under that name. A failure
+/// without a `message` gets its name as the message.
+priv fn failure_json(failure: durable.Failure) -> str fails { BadWire } {
+    let value = parse(failure.value)?
+    let message = failure.name.clone()
+    let code: Option<str> = .None
+    let fields: Vec<Member> = []
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let text = values.get(i).as_str()
+            if keys.get(i) == "message" && text is .Some(t) && t != failure.name {
+                message = t.clone()
+            } else if keys.get(i) == "code" && text is .Some(t) {
+                code = .Some(t.clone())
+            } else {
+                add(mut fields, keys.get(i), wire_text(values.get(i))?)
+            }
+        }
+    } else {
+        add(mut fields, WHOLE_VALUE, wire_text(value)?)
+    }
+    let m: Vec<Member> = []
+    add_text(mut m, "$$type", "error")
+    add_text(mut m, "name", failure.name)
+    add_text(mut m, "message", message)
+    add_optional_text(mut m, "code", code)
+    if fields.len() > 0 { add(mut m, "fields", tagged_if_ambiguous(move fields)) }
+    object(move m)
+}
+
+/// The error that TypeScript has for a cancelled execution.
+priv fn cancelled_failure(reason: Option<str>, source: Option<str>) -> durable.Failure {
+    let m: Vec<Member> = []
+    let why = if reason is .Some(r) { ": $r" } else { "" }
+    add_text(mut m, "message", "Execution was cancelled$why")
+    add_optional_text(mut m, "reason", reason)
+    add_optional_text(mut m, "source", source)
+    durable.Failure { name: "WorkflowCancelledError", value: object(move m) }
+}
+
+// Reading
+
+priv fn missing(key: str) -> BadResponse {
+    BadResponse { message: "the response has no valid $key" }
+}
+
+priv fn text_in(value: std.json.Value, key: str) -> str fails { BadResponse } {
+    let found = value.get_view(key) ?? fail missing(key)
+    found.as_str() ?? fail missing(key)
+}
+
+priv fn number_in(value: std.json.Value, key: str) -> u64 fails { BadResponse } {
+    let found = value.get_view(key) ?? fail missing(key)
+    found.as_u64() ?? fail missing(key)
+}
+
+priv fn flag_in(value: std.json.Value, key: str) -> bool fails { BadResponse } {
+    let found = value.get_view(key) ?? fail missing(key)
+    found.as_bool() ?? fail missing(key)
+}
+
+priv fn optional_text_in(value: std.json.Value, key: str) -> Option<str> {
+    let found = value.get_view(key) ?? return .None
+    found.as_str()
+}
+
+priv fn optional_number_in(value: std.json.Value, key: str) -> Option<u64> {
+    let found = value.get_view(key) ?? return .None
+    found.as_u64()
+}
+
+priv fn read_view(value: std.json.Value) -> View fails { BadResponse } {
+    if text_in(value, "status")? == "pruned" {
+        let ended = text_in(value, "terminalStatus")?
+        return .Pruned(Tombstone {
+            execution_id: text_in(value, "executionId")?,
+            workflow_id: text_in(value, "workflowId")?,
+            terminal_status: status_of(ended) ?? fail missing("terminalStatus"),
+            pruned_at: number_in(value, "prunedAt")?,
+        })
+    }
+    .Live(read_execution(value)?)
+}
+
+priv fn read_execution(value: std.json.Value) -> Execution fails { BadResponse } {
+    let execution = Execution {
+        execution_id: text_in(value, "executionId")?,
+        workflow_id: text_in(value, "workflowId")?,
+        state: read_state(value)?,
+        admitted_at: number_in(value, "admittedAt")?,
+        updated_at: number_in(value, "updatedAt")?,
+        workflow_version: optional_number_in(value, "workflowVersion"),
+    }
+    if value.get_view("parent") is .Some(parent) {
+        execution.parent = .Some(Parent {
+            execution_id: text_in(parent, "executionId")?,
+            position: text_in(parent, "stepKey")?,
+            detached: flag_in(parent, "detached")?,
+        })
+    }
+    if value.get_view("cancellation") is .Some(cancellation) {
+        execution.cancellation = .Some(Cancellation {
+            reason: optional_text_in(cancellation, "reason"),
+            source: optional_text_in(cancellation, "source"),
+            forced: flag_in(cancellation, "forced")?,
+            requested_at: number_in(cancellation, "requestedAt")?,
+            delivered_at: optional_number_in(cancellation, "deliveredAt"),
+        })
+    }
+    if value.get_view("divergence") is .Some(divergence) {
+        execution.divergence = .Some(durable.Divergence {
+            code: text_in(divergence, "code")?,
+            position: optional_text_in(divergence, "stepKey"),
+            message: text_in(divergence, "message")?,
+            detected_at: number_in(divergence, "detectedAt")?,
+        })
+    }
+    execution
+}
+
+priv fn read_state(value: std.json.Value) -> State fails { BadResponse } {
+    let name = text_in(value, "status")?
+    match status_of(name) ?? fail missing("status") {
+        .Admitted => .Admitted,
+        .Running => .Running,
+        .Suspended => .Suspended,
+        .Completed => {
+            let result = value.get_view("result") ?? fail missing("result")
+            .Completed { result: read_json(result)? }
+        },
+        .Failed => {
+            let error = value.get_view("error") ?? fail missing("error")
+            .Failed { failure: read_failure(error)? }
+        },
+        .Cancelled => .Cancelled {
+            reason: optional_text_in(value, "reason"),
+            source: optional_text_in(value, "source"),
+        },
+    }
+}
+
+priv fn read_json(value: std.json.Value) -> Option<str> fails { BadResponse } {
+    blood_text(value) catch { BadWire { message } => fail BadResponse { message } }
+}
+
+/// Reads an error as a failure with the same name. It undoes `failure_json`. The
+/// error's `stack` is left out.
+priv fn read_failure(error: std.json.Value) -> durable.Failure fails { BadResponse } {
+    if (error.get_view("$$type")) is .None {
+        return durable.Failure { name: "Error", value: read_json(error)? ?? "null" }
+    }
+    let name = text_in(error, "name")?
+    let message = text_in(error, "message")?
+    let m: Vec<Member> = []
+    if message != name { add_text(mut m, "message", message) }
+    add_optional_text(mut m, "code", optional_text_in(error, "code"))
+    for key in ["cause", "errors"] {
+        if error.get_view(key) is .Some(found) {
+            add(mut m, key, read_json(found)? ?? "null")
+        }
+    }
+    if error.get_view("fields") is .Some(found) {
+        let fields = read_json(found)? ?? "null"
+        let value = std.json.Value.parse(fields) catch { _ => fail missing("fields") }
+        if value.get_view(WHOLE_VALUE) is .Some(whole) {
+            return durable.Failure { name, value: whole.encode() }
+        }
+        if value is .Object { keys, values } {
+            for i in 0..keys.len() {
+                add(mut m, keys.get(i), values.get(i).encode())
+            }
+        }
+    }
+    durable.Failure { name, value: object(move m) }
+}

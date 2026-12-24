@@ -1,0 +1,341 @@
+namespace durable_http
+
+// The equivalent of `createHttpSdkFactory` in packages/sdk/src/exports/sdk-http.ts.
+// It works with a server in either language.
+
+/// Where the routes are, and what to send with every request.
+///
+/// ```blood
+/// let client = durable_http.Client.new("https://durable.example.com/durable").with_bearer(token)
+/// let ack = client.trigger(.{ workflow_id: "export-report", params: .Some(std.json.encode(params)) })?
+/// let url: str = client.wait_for_result<str>(ack.execution_id())?
+/// ```
+pub struct Client {
+    priv url: str
+    priv bearer: Option<str> = .None
+    priv headers: Vec<(str, str)> = []
+}
+
+/// `url` includes the server's `base_path`, and has no `/` at the end.
+pub fn Client.new(url: str) -> Client {
+    Client { url: url.clone() }
+}
+
+pub fn Client.with_bearer(move c: Client, token: str) -> Client {
+    c.bearer = .Some(token.clone())
+    c
+}
+
+pub fn Client.with_header(move c: Client, name: str, value: str) -> Client {
+    c.headers.push((name.clone(), value.clone()))
+    c
+}
+
+/// An error response with no failure of its own, such as a denial or a wrong
+/// `base_path`.
+@derive(Eq, std.Show)
+pub struct RouteError {
+    pub status: u16
+    /// The `code` in the response, when it has one.
+    pub code: Option<str>
+    pub message: str
+}
+
+/// The request couldn't be sent, or no whole response came back. After a `trigger`
+/// it isn't known whether the execution was admitted, so repeat it with
+/// `idempotent`.
+@derive(Eq, std.Show)
+pub struct Unreachable {
+    pub message: str
+}
+
+/// `list` was called with a request that the server refused.
+@derive(Eq, std.Show)
+pub struct BadListRequest {
+    pub message: str
+}
+
+/// The execution failed. `decode` reads the workflow's own failure.
+@derive(Eq)
+pub struct ExecutionFailed {
+    pub failure: durable.Failure
+}
+
+@derive(Eq, std.Show)
+pub struct ExecutionCancelled {
+    pub reason: Option<str>
+    /// The execution where the cancellation began, when it came from a parent.
+    pub source: Option<str>
+}
+
+/// The execution ended, and its outcome is no longer kept.
+@derive(Eq)
+pub struct ExecutionPruned {
+    pub tombstone: Tombstone
+}
+
+/// Reads the failure as `E`, if it has that name and shape.
+pub fn ExecutionFailed.decode<E: std.Json>(f: ExecutionFailed, name: str) -> Option<E> {
+    if f.failure.name != name { return .None }
+    try std.json.decode<E>(f.failure.value)
+}
+
+pub fn Admitted.execution_id(a: Admitted) -> str {
+    match a {
+        .Accepted { execution_id } => execution_id.clone(),
+        .Existing { execution_id } => execution_id.clone(),
+    }
+}
+
+pub struct ListRequest {
+    pub workflow_id: Option<str> = .None
+    pub status: Option<StatusFilter> = .None
+    pub diverged: Option<bool> = .None
+    /// From the page before.
+    pub cursor: Option<str> = .None
+    pub limit: Option<u64> = .None
+}
+
+pub struct ViewPage {
+    pub executions: Vec<View>
+    /// Present when there may be more executions.
+    pub cursor: Option<str>
+}
+
+/// Admits an execution. It returns before the workflow runs.
+pub fn Client.trigger(
+    c: Client,
+    request: Admission,
+) -> Admitted needs { http.Client } fails { Rejected, RouteError, BadResponse, Unreachable } {
+    let body = trigger_json(request) catch {
+        BadWire { message } => fail Rejected { code: .InvalidEvent, message },
+    }
+    let response = send(c, "trigger", body)?
+    if !response.is_ok() {
+        let error = route_error(response)
+        if rejection_of(error.code.clone() ?? "") is .Some(code) {
+            fail Rejected { code, message: error.message.clone() }
+        }
+        fail error
+    }
+    let ack = read_response(response)?
+    let execution_id = text_in(ack, "executionId")?
+    if text_in(ack, "status")? == "existing" { .Existing { execution_id } } else { .Accepted { execution_id } }
+}
+
+/// The current view, or `.None` for an unknown ID.
+pub fn Client.poll(
+    c: Client,
+    execution_id: str,
+) -> Option<View> needs { http.Client } fails { RouteError, BadResponse, Unreachable } {
+    let value = observe(c, "poll", id_json(execution_id))? ?? return .None
+    .Some(read_view(value)?)
+}
+
+/// Waits for an outcome, for up to `timeout` milliseconds, or without a limit. It
+/// is `.None` for an unknown ID. The server ends each request after its
+/// `max_wait`, so this repeats them. Cancelling the task ends the wait.
+pub fn Client.wait(
+    c: Client,
+    execution_id: str,
+    timeout: Option<u64>,
+) -> Option<WaitResult> needs { http.Client, std.sys.Clock } fails { RouteError, BadResponse, Unreachable } {
+    let start = std.sys.Clock.now()
+    loop {
+        let m: Vec<Member> = []
+        add_text(mut m, "executionId", execution_id)
+        let remaining: Option<u64> = .None
+        if timeout is .Some(limit) {
+            let passed = (std.sys.Clock.now() - start) / 1_000_000
+            let left = if passed < limit { limit - passed } else { 0 }
+            remaining = .Some(left)
+            add(mut m, "timeout", "$left")
+        }
+        let value = observe(c, "wait", object(move m))? ?? return .None
+        if text_in(value, "status")? != "timed-out" {
+            return .Some(.Ended(read_view(value)?))
+        }
+        if remaining == .Some(0) {
+            let execution = value.get_view("execution") ?? fail missing("execution")
+            return .Some(.TimedOut(read_execution(execution)?))
+        }
+    }
+}
+
+/// Waits without a limit, and reads the result as `T`.
+pub fn Client.wait_for_result<T: std.Json>(
+    c: Client,
+    execution_id: str,
+) -> T needs { http.Client, std.sys.Clock } fails {
+    ExecutionFailed,
+    ExecutionCancelled,
+    ExecutionPruned,
+    UnknownExecution,
+    RouteError,
+    BadResponse,
+    Unreachable,
+} {
+    let result = c.wait(execution_id, .None)? ?? fail UnknownExecution {}
+    match move result {
+        .TimedOut(_) => fail missing("outcome"),
+        .Ended(view) => match move view {
+            .Pruned(tombstone) => fail ExecutionPruned { tombstone },
+            .Live(execution) => match execution.state {
+                .Completed { result: json } => std.json.decode<T>(json.clone() ?? "null") catch {
+                    bad => fail BadResponse { message: "the result has another type: ${bad.format()}" },
+                },
+                .Failed { failure } => fail ExecutionFailed { failure: failure.clone() },
+                .Cancelled { reason, source } => fail ExecutionCancelled { reason: reason.clone(), source: source.clone() },
+                _ => fail missing("outcome"),
+            },
+        },
+    }
+}
+
+/// Lists executions, newest first. Pruned executions are left out, unless `status`
+/// asks for them.
+pub fn Client.list(
+    c: Client,
+    request: ListRequest,
+) -> ViewPage needs { http.Client } fails { BadListRequest, RouteError, BadResponse, Unreachable } {
+    let response = send(c, "list", list_json(request))?
+    if !response.is_ok() {
+        let error = route_error(response)
+        if error.code == .Some("INVALID_LIST_REQUEST") { fail BadListRequest { message: error.message.clone() } }
+        fail error
+    }
+    let value = read_response(response)?
+    let found = value.get_view("executions") ?? fail missing("executions")
+    let executions: Vec<View> = []
+    if found is .List { items } {
+        for i in 0..items.len() {
+            executions.push(read_view(items.get(i))?)
+        }
+    } else {
+        fail missing("executions")
+    }
+    ViewPage { executions, cursor: optional_text_in(value, "cursor") }
+}
+
+/// Requests a cancellation, and doesn't wait for the workflow to stop. With
+/// `force`, the execution ends at once and no more workflow code runs. It is
+/// `.None` for an unknown ID.
+pub fn Client.cancel(
+    c: Client,
+    execution_id: str,
+    reason: Option<str> = .None,
+    force: bool = false,
+) -> Option<CancelResult> needs { http.Client } fails { RouteError, BadResponse, Unreachable } {
+    let m: Vec<Member> = []
+    add_text(mut m, "executionId", execution_id)
+    add_optional_text(mut m, "reason", reason)
+    add(mut m, "force", std.json.encode(force))
+    let value = observe(c, "cancel", object(move m))? ?? return .None
+    if text_in(value, "status")? == "requested" {
+        let execution = value.get_view("execution") ?? fail missing("execution")
+        return .Some(.Requested(read_execution(execution)?))
+    }
+    .Some(.Ended(read_view(value)?))
+}
+
+/// Removes a divergence, so that the execution runs again on the code that is
+/// deployed now. It is `false` when there was none, and `.None` for an unknown ID.
+pub fn Client.clear_divergence(
+    c: Client,
+    execution_id: str,
+) -> Option<bool> needs { http.Client } fails { RouteError, BadResponse, Unreachable } {
+    let value = observe(c, "clear-divergence", id_json(execution_id))? ?? return .None
+    .Some(text_in(value, "status")? == "cleared")
+}
+
+priv fn id_json(execution_id: str) -> str {
+    let m: Vec<Member> = []
+    add_text(mut m, "executionId", execution_id)
+    object(move m)
+}
+
+priv fn trigger_json(request: Admission) -> str fails { BadWire } {
+    let m: Vec<Member> = []
+    add_text(mut m, "workflowId", request.workflow_id)
+    add_optional_text(mut m, "executionId", request.execution_id)
+    if request.params is .Some(params) { add(mut m, "params", to_wire(params)?) }
+    let context: Vec<Member> = []
+    for entry in request.context.entries() {
+        add(mut context, entry.key, to_wire(entry.json)?)
+    }
+    if context.len() > 0 { add(mut m, "context", tagged_if_ambiguous(move context)) }
+    if request.idempotent { add(mut m, "idempotent", "true") }
+    object(move m)
+}
+
+priv fn list_json(request: ListRequest) -> str {
+    let m: Vec<Member> = []
+    add_optional_text(mut m, "workflowId", request.workflow_id)
+    if request.status is .Some(filter) {
+        let name = match filter {
+            .Is(status) => status_name(status),
+            .Pruned => "pruned",
+        }
+        add_text(mut m, "status", name)
+    }
+    if request.diverged is .Some(diverged) { add(mut m, "diverged", std.json.encode(diverged)) }
+    add_optional_text(mut m, "cursor", request.cursor)
+    add_optional_number(mut m, "limit", request.limit)
+    object(move m)
+}
+
+/// Longer than a server holds a wait. These are the limits of `fetch` in Node.
+priv const TIMEOUT: http.ClientTimeout = http.ClientTimeout {
+    connect_ms: 10_000,
+    headers_ms: 300_000,
+    idle_ms: 300_000,
+    total_ms: 0,
+}
+
+priv fn send(
+    c: Client,
+    route: str,
+    body: str,
+) -> http.ClientResponse needs { http.Client } fails { Unreachable } {
+    let options = http.RequestOptions {
+        bearer: c.bearer.clone(),
+        headers: c.headers.clone(),
+        timeout: .Some(TIMEOUT),
+    }
+    let request = http.ClientRequest.post("${c.url}/$route").with_json_body(body).with_options(options) catch {
+        bad => fail Unreachable { message: "a header is not valid: $bad" },
+    }
+    http.Client.execute(request) catch {
+        error => fail Unreachable { message: "$error" },
+    }
+}
+
+priv fn read_response(response: http.ClientResponse) -> std.json.Value fails { BadResponse } {
+    std.json.Value.parse_bytes(response.bytes()) catch {
+        bad => fail BadResponse { message: "the response is not JSON: ${bad.format()}" },
+    }
+}
+
+priv fn route_error(response: http.ClientResponse) -> RouteError {
+    let body = std.json.Value.parse_bytes(response.bytes()) ?? std.json.Value.Null
+    RouteError {
+        status: response.status,
+        code: optional_text_in(body, "code"),
+        message: optional_text_in(body, "message") ?? "HTTP ${response.status}",
+    }
+}
+
+/// Sends a request that names an execution. It is `.None` only when the server says
+/// that the execution doesn't exist. Another `404`, such as one from a wrong
+/// `base_path`, is a failure.
+priv fn observe(
+    c: Client,
+    route: str,
+    body: str,
+) -> Option<std.json.Value> needs { http.Client } fails { RouteError, BadResponse, Unreachable } {
+    let response = send(c, route, body)?
+    if response.is_ok() { return .Some(read_response(response)?) }
+    let error = route_error(response)
+    if error.status == 404 && error.code == .Some("EXECUTION_NOT_FOUND") { return .None }
+    fail error
+}

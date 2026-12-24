@@ -1,0 +1,334 @@
+namespace durable_http
+
+// The value format of the TypeScript library, which is plain JSON with a tagged
+// object for each value that JSON doesn't have. The format is described in
+// docs/internals/value-codec.md, and implemented in
+// packages/core/src/base/durable-value.ts.
+//
+// Blood values are plain JSON, as `std.json` writes them. This file converts
+// between the two.
+
+/// The text is not a value in the wire format.
+@derive(Eq, std.Show)
+pub struct BadWire {
+    pub message: str
+}
+
+/// The largest integer that a JavaScript number holds exactly.
+priv const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991
+
+priv struct Member {
+    key: str
+    json: str
+}
+
+/// Writes Blood JSON in the wire format. Two texts for the same value give the
+/// same result, whatever their key order, spacing and number format. An integer
+/// that a JavaScript number can't hold exactly is written as a `bigint`.
+pub fn to_wire(json: str) -> str fails { BadWire } {
+    wire_text(parse(json)?)?
+}
+
+/// Reads the wire format as Blood JSON, with sorted keys. It is `.None` for
+/// `undefined`.
+///
+/// A `bigint` becomes a number, a date becomes its text, a set becomes a list,
+/// and a map becomes a list of pairs. An error becomes an object with its `name`,
+/// `message` and `fields`. In an object, a member that is `undefined` is left out.
+pub fn from_wire(text: str) -> Option<str> fails { BadWire } {
+    blood_text(parse(text)?)?
+}
+
+priv fn parse(text: str) -> std.json.Value fails { BadWire } {
+    std.json.Value.parse(text) catch {
+        bad => fail BadWire { message: "not JSON: ${bad.format()}" },
+    }
+}
+
+priv fn wire_text(value: std.json.Value) -> str fails { BadWire } {
+    match value {
+        .Null => "null",
+        .Bool { value: b } => if b { "true" } else { "false" },
+        .Str { value: s } => std.json.encode(s),
+        .Number { value: n } => {
+            let digits = number_text(n.text)?
+            if is_unsafe_integer(digits) {
+                "{\"$$type\":\"bigint\",\"value\":\"$digits\"}"
+            } else {
+                digits
+            }
+        },
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() {
+                parts.push(wire_text(items.get(i))?)
+            }
+            list(parts)
+        },
+        .Object { keys, values } => {
+            let members: Vec<Member> = []
+            for i in 0..keys.len() {
+                members.push(Member { key: keys.get(i).clone(), json: wire_text(values.get(i))? })
+            }
+            tagged_if_ambiguous(move members)
+        },
+    }
+}
+
+/// An object with its own `$type` member is wrapped, so that it is never read as
+/// a tag.
+priv fn tagged_if_ambiguous(move members: Vec<Member>) -> str {
+    let ambiguous = false
+    for member in members {
+        if member.key == "$$type" { ambiguous = true }
+    }
+    let text = object(move members)
+    if ambiguous { "{\"$$type\":\"object\",\"value\":$text}" } else { text }
+}
+
+priv fn blood_text(value: std.json.Value) -> Option<str> fails { BadWire } {
+    match value {
+        .Null => .Some("null"),
+        .Bool { value: b } => .Some(if b { "true" } else { "false" }),
+        .Str { value: s } => .Some(std.json.encode(s)),
+        .Number { value: n } => .Some(number_text(n.text)?),
+        .List { items } => .Some(blood_list(value)?),
+        .Object { keys, .. } => {
+            if value.get_view("$$type") is .Some(tag) {
+                blood_tagged(value, tag.as_str() ?? "")?
+            } else {
+                .Some(blood_object(value)?)
+            }
+        },
+    }
+}
+
+priv fn blood_list(value: std.json.Value) -> str fails { BadWire } {
+    let parts: Vec<str> = []
+    if value is .List { items } {
+        for i in 0..items.len() {
+            parts.push(blood_text(items.get(i))? ?? "null")
+        }
+        return list(parts)
+    }
+    fail BadWire { message: "expected an array" }
+}
+
+priv fn blood_object(value: std.json.Value) -> str fails { BadWire } {
+    object(blood_members(value)?)
+}
+
+priv fn blood_members(value: std.json.Value) -> Vec<Member> fails { BadWire } {
+    let members: Vec<Member> = []
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if blood_text(values.get(i))? is .Some(json) {
+                members.push(Member { key: keys.get(i).clone(), json: json.clone() })
+            }
+        }
+        return members
+    }
+    fail BadWire { message: "expected an object" }
+}
+
+priv fn blood_tagged(value: std.json.Value, tag: str) -> Option<str> fails { BadWire } {
+    if tag == "undefined" {
+        expect_members(value, [], [])?
+        return .None
+    }
+    if tag == "error" {
+        expect_members(value, ["message", "name"], ["cause", "code", "errors", "fields", "stack"])?
+        let kept: Vec<Member> = []
+        for member in blood_members(value)? {
+            if member.key != "$$type" {
+                kept.push(Member { key: member.key.clone(), json: member.json.clone() })
+            }
+        }
+        return .Some(object(move kept))
+    }
+    if tag == "map" {
+        expect_members(value, ["entries"], [])?
+        let entries = blood_list(member_of(value, "entries")?)?
+        return .Some(entries)
+    }
+    if tag == "set" {
+        expect_members(value, ["values"], [])?
+        return .Some(blood_list(member_of(value, "values")?)?)
+    }
+    if tag != "object" && tag != "bigint" && tag != "date" {
+        fail BadWire { message: "unknown $$type \"$tag\"" }
+    }
+    expect_members(value, ["value"], [])?
+    let inner = member_of(value, "value")?
+    if tag == "object" {
+        return .Some(blood_object(inner)?)
+    }
+    let text = inner.as_str() ?? ""
+    if tag == "bigint" {
+        if !is_integer(text) { fail BadWire { message: "a bigint must be an integer string" } }
+        return .Some(text)
+    }
+    if !is_iso_date(text) { fail BadWire { message: "a date must be an ISO 8601 date string" } }
+    .Some(std.json.encode(text))
+}
+
+priv fn member_of(value: std.json.Value, key: str) -> view std.json.Value from { value } fails { BadWire } {
+    match value.get_view(key) {
+        .Some(found) => found,
+        .None => fail BadWire { message: "a tag is missing $key" },
+    }
+}
+
+/// A tag has every `required` member, and no others except those in `optional`.
+priv fn expect_members(value: std.json.Value, required: [str], optional: [str]) fails { BadWire } {
+    for key in required {
+        let _ = member_of(value, key)?
+    }
+    if value is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let known = keys.get(i) == "$$type"
+            for key in required {
+                if keys.get(i) == key { known = true }
+            }
+            for key in optional {
+                if keys.get(i) == key { known = true }
+            }
+            if !known { fail BadWire { message: "unexpected tag key \"${keys.get(i)}\"" } }
+        }
+    }
+}
+
+priv fn list(parts: Vec<str>) -> str {
+    "[${std.text.join(parts, ",")}]"
+}
+
+/// Writes an object with its keys in order. Of two members with the same key, the
+/// last one counts, as in `JSON.parse`.
+priv fn object(move members: Vec<Member>) -> str {
+    // The sort is stable, so members with the same key stay in order.
+    members.sort_by { a, b => compare_keys(a.key, b.key) }
+    let out = "{"
+    for i in 0..members.len() {
+        if i + 1 < members.len() && members[i + 1].key == members[i].key { continue }
+        if out.len() > 1 { out.push(",") }
+        out.push(std.json.encode(members[i].key))
+        out.push(":")
+        out.push(members[i].json)
+    }
+    out.push("}")
+    out
+}
+
+/// Compares two keys by their UTF-16 code units, as JavaScript does. UTF-8 bytes
+/// give the same order, except that a character outside the basic plane comes
+/// before U+E000 to U+FFFF.
+priv fn compare_keys(a: str, b: str) -> Ordering {
+    let shared = std.num.min(a.len(), b.len())
+    for i in 0..shared {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x != y {
+            if x >= 0xf0 && y >= 0xee && y < 0xf0 { return .Less }
+            if y >= 0xf0 && x >= 0xee && x < 0xf0 { return .Greater }
+            return x.cmp(y)
+        }
+    }
+    a.len().cmp(b.len())
+}
+
+priv fn is_digits(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) < '0' || text.byte(i) > '9' { return false }
+    }
+    text.len() > 0
+}
+
+/// An integer without leading zeros, and not `-0`.
+priv fn is_integer(text: str) -> bool {
+    let digits: view str = if text.starts_with("-") { text[1..] } else { text[..] }
+    if !is_digits(digits) { return false }
+    if digits.starts_with("0") { return text == "0" }
+    true
+}
+
+priv fn is_unsafe_integer(text: str) -> bool {
+    if !is_integer(text) { return false }
+    let digits: view str = if text.starts_with("-") { text[1..] } else { text[..] }
+    // A longer integer came from a JavaScript number, so it is exact there.
+    let n = std.num.parse_u64(digits) ?? return false
+    n > MAX_SAFE_INTEGER
+}
+
+/// The form in which JavaScript's `toISOString` writes a date.
+priv fn is_iso_date(text: str) -> bool {
+    if text.len() != 24 || !text.ends_with("Z") { return false }
+    if !(text.byte(10) == 'T' && text.byte(19) == '.') { return false }
+    (try std.time.parse_rfc3339(text)).ok() is .Some(_)
+}
+
+/// Writes a number as JavaScript does. An integer that fits in 64 bits keeps its
+/// digits, even where a JavaScript number would lose some.
+priv fn number_text(text: str) -> str fails { BadWire } {
+    if text == "-0" { return "0" }
+    if is_integer(text) {
+        let unsigned: Option<u64> = try std.num.parse_u64(text)
+        let signed: Option<i64> = try std.num.parse_i64(text)
+        if unsigned is .Some(_) || signed is .Some(_) { return text.clone() }
+    }
+    let x = std.num.parse_f64(text) catch {
+        std.Malformed { .. } => fail BadWire { message: "$text is not a number" },
+    }
+    if x.is_nan() || x.is_infinite() {
+        fail BadWire { message: "$text is not a finite number" }
+    }
+    js_number(x)
+}
+
+/// The shortest digits that read back as `x`, laid out as `Number.toString` does.
+priv fn js_number(x: f64) -> str {
+    let shortest = std.json.encode(x)
+    let negative = shortest.starts_with("-")
+    let digits = ""
+    // Where the decimal point is, counted from the start of `digits`.
+    let point: i64 = 0
+    let seen_point = false
+    let exponent: i64 = 0
+    for i in (if negative { 1u64 } else { 0u64 })..shortest.len() {
+        let c = shortest.byte(i)
+        if c == '.' {
+            seen_point = true
+        } else if c == 'e' {
+            let power: str = shortest.replace("+", "")
+            exponent = std.num.parse_i64(power[i + 1..]) ?? 0
+            break
+        } else {
+            if !(digits.is_empty() && c == '0') { digits.push(shortest[i..i + 1]) }
+            if !seen_point && !digits.is_empty() { point += 1 }
+            if seen_point && digits.is_empty() { point -= 1 }
+        }
+    }
+    point += exponent
+    let kept = digits.len()
+    while kept > 0 && digits.byte(kept - 1) == '0' { kept -= 1 }
+    if kept == 0 { return "0" }
+    let digits: str = digits[..kept].clone()
+    let count = kept.to_i64()
+    let body: str = if count <= point && point <= 21 {
+        "$digits${zeros(point - count)}"
+    } else if 0 < point && point <= 21 {
+        "${digits[..point.to_u64()]}.${digits[point.to_u64()..]}"
+    } else if -6 < point && point <= 0 {
+        "0.${zeros(0 - point)}$digits"
+    } else {
+        let power = point - 1
+        let mantissa: str = if count == 1 { digits.clone() } else { "${digits[..1]}.${digits[1..]}" }
+        if power < 0 { "${mantissa}e$power" } else { "${mantissa}e+$power" }
+    }
+    if negative { "-$body" } else { body }
+}
+
+priv fn zeros(count: i64) -> str {
+    let out = ""
+    for _i in 0..count.to_u64() { out.push("0") }
+    out
+}
