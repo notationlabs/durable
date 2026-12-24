@@ -289,7 +289,7 @@ A cancellation in branches follows the TypeScript docs:
 - A start checks the lease, so a worker that lost the execution can't start a child. TypeScript doesn't check this.
 - There is no `call` with `detached`. Use `start_detached` and `join`.
 - A `linear` handle for a child was an idea in SCOPE.md. We don't have one, because a parent can leave a child that isn't detached without a join, as in `holdSeats` in the docs.
-- The checker prunes a target only before the first wait for it, because a wait keeps the target.
+- The checker prunes a target only before the step has stored its wait, because a wait keeps the target. If the worker dies between the look and that, the checker still tries it, and the runtime wouldn't prune the target. The workflow sees the same as when the target was pruned at the start.
 - `std.sys.Random.Fixed` gives the same bytes to each call, so two executions without an ID get the same one. A test that starts children needs `durable.Random.Sequence`.
 
 ### Stores

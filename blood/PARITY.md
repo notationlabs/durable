@@ -85,7 +85,7 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 | `listStores`, `deleteStore` | `durable.Stores.list<T>()`, `durable.Stores.delete<T>(id)` | Works |
 | `StoreValidationError`, `WorkflowValueError` | The type of the state | Not needed |
 | `Date`, `Map` and `Set` in a state | `u64` for a time, and the types that have `std.Json` | See the findings |
-| `deleteExecutionData` | None | Area H |
+| `deleteExecutionData` | None | Not needed. `Pruning.prune` deletes the data in the write that makes the tombstone |
 
 ## Checking
 
