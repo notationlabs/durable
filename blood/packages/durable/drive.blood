@@ -19,9 +19,15 @@ priv struct TurnReport {
     priv again: bool
 }
 
+/// Runs a workflow once and returns the record of what it returned or raised.
+/// `durable.Workflow` writes a layer for each workflow with branches.
+pub shareable service Turns {
+    fn run(delivery: Delivery) -> str
+}
+
 /// Makes a delivery and returns the record of what the workflow returned or
-/// raised. `work` runs the workflow once and returns that record.
-pub fn drive(delivery: Delivery, work: () -> str) -> str needs { Step, Branches, std.tasks.Tasks } {
+/// raised.
+pub fn drive(delivery: Delivery) -> str needs { Turns, Step, Branches, std.tasks.Tasks } {
     Step.start(delivery)
     Step.use_threads(std.num.max(Branches.at_once(), 1))
     let inbox: std.sync.Channel<TurnReport> = std.sync.Channel.new(0)
@@ -36,7 +42,7 @@ pub fn drive(delivery: Delivery, work: () -> str) -> str needs { Step, Branches,
         let has_news = false
         loop {
             for turn in next {
-                let task = fork { take_turn(turn, work, inbox) }
+                let task = fork { take_turn(turn, delivery, inbox) }
                 tasks.push_linear(move task)
                 running += 1
             }
@@ -68,9 +74,13 @@ pub fn drive(delivery: Delivery, work: () -> str) -> str needs { Step, Branches,
     Step.last_record()
 }
 
-priv fn take_turn(turn: u64, work: () -> str, inbox: std.sync.Channel<TurnReport>) needs { Step } {
+priv fn take_turn(
+    turn: u64,
+    delivery: Delivery,
+    inbox: std.sync.Channel<TurnReport>,
+) needs { Turns, Step } {
     Step.start_turn(turn)
-    let record = work()
+    let record = Turns.run(delivery)
     let done = Step.end_turn(turn, record)
     let _ = inbox.try_send(TurnReport { turn, calls: done.calls, again: done.ending is .Again })
 }

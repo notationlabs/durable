@@ -73,7 +73,7 @@ pub fn reserve_and_ship(
     order: str,
 ) needs { Warehouse, Courier, durable.Step, durable.Branches } fails { durable.Stopped } {
     let reserved = false
-    durable.Step.all2(
+    let _ = durable.Step.all2(
         { =>
             Warehouse.reserve(order)?
             reserved = true
@@ -84,6 +84,7 @@ pub fn reserve_and_ship(
             if reserved {
                 Warehouse.release(order)?
             }
+            return
         },
         _ => ?,
     }
