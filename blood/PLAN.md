@@ -260,7 +260,8 @@ provide { durable_host.Live, durable_sqlite.File(FILE, .{}) } {
 
 **The router is a chain of layers for the same service.** Each `<fn>.Route` answers for its own workflow and calls the `Router` below it. A duplicate ID and a missing `Recorded` are found through the same chain. A router that the app writes with a `match` still works. It doesn't report a missing `Recorded` at the start, but its workflows end their deliveries with an error before they make a call.
 
-- The ID in a route is always the name of the function with hyphens. `Router.Renamed(old, new)` keeps the executions of a renamed function.
+- The ID in a route is always the name of the function with hyphens. `Router.Renamed(old, new)` delivers the executions of a renamed function. It doesn't help parents, joins, idempotent triggers and filters, which compare the stored ID.
+- An ID that the author chooses would solve this. Blood 0.0.19 has no place to write it, because it refuses an attribute on a function (`not_built_yet`). An attribute on a parameter works, but a workflow can have no parameters, and `durable.Child` wouldn't see it.
 - `trigger_and_wait` of a workflow has no failure for each reason, only `durable.NotCompleted` with a message. Otherwise each caller would list five failures. `durable.trigger_and_wait` still has them.
 
 ### Retention

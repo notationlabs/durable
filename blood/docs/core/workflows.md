@@ -225,11 +225,20 @@ send_reminder.Route,
 
 Each `Route` delivers its own workflow, and passes other deliveries on to the layer before it. The first layer is `durable.Router.Empty`, which is part of the bundle `durable.Worker`. See [Running a Program](../environments/running-a-program.md).
 
-The ID of a workflow is the name of its function, with hyphens. It is in every stored execution. If you rename a function, also add its old ID, so that its executions still run:
+The ID of a workflow is the name of its function, with hyphens. It is in every stored execution, so avoid renaming a workflow that has executions. To give the code a better name, move it to another function, and call that from the workflow.
+
+If you rename a workflow all the same, add its old ID, so that the executions that are stored under it still run:
 
 ```blood [workflows_tests.blood]
 durable.Router.Renamed("remind", send_reminder.id()),
 ```
+
+This is only about deliveries. Everything else treats the old and the new ID as different workflows:
+
+- A parent that started the workflow as a [child](./child-workflows.md) before the change is parked at its next delivery.
+- `join` raises `durable.JoinError.NotFound` for an execution with the old ID.
+- An idempotent trigger, such as `.once(id)`, is refused if the execution has the old ID.
+- A list, a `ClaimFilter` and a [retention](./retention.md) policy need both IDs.
 
 A worker with two workflows of the same ID doesn't start. An execution with an ID that no `Route` has fails in its first delivery. The failure has the name `UnknownWorkflow` and the message `No workflow registered for "<workflow_id>"`.
 
