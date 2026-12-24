@@ -12,7 +12,7 @@ The code in this folder is a prototype on Blood 0.0.19. [What we tested](#what-w
 |---|---|
 | `packages/durable` | The derives, the steps, the runtime and the checker |
 | `packages/db`, `packages/sqlite` | The connection that threads share, and SQLite behind it |
-| `packages/host` | What a program with a worker needs from the computer: threads, signals and a log on stderr |
+| `packages/host` | What a program needs from the computer: threads, signals and a log on stderr |
 | `packages/http` | The HTTP routes and client |
 | `examples/orders` | An order with a refund, planted mistakes, and new versions of the workflow |
 | `examples/expense` | A claim with a manager's decision |

@@ -111,18 +111,20 @@ The worker also stops if its scope is cancelled, for example because another bra
 
 `durable_host.Signals` keeps SIGTERM and Ctrl-C from ending the program, so that the worker and the server can stop in an orderly way. A program that calls neither `durable.work` nor `durable_http.serve` provides `durable_host.Live`, and the signals end it at once as usual. An example is a job that calls `durable.dispatch_due`, or a tool that starts an execution and waits for it.
 
-The compiler refuses a worker with only `Live`:
+`durable.Shutdown` is the service that tells the worker and the server to stop, and `Signals` is a layer for it. The compiler therefore refuses a worker with only `Live`:
 
 ::dont[The worker can't be told to stop]
 
 ```blood [refused/no_signals.blood]
-fn run_the_worker(options: durable.DispatcherOptions) needs { durable_db.Connection, durable_host.Live } fails { durable.Infrastructure } {
-    durable.work(options) { worker => try serve(worker) }?
+fn work(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Live } fails { durable.Infrastructure } {
+    provide { durable.Worker } {
+        worker.run()?
+    }
 }
 ```
 
 ```text [refused/no_signals.txt]
-this call needs `durable.Shutdown`, which the enclosing definition does not hold
+layer `durable.Step.HandsOver` needs `durable.Shutdown`, which nothing provides here
 ```
 
 ::
