@@ -23,7 +23,7 @@ priv fn forgets_refund(
     order: str,
 ) -> str needs { Payments, Courier } fails { Declined, Cancelled, durable.Stopped } {
     Payments.charge(order, 1200)?
-    try { Courier.book(order)? } catch {
+    Courier.book(order) catch {
         Lost {} => fail Cancelled {},
         _ => ?,
     }

@@ -16,7 +16,7 @@ priv fn costs_more(
     order: str,
 ) -> str needs { Payments, Courier } fails { Declined, Cancelled, durable.Stopped } {
     let charge = Payments.charge(order, 1500)?
-    try { Courier.book(order)? } catch {
+    Courier.book(order) catch {
         Lost {} => {
             Payments.refund(charge)?
             fail Cancelled {}
@@ -32,7 +32,7 @@ priv fn tries_again(
 ) -> str needs { Payments, Courier } fails { Declined, Cancelled, durable.Stopped } {
     let charge = Payments.charge(order, 1200)?
     for _ in 0..2 {
-        try { return Courier.book(order)? } catch {
+        return Courier.book(order) catch {
             Lost {} => continue,
             _ => ?,
         }
