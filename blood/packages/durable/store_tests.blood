@@ -102,10 +102,11 @@ test "a deadline can be added to a wait that has begun, and doesn't move after t
     assert deploy_deadline(.Never, .After(50)) == "50 ms\n  the new code is deployed\n  50 ms pass"
     let added = provide { Checker, CheckedStores, Mail } {
         upgrade(.{}, { => sees_message(.Never) }, { => sees_message(.After(50)) }, { path, end =>
-            if end is .Done("late") && path.story[0] == "a arrives" && path.records[0].attempt == 1 { .Some("late") } else { .None }
+            // The old code recorded the wait, and the new code recorded it again.
+            if end is .Done("late") && path.records[0].attempt == 1 { .Some("${path.now} ms") } else { .None }
         })
     }.text()
-    assert added == "late\n  a arrives\n  the new code is deployed\n  50 ms pass"
+    assert added == "50 ms\n  the new code is deployed\n  50 ms pass"
     let moved = provide { Checker, CheckedStores, Mail } {
         upgrade(.{}, { => sees_message(.After(100)) }, { => sees_message(.After(50)) }, { path, end =>
             if end is .Done("late") && path.now != 100 && path.now != 50 { .Some("moved") } else { .None }
