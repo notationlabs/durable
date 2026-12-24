@@ -351,6 +351,8 @@ priv fn measure(
         let m = run(file, "chain", chain.params(1), 200, 10)?
         say("burst: trigger, $label", per_s(200, m.trigger_ms), "triggers/s")
         say("burst: 1 step, 10 at a time, $label", per_s(200, m.run_ms), "executions/s")
+        let shared = run(file, "chain", chain.params(1), 100, 4)?
+        say("burst: 1 step, 4 at a time, $label", per_s(100, shared.run_ms), "executions/s")
         let alone = run(file, "chain", chain.params(1), 100, 4, false)?
         say("burst: 1 step, 4 connections, $label", per_s(100, alone.run_ms), "executions/s")
         let three = run(file, "chain", chain.params(3), 100, 10)?

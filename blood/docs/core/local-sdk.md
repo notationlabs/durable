@@ -24,14 +24,14 @@ pub fn start_export(
 The program provides the layers. This is how the [Quickstart](./quickstart.md) does it:
 
 ```blood [quickstart/main.blood]
-provide { durable_sqlite.File(FILE, .{}), durable.Client } {
+provide { durable.Client } {
     onboarding.trigger_and_wait(email)?
 }
 ```
 
 | Layer | What it does |
 | :--- | :--- |
-| `durable_sqlite.File(FILE, .{})` | Opens the database |
+| `durable_sqlite.File(FILE, .{})` | Opens the database. `main` provides it once for the whole program |
 | `durable.Client` | A bundle that implements `durable.Executions` and `durable.Stores` over this database |
 
 A test provides `durable_sqlite.Memory` and `durable.TestWorker` instead. See [Testing](./testing.md).

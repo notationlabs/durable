@@ -32,7 +32,9 @@ If the file can't be opened, `File` raises `durable.Infrastructure`, like the op
 
 ## Connections
 
-A `File` layer has one connection. A task that writes makes the other tasks with the same layer wait. Each thread of a worker therefore provides its own `File`, as in the [Quickstart](../core/quickstart.md).
+A `File` layer has one connection. Provide it once, around everything in the program that uses the database, as in the [Quickstart](../core/quickstart.md). The threads of a worker then take turns.
+
+A `File` for each thread also works, but it is slower. The connections then wait for each other's locks on the file. In our measurement with four workers on a Mac, a shared connection ran about 970 executions per second, and separate connections about 590.
 
 If another process is writing, an operation waits for up to five seconds, and then fails. `.{ busy_ms: 10_000 }` sets another limit.
 
