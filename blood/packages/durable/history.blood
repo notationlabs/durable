@@ -39,7 +39,7 @@ pub fn History.write(mut h: History, record: StepRecord) -> StepRecord fails { I
     record.clone()
 }
 
-pub layer History.Store(history: view std.sync.Shared<std.sync.Mutex<History>>): Heap, Clock {
+pub layer History.Store(move history: std.sync.Shared<std.sync.Mutex<History>>): Heap, Clock {
     fn read_steps(_execution_id: str) -> Vec<StepRecord> {
         std.sync.Shared.with_mutex(history) { mut h => h.records.clone() }
     }

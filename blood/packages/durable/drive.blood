@@ -1,0 +1,76 @@
+namespace durable
+
+// Makes a delivery of a workflow with branches. The calls of the branches are
+// made at the same time, on threads.
+//
+// Each thread has a run of the whole workflow. Turn 0 goes as far as it can
+// without the calls of branches, and says which calls it found. Each of them
+// gets a turn of its own, which replays the workflow up to the call, makes it,
+// records the result and stops. Then turn 0 is made again. Only turn 0 decides
+// combinators, so there is always one of them at most.
+
+/// What a thread reports when its turn is over.
+@derive(Copy)
+priv struct TurnReport {
+    priv turn: u64
+    /// The calls that turn 0 found.
+    priv calls: u64
+    /// Whether turn 0 has to be made again at once.
+    priv again: bool
+}
+
+/// Makes a delivery and returns the record of what the workflow returned or
+/// raised. `work` runs the workflow once and returns that record.
+pub fn drive(delivery: Delivery, work: () -> str) -> str needs { Step, Branches, std.tasks.Tasks } {
+    Step.start(delivery)
+    Step.use_threads(std.num.max(Branches.at_once(), 1))
+    let inbox: std.sync.Channel<TurnReport> = std.sync.Channel.new(0)
+    scope {
+        let next: Vec<u64> = [0]
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        let running: u64 = 0
+        let plans: u64 = 0
+        // Whether turn 0 is being made, and whether a call has returned since it
+        // began.
+        let replaying = true
+        let has_news = false
+        loop {
+            for turn in next {
+                let task = fork { take_turn(turn, work, inbox) }
+                tasks.push_linear(move task)
+                running += 1
+            }
+            next.clear()
+            if running == 0 {
+                break
+            }
+            let did = inbox.recv() ?? TurnReport { turn: 0, calls: 0, again: false }
+            running -= 1
+            if did.turn == 0 {
+                replaying = false
+                has_news = has_news || did.again
+                for _ in 0..did.calls {
+                    plans += 1
+                    next.push(plans)
+                }
+            } else {
+                has_news = true
+            }
+            if has_news && !replaying && !Step.is_concluded() {
+                next.push(0)
+                replaying = true
+                has_news = false
+            }
+        }
+        tasks.drain_with { move task => std.tasks.Task.join_ok(move task) }
+    }
+    std.sync.Channel.release(move inbox)
+    Step.last_record()
+}
+
+priv fn take_turn(turn: u64, work: () -> str, inbox: std.sync.Channel<TurnReport>) needs { Step } {
+    Step.start_turn(turn)
+    let record = work()
+    let done = Step.end_turn(turn, record)
+    let _ = inbox.try_send(TurnReport { turn, calls: done.calls, again: done.ending is .Again })
+}

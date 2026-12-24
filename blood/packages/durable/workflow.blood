@@ -26,6 +26,9 @@ pub fn end_stopped<R>() -> End<R> { .Stopped }
 /// It refuses a function that needs a host service, such as the clock or the
 /// network, because a replay would get a different answer from it. It can't tell
 /// whether a service of the app is an activity.
+///
+/// If the workflow needs `durable.Branches`, `<fn>.deliver` also needs
+/// `std.tasks.Tasks`, and the services of the workflow have to be `shareable`.
 @deriver(
     derive_workflow,
     outputs: ["fn {T}.run", "fn {T}.deliver", "fn {T}.params", "fn {T}.result"],
@@ -51,6 +54,9 @@ pub fn end_stopped<R>() -> End<R> { .Stopped }
         result_value,
         result_ok,
         result_unit,
+        Branches,
+        drive,
+        std.tasks.Tasks,
     ],
 )
 pub trait Workflow {}
@@ -70,12 +76,14 @@ priv fn workflow_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
     let b = std.meta.builder(s)
     let needs: Vec<std.meta.Ty> = []
     let has_step = false
+    let has_branches = false
     for need in sig.needs {
         let path = std.meta.def_info(s, need).path.clone()
         if path.starts_with("std.") {
             fail std.meta.Refused { field: "", reason: "a workflow can't use `$path`, because a replay would get a different answer" }
         }
         has_step = has_step || path == "durable.Step"
+        has_branches = has_branches || path == "durable.Branches"
         needs.push(std.meta.named_ty(mut b, need))
     }
     let deliver_needs = needs.clone()
@@ -164,9 +172,17 @@ priv fn workflow_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
     if !records.is_empty() {
         record = std.meta.push_expr(mut b, .Try { body: record, arms: records, pass_on: false })
     }
-    let started = generic_call(s, mut b, "durable.start", [], [delivery])?
-    let concluded = propagate(mut b, generic_call(s, mut b, "durable.conclude", [], [record])?)
-    let deliver = std.meta.block_tail(mut b, [started], concluded)
+    let deliver = if has_branches {
+        // The calls of branches are made on threads, which run the workflow too.
+        deliver_needs.push(std.meta.named_ty(mut b, std.meta.declared_use(s, "std.tasks.Tasks")?))
+        let work = std.meta.push_expr(mut b, .Closure(std.meta.Closure { params: [], ret: str_ty, fails: [], body: record, spelling: .Pipe }))
+        let driven = generic_call(s, mut b, "durable.drive", [], [delivery, work])?
+        propagate(mut b, generic_call(s, mut b, "durable.conclude", [], [driven])?)
+    } else {
+        let started = generic_call(s, mut b, "durable.start", [], [delivery])?
+        let concluded = propagate(mut b, generic_call(s, mut b, "durable.conclude", [], [record])?)
+        std.meta.block_tail(mut b, [started], concluded)
+    }
     let delivery_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.Delivery")?)
     let outcome_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.RunOutcome")?)
 
