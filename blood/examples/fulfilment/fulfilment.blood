@@ -1,0 +1,131 @@
+namespace fulfilment
+
+// One order that uses each part of Durable in branches: a store, a child workflow,
+// an external effect and a cancellation.
+
+@derive(durable.Store, std.Json)
+pub struct Payment {
+    pub paid: bool = false
+}
+
+@derive(durable.Activity)
+pub shareable service Warehouse {
+    @durable.Activity(idempotent)
+    fn reserve(order: str) fails { durable.Stopped }
+
+    @durable.Activity(idempotent)
+    fn release(order: str) fails { durable.Stopped }
+
+    @durable.Activity(idempotent)
+    fn hand_over(order: str) fails { durable.Stopped }
+}
+
+@derive(durable.Activity)
+pub shareable service Insurer {
+    /// Insures the parcel. It can take a while until the answer is known.
+    @durable.Activity(idempotent, effect: "insurer:policy:{order}", lookup: "find_policy", interval: 60000, attempts: 3)
+    fn insure(order: str) -> str fails { durable.OutcomeUnknown, durable.RequestMismatch, durable.Stopped }
+
+    @durable.Activity(strict)
+    fn find_policy(effect_id: str) -> str fails { durable.NotMade, durable.OutcomeUnknown, durable.Stopped }
+
+    /// Ends the policy of the order, also if there is none.
+    @durable.Activity(idempotent)
+    fn revoke(order: str) fails { durable.Stopped }
+}
+
+const MINUTE: u64 = 60_000
+
+/// Hands the parcel to the courier an hour later, and returns the tracking number.
+@derive(durable.Workflow, durable.Child)
+pub fn deliver_parcel(order: str) -> str needs { Warehouse, durable.Step } fails { durable.Stopped } {
+    durable.Step.delay(60 * MINUTE)?
+    Warehouse.hand_over(order)?
+    "track-$order"
+}
+
+/// The customer pays, for an HTTP handler.
+pub fn pay(order: str) needs { durable.Stores } fails { durable.Infrastructure } {
+    durable.Stores.store<Payment>(order).update { mut p => p.paid = true }?
+}
+
+/// Waits half an hour for the payment. Then the parcel is delivered and insured at
+/// the same time. A cancellation takes back what the order has done.
+@derive(durable.Workflow)
+pub fn fulfil(
+    order: str,
+) -> Option<str> needs { Warehouse, Insurer, durable.Step, durable.Branches, durable.StoreSteps, durable.Children } fails { durable.AllBranchesFailed, durable.OutcomeUnknown, durable.RequestMismatch, durable.JoinError, durable.Stopped } {
+    Warehouse.reserve(order)?
+    let first = durable.Step.race2(
+        { => durable.Step.store<Payment>(order).when { p => p.paid }? },
+        { => durable.Step.delay(30 * MINUTE)? },
+    ) catch {
+        durable.Stopped.Cancelled => {
+            Warehouse.release(order)?
+            fail durable.Stopped.Cancelled
+        },
+        _ => ?,
+    }
+    if first is .Second(_) {
+        Warehouse.release(order)?
+        return .None
+    }
+    let (tracking, _) = durable.Step.all2(
+        { => deliver_parcel.call(order)? },
+        { =>
+            Insurer.insure(order) catch {
+                durable.Stopped.Cancelled => {
+                    // The insurer can have accepted, even if no answer has come.
+                    Insurer.revoke(order)?
+                    fail durable.Stopped.Cancelled
+                },
+                _ => ?,
+            }
+        },
+    )?
+    .Some(tracking)
+}
+
+/// How the customer heard about the order first.
+@derive(Eq, std.Json)
+pub enum News {
+    Paid
+    Delivered(str)
+    Insured
+    Nothing
+}
+
+/// Takes the first of three waits, and gives up after ten minutes. The other waits
+/// must not wake the workflow after that.
+@derive(durable.Workflow)
+pub fn first_news(
+    order: str,
+) -> News needs { Insurer, durable.Step, durable.Branches, durable.StoreSteps, durable.Children } fails { durable.AllBranchesFailed, durable.OutcomeUnknown, durable.RequestMismatch, durable.JoinError, durable.Stopped } {
+    let ways: Vec<u64> = [0, 1, 2, 3]
+    let news = durable.Step.graph { mut g =>
+        let shipment = g.node { => deliver_parcel.start(order)? }?
+        let first = g.after(shipment) { id =>
+            durable.Step.race_of(ways) { way =>
+                match way {
+                    0 => {
+                        durable.Step.store<Payment>(order).when { p => p.paid }?
+                        News.Paid
+                    },
+                    1 => News.Delivered(deliver_parcel.join(id)?),
+                    2 => {
+                        let _ = Insurer.insure(order)?
+                        News.Insured
+                    },
+                    _ => {
+                        durable.Step.delay(10 * MINUTE)?
+                        News.Nothing
+                    },
+                }
+            }?
+        }?
+        first.get()?.value.clone()
+    }?
+    // The execution goes on, so what wakes it from here on is visible.
+    durable.Step.delay(120 * MINUTE)?
+    news
+}
