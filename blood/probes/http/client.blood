@@ -78,7 +78,7 @@ fn check_all(client: durable_http.Client) needs { http.Client, std.sys.Clock, st
     client.wait(special, .None)?
     seen = client.poll(special)?
     say(
-        seen is .Some(e) && e.outcome == .Some(durable.RunOutcome.Completed { result: values.clone() }),
+        seen is .Some(e) && e.outcome == .Some(durable.RunOutcome.Completed { result: values }),
         "dates, bigints, maps and sets have the nearest JSON, and undefined is left out",
     )
 
