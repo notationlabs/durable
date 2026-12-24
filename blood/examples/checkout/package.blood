@@ -1,4 +1,4 @@
 Package {
     name: "checkout"
-    deps: [Dep { name: "durable" }]
+    deps: [Dep { name: "durable", caps: [.Clock] }]
 }

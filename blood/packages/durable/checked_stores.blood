@@ -20,7 +20,7 @@ namespace durable
 ///
 /// An event is tried as a whole. The checker doesn't try what the workflow does
 /// between two operations of the same event.
-pub service Outside {
+pub shareable service Outside {
     fn events() -> Vec<str>
     fn happen(event: str) fails { Infrastructure }
 }
@@ -116,7 +116,7 @@ pub layer Stores.Checked: Stores needs { World } {
 
 pub layer StoreSteps.Checked: StoreSteps needs { World, Outside, Explorer, Step, Heap } {
     fn read(key: StoreKey) -> Option<StoredState> fails { Stopped, Infrastructure } {
-        while let_happen(true)? {}
+        while let_happen()? {}
         read_checked(key)
     }
 
@@ -127,31 +127,25 @@ pub layer StoreSteps.Checked: StoreSteps needs { World, Outside, Explorer, Step,
             return false
         }
         let _ = Heap.write_step(attempt.lease, attempt.record)?
-        if change is .Watch && attempt.record.wake_at.is_none() {
-            // Nothing but an event ends this wait, so the path would end here. The
-            // next delivery finds the event that is chosen now when it reads the
-            // store.
-            let _ = let_happen(false)?
-        }
         true
     }
 }
 
 /// Asks the checker which event happens next, and makes it happen. Answers `false` if
-/// it is none, which is an outcome only if `can_be_none`.
-priv fn let_happen(can_be_none: bool) -> bool needs { World, Outside, Explorer, Step } fails { Stopped, Infrastructure } {
+/// it is none.
+priv fn let_happen() -> bool needs { World, Outside, Explorer, Step } fails { Stopped, Infrastructure } {
     let events = Outside.events()
     let happened = parse_world(World.world()).happened
-    let outcomes: Vec<Outcome> = if can_be_none { [Outcome { name: "", record: "" }] } else { [] }
+    let outcomes: Vec<Outcome> = [Outcome { name: "", record: "" }]
     for i in 0..events.len() {
         if !happened.contains(i) {
             outcomes.push(Outcome { name: events[i].clone(), record: "$i" })
         }
     }
-    if outcomes.is_empty() {
+    if outcomes.len() == 1 {
         return false
     }
-    let chosen = ask(Question { call: "", takes_effect: false, idempotent: false, outcomes })?
+    let chosen = ask(Question { call: "", takes_effect: false, idempotent: false, looks: true, outcomes })?
     let event = std.num.parse_u64(chosen) ?? return false
     let w = parse_world(World.world())
     if !w.happened.contains(event) {

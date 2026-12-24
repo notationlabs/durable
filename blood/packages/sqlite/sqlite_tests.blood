@@ -10,7 +10,7 @@ priv struct Refused {}
 priv fn refuse() fails { Refused } { fail Refused {} }
 
 test "a transaction commits, or leaves nothing" {
-    provide { Memory } {
+    provide { Memory, durable_db.Over } {
         sql.exec_script("CREATE TABLE t(a INTEGER PRIMARY KEY)")?
         sql.tx_write { tx => tx.exec(sql"INSERT INTO t VALUES (1)")? }?
         assert count()? == 1
@@ -35,7 +35,7 @@ test "a transaction commits, or leaves nothing" {
 }
 
 test "errors have the kind that sql gives them" {
-    provide { Memory } {
+    provide { Memory, durable_db.Over } {
         sql.exec_script("CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT NOT NULL)")?
         let _ = sql.exec("INSERT INTO t VALUES (1, 'x')", [])?
         assert (try sql.exec("INSERT INTO t VALUES (1, 'y')", [])) == .Err(.UniqueViolation)
@@ -50,34 +50,31 @@ test "a file keeps what was committed, and two connections share it" {
         let dir = std.r#test.TempDir.with_prefix("durable-sqlite")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let file = std.path.join(dir.path(), "test.db")
-        provide { File(file, .{}) } {
+        provide { File(file, .{}), durable_db.Over } {
             sql.exec_script("CREATE TABLE t(a INTEGER PRIMARY KEY)")?
             let _ = sql.exec("INSERT INTO t VALUES (1)", [])?
-            provide { File(file, .{}) } {
+            provide { File(file, .{}), durable_db.Over } {
                 assert count()? == 1
                 let _ = sql.exec("INSERT INTO t VALUES (2)", [])?
             }
             assert count()? == 2
         }
-        provide { File(file, .{}) } {
+        provide { File(file, .{}), durable_db.Over } {
             assert count()? == 2
         }
     }
 }
 
 /// Adds one to the only row `times` times, by reading it and writing it back.
-priv fn count_up(times: u64) -> bool needs { Connection } {
-    try {
-        provide { Over } {
-            for _ in 0..times {
-                sql.tx_write { tx =>
-                    let n = tx.query_one<Number>(sql"SELECT n FROM t")?.n
-                    tx.exec(sql"UPDATE t SET n = ${n + 1}")?
-                }?
-            }
+priv fn count_up(times: u64) needs { durable_db.Connection } fails { sql.Error } {
+    provide { durable_db.Over } {
+        for _ in 0..times {
+            sql.tx_write { tx =>
+                let n = tx.query_one<Number>(sql"SELECT n FROM t")?.n
+                tx.exec(sql"UPDATE t SET n = ${n + 1}")?
+            }?
         }
-        true
-    } catch { _ => false }
+    }
 }
 
 @derive(sql.Row)
@@ -89,10 +86,10 @@ test "threads that share a connection don't mix their transactions" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("durable-sqlite")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        provide { Connection.File(std.path.join(dir.path(), "test.db"), .{}) } {
-            provide { Over } { sql.exec_script("CREATE TABLE t(n INTEGER); INSERT INTO t VALUES (0)")? }
-            assert std.tasks.all_n(4, 4) { _ => count_up(25) }? == [true, true, true, true]
-            provide { Over } { assert sql.scalar<i64>("SELECT n FROM t", [])? == 100 }
+        provide { File(std.path.join(dir.path(), "test.db"), .{}) } {
+            provide { durable_db.Over } { sql.exec_script("CREATE TABLE t(n INTEGER); INSERT INTO t VALUES (0)")? }
+            assert std.tasks.all_n(4, 4) { _ => try count_up(25) }?.len() == 4
+            provide { durable_db.Over } { assert sql.scalar<i64>("SELECT n FROM t", [])? == 100 }
         }
     }
 }

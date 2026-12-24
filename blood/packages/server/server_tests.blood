@@ -46,7 +46,9 @@ test "the routes serve the executions that a worker runs from the same file" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let file = std.path.join(dir.path(), "test.db")
         provide {
-            durable_sqlite.Connection.File(file, .{}),
+            durable_sqlite.File(file, .{}),
+            durable.Clock.System,
+            durable.Stored,
             Runtime,
             durable_http.Trigger.Admit,
             AllowAll,

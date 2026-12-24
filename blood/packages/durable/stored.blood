@@ -1,48 +1,59 @@
 namespace durable
 
-/// Keeps executions in a `sql.Db`, and creates the tables that are missing. The
+/// Keeps executions in a database, and creates the tables that are missing. The
 /// database can be a file that several processes share.
 ///
 /// Another part of Durable that has tables of its own is another layer over the
-/// same `sql.Db`. It uses the functions in schema.blood to change an execution in
+/// same `durable_db.Connection`. `sql.Db` isn't shareable, and a workflow with
+/// branches uses the layer from several threads, so each operation provides `Over`.
+/// The other layer uses the functions in schema.blood to change an execution in
 /// the same transaction as its own tables.
-pub layer Stored: Executions, Leases, Heap, Children needs { sql.Db, Clock, std.sys.Random } fails { Infrastructure } {
-    let _ready: bool = create_tables()?
+pub layer Stored: Executions, Leases, Heap, Children needs { durable_db.Connection, Clock, std.sys.Random } fails { Infrastructure } {
+    let _ready: bool = prepare_tables()?
 
-    fn trigger(trigger: Trigger) -> TriggerAck fails { TriggerError, Infrastructure } { store_trigger(trigger)? }
-    fn poll(execution_id: str) -> Option<Execution> fails { Infrastructure } { read_execution(execution_id)? }
-    fn list(request: ListRequest) -> ExecutionPage fails { ListRequestError, Infrastructure } { read_page(request)? }
-    fn clear_divergence(execution_id: str) -> Option<bool> fails { Infrastructure } { store_cleared(execution_id)? }
-    fn cancel(execution_id: str, options: CancelOptions) -> Option<Execution> fails { Infrastructure } { store_cancellation(execution_id, options)? }
+    fn trigger(trigger: Trigger) -> TriggerAck fails { TriggerError, Infrastructure } {
+        provide { durable_db.Over } { store_trigger(trigger)? }
+    }
+    fn poll(execution_id: str) -> Option<Execution> fails { Infrastructure } {
+        provide { durable_db.Over } { read_execution(execution_id)? }
+    }
+    fn list(request: ListRequest) -> ExecutionPage fails { ListRequestError, Infrastructure } {
+        provide { durable_db.Over } { read_page(request)? }
+    }
+    fn clear_divergence(execution_id: str) -> Option<bool> fails { Infrastructure } {
+        provide { durable_db.Over } { store_cleared(execution_id)? }
+    }
+    fn cancel(execution_id: str, options: CancelOptions) -> Option<Execution> fails { Infrastructure } {
+        provide { durable_db.Over } { store_cancellation(execution_id, options)? }
+    }
 
-    fn claim_due(request: ClaimRequest) -> Claimed fails { Infrastructure } { store_claims(request)? }
-    fn renew(lease: Lease, lease_ms: u64) -> Lease fails { LeaseLost, Infrastructure } { store_renewal(lease, lease_ms)? }
-    fn release(lease: Lease) fails { LeaseLost, Infrastructure } { store_release(lease)? }
-    fn acknowledge(lease: Lease, outcome: RunOutcome) fails { LeaseLost, Infrastructure } { store_outcome(lease, outcome)? }
+    fn claim_due(request: ClaimRequest) -> Claimed fails { Infrastructure } {
+        provide { durable_db.Over } { store_claims(request)? }
+    }
+    fn renew(lease: Lease, lease_ms: u64) -> Lease fails { LeaseLost, Infrastructure } {
+        provide { durable_db.Over } { store_renewal(lease, lease_ms)? }
+    }
+    fn release(lease: Lease) fails { LeaseLost, Infrastructure } {
+        provide { durable_db.Over } { store_release(lease)? }
+    }
+    fn acknowledge(lease: Lease, outcome: RunOutcome) fails { LeaseLost, Infrastructure } {
+        provide { durable_db.Over } { store_outcome(lease, outcome)? }
+    }
 
-    fn read_steps(execution_id: str) -> Vec<StepRecord> fails { Infrastructure } { read_latest_steps(execution_id)? }
-    fn write_step(lease: Lease, record: StepRecord) -> StepRecord fails { LeaseLost, Infrastructure } { store_step(lease, record)? }
+    fn read_steps(execution_id: str) -> Vec<StepRecord> fails { Infrastructure } {
+        provide { durable_db.Over } { read_latest_steps(execution_id)? }
+    }
+    fn write_step(lease: Lease, record: StepRecord) -> StepRecord fails { LeaseLost, Infrastructure } {
+        provide { durable_db.Over } { store_step(lease, record)? }
+    }
 
-    fn start_child(lease: Lease, position: str, child: ChildRequest) -> str fails { StartMismatch, LeaseLost, Infrastructure } { store_child(lease, position, child)? }
-    fn look(lease: Lease, position: str, join: JoinRequest) -> JoinTarget fails { LeaseLost, Infrastructure } { look_at_target(lease, position, join.execution_id)? }
+    fn start_child(lease: Lease, position: str, child: ChildRequest) -> str fails { StartMismatch, LeaseLost, Infrastructure } {
+        provide { durable_db.Over } { store_child(lease, position, child)? }
+    }
+    fn look(lease: Lease, position: str, join: JoinRequest) -> JoinTarget fails { LeaseLost, Infrastructure } {
+        provide { durable_db.Over } { look_at_target(lease, position, join.execution_id)? }
+    }
     fn is_checked() -> bool { false }
-}
-
-/// Like `Stored`, for a database that has the tables already. It does nothing when it
-/// is provided, so code that shares a connection can provide it for each call.
-pub layer OpenStored: Executions, Leases, Heap needs { sql.Db, Clock, std.sys.Random } {
-    fn trigger(trigger: Trigger) -> TriggerAck fails { TriggerError, Infrastructure } { store_trigger(trigger)? }
-    fn poll(execution_id: str) -> Option<Execution> fails { Infrastructure } { read_execution(execution_id)? }
-    fn list(request: ListRequest) -> ExecutionPage fails { ListRequestError, Infrastructure } { read_page(request)? }
-    fn clear_divergence(execution_id: str) -> Option<bool> fails { Infrastructure } { store_cleared(execution_id)? }
-
-    fn claim_due(request: ClaimRequest) -> Claimed fails { Infrastructure } { store_claims(request)? }
-    fn renew(lease: Lease, lease_ms: u64) -> Lease fails { LeaseLost, Infrastructure } { store_renewal(lease, lease_ms)? }
-    fn release(lease: Lease) fails { LeaseLost, Infrastructure } { store_release(lease)? }
-    fn acknowledge(lease: Lease, outcome: RunOutcome) fails { LeaseLost, Infrastructure } { store_outcome(lease, outcome)? }
-
-    fn read_steps(execution_id: str) -> Vec<StepRecord> fails { Infrastructure } { read_latest_steps(execution_id)? }
-    fn write_step(lease: Lease, record: StepRecord) -> StepRecord fails { LeaseLost, Infrastructure } { store_step(lease, record)? }
 }
 
 /// The JSON object in `text` with its keys sorted, at each level, and without

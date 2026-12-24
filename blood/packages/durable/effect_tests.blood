@@ -3,7 +3,7 @@ namespace durable
 // The same behaviour as packages/runtime-conformance/src/effect.ts, on a database
 // in memory. examples/charge has the tests of the steps.
 
-priv bundle EffectRuntime = { std.sys.Random.Fixed, std.Log.Null, durable_sqlite.Memory, Clock.Manual, Stored, Effects.Stored }
+priv bundle EffectRuntime = { std.sys.Random.Fixed, std.Log.Null, durable_sqlite.Memory, durable_db.Over, Clock.Manual, Stored, Effects.Stored }
 
 priv fn stored_effect(id: str) -> EffectRecord needs { Effects } fails { Infrastructure } {
     Effects.read_effect(id)? ?? fail Infrastructure { message: "no effect" }
@@ -113,7 +113,7 @@ test "a step that is done, or an execution that has ended, isn't woken" {
                 let _ = Heap.write_step(lease, effect_step(true))?
                 Leases.acknowledge(lease, .Suspended(.None))?
             } else {
-                Leases.acknowledge(lease, .Cancelled)?
+                Leases.acknowledge(lease, .Cancelled { reason: .None, source: .None })?
             }
         }
         let _ = Effects.settle_effect("e", "ok:1")?

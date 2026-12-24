@@ -10,48 +10,26 @@ priv const EFFECT_TABLES: str = """
     ) WITHOUT ROWID;
     """
 
-/// Keeps the records of effects in the same `sql.Db` as `Stored`.
-pub layer Effects.Stored: Effects needs { sql.Db, Clock, std.Log } fails { Infrastructure } {
+/// Keeps the records of effects in the same database as `Stored`.
+pub layer Effects.Stored: Effects needs { durable_db.Connection, Clock, std.Log } fails { Infrastructure } {
     // A settlement wakes executions, so their tables have to exist too.
-    let _executions_ready: bool = create_tables()?
-    let _ready: bool = create_tables_from(EFFECT_TABLES)?
+    let _executions_ready: bool = prepare_tables()?
+    let _ready: bool = prepare_tables_from(EFFECT_TABLES)?
 
     fn begin_effect(effect_id: str, operation: str, input: str) -> EffectBegun fails { Infrastructure } {
-        try {
-            sql.tx_write { tx =>
-                if load_effect(tx, effect_id)? is .Some(e) {
-                    e.begin_again(operation, input)
-                } else {
-                    let _ = tx.exec(sql"INSERT INTO effects (effect_id, operation, input, conflicts) VALUES ($effect_id, $operation, $input, '[]')")?
-                    EffectBegun.New
-                }
-            }?
-        } catch { e => fail storage_failed(e) }
+        provide { durable_db.Over } { store_begun_effect(effect_id, operation, input)? }
     }
 
-    fn settle_effect(effect_id: str, outcome: str) -> str fails { Infrastructure } { store_settlement(effect_id, outcome)? }
+    fn settle_effect(effect_id: str, outcome: str) -> str fails { Infrastructure } {
+        provide { durable_db.Over } { store_settlement(effect_id, outcome)? }
+    }
 
     fn watch_effect(effect_id: str, execution_id: str, position: str) fails { Infrastructure } {
-        let is_known = try {
-            sql.tx_write { tx =>
-                let found = load_effect(tx, effect_id)?
-                if found is .Some(e) {
-                    add_waiter(tx, effect_topic(effect_id), execution_id, position)?
-                    if e.outcome.is_some() {
-                        let now = Clock.now()
-                        let _ = wake_execution(tx, execution_id, now, now)?
-                    }
-                }
-                found.is_some()
-            }?
-        } catch { e => fail storage_failed(e) }
-        if !is_known {
-            fail no_effect(effect_id)
-        }
+        provide { durable_db.Over } { store_watch(effect_id, execution_id, position)? }
     }
 
     fn read_effect(effect_id: str) -> Option<EffectRecord> fails { Infrastructure } {
-        try { sql.tx { tx => load_effect(tx, effect_id)? }? } catch { e => fail storage_failed(e) }
+        provide { durable_db.Over } { read_stored_effect(effect_id)? }
     }
 }
 
@@ -106,4 +84,40 @@ priv fn store_settlement(effect_id: str, outcome: str) -> str needs { sql.Db, Cl
         std.Log.warn("Effect settled with a different outcome; the first outcome stands", [.Str("effect_id", effect_id), .Str("outcome", first), .Str("conflicting_outcome", outcome)])
     }
     first
+}
+
+priv fn store_begun_effect(effect_id: str, operation: str, input: str) -> EffectBegun needs { sql.Db } fails { Infrastructure } {
+    try {
+        sql.tx_write { tx =>
+            if load_effect(tx, effect_id)? is .Some(e) {
+                e.begin_again(operation, input)
+            } else {
+                let _ = tx.exec(sql"INSERT INTO effects (effect_id, operation, input, conflicts) VALUES ($effect_id, $operation, $input, '[]')")?
+                EffectBegun.New
+            }
+        }?
+    } catch { e => fail storage_failed(e) }
+}
+
+priv fn store_watch(effect_id: str, execution_id: str, position: str) needs { sql.Db, Clock } fails { Infrastructure } {
+    let is_known = try {
+        sql.tx_write { tx =>
+            let found = load_effect(tx, effect_id)?
+            if found is .Some(e) {
+                add_waiter(tx, effect_topic(effect_id), execution_id, position)?
+                if e.outcome.is_some() {
+                    let now = Clock.now()
+                    let _ = wake_execution(tx, execution_id, now, now)?
+                }
+            }
+            found.is_some()
+        }?
+    } catch { e => fail storage_failed(e) }
+    if !is_known {
+        fail no_effect(effect_id)
+    }
+}
+
+priv fn read_stored_effect(effect_id: str) -> Option<EffectRecord> needs { sql.Db } fails { Infrastructure } {
+    try { sql.tx { tx => load_effect(tx, effect_id)? }? } catch { e => fail storage_failed(e) }
 }

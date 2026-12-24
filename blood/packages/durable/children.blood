@@ -40,13 +40,13 @@ pub struct StartMismatch {
 
 /// The other executions that a workflow starts and waits for. The generated
 /// functions of a child use it, so a workflow that calls them lists it in `needs`.
-pub service Children {
+pub shareable service Children {
     /// Starts a child for the step at `position`, with the context of its parent. A
     /// repeated request answers with the child that the step started before.
-    fn start_child(lease: Lease, position: str, child: ChildRequest) -> str fails { StartMismatch, LeaseLost, Infrastructure }
+    fn start_child(lease: Lease, position: str, child: ChildRequest) -> str fails { Stopped, StartMismatch, LeaseLost, Infrastructure }
     /// Looks whether an execution has ended. If it hasn't, its end wakes the holder
     /// of the lease, until the step at `position` is done.
-    fn look(lease: Lease, position: str, join: JoinRequest) -> JoinTarget fails { LeaseLost, Infrastructure }
+    fn look(lease: Lease, position: str, join: JoinRequest) -> JoinTarget fails { Stopped, LeaseLost, Infrastructure }
     /// Whether this is the checker, which needs `JoinRequest.possible`.
     fn is_checked() -> bool
 }
@@ -103,6 +103,8 @@ pub fn start_child(workflow_id: str, params: str, detached: bool) -> str needs {
             Step.abort(message)?
             ""
         },
+        Stopped.Waiting => fail Stopped.Waiting,
+        Stopped.Cancelled => fail Stopped.Cancelled,
     }
     Step.settle(step, id)?
     id
@@ -154,6 +156,7 @@ priv fn join_step(join: JoinRequest, within: Option<u64>) -> Joined needs { Step
         if !step.is_due() {
             Step.suspend(step.wake_at)?
         }
+        Step.give_way(step)?
         Step.settle(step, std.json.encode(Joined.TimedOut))?
         return .TimedOut
     }
@@ -175,6 +178,8 @@ priv fn look_once(step: OpenStep, join: JoinRequest) -> Option<Joined> needs { S
             Step.abort(message)?
             JoinTarget.Active
         },
+        Stopped.Waiting => fail Stopped.Waiting,
+        Stopped.Cancelled => fail Stopped.Cancelled,
     }
     match target {
         .Active => .None,
@@ -292,8 +297,8 @@ priv const MISSING: str = ":missing"
 /// result, fail in each way that it declares, fail in another way, be cancelled, or
 /// still be running.
 pub layer Children.Checked: Children needs { Step, Explorer } {
-    fn start_child(_lease: Lease, position: str, child: ChildRequest) -> str fails { Infrastructure } {
-        let _ = answer_to(Question {
+    fn start_child(_lease: Lease, position: str, child: ChildRequest) -> str fails { Stopped } {
+        let _ = ask(Question {
             call: "start ${child.workflow_id} ${child.params}",
             takes_effect: true,
             idempotent: true,
@@ -302,7 +307,7 @@ pub layer Children.Checked: Children needs { Step, Explorer } {
         "${child.workflow_id} $position"
     }
 
-    fn look(_lease: Lease, _position: str, join: JoinRequest) -> JoinTarget fails { Infrastructure } {
+    fn look(_lease: Lease, _position: str, join: JoinRequest) -> JoinTarget fails { Stopped } {
         let started_here = join.execution_id.starts_with("${join.workflow_id} ")
         let outcomes = join.possible.clone()
         outcomes.push(Outcome { name: "it reaches the delivery limit", record: "DeliveryLimitError:{}" })
@@ -313,10 +318,11 @@ pub layer Children.Checked: Children needs { Step, Explorer } {
         }
         // The end of the other execution is an effect, because it happens whether or
         // not the worker lives to record it.
-        let record = answer_to(Question {
+        let record = ask(Question {
             call: if started_here { "join ${join.execution_id}" } else { "join ${join.workflow_id} ${join.execution_id}" },
             takes_effect: true,
             idempotent: true,
+            looks: true,
             outcomes,
         })?
         match record {
@@ -331,8 +337,4 @@ pub layer Children.Checked: Children needs { Step, Explorer } {
     }
 
     fn is_checked() -> bool { true }
-}
-
-priv fn answer_to(question: Question) -> str needs { Step, Explorer } fails { Infrastructure } {
-    ask(question) catch { _ => fail Infrastructure { message: "the checker has to choose an outcome" } }
 }

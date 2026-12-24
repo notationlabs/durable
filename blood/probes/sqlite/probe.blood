@@ -22,7 +22,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdi
     }
     let writes = std.num.parse_u64(args[2]) ?? 0
     try {
-        provide { durable_sqlite.File(args[0], busy_ms: 10_000) } {
+        provide { durable_sqlite.File(args[0], .{ busy_ms: 10_000 }), durable_db.Over } {
             sql.exec_script("CREATE TABLE IF NOT EXISTS counter(id INTEGER PRIMARY KEY, n INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS log(n INTEGER PRIMARY KEY, worker TEXT NOT NULL, pad TEXT); INSERT OR IGNORE INTO counter(id, n) VALUES (1, 0)")?
             for _ in 0..writes {
                 let n = count(args[1])?

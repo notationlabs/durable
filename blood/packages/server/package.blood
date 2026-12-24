@@ -1,4 +1,4 @@
-/// The HTTP routes of `durable_http`, over the runtime of `durable` in SQLite.
+/// The HTTP routes of `durable_http`, over the runtime of `durable`.
 Package {
     name: "durable_server"
     version: "0.1.0"

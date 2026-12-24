@@ -1,7 +1,7 @@
 namespace conversation
 
 /// The customer writes these messages.
-priv layer Customer(messages: view Vec<str>): durable.Outside needs { durable.Stores } {
+priv layer Customer(move messages: Vec<str>): durable.Outside needs { durable.Stores } {
     fn events() -> Vec<str> { ["the customer writes \"$text\"" for text in messages] }
 
     fn happen(event: str) fails { durable.Infrastructure } {
@@ -20,7 +20,7 @@ priv fn unread(path: durable.Path) -> u64 {
 
 /// Checks what happens when these messages arrive, at any time and in any order.
 priv fn answers(messages: Vec<str>, crashes: u64) -> durable.Report {
-    provide { durable.Checker, durable.CheckedStores, Customer(messages), Replies.Checked } {
+    provide { durable.Checker, durable.CheckedStores, Customer(messages.clone()), Replies.Checked } {
         durable.explore(.{ crashes }, { => answer_messages.run("7") }, { path, end =>
             if end is .Done(_) && unread(path) > 0 {
                 .Some("closed with an unread message")
@@ -65,7 +65,7 @@ priv fn closes_at_once(
 
 test "the checker finds a message that arrives as the conversation closes" {
     let messages: Vec<str> = ["hello"]
-    let report = provide { durable.Checker, durable.CheckedStores, Customer(messages), Replies.Checked } {
+    let report = provide { durable.Checker, durable.CheckedStores, Customer(messages.clone()), Replies.Checked } {
         durable.explore(.{}, { => closes_at_once.run("7") }, { path, end =>
             if end is .Done(_) && unread(path) > 0 { .Some("closed with an unread message") } else { .None }
         })

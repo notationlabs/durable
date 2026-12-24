@@ -34,6 +34,8 @@ pub enum How {
     Won
     /// Every branch of a race failed.
     NoneWon
+    /// The execution was cancelled, and each branch has finished its cleanup.
+    Cancelled
 }
 
 /// What a combinator records when it is over. The values of the branches aren't
@@ -59,7 +61,7 @@ pub enum Wait {
     Call
     /// A delay in a race is over, and lets the other branches go first.
     Turn
-    /// The branch failed, and the race goes on without it.
+    /// The branch failed, and the other branches go on without it.
     Lost
 }
 
@@ -95,6 +97,8 @@ pub struct Progress {
     pub flying: Vec<Flying> = []
     /// The delays that have let the other branches go first.
     pub gave_way: Vec<str> = []
+    /// The steps that `Step.note_begun` was called for.
+    pub begun: Vec<str> = []
 }
 
 /// Takes in that the call at `position` has a result, so its branch can go on.
@@ -139,6 +143,13 @@ pub struct Group {
     pub raised_first: Option<u64> = .None
     pub wake_at: Option<u64> = .None
     pub calls: bool = false
+    /// Whether a branch waits for a time, or for something without a time.
+    pub waits: bool = false
+    /// Whether the execution is cancelled. Each branch then runs to its end, and the
+    /// step is decided after that.
+    pub is_ending: bool = false
+    /// The first branch that failed while `is_ending` was set.
+    pub failed_first: Option<u64> = .None
     /// Whether the workflow has to run again at once.
     pub again: bool = false
 }
@@ -150,8 +161,12 @@ pub fn Group.prefix(g: Group, branch: u64) -> str {
 /// Takes in why a branch can't go on.
 pub fn Group.note(mut g: Group, why: Wait) {
     match why {
-        .Until(.Some(at)) => g.wake_at = .Some(if g.wake_at is .Some(other) { std.num.min(other, at) } else { at }),
-        .Until(.None) => {},
+        .Until(at) => {
+            g.waits = true
+            if at is .Some(time) {
+                g.wake_at = .Some(if g.wake_at is .Some(other) { std.num.min(other, time) } else { time })
+            }
+        },
         .Call => g.calls = true,
         .Turn => g.again = true,
         .Lost => g.lost += 1,
@@ -191,6 +206,18 @@ pub fn Group.verdict(g: Group) -> Option<How> {
     }
 }
 
+/// Whether the workflow has to run again after the decision, because the branches
+/// didn't run as they do for it. This is so if they all ran to their end, and the
+/// step doesn't return the values of all of them.
+pub fn Group.has_to_repeat(g: Group) -> bool {
+    g.is_ending && g.decision is .Some(d) && !(d.how is .Fulfilled)
+}
+
+/// Whether the step raises the cancellation.
+pub fn Group.is_cancelled(g: Group) -> bool {
+    g.decision is .Some(d) && d.how is .Cancelled
+}
+
 /// How a run enters a branch.
 @derive(Copy, Eq)
 pub enum Entry {
@@ -207,6 +234,11 @@ pub enum Entry {
 pub fn Decision.entry(d: Decision, combinator: Combinator, branch: u64) -> Entry {
     if d.how is .Fulfilled || d.how is .Failed | .Won && d.index == branch {
         return .Finished
+    }
+    if d.how is .Cancelled {
+        // A node that didn't return can't be entered, because a graph ends at the
+        // first node that raises.
+        return if combinator is .Graph && !d.finished.contains(branch) { .Skip } else { .Finished }
     }
     match combinator {
         .All => .Abandoned,

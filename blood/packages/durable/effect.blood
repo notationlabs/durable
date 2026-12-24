@@ -62,7 +62,7 @@ pub enum EffectBegun {
 ///
 /// A worker that lost its lease can still call these operations. That is safe,
 /// because each of them can be repeated.
-pub service Effects {
+pub shareable service Effects {
     /// Records a pending effect, or answers with what an earlier one has become.
     fn begin_effect(effect_id: str, operation: str, input: str) -> EffectBegun fails { Infrastructure }
     /// Records the outcome, and wakes the executions that watch the effect. The
@@ -148,14 +148,22 @@ pub fn reach_effect(call: str, effect_id: str, operation: str, input: str) -> Re
         .Settled(record) => return ReachedEffect { effect_id: effect_id.clone(), stage: .Replayed(record.clone()) },
         .Open(step) => step.clone(),
     }
+    // While it waits for the next attempt, it only looks whether another execution
+    // has settled the effect. Otherwise a call can follow, which takes time.
+    if step.is_due() {
+        Step.before_call(step)?
+    }
     let begun = try { Effects.begin_effect(effect_id, operation, canonical_object(input) ?? input)? } catch {
         Infrastructure { message } => {
             Step.abort(message)?
-            fail Stopped {}
+            fail Stopped.Waiting
         },
     }
     let stage: Stage = match begun {
-        .New => .Perform,
+        .New => {
+            Step.note_begun(step)
+            .Perform
+        },
         .Ended(outcome) => .Known(outcome.clone()),
         .Mismatch => .Known(failed_record("RequestMismatch", RequestMismatch {
             effect_id: effect_id.clone(),
@@ -165,7 +173,8 @@ pub fn reach_effect(call: str, effect_id: str, operation: str, input: str) -> Re
             if !step.is_due() {
                 Step.suspend(step.wake_at)?
             }
-            .Look
+            // The checker runs a delivery again for each answer.
+            if Step.has_begun(step) { .Perform } else { .Look }
         },
     }
     ReachedEffect { effect_id: effect_id.clone(), step: .Some(step), stage: move stage }
@@ -207,7 +216,7 @@ pub fn end_effect(reached: ReachedEffect, found: str, interval: u64, attempts: u
         try { Effects.settle_effect(reached.effect_id, found)? } catch {
             Infrastructure { message } => {
                 Step.abort(message)?
-                fail Stopped {}
+                fail Stopped.Waiting
             },
         }
     }

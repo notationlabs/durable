@@ -37,7 +37,7 @@ priv fn cancelled_record(position: str, attempt: u64) -> StepRecord {
 }
 
 /// Starts a child of the execution with the lease, for the step at `position`.
-priv fn child_of(lease: Lease, position: str, detached: bool) -> str needs { Children } fails { StartMismatch, LeaseLost, Infrastructure } {
+priv fn child_of(lease: Lease, position: str, detached: bool) -> str needs { Children } fails { Stopped, StartMismatch, LeaseLost, Infrastructure } {
     Children.start_child(lease, position, ChildRequest { workflow_id: "ship", params: "{\"n\":1}", detached })?
 }
 
