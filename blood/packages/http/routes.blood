@@ -133,8 +133,8 @@ pub layer Routes(move options: RouteOptions): http.Exchange, http.Ticker
         std.sync.Shared.with_mutex(waits) { mut w => remove_wait(mut w, meta.request_id) }
     }
 
-    // After `.Stop` the server doesn't pull any more, and cuts what is open after its
-    // `drain_ms`. So the open waits are answered before that.
+    // After `.Stop` the server has no more ticks, so it doesn't ask an open wait again, and
+    // cuts it after its `drain_ms`. So the open waits are answered before that.
     fn on_tick(_now_ms: u64) -> http.TickAction {
         if !durable.Shutdown.is_requested() && !std.tasks.scope_cancelled() { return .Continue }
         std.sync.Shared.with_mutex(waits) { mut w =>
