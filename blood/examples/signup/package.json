@@ -1,0 +1,18 @@
+{
+  "name": "signup",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "mkdir -p build && blood build signup --target wasm32-unknown-unknown --emit cdylib -o build/signup.wasm",
+    "dev": "wrangler dev",
+    "types": "wrangler types"
+  },
+  "dependencies": {
+    "@notation/durable": "^0.12.0",
+    "@notation/durable-blood-cloudflare": "file:../../packages/cloudflare/worker"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.0",
+    "wrangler": "^4.0.0"
+  }
+}
