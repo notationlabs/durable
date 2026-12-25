@@ -262,7 +262,7 @@ pub fn with_param<T: std.Json>(others: str, name: str, value: T) -> str {
 priv fn marked(tag: str, key: str, value: std.json.Value) -> std.json.Value {
     let object = std.json.object()
     object.push(MARK, .Str(tag.clone()))
-    object.push(key, value.clone())
+    object.push(key, value)
     std.json.ObjectBuilder.finish(move object)
 }
 

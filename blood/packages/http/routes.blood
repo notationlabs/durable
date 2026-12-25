@@ -252,7 +252,7 @@ priv fn internal_error(message: str) -> http.Response needs { std.Log } {
 priv fn answer_request(
     req: http.Request,
     max_wait: u64,
-) -> Answer needs { durable.Executions, Trigger, Observation, std.Log } fails { durable.Infrastructure } {
+) -> Answer needs { durable.Executions, Trigger, Observation } fails { durable.Infrastructure } {
     let route = req.route_id()
     let body = read_body(req) catch {
         BadWire { message } => {
