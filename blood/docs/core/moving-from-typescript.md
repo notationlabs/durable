@@ -63,16 +63,16 @@ Suppose that order 42 has reserved its stock in TypeScript, and waits in `packin
 
 ## What has to stay the same
 
-| Part | TypeScript | Blood |
-| :--- | :--- | :--- |
-| Workflow ID | The key in `createWorkflowRouter` | `@durable.Workflow(id: "place-order")`. The default is the name of the function with hyphens |
-| [Workflow version](./replay-stability.md#workflow-versions) | `workflow({ version: 3 }, ..)` | `@durable.Workflow(version: 3)` |
-| Names of the params | The fields of `event.params` | `@durable.Workflow(name: "orderId")` |
-| Step keys, and the kind of each step | `step.run("reserve-stock", ..)` | `durable.Step.run("reserve-stock")` |
-| [Patch](./replay-stability.md#patches) IDs | `step.patched("send-receipt")` | `durable.Step.patched("send-receipt")` |
-| Names of errors | `error.name` | `@durable.Failure(name: "NoCourierError")` |
-| Names of stores | `defineStore("conversation", ..)` | `@durable.Store(name: "conversation")` |
-| Fields of results and states | `holdId` | `@std.Json(rename: "holdId")` |
+| In TypeScript | In Blood |
+| :--- | :--- |
+| The workflow ID, which is the key in `createWorkflowRouter` | `@durable.Workflow(id: "place-order")`. The default is the name of the function with hyphens |
+| The [workflow version](./replay-stability.md#workflow-versions) | `@durable.Workflow(version: 3)` |
+| The names of the params | `@durable.Workflow(name: "orderId")` |
+| The step keys, and the kind of each step | `durable.Step.run("reserve-stock")` |
+| The IDs of [patches](./replay-stability.md#patches) | `durable.Step.patched("send-receipt")` |
+| The `name` of each error | `@durable.Failure(name: "NoCourierError")` |
+| The names of stores | `@durable.Store(name: "conversation")` |
+| The field names of results and states | `@std.Json(rename: "holdId")` |
 
 A rewrite follows the same rules as [any other deploy](./replay-stability.md). If a recorded step is missing in the new code, or its record does not fit the type, the execution is parked with a [divergence](./replay-stability.md#divergence). It continues when you have corrected the code and [cleared the divergence](./replay-stability.md#divergence-clearing-a-divergence).
 
