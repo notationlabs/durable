@@ -36,7 +36,7 @@ What the port did well stays: outside work only through services in `needs`, `du
 
 ## Decisions
 
-Decisions 3, 4 and 6 were overruled by the rule above, and were removed. Their numbers are kept. Only the areas under [What is rebuilt](#what-is-rebuilt) are on keys. The findings about the other areas describe the old design.
+Decisions 3, 4 and 6 were overruled by the rule above, and were removed. Their numbers are kept.
 
 1. **Outside work goes through a service in `needs`**, and is called in the block of a step. A workflow can't use the clock or the network of the host.
 2. **Everything else that TypeScript has on `step` is on a service called `durable.Step`** or is a free function in `durable`, such as `durable.Step.delay(ms)`. A workflow that uses it lists it in `needs`.
@@ -67,11 +67,11 @@ Decisions 3, 4 and 6 were overruled by the rule above, and were removed. Their n
 
 ### Cloudflare: what is known so far
 
-Workflows don't compile to WebAssembly yet, so Cloudflare support is blocked.
+There is no runtime for Cloudflare yet. The probe was made on an older release of Blood:
 
 - `sync_contact` was built for `wasm32-unknown-unknown`, with the CRM call as a JavaScript import. The build was refused because `pthread_self` can be reached and doesn't exist on that target.
-- The likely source is `std.sync.Mutex`, which stores the ID of the thread that locks it. `Step.Live` keeps the state of a delivery in a mutex. The next thing to try is to keep that state without a mutex, or to ask for the mutex to support WebAssembly.
-- If that is solved, there is a second problem. A call from WebAssembly to JavaScript is synchronous, and `fetch` is not. The delivery could end at each call, let JavaScript make it, record the result and deliver again. This is untested.
+- The likely source is `std.sync.Mutex`, which stores the ID of the thread that locks it. `Step.Live` keeps the state of a delivery in a mutex. On Blood 0.0.22, a program with a mutex builds for this target and runs in Node, so this may be solved. The next step is to build the probe again with the current steps.
+- There is a second problem. A call from WebAssembly to JavaScript is synchronous, and `fetch` is not. The delivery could end at each call, let JavaScript make it, record the result and deliver again. This is untested.
 - The storage and the dispatcher would also need layers over the Durable Object's API. This is untested too.
 
 ### Docs: how the pages are checked
@@ -165,6 +165,8 @@ These defaults of `CheckOptions` limit the proof:
 
 ### What is rebuilt
 
+The port was rebuilt on 2026-12-24 and 2026-12-25, because its first design had no keys that the author writes. All areas in the table under [Work](#work) are on the new core now, except K (Cloudflare). [PARITY.md](PARITY.md) lists the differences that are left.
+
 These parts are on the keys, tables and records of the TypeScript runtime:
 
 - `run`, `poll`, `delay`, retries, versions, patches and divergence
@@ -176,8 +178,7 @@ These parts are on the keys, tables and records of the TypeScript runtime:
 - stores, effects and children in branches
 - retention, also for a file that both runtimes prune
 - the HTTP routes and the client, also between the languages
-
-The conformance package isn't. The `unloaded` list in its `package.blood` leaves its files out of the build. To port a file, take it off that list. The paths in `unloaded` start at the root of the workspace.
+- the conformance suites, which run on a file and in memory
 
 The pages in `docs` describe the current API. `docs/check.ts` compares their code with `docs/code` and `examples`. `docs/code/moving_from_typescript/move.ts` moves executions between a TypeScript worker and a Blood worker while they wait.
 
@@ -258,6 +259,7 @@ These rules differ from TypeScript. An execution can still change language at ea
 - Times and intervals are whole milliseconds. An execution row or a delay with a fraction of a millisecond isn't handled.
 - An error that Blood recorded has no `stack`. One from TypeScript keeps its text, with the stack, when Blood writes it again.
 - `PARAMS_SCHEMA_CHANGED` is a divergence code that only Blood has. TypeScript doesn't check the stored params.
+- A result that JSON can't store, such as `NaN`, fails the execution with the error `INVALID_STEP_VALUE`. In TypeScript the error is recorded for the step, and the workflow can catch it. A `NaN` in an `Option` is recorded as `null`, and is read as `.None`.
 - A recorded value that doesn't fit its type parks the execution with `STEP_SCHEMA_CHANGED`. TypeScript does this only for a step with a `schema`.
 - Two failures of a workflow with the same recorded name can't be told apart by `<fn>.result`. It raises the first one that fits, in the order of their paths.
 - The compiler doesn't see a service call outside a block, which each replay would repeat. `durable.check` reports it. In production nothing does.
@@ -414,7 +416,7 @@ provide { durable_host.Serving, durable_sqlite.File(FILE, .{}) } {
 
 ### Retention
 
-The files are `retention.blood` (the policy and the services), `pruned.blood` (SQLite) and, in the conformance suite, `retention_cases.blood`.
+The files are `retention.blood` (the policy and the services) and `pruned.blood` (SQLite). The cases of the conformance suite are in `retention_cases.blood`.
 
 ```blood
 let dispatcher = durable.Dispatcher.new(.{
@@ -433,7 +435,7 @@ let dispatcher = durable.Dispatcher.new(.{
 - **An execution is needed while another one that hasn't ended waits for its outcome** in `join_waiters`. The rule is the same as in TypeScript, because either language can prune the target.
 - **A child can be pruned before its parent has recorded the start.** `start_requests` keeps the request of the parent, so a repeated start finds the same child. The requests go when the parent is pruned.
 - **`Heap.read_steps` fails for a pruned execution.** With an empty answer, a worker that was away for a long time would take the execution for a new one, and repeat its calls. TypeScript answers with an empty history.
-- The waits for a store that `prune_own_stores` deletes stay registered. The executions wake and find a new store.
+- Deleting a store with `prune_own_stores` removes its waiters and wakes their executions, which then find a new store.
 - **A pass reads all ended executions and all tombstones.** The indexes of TypeScript for them have a `WHERE`, and `bsqlite` doesn't use such an index. The pass can therefore get slow in a large file, and this hasn't been measured. A new index would change the tables that both runtimes share.
 - `bsqlite` refuses a correlated subquery that is nested, is part of an `OR`, or has a `||`, with `Error.Usage` or `Error.NotFound`. `sql` refuses `PRAGMA` and `EXPLAIN` in a query. An `UPDATE` or `DELETE` scans the whole table unless its condition is a rowid or the full key of a table `WITHOUT ROWID`, so pruning reads the keys first.
 - A tombstone has the same row as its execution. SQLite uses the freed pages again, but the file doesn't get smaller without `VACUUM`.
@@ -459,7 +461,7 @@ let dispatcher = durable.Dispatcher.new(.{
 - **The two versions don't flush a commit in the same way on macOS.** Both have `synchronous = FULL`. SQLite calls `fsync`, and `bsqlite` uses `F_BARRIERFSYNC`. One row in a transaction took less than 0.1 ms with SQLite, and between 0.2 and 0.7 ms with `bsqlite`. A large part of the difference in the table comes from this. We haven't measured on Linux.
 - **`Step.graph` slows down with the number of nodes, and TypeScript doesn't.** It runs the function that declares the nodes again for each node that begins to wait. Use `graph_of` for hundreds of nodes.
 - **The commits limit the speed of steps.** An execution with one step has a commit for its claim, one for the step and one for its end, and a file has one writer at a time. Several steps or claims in one commit would help most.
-- **Tasks of one process should share one `durable_sqlite.File`.** Provide it once, outside `durable.work`. In ten comparisons with 4 workers, a shared connection ran about 970 executions per second and separate ones about 590. With a connection each, they wait for each other in `bsqlite`, which sleeps between 0.5 and 10 ms before it tries again.
+- **Tasks of one process should share one `durable_sqlite.File`.** They get its connection in the order in which they ask for it. Provide it once, outside `durable.work`. In ten comparisons with 4 workers, a shared connection ran about 970 executions per second and separate ones about 590. With a connection each, they wait for each other in `bsqlite`, which sleeps between 0.5 and 10 ms before it tries again.
 - **`bsqlite` checked the whole file after each commit of another connection.** With several connections, each write therefore took longer as the file grew. `durable_sqlite` now lets `open_rw` check the file once, and then uses `open_rw_trusted`, which doesn't check it again. Damage that happens to the file while a program runs is found later than before, or not at all. `synchronous` and the journal are the same. `probes/sqlite/stress.sh` and `examples/worker/kill.sh` found no lost write. `stress.sh` ran again after the merge, with 8 rounds and 12 killed workers.
 - **An `UPDATE` or `DELETE` finds its rows with a `SELECT` first**, because `bsqlite` uses an index only for a `SELECT`. In a table of 20,000 rows, deleting by an indexed column took 53 ms, and by rowid less than 0.1 ms.
 - `bsqlite` doesn't use an index that has a `WHERE`. It also sorts every match for `ORDER BY a, b LIMIT n`, even if an index on `a` gives the same order.
@@ -614,15 +616,13 @@ The server differs from `createRoutes` in these ways:
 
 ### Conformance
 
-The package is `packages/conformance`. `conformance_tests.blood` runs it on the runtime, and shows how to run it on another storage. The comment on `Suite` explains the services that a storage has to provide.
+The package is `packages/conformance`. `conformance_tests.blood` runs it on the runtime, on a file with two connections and in memory. The page `docs/authoring/conformance.md` shows how to run it on another storage.
 
 - **The test has the loop over the cases.** A layer lives as long as its `provide`, and a closure can't be passed on twice, so the suite can't create a storage itself. `Suite.next` asks for a storage, and the test opens it. To test a restart, `next` asks for the same storage again.
-- **`Contest` tests connections that work at the same moment.** TypeScript only interleaves calls in one thread.
+- **`Contest` and `StateContest` test connections that work at the same moment.** TypeScript only interleaves calls in one thread. The cases of a `Suite` try both orders of the two calls. The contests run with tasks that share a connection, and with a connection for each task.
 - `Wakes` is a service of the suite, because the runtime has no public call that wakes an execution. The cases for stores, effects and children use the real calls.
-- `StateContest` is the `Contest` for stores, effects and children. It covers the TypeScript cases that make two calls at the same moment. The cases of a `Suite` try both orders of the two calls.
 - `Faults` makes a part of a write fail, so that a case can check that the rest is undone. For SQLite it is a trigger in the database. It replaces `failStartCommits`, `failEffectWatches` and `failExecutionWrites`.
-- The bundle `SharedState` has the services that these four areas need besides `Runtime`. `Peer.Outer` needs a layer for stores, effects and children too.
-- `broken_tests.blood` runs the suite on storages with planted mistakes, and checks that it finds them.
+- `broken_tests.blood` runs the suites on storages with planted mistakes, and checks which cases find them.
 
 To add the cases of another area:
 
@@ -630,33 +630,22 @@ To add the cases of another area:
 2. Add the area to `Area`, and the calls that several cases use to `calls.blood`.
 3. Add the calls that a second connection makes to `Peer`.
 
-All of the suites of TypeScript have cases here.
+The suites found these mistakes in the runtime, which are fixed:
 
-The suite for retention has no cases for a pass that stops between a tombstone and its cleanup, because both are one write in Blood. `probes/interop/state.ts` tests a tombstone that TypeScript left.
-
-The suite found these mistakes in the runtime, which are fixed:
-
+- **A task could wait for a shared connection until it failed.** The connection was in a channel, which doesn't serve its receivers in order. Tasks that used the connection again and again took it before a task that was waiting, and after `busy_ms` its write failed with `Busy`. `durable_sqlite` now has a line, and passes the connection to the task that has waited longest.
+- **A value that JSON can't store was recorded as `null`.** A step that returned `NaN` parked its execution with `STEP_SCHEMA_CHANGED`, and a store with such a state couldn't be read any more. The execution now fails with the `INVALID_STEP_VALUE` of TypeScript, and the store doesn't change. We found this when we compared the list of cases.
 - A claim with an empty list of IDs or workflows claimed every execution. It now claims none, as in TypeScript. `ClaimFilter` has `Option` fields for this, and a dispatcher refuses an empty list.
-- An idempotent trigger was refused if its params had the same number in another form, such as `1.0` for `1`. Params and context are now stored with one form for equal numbers. All digits are kept, which TypeScript doesn't do for a number that isn't a safe integer.
 - An `update` outside a workflow left a store behind if its closure failed and there was no store before.
-- A step that was stored a second time, with the same attempt, changed the store a second time. `StoreSteps.write` now looks for the attempt first. We know of no workflow that reached this, because a delivery ends when the answer to a write is lost.
-- An effect that settled twice with equal results was reported as a conflict if the keys of a `Map` in the result were in another order.
-- `Effects.begin_effect` took an equal input in another form for a mismatch, and accepted an empty ID, an empty operation and an input that isn't an object. The steps never send these, because the derive refuses them. The service is public, so it checks them now.
-- `Children.start_child` accepted an empty workflow ID, which the generated functions never send.
 
-These cases don't apply, because of the types in Blood:
+These cases of TypeScript don't apply:
 
-- Values that JSON can't represent, such as `NaN` in params, class instances and cycles. The storage gets text, and refuses text that isn't a JSON object.
-- Undefined values, and the difference between params that are missing and params that are `{}`. Blood stores `{}` for both.
-- Registered error classes, and the failure `INVALID_STEP_VALUE` for a result that can't be stored.
-- Requests with a value of the wrong type, such as a limit that is text.
-- A step record without a kind or a workflow version. Both are required.
+- Requests with a value of the wrong type, such as a limit that is text, and values that are class instances or have cycles. They don't compile.
+- Registered error classes. The type of a failure takes their place.
 - `onDeliveryLimit`. A claim returns the executions that reached the limit in `Claimed.exhausted`.
 - A lease that doesn't have the event. In Blood a delivery has the params and the context, so the worker doesn't read them again.
-- Receipts of store operations that are separate from the step record. Blood stores the change and the record in one write. The cases check the same promise with the step record.
-- Calls of a stale lease that TypeScript lets through: a store update, `start`, and a join. Blood refuses them, and the cases check that. So a force-cancelled execution can't start a child, and a stale join can't cause an extra delivery.
-- The read paths of a waiter. Each change of the state wakes, so the cases check that a wake comes, and not that an unrelated change is ignored.
-- Deleting a store removes its waiters in TypeScript, and a delivery registers them again. In Blood a wait belongs to the ID of the store. It stays until the step is done, and sees the next store with that ID.
+- The read paths of a waiter. A step in Blood waits for each change of the state. `stored_stores_tests.blood` tests the paths of waiters that TypeScript left.
+- A store receipt without a step record. Blood writes both in one transaction. The cases check that a receipt from an earlier write is still used.
+- A store update or a start by a worker that lost its lease. TypeScript lets them through, and Blood refuses them. The cases check that.
+- A retention pass that stops between a tombstone and its cleanup. Both are one write in Blood. `probes/interop/state.ts` tests a tombstone that TypeScript left.
 - Asynchronous updaters, tracking proxies, copies of a state or a record that a caller changes, and how often `initial` runs. Blood has values and synchronous closures.
-- The operation in a settlement. `settle_effect` takes only the effect ID and the outcome.
-- `recordCancellation` with several steps in one write. Each step receives the cancellation in a write of its own, and the first one sets `delivered_at`.
+- `getEffect` and `settle` with invalid text. `Step.effect` checks a request before it calls the storage.
