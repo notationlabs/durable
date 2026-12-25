@@ -28,6 +28,8 @@ priv struct Seen {
     finished: u64 = 0
     accepted: u64 = 0
     claimed: Vec<str> = []
+    /// How many executions have ended.
+    ended: u64 = 0
     pruned: u64 = 0
     broken: Vec<str> = []
 }
@@ -83,6 +85,7 @@ priv fn contend(c: Contest) needs { Contested } fails { Broken } {
             c.seen.with { mut seen => seen.claimed.push(lease.execution_id.clone()) }
             store(lease, step("1", "1"))?
             settle(lease, .Completed("1"))?
+            c.seen.with { mut seen => seen.ended += 1 }
         }
     }
     prune_together(c)?
@@ -91,9 +94,10 @@ priv fn contend(c: Contest) needs { Contested } fails { Broken } {
 /// Prunes until all of the executions are, and looks at them meanwhile.
 priv fn prune_together(c: Contest) needs { Contested } fails { Broken } {
     let until = durable.Clock.now() + PATIENCE_MS
-    // A trigger that comes after the pruning gets another answer.
-    while c.seen.with({ mut seen => seen.triggered < c.tasks && seen.broken.is_empty() }) {
-        expect(durable.Clock.now() < until, "a task didn't trigger the executions")?
+    // A trigger that comes after the pruning gets another answer, and another task can still
+    // have a lease.
+    while c.seen.with({ mut seen => (seen.triggered < c.tasks || seen.ended < CONTESTED) && seen.broken.is_empty() }) {
+        expect(durable.Clock.now() < until, "a task didn't trigger or end its executions")?
     }
     loop {
         for i in 0..CONTESTED {
