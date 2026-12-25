@@ -57,8 +57,8 @@ pub struct Options {
     /// Whether the storage can be opened again with what was stored in it. Otherwise
     /// the cases that need this end where they would open it again.
     pub restarts: bool = true
-    /// Runs only every case whose number leaves `part` when it is divided by `parts`. A
-    /// long suite can be split into tests that run at the same time.
+    /// Runs only the cases whose number has the remainder `part` when it is divided by
+    /// `parts`. This splits a long suite into tests that run at the same time.
     pub part: u64 = 0
     pub parts: u64 = 1
 }

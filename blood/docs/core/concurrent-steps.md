@@ -195,7 +195,7 @@ By default, a combinator raises the first failure as soon as a branch fails and 
 With `settles: true`, each branch returns its failure as a value:
 
 ```blood [checkout/checkout.blood]
-/// Makes every check, whether or not another one fails.
+/// Asks every courier for a quote, also if another one refuses.
 @derive(durable.Workflow)
 pub fn quote_all(
     order: str,

@@ -12,8 +12,8 @@ When an execution is due, the dispatcher of the worker claims it through the ser
 
 ```blood [executions.blood]
 pub shareable service Leases {
-    /// Leases executions that are due. An execution has one live lease at a time,
-    /// however many processes share the storage.
+    /// Leases executions that are due. An execution never has two live leases, however
+    /// many processes share the storage.
     fn claim_due(request: ClaimRequest) -> Claimed fails { Infrastructure }
     /// Extends a lease to `lease_ms` from now. A lease that has expired can still
     /// be renewed, unless the execution was claimed again.

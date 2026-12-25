@@ -5,7 +5,7 @@ pub struct RouteOptions {
     pub base_path: str = ""
     /// How often an open wait reads its execution, in milliseconds.
     pub poll_interval: u64 = 25
-    /// The longest that the server holds a `/wait` request, in milliseconds. A
+    /// The longest that the server keeps a `/wait` request open, in milliseconds. A
     /// client repeats a wait that ends early. Keep it below the idle timeout of
     /// every proxy in front of the server.
     pub max_wait: u64 = 8_000

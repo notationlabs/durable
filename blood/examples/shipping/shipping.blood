@@ -38,7 +38,8 @@ pub fn ship_order(
     label
 }
 
-/// Keeps a log of an order. It goes on when the order is cancelled.
+/// Sends the receipt. `place_order_with_receipt` starts it as a detached child, so it goes on
+/// when the order is cancelled.
 @derive(durable.Workflow, durable.Child)
 pub fn audit_order(order: str) needs { Orders, durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
     durable.Step.run_unit("send-receipt") { Orders.send_receipt(order) }?
