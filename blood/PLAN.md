@@ -259,6 +259,8 @@ These rules differ from TypeScript. An execution can still change language at ea
 - Times and intervals are whole milliseconds. An execution row or a delay with a fraction of a millisecond isn't handled.
 - An error that Blood recorded has no `stack`. One from TypeScript keeps its text, with the stack, when Blood writes it again.
 - `PARAMS_SCHEMA_CHANGED` is a divergence code that only Blood has. TypeScript doesn't check the stored params.
+- A value that the `schema` of a TypeScript step rejected is recorded as a result. Blood reads it as the failure `WorkflowValueError`, so a workflow can catch it with a failure of that name. Otherwise the execution is parked.
+- `durable.Entries` and `durable.Values` write a repeated key or value once, because TypeScript can't read a record with duplicates.
 - A result that JSON can't store, such as `NaN`, fails the execution with the error `INVALID_STEP_VALUE`. In TypeScript the error is recorded for the step, and the workflow can catch it. A `NaN` in an `Option` is recorded as `null`, and is read as `.None`.
 - A recorded value that doesn't fit its type parks the execution with `STEP_SCHEMA_CHANGED`. TypeScript does this only for a step with a `schema`.
 - Two failures of a workflow with the same recorded name can't be told apart by `<fn>.result`. It raises the first one that fits, in the order of their paths.
@@ -634,6 +636,7 @@ The suites found these mistakes in the runtime, which are fixed:
 
 - **A task could wait for a shared connection until it failed.** The connection was in a channel, which doesn't serve its receivers in order. Tasks that used the connection again and again took it before a task that was waiting, and after `busy_ms` its write failed with `Busy`. `durable_sqlite` now has a line, and passes the connection to the task that has waited longest.
 - **A value that JSON can't store was recorded as `null`.** A step that returned `NaN` parked its execution with `STEP_SCHEMA_CHANGED`, and a store with such a state couldn't be read any more. The execution now fails with the `INVALID_STEP_VALUE` of TypeScript, and the store doesn't change. We found this when we compared the list of cases.
+- **An effect with such a result was settled as `null` for ever.** The effect now stays pending, as in TypeScript. The delivery ends without an outcome, and the next one looks the operation up. An input that can't be stored is refused.
 - A claim with an empty list of IDs or workflows claimed every execution. It now claims none, as in TypeScript. `ClaimFilter` has `Option` fields for this, and a dispatcher refuses an empty list.
 - An `update` outside a workflow left a store behind if its closure failed and there was no store before.
 
