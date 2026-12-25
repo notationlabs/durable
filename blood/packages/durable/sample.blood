@@ -15,6 +15,10 @@ impl Sample for str {
     fn sample(i: u64) -> Option<Self> { if i == 0 { .Some("example") } else { .None } }
 }
 
+impl Sample for () {
+    fn sample(i: u64) -> Option<Self> { if i == 0 { .Some(()) } else { .None } }
+}
+
 impl Sample for u64 {
     fn sample(i: u64) -> Option<Self> { if i == 0 { .Some(1) } else { .None } }
 }

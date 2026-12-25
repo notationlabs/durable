@@ -118,3 +118,91 @@ fn cancelled(_p: ()) needs { durable.Step, durable.StoreSteps } fails { durable.
         _ => ?,
     }
 }
+
+@derive(Eq, durable.Failure)
+@durable.Failure(name: "CardDeclinedError")
+struct CardDeclined {
+    message: str
+    reason: str
+}
+
+@derive(std.Json)
+struct Receipt {
+    id: str
+    @std.Json(rename: "paidAt")
+    paid_at: durable.Date
+}
+
+fn receipt(order: str) -> Receipt { Receipt { id: "ch-$order", paid_at: durable.Date { ms: 951_782_400_123 } } }
+
+const PAY: str = "pay-v1"
+
+/// What the bank does with this call. See state.ts.
+fn bank(what: str, order: str, script: str) -> str needs { interop.World } {
+    let n = interop.World.call("bank $order")
+    let _ = interop.World.call("$what $order")
+    if n > script.len() { "u" } else { script[n - 1..n].clone() }
+}
+
+fn no_funds() -> CardDeclined { CardDeclined { message: "The card was declined: no funds", reason: "no funds" } }
+
+fn find(order: str, script: str) -> durable.Found<Receipt, CardDeclined> needs { interop.World } {
+    match bank("find", order, script) {
+        "s" => .Settled(receipt(order)),
+        "f" => .Failed(no_funds()),
+        "n" => .NotFound,
+        _ => .Unknown,
+    }
+}
+
+fn charge(order: str, script: str) -> durable.Performed<Receipt, CardDeclined> needs { interop.World } {
+    match bank("charge", order, script) {
+        "o" => .Settled(receipt(order)),
+        "d" => .Failed(no_funds()),
+        _ => .Unknown,
+    }
+}
+
+@derive(std.Json)
+struct Amount { amount: u64 }
+
+@derive(std.Json)
+struct Nothing {}
+
+@derive(durable.Workflow)
+fn pay(order: str, amount: u64, script: str, limit: Option<u64>) -> str needs { durable.Step, durable.EffectSteps, interop.World } fails { durable.EffectError, durable.WorkflowCancelled, durable.Stopped } {
+    let request = durable.EffectRequest {
+        effect_id: if order.is_empty() { "" } else { "pay-$order" },
+        operation: PAY,
+        input: Amount { amount },
+        retry_in_ms: 1_000,
+        max_attempts: limit,
+    }
+    let said = try {
+        let paid = durable.Step.try_effect("pay", request, CardDeclined.raise, { _id => find(order, script) }, { _id => charge(order, script) })?
+        "${paid.id} ${paid.paid_at.ms}"
+    } catch {
+        CardDeclined { reason, .. } => "declined $reason",
+        durable.EffectError { code, message } => "${code.as_str()} $message",
+        _ => ?,
+    }
+    let told = durable.EffectRequest { effect_id: "tell-$order-$amount", operation: "tell", input: Nothing {}, retry_in_ms: 0 }
+    durable.Step.effect_unit("tell", told, { _id => .Unknown }, { _id =>
+        let _ = interop.World.call("tell $said")
+        .Settled(())
+    })?
+    said
+}
+
+/// What a worker leaves that dies before the call.
+fn begin_payment(order: str, amount: u64) needs { durable.EffectSteps } fails { durable.Infrastructure } {
+    let _ = durable.EffectSteps.begin(payment(order, amount))?
+}
+
+fn settle_payment(order: str, paid: str) needs { durable.EffectSteps } fails { durable.Infrastructure } {
+    let _ = durable.EffectSteps.settle(payment(order, 5), .Settled(durable.encode_value(receipt(paid))))?
+}
+
+fn payment(order: str, amount: u64) -> durable.StoredRequest {
+    durable.StoredRequest { effect_id: "pay-$order", operation: PAY, input: durable.encode_value(Amount { amount }) }
+}

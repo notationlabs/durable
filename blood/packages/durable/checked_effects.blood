@@ -1,0 +1,220 @@
+namespace durable
+
+// How the checker plays the other system of an effect. An operation that was made stays
+// made on the rest of the path, whether or not Durable got to know it.
+
+/// An effect on a path of the checker.
+@derive(Eq, std.Json)
+pub struct KeptEffect {
+    pub request: StoredRequest
+    /// What Durable knows.
+    pub outcome: Option<EffectOutcome> = .None
+    /// The name of the outcome in the other system, if there is one.
+    pub happened: Option<Outcome> = .None
+    /// Whether a worker that lost its lease is still going to make the operation.
+    pub has_late_worker: bool = false
+    /// Whether the step gives up after some attempts.
+    pub is_limited: bool = false
+    /// How many attempts got no answer, if the step doesn't give up.
+    pub unknowns: u64 = 0
+}
+
+/// Without a limit on attempts, one more without an answer leads back to the same state.
+/// Leaving it out after a while keeps the number of paths finite.
+priv const MOST_UNKNOWNS: u64 = 2
+
+priv fn World.find_effect(w: World, effect_id: str) -> Option<u64> {
+    for i in 0..w.effects.len() {
+        if w.effects[i].request.effect_id == effect_id { return .Some(i) }
+    }
+    .None
+}
+
+pub layer EffectSteps.Checked: EffectSteps needs { Worlds } {
+    fn begin(request: StoredRequest) -> EffectBegun {
+        let w = Worlds.world()
+        if w.find_effect(request.effect_id) is .Some(at) {
+            return begin_again(w.effects[at].request, w.effects[at].outcome, request)
+        }
+        w.effects.push(KeptEffect { request: request.clone() })
+        Worlds.set_world(w)
+        .New
+    }
+
+    fn before_call(_lease: Lease, effect_id: str, is_limited: bool) {
+        let w = Worlds.world()
+        w.calling = .Some(effect_id.clone())
+        if w.find_effect(effect_id) is .Some(at) { w.effects[at].is_limited = is_limited }
+        Worlds.set_world(w)
+    }
+
+    fn settle(request: StoredRequest, outcome: EffectOutcome) -> EffectOutcome {
+        let w = Worlds.world()
+        w.calling = .None
+        if w.find_effect(request.effect_id) is .Some(at) { w.effects[at].outcome = .Some(outcome.clone()) }
+        Worlds.set_world(w)
+        outcome.clone()
+    }
+
+    fn watch(_effect_id: str, _execution_id: str, _step_key: str) {
+        let w = Worlds.world()
+        w.calling = .None
+        Worlds.set_world(w)
+    }
+}
+
+priv const NOT_KNOWN: str = "not known"
+priv const NOT_MADE: str = "not made"
+
+/// `results`, each sample of `F`, and no answer.
+pub fn performed_outcomes<F: Sample + Failure>(results: Vec<Outcome>) -> Vec<Outcome> {
+    let out = failed_outcomes<F>(results)
+    out.push(Outcome { name: NOT_KNOWN, failed: true })
+    out
+}
+
+pub fn performed_sample<T: Sample, F: Sample>(i: u64) -> Performed<T, F> {
+    let results = sample_count<T>()
+    if i < results { return .Settled(sample_at<T>(i, 1)) }
+    if i < results + sample_count<F>() { return .Failed(sample_at<F>(i - results, 1)) }
+    .Unknown
+}
+
+pub fn found_outcomes<F: Sample + Failure>(results: Vec<Outcome>) -> Vec<Outcome> {
+    let out = performed_outcomes<F>(results)
+    out.push(Outcome { name: NOT_MADE, failed: true })
+    out
+}
+
+pub fn found_sample<T: Sample, F: Sample>(i: u64) -> Found<T, F> {
+    let results = sample_count<T>()
+    if i < results { return .Settled(sample_at<T>(i, 1)) }
+    let ends = results + sample_count<F>()
+    if i < ends { return .Failed(sample_at<F>(i - results, 1)) }
+    if i == ends { .Unknown } else { .NotFound }
+}
+
+/// One way in which the call of an effect can go.
+priv struct EffectPath {
+    /// The number of the outcome that the call returns.
+    index: u64
+    outcome: Outcome
+    world: World
+}
+
+/// The effect that a call belongs to. A call outside `Step.effect` is one of its own.
+priv fn called_effect(mut w: World, call: str) -> u64 {
+    let id = w.calling.clone() ?? call.clone()
+    if w.find_effect(id) is .Some(at) { return at }
+    w.effects.push(KeptEffect { request: StoredRequest { effect_id: id, operation: "", input: "" } })
+    w.effects.len() - 1
+}
+
+/// The world after an attempt without an answer, or `.None` if there were enough of them.
+priv fn World.after_unknown(w: World, at: u64) -> Option<World> {
+    let next = w.clone()
+    if !next.effects[at].is_limited {
+        if next.effects[at].unknowns >= MOST_UNKNOWNS { return .None }
+        next.effects[at].unknowns += 1
+    }
+    .Some(next)
+}
+
+priv fn World.with_happened(w: World, at: u64, outcome: Outcome) -> World {
+    let next = w.clone()
+    // An operation that was made once stays made if a second one fails.
+    let is_made = if next.effects[at].happened is .Some(h) { !h.failed } else { false }
+    if !is_made { next.effects[at].happened = .Some(outcome.clone()) }
+    next
+}
+
+/// Asks the checker how a call that returns `Performed` turns out.
+pub fn ask_perform(call: str, idempotent: bool, outcomes: Vec<Outcome>) -> u64 needs { Explorer, Step, Worlds } {
+    if Step.open_key().is_none() {
+        Explorer.stray(call)
+        return 0
+    }
+    let w = Worlds.world()
+    let at = called_effect(mut w, call)
+    let happened = w.effects[at].happened.clone()
+    let is_late = w.effects[at].has_late_worker
+    let paths: Vec<EffectPath> = []
+    for i in 0..outcomes.len() {
+        let o = outcomes[i].clone()
+        if o.name != NOT_KNOWN {
+            if idempotent && happened is .Some(h) {
+                if h.name == o.name {
+                    paths.push(EffectPath { index: i, outcome: Outcome { name: "${o.name} again", failed: o.failed, times: 0 }, world: w.clone() })
+                }
+                continue
+            }
+            let world = w.with_happened(at, o)
+            let outcome = o.clone()
+            if is_late && !o.failed {
+                world.effects[at].has_late_worker = false
+                outcome.name.push(", and the worker that lost its lease makes it too")
+                outcome.times = 2
+            }
+            paths.push(EffectPath { index: i, outcome, world })
+            continue
+        }
+        let after = w.after_unknown(at) ?? continue
+        paths.push(EffectPath { index: i, outcome: Outcome { name: NOT_KNOWN, failed: true, times: 0 }, world: after.clone() })
+        if idempotent && happened.is_some() { continue }
+        for real in outcomes {
+            if real.name != NOT_KNOWN {
+                paths.push(EffectPath {
+                    index: i,
+                    outcome: Outcome { name: "$NOT_KNOWN, but it was ${real.name}", failed: real.failed },
+                    world: after.with_happened(at, real),
+                })
+            }
+        }
+    }
+    if !idempotent && !is_late && happened.is_none() {
+        let world = w.clone()
+        world.effects[at].has_late_worker = true
+        paths.push(EffectPath { index: 0, outcome: Outcome { name: "", failed: true, times: 0, overtakes: true }, world })
+    }
+    choose_path(Question { call: call.clone(), idempotent: false, outcomes: [p.outcome.clone() for p in paths], leaves: [p.world.clone() for p in paths] }, paths)
+}
+
+/// Asks the checker what a call that returns `Found` answers. `strict` says that the other
+/// system lists an operation as soon as it was made.
+pub fn ask_lookup(call: str, strict: bool, outcomes: Vec<Outcome>) -> u64 needs { Explorer, Step, Worlds } {
+    if Step.open_key().is_none() {
+        Explorer.stray(call)
+        return 0
+    }
+    let w = Worlds.world()
+    let at = called_effect(mut w, call)
+    let happened = w.effects[at].happened.clone()
+    let is_made = if happened is .Some(h) { !h.failed } else { false }
+    let is_listed = if happened is .Some(h) { outcomes.any({ o => o.name == h.name }) } else { false }
+    let paths: Vec<EffectPath> = []
+    for i in 0..outcomes.len() {
+        let o = outcomes[i].clone()
+        let world = w.clone()
+        let said = o.name.clone()
+        if o.name == NOT_KNOWN {
+            world = w.after_unknown(at) ?? continue
+        } else if o.name == NOT_MADE {
+            if is_made && strict { continue }
+            if is_made { said = "$NOT_MADE, because it can't see it yet" }
+        } else if happened is .Some(h) {
+            // A lookup with other results than the operation can have found any of them.
+            if (is_listed && h.name != o.name) || h.failed != o.failed { continue }
+        } else {
+            continue
+        }
+        paths.push(EffectPath { index: i, outcome: Outcome { name: "$call -> $said" }, world })
+    }
+    choose_path(Question { call: call.clone(), idempotent: true, outcomes: [p.outcome.clone() for p in paths], looks: true }, paths)
+}
+
+priv fn choose_path(question: Question, paths: Vec<EffectPath>) -> u64 needs { Explorer, Worlds } {
+    let chosen = Explorer.choose(question)
+    if chosen >= paths.len() { return 0 }
+    Worlds.set_world(paths[chosen].world)
+    paths[chosen].index
+}

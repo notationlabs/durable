@@ -16,6 +16,7 @@ import { join } from "node:path";
 import { WorkflowRunner, type Runtime } from "../../../packages/core/src/index";
 import {
   WorkflowCancelledError,
+  WorkflowEffectError,
   createLocalSdk,
   createWorkflowRouter,
   defineStore,
@@ -46,6 +47,28 @@ class OverdrawnError extends Error {
   }
 }
 registerErrorClass("OverdrawnError", OverdrawnError);
+
+class CardDeclinedError extends Error {
+  reason: string;
+  constructor(reason: string) {
+    super(`The card was declined: ${reason}`);
+    this.name = "CardDeclinedError";
+    this.reason = reason;
+  }
+}
+registerErrorClass("CardDeclinedError", CardDeclinedError);
+
+/**
+ * The bank follows a script with one letter for each call that it gets for an order:
+ * o(k), d(eclined), s(ettled), f(ailed), n(ot found) and u(nknown).
+ */
+function bank(what: string, order: string, script: string): string {
+  const n = call(`bank ${order}`);
+  call(`${what} ${order}`);
+  return script[n - 1] ?? "u";
+}
+const receipt = (order: string) => ({ id: `ch-${order}`, paidAt: new Date(951_782_400_123) });
+const PAY = "pay-v1";
 
 const Desk = defineStore(
   "desk",
@@ -142,6 +165,46 @@ const router = createWorkflowRouter({
       throw err;
     }
   }),
+  pay: workflow(async function* (step: any, event: any): Steps {
+    const { order, amount, script, limit } = event.params;
+    let said: string;
+    try {
+      const paid = yield* step.effect("pay", {
+        effectId: order && `pay-${order}`,
+        operation: PAY,
+        input: { amount },
+        retryIn: 1_000,
+        maxAttempts: limit,
+        lookup: async () => {
+          const answer = bank("find", order, script);
+          if (answer === "s") return { status: "settled", result: receipt(order) };
+          if (answer === "f") return { status: "failed", error: new CardDeclinedError("no funds") };
+          return { status: answer === "n" ? "not-found" : "unknown" };
+        },
+        perform: async () => {
+          const answer = bank("charge", order, script);
+          if (answer === "d") throw new CardDeclinedError("no funds");
+          if (answer !== "o") throw new Error("timeout");
+          return receipt(order);
+        },
+        failsOn: (err: unknown) => err instanceof CardDeclinedError,
+      });
+      said = `${paid.id} ${paid.paidAt.getTime()}`;
+    } catch (err) {
+      if (err instanceof CardDeclinedError) said = `declined ${err.reason}`;
+      else if (err instanceof WorkflowEffectError) said = `${err.code} ${err.message}`;
+      else throw err;
+    }
+    yield* step.effect("tell", {
+      effectId: `tell-${order}-${amount}`,
+      operation: "tell",
+      input: {},
+      retryIn: 0,
+      lookup: async () => ({ status: "unknown" }),
+      perform: async () => void call(`tell ${said}`),
+    });
+    return said;
+  }),
 } as any);
 
 function blood(...args: string[]) {
@@ -172,6 +235,10 @@ async function trigger(language: Language, path: string, start: Start) {
 type Happening =
   | { store: string; id: string; arg?: string }
   | { cancel: string; force?: boolean }
+  /** What a worker leaves that dies between the record of an effect and the call. */
+  | { begins: string; amount: number }
+  /** A late worker, or an operator, settles an effect. */
+  | { settles: string; paid: string }
   /** The worker takes the lease and dies, and the lease has to expire. */
   | { dies: true }
   /** Like `dies`, after the step has changed its own tables. Blood has one write for both. */
@@ -181,6 +248,18 @@ async function happen(language: Language, path: string, now: number, what: Happe
   if ("store" in what) {
     if (language === "blood") return blood("store", path, String(now), what.store, what.id, what.arg ?? "");
     return withTypescript(path, now, (runtime) => outside[what.store]!(runtime, what.id, what.arg ?? ""));
+  }
+  if ("begins" in what) {
+    if (language === "blood") return blood("begin", path, String(now), what.begins, String(what.amount));
+    return withTypescript(path, now, (runtime) =>
+      runtime.effects.begin({ effectId: `pay-${what.begins}`, operation: PAY, input: { amount: what.amount }, executionId: "x", stepKey: "pay" })
+    );
+  }
+  if ("settles" in what) {
+    if (language === "blood") return blood("settle", path, String(now), what.settles, what.paid);
+    return withTypescript(path, now, (runtime) =>
+      runtime.effects.settle({ effectId: `pay-${what.settles}`, operation: PAY, status: "settled", result: receipt(what.paid) })
+    );
   }
   if ("cancel" in what) {
     if (language === "blood") return blood("cancel", path, String(now), what.cancel, String(what.force ?? false));
@@ -225,6 +304,9 @@ const TABLES: [table: string, order: string][] = [
   ["stores", "store_name, store_id"],
   ["store_applied_steps", "store_name, store_id, execution_id, step_key"],
   ["store_waiters", "store_name, store_id, execution_id, step_key"],
+  ["effects", "effect_id"],
+  ["effect_conflicts", "effect_id, conflicting_result"],
+  ["effect_waiters", "effect_id, execution_id, step_key"],
 ];
 
 /** All rows as text. Each random ID has a number, in the order in which they appear. */
@@ -338,6 +420,13 @@ const one = (workflowId: string, params?: Record<string, unknown>): Start[] => [
 const push = (arg: string): Happening => ({ store: "push", id: "7", arg });
 const approve: Happening = { store: "approve", id: "7", arg: "ann" };
 
+const pay = (script: string, more: Record<string, unknown> = {}, id = "x"): Start => ({
+  workflowId: "pay",
+  id,
+  params: { order: "7", amount: 5, script, ...more },
+});
+const PAID = '\\"ch-7 951782400123\\"';
+
 const scenes: Scene[] = [
   { name: "every operation on a store", starts: one("tour"), ends: '\\"false 2 2 3 7 3 false 3 true 1 0 desk x 0\\"' },
   ...[0, 1, 2, 4, 5, 8, 10, 11].map((n) => ({
@@ -386,6 +475,46 @@ const scenes: Scene[] = [
     name: `a cancellation before delivery ${n} of a wait for a store`,
     starts: one("cancelled"),
     before: { ...(n > 2 ? { 2: [approve] } : {}), [n]: [{ cancel: "x" } as const] },
+    ends: "cancelled",
+  })),
+  { name: "a new effect", starts: [pay("o")], ends: PAID },
+  { name: "an effect that is declined", starts: [pay("d")], ends: "declined no funds" },
+  { name: "an effect whose answer is lost", starts: [pay("us")], ends: PAID },
+  { name: "an effect that a lookup finds declined", starts: [pay("uf")], ends: "declined no funds" },
+  { name: "an effect that wasn't made", starts: [pay("uno")], ends: PAID },
+  { name: "an effect that isn't made for long", starts: [pay("unuuuno")], ends: PAID },
+  { name: "an effect that gives up", starts: [pay("uuu", { limit: 3 })], ends: "EFFECT_OUTCOME_UNKNOWN" },
+  { name: "an effect that gives up at once", starts: [pay("u", { limit: 1 })], ends: "after 1 attempt" },
+  { name: "an effect without an ID", starts: [pay("o", { order: "" })], ends: "INVALID_EFFECT_REQUEST" },
+  { name: "an effect with a limit of 0", starts: [pay("o", { limit: 0 })], ends: "maxAttempts" },
+  { name: "two executions with one effect", starts: [pay("uno"), pay("uno", {}, "y")], ends: PAID },
+  { name: "an effect ID for two payments", starts: [pay("o"), pay("o", { amount: 6 }, "y")], ends: PAID },
+  { name: "a declined effect in two executions", starts: [pay("d"), pay("d", {}, "y")], ends: "declined" },
+  {
+    name: "a worker dies before it makes an effect",
+    starts: [pay("no")],
+    before: { 0: [{ begins: "7", amount: 5 }, { dies: true }] },
+    ends: PAID,
+  },
+  { name: "a worker dies in the wait for an effect", starts: [pay("us")], before: { 1: [{ dies: true }] }, ends: PAID },
+  { name: "a worker dies before it records an effect", starts: [pay("o")], before: { 0: [{ losesRecord: true }] }, ends: PAID },
+  { name: "an effect that is settled during the wait", starts: [pay("u")], before: { 1: [{ settles: "7", paid: "7" }] }, ends: PAID },
+  {
+    name: "an effect that is settled twice",
+    starts: [pay("o")],
+    before: { 1: [{ settles: "7", paid: "8" }, { settles: "7", paid: "8" }, { settles: "7", paid: "7" }] },
+    ends: PAID,
+  },
+  {
+    name: "a payment of a declined effect",
+    starts: [pay("d")],
+    before: { 1: [{ settles: "7", paid: "7" }] },
+    ends: "declined",
+  },
+  ...[0, 1, 2].map((n) => ({
+    name: `a cancellation before delivery ${n} of an effect`,
+    starts: [pay("uuo")],
+    before: { [n]: [{ cancel: "x" } as const] },
     ends: "cancelled",
   })),
 ];

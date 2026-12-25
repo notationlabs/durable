@@ -7,6 +7,8 @@ namespace interop.state
 //     trigger DB NOW WORKFLOW ID PARAMS
 //     cancel DB NOW ID FORCE
 //     store DB NOW WHAT ID ARG    changes a store from outside
+//     begin DB NOW ORDER AMOUNT   records a payment that isn't made
+//     settle DB NOW ORDER PAID    settles a payment
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.Log.Null, log.Stderr(.{}) } {
@@ -21,13 +23,15 @@ pub fn main() -> u8 {
 fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { durable.Infrastructure, durable.TriggerError, durable.ExecutionPruned } {
     let is_delivery = args[0] == "deliver" || args[0] == "claim"
     let now = std.num.parse_u64(args[if is_delivery { 3 } else { 2 }]) ?? fail durable.Infrastructure { message: "NOW has to be a number" }
-    provide { durable_sqlite.File(args[1], .{}), interop.At(now), durable.Stored, durable.Stores.Stored } {
+    provide { durable_sqlite.File(args[1], .{}), interop.At(now), durable.Stored, durable.Stores.Stored, durable.EffectSteps.Stored } {
         match args[0] {
             "trigger" => {
                 let _ = durable.Executions.trigger(durable.Trigger { workflow_id: args[3].clone(), execution_id: .Some(args[4].clone()), params: args[5].clone() })?
             },
             "cancel" => { let _ = durable.Executions.cancel(args[3], .{ reason: .Some("stop"), force: args[4] == "true" })? },
             "store" => change_store(args[3], args[4], args[5])?,
+            "begin" => begin_payment(args[3], std.num.parse_u64(args[4]) ?? 0)?,
+            "settle" => settle_payment(args[3], args[4])?,
             _ => {
                 let filter = durable.ClaimFilter { execution_ids: .Some([args[4].clone()]) }
                 let claimed = durable.Leases.claim_due(.{ filter })?
@@ -37,7 +41,7 @@ fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Lo
     }
 }
 
-fn deliver(calls: str, claimed: durable.Claimed) needs { durable_db.Connection, durable.Clock, durable.Leases, durable.Heap, std.sys.Fs, std.sys.Random } fails { durable.Infrastructure } {
+fn deliver(calls: str, claimed: durable.Claimed) needs { durable_db.Connection, durable.Clock, durable.Leases, durable.Heap, durable.EffectSteps, std.sys.Fs, std.sys.Random } fails { durable.Infrastructure } {
     provide {
         interop.World.File(calls),
         interop.Stops,
@@ -50,6 +54,7 @@ fn deliver(calls: str, claimed: durable.Claimed) needs { durable_db.Connection, 
         timed.Route,
         takes.Route,
         cancelled.Route,
+        pay.Route,
     } {
         for delivery in claimed.deliveries {
             try {

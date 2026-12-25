@@ -80,8 +80,16 @@ pub fn Deadline.time(d: Deadline, now: u64) -> u64 {
     }
 }
 
-/// The failure of a closure that can't fail. No record has it.
-priv struct NoFailure {}
+/// The failure of something that can't fail, such as an effect that never declines. Nothing
+/// can make one, and no record has it.
+@derive(Eq)
+pub struct NoFailure {
+    priv sealed: ()
+}
+
+impl Sample for NoFailure {
+    fn sample(_i: u64) -> Option<Self> { .None }
+}
 
 impl Failure for NoFailure {
     fn to_thrown(_e: NoFailure) -> Thrown { Thrown.new("Error", "") }

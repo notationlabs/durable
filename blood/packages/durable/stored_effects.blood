@@ -1,0 +1,199 @@
+namespace durable
+
+// Effects in SQLite. The tables are those of packages/sqlite-runtime/src/sqlite-effect.ts,
+// and the rules are in packages/core/src/lib/effect-state.ts.
+
+/// An outcome that arrived after the effect had a different one. An operation was perhaps
+/// made twice, so somebody has to look at it.
+@derive(Eq)
+pub struct EffectConflict {
+    pub outcome: EffectOutcome
+    pub conflicting: EffectOutcome
+    pub reported_at: u64
+}
+
+/// What is known about an effect ID. It stays when the execution is gone.
+@derive(Eq)
+pub struct EffectRecord {
+    pub request: StoredRequest
+    /// `.None` while nobody knows the outcome.
+    pub outcome: Option<EffectOutcome>
+    pub conflicts: Vec<EffectConflict>
+}
+
+/// The records of effects, for the code around the workflows.
+pub shareable service Effects {
+    fn read(effect_id: str) -> Option<EffectRecord> fails { Infrastructure }
+}
+
+pub layer Effects.Stored: Effects needs { durable_db.Connection } fails { Infrastructure } {
+    let _ready: bool = prepare_tables()?
+
+    fn read(effect_id: str) -> Option<EffectRecord> fails { Infrastructure } {
+        provide { durable_db.Over } {
+            try { sql.tx { tx => load_effect(tx, effect_id)? }? } catch { e => fail storage_failed(e) }
+        }
+    }
+}
+
+/// The same records, for the steps of a workflow.
+pub layer EffectSteps.Stored: EffectSteps needs { durable_db.Connection, Clock, std.Log } fails { Infrastructure } {
+    let _ready: bool = prepare_tables()?
+
+    fn begin(request: StoredRequest) -> EffectBegun fails { Infrastructure } {
+        provide { durable_db.Over } { begin_effect(request)? }
+    }
+    fn before_call(lease: Lease, _effect_id: str, _is_limited: bool) fails { LeaseLost, Infrastructure } {
+        provide { durable_db.Over } { check_lease(lease)? }
+    }
+    fn settle(request: StoredRequest, outcome: EffectOutcome) -> EffectOutcome fails { Infrastructure } {
+        let settled = provide { durable_db.Over } { store_settlement(request, outcome)? }
+        if settled.is_conflict {
+            std.Log.warn("Effect \"${request.effect_id}\" settled with a different outcome; the first outcome stands")
+        }
+        settled.stands.clone()
+    }
+    fn watch(effect_id: str, execution_id: str, step_key: str) fails { Infrastructure } {
+        provide { durable_db.Over } { store_watch(effect_id, execution_id, step_key)? }
+    }
+}
+
+@derive(sql.Row)
+priv struct EffectRow {
+    effect_id: str
+    operation: str
+    input: str
+    status: str
+    result: Option<str>
+}
+
+@derive(sql.Row)
+priv struct EffectConflictRow {
+    status: str
+    result: str
+    conflicting_status: str
+    conflicting_result: str
+    reported_at: u64
+}
+
+priv fn outcome_from(status: str, result: str) -> EffectOutcome fails { sql.Error } {
+    match status {
+        "settled" => .Settled(result.clone()),
+        "failed" => .Failed(result.clone()),
+        _ => fail sql.Error.Decode,
+    }
+}
+
+priv fn EffectOutcome.status(o: EffectOutcome) -> str { if o is .Settled(_) { "settled" } else { "failed" } }
+
+priv fn EffectOutcome.text(o: EffectOutcome) -> str {
+    match o {
+        .Settled(text) => text.clone(),
+        .Failed(text) => text.clone(),
+    }
+}
+
+priv fn load_effect(tx: sql.Tx, effect_id: str) -> Option<EffectRecord> needs { sql.Db } fails { sql.Error } {
+    let row = tx.query_opt<EffectRow>(sql"SELECT effect_id, operation, input, status, result FROM effects WHERE effect_id = $effect_id")? ?? return .None
+    let conflicts: Vec<EffectConflict> = []
+    for c in tx.query_as<EffectConflictRow>(sql"SELECT status, result, conflicting_status, conflicting_result, reported_at FROM effect_conflicts WHERE effect_id = $effect_id ORDER BY reported_at, rowid")? {
+        conflicts.push(EffectConflict {
+            outcome: outcome_from(c.status, c.result)?,
+            conflicting: outcome_from(c.conflicting_status, c.conflicting_result)?,
+            reported_at: c.reported_at,
+        })
+    }
+    let outcome: Option<EffectOutcome> = if row.status == "pending" { .None } else { .Some(outcome_from(row.status, row.result ?? fail sql.Error.Decode)?) }
+    .Some(EffectRecord {
+        request: StoredRequest { effect_id: row.effect_id.clone(), operation: row.operation.clone(), input: row.input.clone() },
+        outcome,
+        conflicts,
+    })
+}
+
+/// What a request for an effect that is recorded already gets.
+pub fn begin_again(recorded: StoredRequest, outcome: Option<EffectOutcome>, request: StoredRequest) -> EffectBegun {
+    if recorded != request { return .Mismatch }
+    if outcome is .Some(known) { .Ended(known.clone()) } else { .Pending }
+}
+
+priv fn begin_effect(request: StoredRequest) -> EffectBegun needs { sql.Db } fails { Infrastructure } {
+    try {
+        sql.tx_write { tx =>
+            if load_effect(tx, request.effect_id)? is .Some(e) {
+                return begin_again(e.request, e.outcome, request)
+            }
+            let _ = tx.exec(sql"INSERT INTO effects (effect_id, operation, input, status, result) VALUES (${request.effect_id}, ${request.operation}, ${request.input}, 'pending', NULL)")?
+            .New
+        }?
+    } catch { e => fail storage_failed(e) }
+}
+
+priv fn check_lease(lease: Lease) needs { sql.Db } fails { LeaseLost, Infrastructure } {
+    try {
+        sql.tx { tx => let _ = load_held(tx, lease)? }?
+    } catch {
+        LeaseLost {} => fail LeaseLost {},
+        e => fail storage_failed(e),
+    }
+}
+
+@derive(sql.Row)
+priv struct EffectKeyRow {
+    row: u64
+}
+
+priv struct Settlement {
+    /// The first outcome.
+    stands: EffectOutcome
+    is_conflict: bool
+}
+
+priv fn store_settlement(request: StoredRequest, outcome: EffectOutcome) -> Settlement needs { sql.Db, Clock } fails { Infrastructure } {
+    let id = request.effect_id.clone()
+    let (status, result) = (outcome.status(), outcome.text())
+    try {
+        sql.tx_write { tx =>
+            let e = load_effect(tx, id)? ?? fail Infrastructure { message: "Effect \"$id\" does not exist: begin it first" }
+            if e.request.operation != request.operation {
+                fail Infrastructure { message: "Cannot settle effect \"$id\" as operation \"${request.operation}\": it was begun as \"${e.request.operation}\"" }
+            }
+            let now = Clock.now()
+            let first = if e.outcome is .Some(first) { first.clone() } else {
+                let key = tx.query_one<EffectKeyRow>(sql"SELECT rowid AS row FROM effects WHERE effect_id = $id")?
+                let _ = tx.exec(sql"UPDATE effects SET status = $status, result = $result WHERE rowid = ${key.row}")?
+                for w in tx.query_as<IdRow>(sql"SELECT DISTINCT execution_id FROM effect_waiters WHERE effect_id = $id")? {
+                    let _ = wake_execution(tx, w.execution_id, now, now)?
+                }
+                return Settlement { stands: outcome.clone(), is_conflict: false }
+            }
+            // Two failures agree that the operation failed, even if their texts differ.
+            if first == outcome || (first is .Failed(_) && outcome is .Failed(_)) {
+                return Settlement { stands: first, is_conflict: false }
+            }
+            if !e.conflicts.any({ c => c.conflicting.text() == result }) {
+                let _ = tx.exec(sql"INSERT INTO effect_conflicts (effect_id, status, result, conflicting_status, conflicting_result, reported_at) VALUES ($id, ${first.status()}, ${first.text()}, $status, $result, $now)")?
+            }
+            Settlement { stands: first, is_conflict: true }
+        }?
+    } catch {
+        Infrastructure { message } => fail Infrastructure { message },
+        e => fail storage_failed(e),
+    }
+}
+
+priv fn store_watch(effect_id: str, execution_id: str, step_key: str) needs { sql.Db, Clock } fails { Infrastructure } {
+    try {
+        sql.tx_write { tx =>
+            let e = load_effect(tx, effect_id)? ?? fail Infrastructure { message: "Effect \"$effect_id\" does not exist: begin it first" }
+            let _ = tx.exec(sql"INSERT INTO effect_waiters (effect_id, execution_id, step_key) VALUES ($effect_id, $execution_id, $step_key) ON CONFLICT (effect_id, execution_id, step_key) DO NOTHING")?
+            if e.outcome.is_some() {
+                let now = Clock.now()
+                let _ = wake_execution(tx, execution_id, now, now)?
+            }
+        }?
+    } catch {
+        Infrastructure { message } => fail Infrastructure { message },
+        e => fail storage_failed(e),
+    }
+}
