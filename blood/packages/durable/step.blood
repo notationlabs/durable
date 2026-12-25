@@ -198,6 +198,8 @@ struct Replay {
     priv parked: Vec<Parked> = []
     priv groups: Vec<Group> = []
     priv group_at: Map<str, u64> = Map.new()
+    /// The decisions that an earlier part of the delivery has made but not recorded.
+    priv chosen: Map<str, Verdict> = Map.new()
     /// The nodes of graphs that an earlier part of the delivery has declared.
     priv graphs: Map<str, Vec<Vec<u64>>> = Map.new()
     /// Whether another run gets further than the last one.
@@ -408,7 +410,8 @@ fn Replay.want(mut r: Replay, now: u64, step: OpenStep) fails { Stopped } {
     if !is_known {
         r.add_wanted(Call { number: 0, key: step.key.clone(), kind: step.kind.clone(), path: r.path(), passed: r.run.frames[top].trail.passed })
     }
-    r.run.frames[top].looks = step.unfinished is .Some(.Wait { .. })
+    // An effect that is watched doesn't win against a delay, as in TypeScript.
+    r.run.frames[top].looks = step.unfinished is .Some(.Wait { .. }) && step.kind != "effect"
     r.wait(.Call)?
 }
 

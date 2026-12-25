@@ -121,8 +121,8 @@ The checker needs nothing for a step that depends only on its own record. A step
 - Everything that it does after `.Open` can run at the same time as another branch. Its services, and those of the workflow, have to be `shareable`.
 - It doesn't keep state between two runs of a delivery, except in services. A delivery runs the workflow many times. `Step.begin` returns `.Open` only in the run that makes the call, or outside branches.
 - A step that has waited in this delivery isn't opened again until the next one.
-- **A wait for something outside is a record with the type `step-wait`**, which `response.blood` reads as `Response.Wait`. Such a step is opened again in each delivery, and a combinator makes no decision before that look has returned. So a payment that is there wins against a delay that is over. A kind of step that waits in another form has to be added in `Replay.want`.
-- **A decision waits for calls that could add a waiter.** These are all calls whose kind isn't `run`, `poll` or `delay`. See `Call.is_local`.
+- **A step that waits for something outside holds a record of the type `store-wait`, `join-wait` or `effect-wait`**, which `response.blood` reads as `Response.Wait`. It is opened again in each delivery, and a combinator makes no decision before a store or a join has looked again. So a payment that is there wins against a delay that is over. An effect doesn't, as in TypeScript. See `Replay.want`.
+- **A decision waits for calls that could add a waiter.** These are all calls whose kind isn't `run`, `poll` or `delay`. See `Call.is_local`. The winner is chosen before that, so what such a call returns comes too late. TypeScript records the decision at once, and removes the waiter later.
 - `Heap.write_decision(lease, record, version, held)` records a decision and removes the waiters of the steps in `held` in one transaction. `write_decision` in `schema.blood` does it for the tables of TypeScript.
 - If a step finds that its record doesn't fit, `Step.diverge` ends the whole delivery, and the calls that are running are still recorded.
 - `Step.now()` can differ between two branches of one delivery.
