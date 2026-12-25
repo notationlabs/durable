@@ -202,12 +202,9 @@ pub fn Step.try_effect_unit<I: std.Json, F: Failure>(
     let _ = raise_failure(key, raise, move result)?
 }
 
-/// Stands for a result that JSON can't store. The text of a result is never empty.
-priv const NOT_DURABLE: str = ""
-
 priv fn found_text<T: std.Json, F>(move found: Found<T, F>) -> Found<str, F> {
     match move found {
-        .Settled(value) => .Settled(durable_text(value) ?? NOT_DURABLE),
+        .Settled(value) => .Settled(encode_value(value)),
         .Failed(failure) => .Failed(move failure),
         .NotFound => .NotFound,
         .Unknown => .Unknown,
@@ -216,7 +213,7 @@ priv fn found_text<T: std.Json, F>(move found: Found<T, F>) -> Found<str, F> {
 
 priv fn performed_text<T: std.Json, F>(move performed: Performed<T, F>) -> Performed<str, F> {
     match move performed {
-        .Settled(value) => .Settled(durable_text(value) ?? NOT_DURABLE),
+        .Settled(value) => .Settled(encode_value(value)),
         .Failed(failure) => .Failed(move failure),
         .Unknown => .Unknown,
     }
@@ -243,7 +240,7 @@ priv fn performed_unit<F>(move performed: Performed<(), F>) -> Performed<str, F>
 priv fn invalid_effect(request: StoredRequest, max_attempts: Option<u64>) -> Option<str> {
     if request.effect_id.is_empty() { return .Some("effectId must be a non-empty string") }
     if request.operation.is_empty() { return .Some("operation must be a non-empty string") }
-    if request.input == NOT_DURABLE { return .Some("input is not a durable value") }
+    if problem_in(request.input) is .Some(why) { return .Some("input: $why") }
     let is_tag = request.input.starts_with("{\"$$type\":") && !request.input.starts_with("{\"$$type\":\"object\"")
     if is_tag || !request.input.starts_with("{") { return .Some("input must be a plain object") }
     if max_attempts is .Some(0) { return .Some("maxAttempts must be a positive integer") }
@@ -267,7 +264,7 @@ priv fn effect_result<I: std.Json, F: Failure>(
     let stored = StoredRequest {
         effect_id: request.effect_id.clone(),
         operation: request.operation.clone(),
-        input: durable_text(request.input) ?? NOT_DURABLE,
+        input: encode_value(request.input),
     }
     if invalid_effect(stored, request.max_attempts) is .Some(why) {
         fail settle_refusal(step, EffectError { code: .InvalidRequest, message: "step.effect \"$key\": $why" })?
@@ -317,11 +314,10 @@ priv fn effect_failure<F: Failure>(key: str, error: str) -> F needs { Step } fai
 }
 
 priv fn settle_effect<F: Failure>(step: OpenStep, request: StoredRequest, outcome: EffectOutcome) -> Result<str, F> needs { EffectSteps, Step } fails { EffectError, Stopped } {
-    if outcome is .Settled(value) && value == NOT_DURABLE {
-        // The operation may have been made, so the effect stays pending, and the next
-        // delivery looks it up. An outcome couldn't be corrected later.
-        Step.wrote(.Some(.Aborted("Effect \"${request.effect_id}\" result is not a durable value")))?
-        fail Stopped {}
+    // The operation was made, so the effect stays pending. The execution is delivered again,
+    // and `lookup` finds the result once the code has a type for it that fits.
+    if outcome is .Settled(value) && problem_in(value) is .Some(why) {
+        Step.wrote(.Some(.Aborted("Effect \"${request.effect_id}\" result is not a durable value: $why")))?
     }
     let stands = expect_storage(try EffectSteps.settle(request, outcome))?
     settle_outcome<F>(step, stands)?

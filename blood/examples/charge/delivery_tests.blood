@@ -56,7 +56,7 @@ priv fn die() needs { durable.Step } {
 /// Runs one execution for each of `amounts`, all for the same order. A second
 /// passes at a time, up to a quarter of an hour. Says how the executions ended and
 /// how long it took.
-priv fn play(amounts: Vec<u64>) -> str needs { durable.Executions, durable.Leases, durable.Router, durable.Clock.Control, std.Log } fails { durable.ExecutionPruned, durable.Infrastructure, durable.TriggerError } {
+priv fn play(amounts: Vec<u64>) -> str needs { durable.Executions, durable.Leases, durable.Router, durable.Clock.Control, std.tasks.Tasks, std.Log } fails { durable.ExecutionPruned, durable.Infrastructure, durable.TriggerError } {
     for i in 0..amounts.len() {
         let _ = durable.Executions.trigger(durable.Trigger {
             workflow_id: charge_order.id(),

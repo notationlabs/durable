@@ -17,7 +17,7 @@ priv bundle Runtime = {
 }
 
 /// Runs everything that is due, now and a second later.
-priv fn run_all() needs { durable.Leases, durable.Router, durable.Clock.Control, std.Log } fails { durable.Infrastructure } {
+priv fn run_all() needs { durable.Leases, durable.Router, durable.Clock.Control, std.tasks.Tasks, std.Log } fails { durable.Infrastructure } {
     let _ = durable.dispatch_due(.{})?
     durable.Clock.Control.advance(1_000)
     let _ = durable.dispatch_due(.{})?

@@ -61,11 +61,14 @@ priv fn RuntimeStore.read<T: Store + std.Json>(s: RuntimeStore<T>, to_change: bo
     if to_change { first } else { Stores.create(s.key, first)? }
 }
 
+/// The text of a new state. A state that a record can't have leaves the store as it was.
 priv fn state_text<T: std.Json>(key: StoreKey, state: T) -> str fails { Infrastructure } {
-    durable_text(state) ?? fail Infrastructure { message: value_error("", state_label(key)).message }
+    let text = encode_value(state)
+    if problem_in(text) is .Some(why) {
+        fail Infrastructure { message: "${state_name(key)} is not a durable value: $why" }
+    }
+    text
 }
-
-priv fn state_label(key: StoreKey) -> str { "Store state for ${std.json.encode(key.name)}" }
 
 priv fn state_of<T: std.Json>(key: StoreKey, found: StoredState) -> T fails { Infrastructure } {
     decode_value<T>(found.state) ?? fail Infrastructure {

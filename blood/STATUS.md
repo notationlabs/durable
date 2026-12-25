@@ -1,31 +1,27 @@
 # Status
 
-On 2026-12-25 the first slice of the rebuild on keys was finished on the branch `blood-keys`. [PLAN.md](PLAN.md#what-is-rebuilt) says what it has and what is left. Retention and HTTP followed on the branch `blood-http2`. The rest of this page is about the state before that.
+The port has every area of [PLAN.md](PLAN.md#work). It's on the local branch `blood`, and nothing has been pushed. [PARITY.md](PARITY.md) lists each difference from the TypeScript docs. Delete this file when the port is finished.
 
-Work paused on 2026-12-24, after the fixes for the second review were merged into the local branch `blood`. Nothing has been pushed. Delete this file when the port is finished.
+## Before `blood` is merged into `main`
 
-## Next
-
-1. Measure the speed of Blood and TypeScript again, in turns, on a quiet computer. `probes/speed/main.blood` and `probes/speed/compare.ts` do this. The table in `PLAN.md` was measured under a high load, before the threads shared a connection.
-2. Do a third review with a new agent, and fix what matters.
-3. Have an agent check the comments with the `code-comments` skill, and run `blood lint`.
-4. Remove the worktrees `worktrees/durable-blood-*` and their branches. All of their work is merged. `durable-blood-http` has the `node_modules` for `probes/http/interop.ts`, so remove it last.
-5. Write the final report, with the decisions below.
+`docs/site.ts` uses `languages`, an option that the published docs framework doesn't have. Release the branch `language-switch` of the docs framework first, and update `@notation/docs` in the site.
 
 ## Known and not fixed
 
-- `DispatcherOptions` multiplies some times without a check, such as `stop_ms`. From reading, a very large value ends the process.
 - A program that provides `durable_host.Serving` and never serves ignores SIGTERM. Only the docs warn about it.
 - A step that is saved while another process writes blocks the program's reads, because there is one connection.
 - `packages/cloudflare` is only tested in `workerd` on a local computer. Nobody has deployed it.
 - The commits limit the speed. Saving several steps in one commit would help most.
-
-`PARITY.md` lists what TypeScript has and Blood doesn't.
+- An execution that can't be read stays due, so each claim reads it again.
 
 ## For the maintainer to decide
 
 - `durable_sqlite` checks a file once, when it opens it. Damage while a program runs may be noticed late or not at all.
+- A step that can fail needs the type of its failure as an argument, as in `durable.Step.try_run("key", CrmFailure.raise) { .. }`.
+- `Option.None` is recorded as `null`. TypeScript records a missing value as `undefined`.
+- A race's delay can be over before another branch begins its next step, for example after a worker died. TypeScript still runs that step, and Blood doesn't.
 
 ## Running the tests
 
-`BLOOD_JOBS=4 nice -n 10 blood test` limits the test processes. Without `BLOOD_JOBS`, Blood starts one for each core. Run one full test at a time, and at most two agents.
+- `BLOOD_JOBS=4 nice -n 10 blood test` limits the test processes. Without `BLOOD_JOBS`, Blood starts one for each core.
+- `probes/interop/interop.ts` and `state.ts` compare both languages on the same database file, and `probes/http/interop.ts` does it over HTTP. Each file says how to run it.

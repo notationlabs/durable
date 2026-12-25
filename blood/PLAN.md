@@ -282,12 +282,12 @@ These rules differ from TypeScript. An execution can still change language at ea
 
 - `Option.None` is recorded as `null`. TypeScript code that compares with `undefined` sees the difference. Blood reads both as `.None`.
 - Text with half of a surrogate pair can't be read, because a `str` in Blood is valid Unicode.
-- Times and intervals are whole milliseconds. An execution row or a delay with a fraction of a millisecond isn't handled.
+- Times and intervals are whole milliseconds. TypeScript can store a fraction, and Blood rounds it up, so something can be due up to a millisecond later.
 - An error that Blood recorded has no `stack`. One from TypeScript keeps its text, with the stack, when Blood writes it again.
 - `PARAMS_SCHEMA_CHANGED` is a divergence code that only Blood has. TypeScript doesn't check the stored params.
 - A value that the `schema` of a TypeScript step rejected is recorded as a result. Blood reads it as the failure `WorkflowValueError`, so a workflow can catch it with a failure of that name. Otherwise the execution is parked.
 - `durable.Entries` and `durable.Values` write a repeated key or value once, because TypeScript can't read a record with duplicates.
-- A result that JSON can't store, such as `NaN`, fails the execution with the error `INVALID_STEP_VALUE`. In TypeScript the error is recorded for the step, and the workflow can catch it. A `NaN` in an `Option` is recorded as `null`, and is read as `.None`.
+- A result that a record can't have, such as `NaN`, is recorded as `INVALID_STEP_VALUE`, and the workflow can catch it as `durable.InvalidValue`. The message says "is not a finite number" where TypeScript names the number. A `NaN` in an `Option` is recorded as `null`, and is read as `.None`.
 - A recorded value that doesn't fit its type parks the execution with `STEP_SCHEMA_CHANGED`. TypeScript does this only for a step with a `schema`.
 - Two failures of a workflow with the same recorded name can't be told apart by `<fn>.result`. It raises the first one that fits, in the order of their paths.
 - The compiler doesn't see a service call outside a block, which each replay would repeat. `durable.check` reports it. In production nothing does.
@@ -468,6 +468,8 @@ let dispatcher = durable.Dispatcher.new(.{
 - `bsqlite` refuses a correlated subquery that is nested, is part of an `OR`, or has a `||`, with `Error.Usage` or `Error.NotFound`. `sql` refuses `PRAGMA` and `EXPLAIN` in a query. An `UPDATE` or `DELETE` scans the whole table unless its condition is a rowid or the full key of a table `WITHOUT ROWID`, so pruning reads the keys first.
 - A tombstone has the same row as its execution. SQLite uses the freed pages again, but the file doesn't get smaller without `VACUUM`.
 - The dispatcher prunes in a task of its own, every `prune_ms`. `Dispatcher.dispatch_due` doesn't prune, so a program without a running dispatcher calls `durable.Pruning.prune`.
+- `dispatch_due` renews the leases of its deliveries, so it needs `std.tasks.Tasks`. It can't renew them with fewer than two threads, or in WebAssembly.
+- **A row that can't be read doesn't stop the others.** Claims, lists and pruning leave it out and answer with its ID in `unreadable`, and a dispatcher logs it once. A `due_at` with a fraction from TypeScript used to stop every claim of a worker.
 
 ### Speed
 
@@ -620,7 +622,7 @@ The package is `packages/http`. [`probes/http/interop.ts`](probes/http/interop.t
 
 - The probe found that an integer beyond 2^53 − 1 without a tag was stored as a bigint. It is now a JavaScript number of any size, which loses digits as in TypeScript.
 - It also found that Blood stored a thrown value that isn't an error in a way that TypeScript can't read. The outcome is now an `Error` with the value as its message, as in TypeScript.
-- Blood refuses JSON that is nested deeper than 128 levels, and replaces a lone surrogate in text with U+FFFD.
+- Blood records at most 120 levels of nested JSON and reads at most 128, so it can't read a deeper value from TypeScript. It replaces a lone surrogate in text with U+FFFD.
 - The context is sent as an object and stored as pairs. The Blood server sorts the pairs by name. TypeScript keeps the order of the request, and its own client sends them sorted.
 - The code of a malformed `/trigger` is the same in both languages, but the message can differ.
 
@@ -661,7 +663,7 @@ To add the cases of another area:
 The suites found these mistakes in the runtime, which are fixed:
 
 - **A task could wait for a shared connection until it failed.** The connection was in a channel, which doesn't serve its receivers in order. Tasks that used the connection again and again took it before a task that was waiting, and after `busy_ms` its write failed with `Busy`. `durable_sqlite` now has a line, and passes the connection to the task that has waited longest.
-- **A value that JSON can't store was recorded as `null`.** A step that returned `NaN` parked its execution with `STEP_SCHEMA_CHANGED`, and a store with such a state couldn't be read any more. The execution now fails with the `INVALID_STEP_VALUE` of TypeScript, and the store doesn't change. We found this when we compared the list of cases.
+- **A value that JSON can't store was recorded as `null`.** A step that returned `NaN` parked its execution with `STEP_SCHEMA_CHANGED`, a store with such a state couldn't be read any more, and the result of an effect was lost. Steps now record `INVALID_STEP_VALUE`, an effect stays pending, and a store doesn't change.
 - **An effect with such a result was settled as `null` for ever.** The effect now stays pending, as in TypeScript. The delivery ends without an outcome, and the next one looks the operation up. An input that can't be stored is refused.
 - A claim with an empty list of IDs or workflows claimed every execution. It now claims none, as in TypeScript. `ClaimFilter` has `Option` fields for this, and a dispatcher refuses an empty list.
 - An `update` outside a workflow left a store behind if its closure failed and there was no store before.

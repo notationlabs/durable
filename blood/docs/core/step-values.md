@@ -2,7 +2,7 @@
 
 # Step Values
 
-Notation Durable records every step result, workflow param, workflow result and store state, and reads the recorded value on [replay]{term}. In Blood, a value can be recorded if its type has `std.Json`. The compiler checks this.
+Notation Durable records every step result, workflow param, workflow result and store state, and reads the recorded value on [replay]{term}. In Blood, a value can be recorded if its type has `std.Json`. The compiler checks this. Some values of these types still [cannot be recorded](#values-that-cannot-be-recorded).
 
 This workflow reserves stock, and gets a result with several types in it:
 
@@ -141,11 +141,34 @@ pub struct Reservation {
 
 ::
 
-### Numbers that JSON doesn't have
+## Values that cannot be recorded
 
-`NaN` and infinite numbers are values of `f64`, but JSON can't store them. If a step or a workflow returns such a number, the execution fails with a `WorkflowValueError`, which has the code `INVALID_STEP_VALUE` and the key of the step. An update of a store with such a state also fails, and the store doesn't change.
+JSON has no text for some values, although their type has `std.Json`:
 
-In an `Option<f64>`, such a number is recorded as a missing value.
+- An `f64` or `f32` that is infinite or not a number, such as the result of `0.0 / 0.0`.
+- A value with more than 120 levels of lists and structs inside each other.
+
+A step with such a result records the failure `durable.InvalidValue` instead, and does not run again. Its `code` is `INVALID_STEP_VALUE`, and its `message` says which part of the value is wrong. The failure ends the execution, unless the workflow handles it with `try_run`:
+
+```blood [rate_product.blood]
+let rating = durable.Step.try_run("average", durable.InvalidValue.raise) { .Ok(stars / reviews) } catch {
+    durable.InvalidValue { .. } => return "No reviews yet",
+    _ => ?,
+}
+```
+
+In other places, such a value has these effects:
+
+| Value | Effect |
+| :--- | :--- |
+| Params or context | `trigger` fails with `INVALID_EXECUTION_EVENT` |
+| Result of a workflow | The execution fails with `durable.InvalidValue` |
+| Store state in a workflow | The step records `durable.InvalidValue`, and the store keeps its state |
+| Store state in other code | The update fails with `durable.Infrastructure`, and the store keeps its state |
+| Input of an effect | The step fails with `durable.EffectError`, and `perform` is not called |
+| Result of an effect | The effect stays pending, and is [looked up later](./external-effects.md#results-that-cannot-be-recorded) |
+
+An `Option<f64>` is an exception. If its number cannot be recorded, the record has `null`, and the workflow reads `.None`.
 
 ## Decode-copy guarantees
 

@@ -25,7 +25,7 @@ const PAYMENT: durable.Retry = durable.Retry { max_attempts: 3, interval_ms: 60_
 /// customer doesn't pay, or if somebody cancels the booking.
 ///
 /// The cancellation is caught around everything else, because it can arrive at any
-/// step. One of them is the release in `hold_until_paid`.
+/// step, also at the release in `hold_until_paid`.
 @derive(durable.Workflow)
 pub fn hold_seats(booking: str) needs { Venue, Payments, durable.Step } fails { NotPaid, durable.WorkflowCancelled, durable.Stopped } {
     hold_until_paid(booking) catch {

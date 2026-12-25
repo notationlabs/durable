@@ -21,6 +21,7 @@ priv fn deliver(is_new: bool) -> u64 needs {
     durable.Step,
     stability.Warehouse,
     stability.Payments,
+    std.tasks.Tasks,
     std.Log,
 } fails { durable.Infrastructure } {
     provide { Workflows(is_new) } { durable.dispatch_due(.{})? }
@@ -30,6 +31,7 @@ test "a diverged order is found, and runs again after its divergence is cleared"
     provide {
         std.sys.Clock.Fixed,
         durable.Random.Sequence,
+        std.tasks.PoolTasks,
         std.Log.Null,
         durable_sqlite.Memory,
         durable.Clock.Manual,
