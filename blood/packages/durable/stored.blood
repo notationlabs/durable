@@ -417,12 +417,12 @@ priv fn claim_in(tx: sql.Tx, request: ClaimRequest) -> Claimed needs { sql.Db, C
     // Fast path: read all candidate rows in one query when every row decodes cleanly.
     let fast: Result<Vec<ExecutionRow>, sql.Error> = try tx.query_as<ExecutionRow>(due_executions(request, row_columns(), now, limit))
     if fast is .Ok(rows) {
-        let all_ok = true
-        for row in rows {
+        let all_ok = for row in rows {
             if Status.parse(row.status).is_none() {
-                all_ok = false
-                break
+                break false
             }
+        } else {
+            true
         }
         if all_ok {
             for row in rows {
@@ -525,7 +525,7 @@ priv fn store_outcome(lease: Lease, outcome: RunOutcome) needs { sql.Db, Clock }
     }
 }
 
-@derive(sql.Row)
+@derive(Copy, sql.Row)
 priv struct MetaRow {
     pruned_at: Option<StoredMs>
     workflow_version: Option<u64>

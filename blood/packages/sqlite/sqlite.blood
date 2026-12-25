@@ -602,9 +602,13 @@ priv fn rollback_in_pool(pool: Pool, tx: u64) needs { std.sys.Fs } fails { sql.E
     let conn = take_tx(pool, tx)?
     if conn.in_savepoint {
         conn.in_savepoint = false
-        let _ = try run_prepared(mut conn.db.items[0], mut conn.ready, mut conn.by_text, mut conn.tick, "ROLLBACK TO _gc", [], .Exec)
-        let _ = try run_prepared(mut conn.db.items[0], mut conn.ready, mut conn.by_text, mut conn.tick, "RELEASE _gc", [], .Exec)
-        if !conn.committers.is_empty_linear() {
+        let rolled = try run_prepared(mut conn.db.items[0], mut conn.ready, mut conn.by_text, mut conn.tick, "ROLLBACK TO _gc", [], .Exec)
+        let released = if rolled.is_ok() {
+            try run_prepared(mut conn.db.items[0], mut conn.ready, mut conn.by_text, mut conn.tick, "RELEASE _gc", [], .Exec)
+        } else {
+            move rolled
+        }
+        if released.is_ok() && !conn.committers.is_empty_linear() {
             if conn.db.items[0].is_in_transaction() && !conn.db.items[0].is_poisoned() {
                 match move handoff_immediate(pool, move conn) {
                     .Handed => return,
