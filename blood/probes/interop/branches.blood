@@ -276,10 +276,11 @@ fn changes_branches(@durable.Workflow(id: "changesBranches") _p: ()) needs { dur
         "removed" => ["c"],
         _ => ["c", "d"],
     }
-    try {
+    let _ = try {
         let _ = durable.Step.all_of("fails", parts) { part => if part == "c" { fails_second(change)? } else { call(part)? } }?
+        "done"
     } catch {
-        ShopFailure.OutOfStock { .. } => (),
+        ShopFailure.OutOfStock { message, .. } => message.clone(),
         _ => ?,
     }
     call("end")?
