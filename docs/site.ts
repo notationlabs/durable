@@ -6,6 +6,10 @@ export default {
   root: new URL(".", import.meta.url),
   defaultSlug: "core/introduction",
   version: { packageJson: "package.json" },
+  languages: [
+    { slug: "typescript", label: "TypeScript" },
+    { slug: "blood", label: "Blood", contentDirectory: "../blood/docs" },
+  ],
   categories: [
     {
       label: "Core",
@@ -17,6 +21,7 @@ export default {
           links: [
             { label: "Introduction", slug: "core/introduction" },
             { label: "Quickstart", slug: "core/quickstart" },
+            { label: "Moving from TypeScript", slug: "core/moving-from-typescript" },
           ],
         },
         {
@@ -71,6 +76,7 @@ export default {
           icon: "cpu",
           links: [
             { label: "Bun/Node", slug: "environments/bun-and-node" },
+            { label: "Running a Program", slug: "environments/running-a-program" },
             { label: "Cloudflare", slug: "environments/cloudflare-execution" },
           ],
         },
