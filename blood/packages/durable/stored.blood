@@ -10,6 +10,7 @@ namespace durable
 /// the same transaction as its own tables.
 pub layer Stored: Executions, Leases, Heap, Pruning needs { durable_db.Connection, Clock, std.sys.Random } fails { Infrastructure } {
     let _ready: bool = prepare_tables()?
+    let saw_unreadable: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
 
     fn trigger(trigger: Trigger) -> TriggerAck fails { TriggerError, Infrastructure } {
         provide { durable_db.Over } { store_trigger(trigger)? }
@@ -34,7 +35,7 @@ pub layer Stored: Executions, Leases, Heap, Pruning needs { durable_db.Connectio
     }
 
     fn claim_due(request: ClaimRequest) -> Claimed fails { Infrastructure } {
-        provide { durable_db.Over } { store_claims(request)? }
+        provide { durable_db.Over } { store_claims(request, saw_unreadable)? }
     }
     fn renew(lease: Lease, lease_ms: u64) -> Lease fails { LeaseLost, Infrastructure } {
         provide { durable_db.Over } { store_renewal(lease, lease_ms)? }
@@ -329,15 +330,29 @@ priv fn due_executions(request: ClaimRequest, columns: sql.Query, now: u64, limi
     sql"SELECT $columns FROM executions ${sql.where_all(filters.view_of())} ORDER BY $order LIMIT $limit"
 }
 
-priv fn store_claims(request: ClaimRequest) -> Claimed needs { sql.Db, Clock } fails { Infrastructure } {
+priv fn store_claims(request: ClaimRequest, saw_unreadable: std.sync.Atomic<bool>) -> Claimed needs { sql.Db, Clock } fails { Infrastructure } {
     try {
         // An idle dispatcher asks all the time, so look before taking the lock that
         // every writer needs.
-        let seen = first_due(request)?
-        if !seen.is_readable {
-            return Claimed { deliveries: [], exhausted: [], unreadable: seen.unreadable.clone() }
+        if !saw_unreadable.load(std.sync.Ordering.Relaxed) {
+            if request.limit == 0 {
+                return Claimed { deliveries: [], exhausted: [] }
+            }
+            // Fast path: covering index seek on `idx_blood_executions_claim`.
+            if due_executions(request, sql"execution_id", Clock.now(), 1).query_opt<IdRow>()?.is_none() {
+                return Claimed { deliveries: [], exhausted: [] }
+            }
+        } else {
+            let seen = first_due(request)?
+            if !seen.is_readable {
+                return Claimed { deliveries: [], exhausted: [], unreadable: seen.unreadable.clone() }
+            }
         }
-        sql.tx_write { tx => claim_in(tx, request)? }?
+        let claimed = sql.tx_write { tx => claim_in(tx, request)? }?
+        if !claimed.unreadable.is_empty() {
+            saw_unreadable.store(true, std.sync.Ordering.Relaxed)
+        }
+        claimed
     } catch { e => fail storage_failed(e) }
 }
 
