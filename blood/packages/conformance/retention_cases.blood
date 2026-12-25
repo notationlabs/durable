@@ -1,8 +1,8 @@
 namespace durable_conformance
 
 // The cases of packages/runtime-conformance/src/retention.ts, in about the same order.
-// Those about a pass that stops between a tombstone and its cleanup are missing, because
-// a storage of Blood does both in one write.
+// `prune` deletes everything in the write of the tombstone, so there are no cases about a
+// pass that stops between them. `Contest` has the one with several connections.
 
 @derive(Copy, std.Enum)
 priv enum RetentionCase {
@@ -10,7 +10,7 @@ priv enum RetentionCase {
     PeriodPasses
     @std.Name(text: "pruning: the steps are deleted, and a late delivery can't read or write any")
     StepsAreDeleted
-    @std.Name(text: "pruning: a late delivery can't change a store or start a child")
+    @std.Name(text: "pruning: a late delivery can't change a store or start a child, and its receipts are gone")
     LateDeliveryIsRefused
     @std.Name(text: "pruning: every call answers with the tombstone")
     TombstoneAnswers
@@ -38,8 +38,8 @@ priv enum RetentionCase {
     OwnStoresAreDeleted
     @std.Name(text: "keeping: an execution that waits for a deleted store wakes")
     StoreWaiterWakes
-    @std.Name(text: "keeping: a child stays until its parent has recorded the start")
-    StartIsRecorded
+    @std.Name(text: "keeping: a repeated start finds its child, also if that was pruned")
+    StartOfPruned
     @std.Name(text: "joins: a target stays until the join is recorded")
     TargetIsKept
     @std.Name(text: "joins: a target stays while a diverged execution waits for it")
@@ -64,6 +64,7 @@ pub bundle Retained = {
     durable.Stores,
     durable.StoreSteps,
     durable.Effects,
+    durable.EffectSteps,
 }
 
 /// Runs a case of `retention` on the storage that `next` asked for.
@@ -92,7 +93,7 @@ priv fn run_retention_case(case: RetentionCase, mut restart: Restart) needs { Ru
         .SharedStateStays => shared_state_stays()?,
         .OwnStoresAreDeleted => own_stores_are_deleted()?,
         .StoreWaiterWakes => store_waiter_wakes()?,
-        .StartIsRecorded => start_is_recorded()?,
+        .StartOfPruned => start_of_pruned()?,
         .TargetIsKept => target_is_kept()?,
         .DivergedJoinerKeeps => diverged_joiner_keeps()?,
         .EndedJoinerDoesNotKeep => ended_joiner_does_not_keep()?,
@@ -169,38 +170,16 @@ priv fn claim_id(id: str) -> durable.Lease needs { durable.Leases } fails { Brok
     leases.get_cloned(0) ?? fail Broken { detail: "`$id` isn't due" }
 }
 
-priv fn is_due(id: str) -> bool needs { durable.Leases } fails { Broken } {
-    !claim_with(.{ limit: 1, filter: .{ execution_ids: .Some([id.clone()]) } })?.deliveries.is_empty()
-}
-
-/// The ID of the child that the step at `position` started, or `.None` if the lease was
-/// lost.
-priv fn start_shipping(lease: durable.Lease, position: str) -> Option<str> needs { durable.Children } fails { Broken } {
-    try { .Some(durable.Children.start_child(lease, position, .{ workflow_id: "ship-order", params: "{\"n\":1}" })?) } catch {
-        durable.LeaseLost {} => .None,
-        durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
-        _ => fail Broken { detail: "the start of a child was refused" },
-    }
-}
-
-/// What a step that joins `target` sees.
-priv fn join_target(lease: durable.Lease, target: str) -> str needs { durable.Children } fails { Broken } {
-    let request = durable.JoinRequest { execution_id: target.clone(), workflow_id: "workflow" }
-    let seen = try { durable.Children.look(lease, "1", request)? } catch {
-        durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
-        _ => fail Broken { detail: "a join was refused" },
-    }
-    match seen {
-        .Ended(.Completed(result)) => "completed $result",
-        .Ended(_) => "ended",
-        .Active => "active",
-        .Pruned => "pruned",
-        .Missing => "missing",
-    }
+/// The ID of the child that the step `key` started, or `.None` if the lease was lost.
+priv fn start_shipping(lease: durable.Lease, key: str) -> Option<str> needs { durable.Children } fails { Broken } {
+    let child = start(lease, key, ship("{\"n\":1}"))
+    if child == "lost" { return .None }
+    expect(child != "failed" && child != "mismatch", "the start of a child was refused")?
+    .Some(child)
 }
 
 priv fn expect_joined(lease: durable.Lease, target: str, want: str) needs { durable.Children } fails { Broken } {
-    expect_text(join_target(lease, target)?, want, "what a join of `$target` sees")?
+    expect_text(join(lease, "1", target)?, want, "what a join of `$target` sees")?
 }
 
 /// Suspends `joiner` while it waits for `target`, which is then completed.
@@ -216,7 +195,7 @@ priv fn wait_for_target(joiner: str, target: str) needs { Runtime, durable.Child
 priv fn order_store(id: str) -> durable.StoreKey { durable.StoreKey { name: "orders", id: id.clone() } }
 
 priv fn make_store(key: durable.StoreKey) -> durable.StoredState needs { durable.Stores } fails { Broken } {
-    durable.Stores.create(key, "{}") catch { e => fail failed(e) }
+    durable.Stores.create(key, first_state("{}")?) catch { e => fail failed(e) }
 }
 
 priv fn store_text(key: durable.StoreKey) -> str needs { durable.Stores } fails { Broken } {
@@ -224,7 +203,7 @@ priv fn store_text(key: durable.StoreKey) -> str needs { durable.Stores } fails 
     if found is .Some(s) { s.state.clone() } else { "missing" }
 }
 
-/// Changes a store from the step at `position`. Answers `false` if the lease was lost.
+/// Changes a store from the step `key`. Answers `false` if the lease was lost.
 priv fn write_from_step(
     lease: durable.Lease,
     record: durable.StepRecord,
@@ -232,10 +211,10 @@ priv fn write_from_step(
     change: durable.StoreChange,
 ) -> bool needs { durable.Stores, durable.StoreSteps } fails { Broken } {
     let seen = make_store(key)?
-    let written = try { durable.StoreSteps.write(durable.Attempt { lease: lease.clone(), record: record.clone() }, key, seen, change)? } catch {
+    let receipt: Option<str> = if record.done { .Some("null") } else { .None }
+    let written = try { durable.StoreSteps.write(store_write(lease, record), "workflow", key, seen, change, receipt)? } catch {
         durable.LeaseLost {} => return false,
         durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
-        _ => fail Broken { detail: "a step couldn't change a store" },
     }
     expect(written, "a step found another state than the one that it read")?
     true
@@ -259,18 +238,18 @@ priv fn steps_are_deleted() needs { Runtime, Retained } fails { Broken } {
     admit("a")?
     admit("b")?
     let kept = claim_id("b")?
-    store(kept, step("1", "ok:1"))?
+    store(kept, step("1", "1"))?
     let lease = claim_id("a")?
-    store(lease, durable.StepRecord { done: false, ..step("1", "Busy:{}") })?
-    store(lease, durable.StepRecord { attempt: 2, ..step("1", "ok:1") })?
-    store(lease, durable.StepRecord { kind: "all", ..step("2", "ok:") })?
-    store(lease, durable.StepRecord { kind: "patch", ..step("2.0.1", "ok:true") })?
+    store(lease, durable.StepRecord { done: false, ..step("1", "null") })?
+    store(lease, durable.StepRecord { attempt: 2, ..step("1", "1") })?
+    store(lease, durable.StepRecord { kind: .Some("all"), ..step("2", "null") })?
+    store(lease, durable.StepRecord { kind: .Some("patch"), ..step("$$$$patch$$$$:express", "true") })?
     settle(lease, .Completed("1"))?
     expect_pruned(keep_nothing(), 1)?
     // With an empty answer, the delivery would take the execution for a new one.
     expect((try durable.Heap.read_steps("a")) is .Err(_), "a late delivery read the steps of a pruned execution as if it had none")?
     expect_lost(lease)?
-    expect_steps("b", [step("1", "ok:1")])?
+    expect_steps("b", [step("1", "1")])?
     expect_all_pruned("a")?
 }
 
@@ -278,13 +257,15 @@ priv fn late_delivery_is_refused() needs { Runtime, Retained } fails { Broken } 
     admit("a")?
     let lease = claim_one("a")?
     let change = durable.StoreChange.Replace { state: "{\"total\":1}" }
-    expect(write_from_step(lease, step("1", "ok:"), order_store("shared"), change)?, "a step lost its lease")?
+    expect(write_from_step(lease, step("1", "null"), order_store("shared"), change)?, "a step lost its lease")?
     let child = start_shipping(lease, "2")? ?? fail Broken { detail: "a step lost its lease" }
     settle(lease, .Completed("1"))?
     expect_pruned(keep_nothing(), 1)?
     let again = durable.StoreChange.Replace { state: "{\"total\":2}" }
-    expect(!write_from_step(lease, step("1", "ok:"), order_store("shared"), again)?, "a store was changed by a pruned execution")?
+    expect(!write_from_step(lease, step("1", "null"), order_store("shared"), again)?, "a store was changed by a pruned execution")?
     expect_text(store_text(order_store("shared"))?, "{\"total\":1}", "the store")?
+    let receipt = durable.StoreSteps.receipt(order_store("shared"), "a", "1") catch { e => fail failed(e) }
+    expect(receipt.is_none(), "a pruned execution kept a receipt")?
     expect(start_shipping(lease, "2")?.is_none(), "a pruned execution repeated the start of its child")?
     expect(start_shipping(lease, "3")?.is_none(), "a pruned execution started a child")?
     expect_all_live(child)?
@@ -496,7 +477,7 @@ priv fn children_stay() needs { Runtime, Retained } fails { Broken } {
     admit("a")?
     let lease = claim_one("a")?
     let child = start_shipping(lease, "1")? ?? fail Broken { detail: "a step lost its lease" }
-    store(lease, durable.StepRecord { kind: "start", ..step("1", child) })?
+    store(lease, durable.StepRecord { kind: .Some("start"), ..step("1", std.json.encode(child)) })?
     let _ = durable.Executions.cancel("a", .{ reason: .Some("rain") }) catch { _ => fail Broken { detail: "a cancellation was refused" } }
     settle(lease, .Cancelled { reason: .Some("rain"), source: .None })?
     let before = look(child)?
@@ -519,8 +500,8 @@ priv fn shared_state_stays() needs { Runtime, Retained } fails { Broken } {
         let _ = make_store(order_store(id))?
     }
     let begun = try {
-        let _ = durable.Effects.begin_effect("e", "charge", "{}")?
-        durable.Effects.watch_effect("e", "a", "1")?
+        let _ = durable.EffectSteps.begin(charge_request("e"))?
+        durable.EffectSteps.watch("e", "a", "1")?
     }
     if begun is .Err(e) { fail failed(e) }
     settle(lease, .Completed("1"))?
@@ -528,9 +509,9 @@ priv fn shared_state_stays() needs { Runtime, Retained } fails { Broken } {
     for id in ["a", "shared"] {
         expect_text(store_text(order_store(id))?, "{}", "the store `$id`")?
     }
-    let _ = durable.Effects.settle_effect("e", "ok:1") catch { e => fail failed(e) }
-    let effect = durable.Effects.read_effect("e") catch { e => fail failed(e) }
-    expect(effect is .Some(found) && found.outcome == .Some("ok:1"), "an effect was deleted with its execution")?
+    settle_first("e", ok("1"))?
+    let effect = durable.Effects.read("e") catch { e => fail failed(e) }
+    expect(effect is .Some(found) && found.outcome == .Some(ok("1")), "an effect was deleted with its execution")?
     expect_nothing_due()?
 }
 
@@ -557,30 +538,28 @@ priv fn store_waiter_wakes() needs { Runtime, Retained } fails { Broken } {
     let _ = complete("a", "workflow")?
     admit("b")?
     let lease = claim_one("b")?
-    let wait = durable.StepRecord { kind: "when", done: false, ..step("1", "") }
+    let wait = durable.StepRecord { kind: .Some("when"), done: false, ..step("1", "") }
     expect(write_from_step(lease, wait, order_store("a"), .Watch)?, "a step lost its lease")?
     suspend(lease)?
     expect_nothing_due()?
     expect_pruned(.{ default: .{ completed: .Some(0), prune_own_stores: true } }, 1)?
-    // It doesn't record its wait again, so the next change has to wake it too.
     suspend(claim_one("b")?)?
     let made = make_store(order_store("a"))?
     let _ = durable.Stores.write(order_store("a"), made, .Replace { state: "{\"paid\":true}" }) catch { e => fail failed(e) }
-    let _ = claim_one("b")?
+    expect_nothing_due()?
 }
 
-priv fn start_is_recorded() needs { Runtime, Retained } fails { Broken } {
+priv fn start_of_pruned() needs { Runtime, Retained } fails { Broken } {
     admit("a")?
     let stale = claim_one("a")?
     let child = start_shipping(stale, "1")? ?? fail Broken { detail: "a step lost its lease" }
     // The worker dies before it records the start, and the child ends.
     settle(claim_id(child)?, .Completed("1"))?
     advance(REDELIVER_AFTER)
-    expect_pruned(keep_nothing(), 0)?
+    expect_pruned(keep_nothing(), 1)?
     let lease = claim_one("a")?
     expect(start_shipping(lease, "1")? == .Some(child.clone()), "a repeated start made another child")?
-    store(lease, durable.StepRecord { kind: "start", ..step("1", child) })?
-    expect_pruned(keep_nothing(), 1)?
+    expect_joined(lease, child, "pruned")?
     expect_all_pruned(child)?
 }
 
@@ -591,7 +570,7 @@ priv fn target_is_kept() needs { Runtime, Retained } fails { Broken } {
     let lease = claim_one("joiner")?
     expect_joined(lease, "target", "completed 1")?
     expect_pruned(keep(7 * DAY), 0)?
-    store(lease, durable.StepRecord { kind: "join", ..step("1", "ok:1") })?
+    store(lease, durable.StepRecord { kind: .Some("join"), ..step("1", "1") })?
     suspend(lease)?
     expect_pruned(keep(7 * DAY), 1)?
     expect_all_pruned("target")?
@@ -606,7 +585,7 @@ priv fn diverged_joiner_keeps() needs { Runtime, Retained } fails { Broken } {
     let _ = durable.Executions.clear_divergence("joiner") catch { e => fail failed(e) }
     let lease = claim_one("joiner")?
     expect_joined(lease, "target", "completed 1")?
-    store(lease, durable.StepRecord { kind: "join", ..step("1", "ok:1") })?
+    store(lease, durable.StepRecord { kind: .Some("join"), ..step("1", "1") })?
     expect_pruned(keep_nothing(), 1)?
 }
 

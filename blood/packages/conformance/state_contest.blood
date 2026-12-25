@@ -25,7 +25,7 @@ priv struct StateSeen {
 priv const ROUNDS: u64 = 10
 
 /// How long a task waits for another one, before it takes a wake to be lost.
-priv const PATIENCE_MS: u64 = 60_000
+priv const PATIENCE_MS: u64 = 15_000
 
 /// `tasks` is the number of tasks that will call `enter`.
 pub fn StateContest.new(tasks: u64) -> StateContest {
@@ -41,6 +41,7 @@ pub bundle ContestedState = {
     durable.Stores,
     durable.StoreSteps,
     durable.Effects,
+    durable.EffectSteps,
     durable.Children,
 }
 
@@ -127,8 +128,8 @@ priv fn settle_together(c: StateContest, round: u64, me: u64) needs { ContestedS
     }
     watch(effect, id, "1")?
     suspend(lease)?
-    let outcome = durable.Effects.settle_effect(effect, "ok:$me") catch { e => fail failed(e) }
-    agree(c, "the outcome of `$effect`", outcome)?
+    let outcome = durable.EffectSteps.settle(charge_request(effect), ok("$me")) catch { e => fail failed(e) }
+    agree(c, "the outcome of `$effect`", outcome_label(outcome))?
     // The effect has an outcome now, so the watch has to have woken the execution.
     settle(claim_only(id)?, .Completed("null"))?
 }
@@ -142,10 +143,14 @@ priv fn wait_for_change(round: u64, me: u64, leads: bool) needs { ContestedState
     }
     let id = "waiter-$round-$me"
     let lease = admit_and_claim(id)?
+    // The wait has to start from the state that was looked at, so this is the state of an
+    // open box in the form of a record.
+    let open = durable.canonical_record(box_of([])) ?? fail Broken { detail: "the state of a box isn't JSON" }
+    let until = durable.Clock.now() + PATIENCE_MS
     while seen_box(signal)?.state.is_open {
+        expect(durable.Clock.now() < until, "`$id` couldn't wait for `$signal`, which didn't change")?
         let seen = stored_box(signal)?
-        let is_open = seen.state == std.json.encode(Box {})
-        if is_open && change_with_step(lease, waiting_step("1"), signal, seen, .Watch)? is .Some(true) {
+        if seen.state == open && change_with_step(lease, waiting_step("1"), signal, seen, .Watch)? is .Some(true) {
             suspend(lease)?
             let next = claim_when_due(id)?
             expect(!seen_box(signal)?.state.is_open, "`$id` was woken before the change")?
@@ -204,7 +209,7 @@ priv fn look_at_the_end(tasks: u64) needs { durable.Stores, durable.Effects } fa
         items.sort()
         expect_text(std.text.join(items, " "), everyone, "the items in `shared-$round`")?
         expect_number(found.version, tasks, "the version of `shared-$round`")?
-        let effect = durable.Effects.read_effect("effect-$round") catch { e => fail failed(e) }
+        let effect = durable.Effects.read("effect-$round") catch { e => fail failed(e) }
         let conflicts = if effect is .Some(e) { e.conflicts.len() } else { 0 }
         expect_number(conflicts, tasks - 1, "the number of conflicts of `effect-$round`")?
     }

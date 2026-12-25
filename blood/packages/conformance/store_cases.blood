@@ -1,8 +1,9 @@
 namespace durable_conformance
 
 // The cases of packages/runtime-conformance/src/index.ts, and those for the waiters of
-// stores in execution.ts. A step that changes a store is stored in the same write in
-// Blood, so the cases for receipts are about the step record.
+// stores in execution.ts. Blood stores a change, its receipt, its step record and a wait
+// in the same write, so a case here can look at all of them. Closures that aren't
+// synchronous, proxies and read paths belong to the TypeScript client.
 
 @derive(Copy, std.Enum)
 priv enum StoreCase {
@@ -10,7 +11,7 @@ priv enum StoreCase {
     CreatedOnFirstUse
     @std.Name(text: "stores: a state is stored as it was written, also after a restart")
     StateIsExact
-    @std.Name(text: "stores: a state such as 0 or null is a state, and not a missing store")
+    @std.Name(text: "stores: a state such as 0, null or undefined is a state, and not a missing store")
     PlainStates
     @std.Name(text: "changes: a change that fails leaves the store as it was")
     FailedChange
@@ -30,6 +31,10 @@ priv enum StoreCase {
     StepChangesOnce
     @std.Name(text: "steps: a step that is stored again doesn't make a deleted store")
     StepAfterDelete
+    @std.Name(text: "steps: a change leaves a receipt, and a step with a receipt changes nothing")
+    ReceiptAnswers
+    @std.Name(text: "steps: an attempt that is stored with another result changes nothing")
+    OtherResult
     @std.Name(text: "steps: each step of each execution makes its own change")
     EachStepChanges
     @std.Name(text: "steps: two steps can't take the same item")
@@ -48,11 +53,11 @@ priv enum StoreCase {
     ManyWakes
     @std.Name(text: "waits: an execution that has ended isn't woken")
     EndedIsNotWokenByStore
-    @std.Name(text: "waits: deleting a store wakes who waits for it, and the wait goes on")
+    @std.Name(text: "waits: deleting a store wakes who waits for it once, and ends the wait")
     DeleteWakes
     @std.Name(text: "waits: a change during the delivery that waits is kept")
     ChangeDuringDelivery
-    @std.Name(text: "waits: a combinator that is decided ends the waits of its branches")
+    @std.Name(text: "waits: the decision of a step with branches ends the waits that it names")
     DecidedCombinator
     @std.Name(text: "waits: a result from a stale lease doesn't end the wait")
     StaleResultKeepsWait
@@ -97,6 +102,8 @@ priv fn run_stores_case(case: StoreCase, mut restart: Restart) needs { Runtime, 
         .SnapshotOfMissing => snapshot_of_missing()?,
         .StepChangesOnce => step_changes_once()?,
         .StepAfterDelete => step_after_delete()?,
+        .ReceiptAnswers => receipt_answers()?,
+        .OtherResult => other_result()?,
         .EachStepChanges => each_step_changes()?,
         .ItemsAreShared => items_are_shared()?,
         .StaleStep => stale_step()?,
@@ -148,6 +155,12 @@ priv fn box_key(id: str) -> durable.StoreKey { durable.store_key<Box>(id) }
 /// The state of a box with these items, as JSON.
 priv fn box_of(items: Vec<str>) -> str { std.json.encode(Box { items: items.clone() }) }
 
+/// A store that is about to be made with this state.
+priv fn first_state(state: str) -> durable.StoredState needs { durable.Stores } fails { durable.Infrastructure } {
+    let instance = durable.Stores.new_instance()?
+    durable.StoredState { state: state.clone(), instance, version: 0, is_missing: true }
+}
+
 priv fn seen_box(id: str) -> durable.Snapshot<Box> needs { durable.Stores } fails { Broken } {
     box(id).get() catch { e => fail failed(e) }
 }
@@ -159,10 +172,10 @@ priv fn stored_box(id: str) -> durable.StoredState needs { durable.Stores } fail
 }
 
 /// Puts an item in the box, through the other connection.
-priv fn put(id: str, item: str) needs { Peer } fails { Broken } {
+priv fn put(id: str, item: str) needs { durable.Stores, Peer } fails { Broken } {
     try {
         let key = box_key(id)
-        let seen = Peer.read_store(key)? ?? Peer.create_store(key, box_of([]))?
+        let seen = Peer.read_store(key)? ?? Peer.create_store(key, first_state(box_of([]))?)?
         let state: Box = std.json.decode<Box>(seen.state) ?? fail Broken { detail: "the state of `$id` was stored as `${seen.state}`" }
         state.items.push(item.clone())
         expect(Peer.write_store(key, seen, .Replace(std.json.encode(state)))?, "a change of a store that nobody else changed was refused")?
@@ -187,6 +200,16 @@ priv fn delete_box(id: str) needs { durable.Stores } fails { Broken } {
     durable.Stores.delete<Box>(id) catch { e => fail failed(e) }
 }
 
+priv fn store_write(lease: durable.Lease, record: durable.StepRecord) -> durable.StepWrite {
+    durable.StepWrite { lease: lease.clone(), record: record.clone(), workflow_version: VERSION }
+}
+
+/// The receipt of a change by a step, or `none`.
+priv fn receipt_of(id: str, execution_id: str, key: str) -> str needs { durable.StoreSteps } fails { Broken } {
+    let found = durable.StoreSteps.receipt(box_key(id), execution_id, key) catch { e => fail failed(e) }
+    found ?? "none"
+}
+
 /// Changes a store together with a step. `.None` means that the lease was lost.
 priv fn change_with_step(
     lease: durable.Lease,
@@ -194,19 +217,18 @@ priv fn change_with_step(
     id: str,
     seen: durable.StoredState,
     change: durable.StoreChange,
+    receipt: Option<str> = .None,
 ) -> Option<bool> needs { durable.StoreSteps } fails { Broken } {
-    let attempt = durable.Attempt { lease: lease.clone(), record: record.clone() }
-    try { .Some(durable.StoreSteps.write(attempt, box_key(id), seen, change)?) } catch {
+    try { .Some(durable.StoreSteps.write(store_write(lease, record), "workflow", box_key(id), seen, change, receipt)?) } catch {
         durable.LeaseLost {} => .None,
         durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
-        durable.Stopped.Waiting | durable.Stopped.Cancelled => fail Broken { detail: "a write to a store stopped the workflow" },
     }
 }
 
-/// Lets the holder of a lease wait for the next change of a box, at `position`.
-priv fn wait_for_box(lease: durable.Lease, id: str, position: str) needs { durable.Stores, durable.StoreSteps } fails { Broken } {
+/// Lets the holder of a lease wait for the next change of a box, at the step `key`.
+priv fn wait_for_box(lease: durable.Lease, id: str, key: str) needs { durable.Stores, durable.StoreSteps } fails { Broken } {
     let _ = seen_box(id)?
-    let done = change_with_step(lease, waiting_step(position), id, stored_box(id)?, .Watch)?
+    let done = change_with_step(lease, waiting_step(key), id, stored_box(id)?, .Watch)?
     expect(done is .Some(true), "a wait for a store that nobody else changed was refused")?
 }
 
@@ -223,7 +245,7 @@ priv fn admit_timed(id: str, box_id: str, deadline: u64) needs { Runtime, Shared
     admit(id)?
     let lease = claim_one(id)?
     let _ = seen_box(box_id)?
-    let record = durable.StepRecord { wake_at: .Some(deadline), ..waiting_step("1") }
+    let record = durable.StepRecord { response: durable.store_wait_response(.Some(deadline)), ..waiting_step("1") }
     expect(change_with_step(lease, record, box_id, stored_box(box_id)?, .Watch)? is .Some(true), "a wait with a deadline was refused")?
     settle(lease, .Suspended(.Some(deadline)))?
 }
@@ -266,10 +288,11 @@ priv fn state_is_exact(mut restart: Restart) needs { Runtime, SharedState } fail
 }
 
 priv fn plain_states() needs { Runtime, SharedState } fails { Broken } {
-    for state in ["0", "\"\"", "false", "null", "[]"] {
+    let error = "{\"$$type\":\"error\",\"message\":\"r\",\"name\":\"RangeError\"}"
+    for state in ["0", "\"\"", "false", "null", "[]", durable.UNDEFINED, error, "{\"$$type\":\"object\",\"value\":{\"$$type\":\"undefined\"}}"] {
         let key = durable.StoreKey { name: "conformance.plain", id: state.clone() }
-        let made = durable.Stores.create(key, state) catch { e => fail failed(e) }
-        let again = Peer.create_store(key, "1") catch { e => fail failed(e) }
+        let made = durable.Stores.create(key, first_state(state)?) catch { e => fail failed(e) }
+        let again = Peer.create_store(key, first_state("1")?) catch { e => fail failed(e) }
         expect(again == made, "the state `$state` was taken for a missing store")?
         expect_text(again.state, state, "the state")?
     }
@@ -333,8 +356,8 @@ priv fn change_runs_again() needs { Runtime, SharedState } fails { Broken } {
 }
 
 priv fn one_first_state() needs { Runtime, SharedState } fails { Broken } {
-    let mine = durable.Stores.create(box_key("b"), box_of(["mine"])) catch { e => fail failed(e) }
-    let other = Peer.create_store(box_key("b"), box_of(["other"])) catch { e => fail failed(e) }
+    let mine = durable.Stores.create(box_key("b"), first_state(box_of(["mine"]))?) catch { e => fail failed(e) }
+    let other = Peer.create_store(box_key("b"), first_state(box_of(["other"]))?) catch { e => fail failed(e) }
     expect(mine == other, "two connections made two first states")?
     expect_box("b", "mine", 0)?
 
@@ -401,7 +424,7 @@ priv fn step_changes_once() needs { Runtime, SharedState } fails { Broken } {
     put("b", "one")?
     admit("a")?
     let lease = claim_one("a")?
-    let record = step("1", "ok:")
+    let record = step("1", "null")
     expect(change_with_step(lease, record, "b", stored_box("b")?, .Replace(box_of(["one", "two"])))? is .Some(true), "a change was refused")?
     // The answer was lost, so the worker reads the store and tries again.
     let again = change_with_step(lease, record, "b", stored_box("b")?, .Replace(box_of(["one", "two", "two"])))?
@@ -414,7 +437,7 @@ priv fn step_after_delete() needs { Runtime, SharedState } fails { Broken } {
     put("b", "one")?
     admit("a")?
     let lease = claim_one("a")?
-    let record = step("1", "ok:")
+    let record = step("1", "null")
     let seen = stored_box("b")?
     expect(change_with_step(lease, record, "b", seen, .Delete)? is .Some(true), "a deletion was refused")?
     expect(change_with_step(lease, record, "b", seen, .Delete)? is .Some(true), "a deletion that is stored already was refused")?
@@ -425,14 +448,55 @@ priv fn step_after_delete() needs { Runtime, SharedState } fails { Broken } {
     expect_text(seen_box("b")?.instance, next.instance, "the instance of the next store")?
 }
 
+priv fn receipt_answers() needs { Runtime, SharedState } fails { Broken } {
+    put("b", "one")?
+    admit("a")?
+    let lease = claim_one("a")?
+    expect_text(receipt_of("b", "a", "1")?, "none", "the receipt of a step that didn't run")?
+    let change = durable.StoreChange.Replace(box_of(["one", "two"]))
+    let done = change_with_step(lease, step("1", "{\"version\":2}"), "b", stored_box("b")?, change, .Some("{\"version\":2}"))?
+    expect(done is .Some(true), "a change was refused")?
+    expect_text(receipt_of("b", "a", "1")?, "{\"version\":2}", "the receipt")?
+    for (id, execution_id, key) in [("b", "a", "2"), ("b", "other", "1"), ("c", "a", "1")] {
+        expect_text(receipt_of(id, execution_id, key)?, "none", "the receipt of step $key of `$execution_id` for `$id`")?
+    }
+
+    // A worker that doesn't know the receipt can't make the change again.
+    let again = durable.StepRecord { attempt: 2, ..step("1", "{\"version\":3}") }
+    expect(change_with_step(lease, again, "b", stored_box("b")?, .Replace(box_of([])), .Some("{\"version\":3}"))? is .Some(false), "a step with a receipt changed the store again")?
+    expect_box("b", "one two", 2)?
+    delete_box("b")?
+    let first = first_state(box_of([])) catch { e => fail failed(e) }
+    expect(change_with_step(lease, again, "b", first, .Replace(box_of(["x"])), .Some("{\"version\":1}"))? is .Some(false), "a step with a receipt made the store again")?
+    expect_boxes("")?
+    expect_text(receipt_of("b", "a", "1")?, "{\"version\":2}", "the receipt after the store was deleted")?
+    expect_steps("a", [step("1", "{\"version\":2}")])?
+}
+
+priv fn other_result() needs { Runtime, SharedState } fails { Broken } {
+    put("b", "one")?
+    admit("a")?
+    let lease = claim_one("a")?
+    store(lease, step("1", "1"))?
+    let write = store_write(lease, step("1", "2"))
+    let seen = stored_box("b")?
+    let written = try { durable.StoreSteps.write(write, "workflow", box_key("b"), seen, .Replace(box_of([])), .Some("2"))? } catch {
+        durable.LeaseLost {} => fail Broken { detail: "the holder of a lease lost it" },
+        durable.Infrastructure { .. } => false,
+    }
+    expect(!written, "a step replaced its result")?
+    expect_box("b", "one", 1)?
+    expect_text(receipt_of("b", "a", "1")?, "none", "the receipt of a change that wasn't made")?
+}
+
 priv fn each_step_changes() needs { Runtime, SharedState } fails { Broken } {
     let _ = seen_box("b")?
     admit("x")?
     admit("y")?
     let leases = [claim_only("x")?, claim_only("y")?]
-    for (n, position, items) in [(0u64, "1", "x1"), (0, "2", "x1 x2"), (1, "1", "x1 x2 y1")] {
-        let done = change_with_step(leases[n], step(position, "ok:"), "b", stored_box("b")?, .Replace(box_of(items.split(" "))))?
-        expect(done is .Some(true), "a change by step $position was refused")?
+    for (n, key, items) in [(0u64, "1", "x1"), (0, "2", "x1 x2"), (1, "1", "x1 x2 y1")] {
+        let done = change_with_step(leases[n], step(key, "null"), "b", stored_box("b")?, .Replace(box_of(items.split(" "))))?
+        expect(done is .Some(true), "a change by step $key was refused")?
     }
     expect_box("b", "x1 x2 y1", 3)?
 }
@@ -444,11 +508,11 @@ priv fn items_are_shared() needs { Runtime, SharedState } fails { Broken } {
     admit("y")?
     let (x, y) = (claim_only("x")?, claim_only("y")?)
     let seen = stored_box("b")?
-    let first = change_with_step(x, step("1", "ok:one"), "b", seen, .Replace(box_of(["two"])))?
-    let second = change_with_step(y, step("1", "ok:one"), "b", seen, .Replace(box_of(["two"])))?
+    let first = change_with_step(x, step("1", "\"one\""), "b", seen, .Replace(box_of(["two"])))?
+    let second = change_with_step(y, step("1", "\"one\""), "b", seen, .Replace(box_of(["two"])))?
     expect(first is .Some(true) && second is .Some(false), "two steps took the same item")?
     expect_steps("y", [])?
-    let next = change_with_step(y, step("1", "ok:two"), "b", stored_box("b")?, .Replace(box_of([])))?
+    let next = change_with_step(y, step("1", "\"two\""), "b", stored_box("b")?, .Replace(box_of([])))?
     expect(next is .Some(true), "the second step couldn't take the next item")?
     expect_box("b", "", 4)?
 }
@@ -459,11 +523,11 @@ priv fn stale_step() needs { Runtime, SharedState } fails { Broken } {
     let (stale, current) = take_over("a")?
     let seen = stored_box("b")?
     for change in [durable.StoreChange.Replace(box_of(["stale"])), .Delete, .Watch, .Keep] {
-        expect(change_with_step(stale, step("1", "ok:"), "b", seen, change)?.is_none(), "a stale lease could use a store")?
+        expect(change_with_step(stale, step("1", "null"), "b", seen, change)?.is_none(), "a stale lease could use a store")?
     }
     expect_box("b", "one", 1)?
     expect_steps("a", [])?
-    expect(change_with_step(current, step("1", "ok:"), "b", seen, .Replace(box_of(["current"])))? is .Some(true), "the current lease couldn't change the store")?
+    expect(change_with_step(current, step("1", "null"), "b", seen, .Replace(box_of(["current"])))? is .Some(true), "the current lease couldn't change the store")?
     expect_box("b", "current", 2)?
 }
 
@@ -477,10 +541,10 @@ priv fn change_wakes() needs { Runtime, SharedState } fails { Broken } {
     // The first wake didn't end the wait, and neither does the result of another step.
     put("b", "two")?
     expect_woken("a")?
-    deliver_step("a", step("2", "ok:"))?
+    deliver_step("a", step("2", "null"))?
     put("b", "three")?
     expect_woken("a")?
-    deliver_step("a", step("1", "ok:"))?
+    deliver_step("a", step("1", "null"))?
     put("b", "four")?
     expect_nothing_due()?
 }
@@ -548,13 +612,20 @@ priv fn delete_wakes() needs { Runtime, SharedState } fails { Broken } {
     admit_waiting("a", "b")?
     delete_box("b")?
     expect_woken("a")?
-    // The step looks again only when it is woken, so it has to see the next store.
     put("b", "next")?
+    expect_nothing_due()?
+
+    // The step waits for the new store when it runs again.
+    let lease = deliver_again("a")?
+    wait_for_box(lease, "b", "2")?
+    suspend(lease)?
+    put("b", "again")?
     expect_woken("a")?
     expect_text(delete_from_snapshot("b", seen_box("b")?)?, "none", "the conflict of a deletion")?
     expect_woken("a")?
-    // Deleting a store that isn't there changes nothing.
-    delete_box("b")?
+    put("b", "last")?
+    expect_nothing_due()?
+    delete_box("missing")?
     expect_nothing_due()?
 }
 
@@ -578,13 +649,17 @@ priv fn change_during_delivery() needs { Runtime, SharedState } fails { Broken }
 priv fn decided_combinator() needs { Runtime, SharedState } fails { Broken } {
     admit("a")?
     let lease = claim_one("a")?
-    wait_for_box(lease, "b", "3.0.1")?
-    wait_for_box(lease, "c", "30.0.1")?
+    wait_for_box(lease, "b", "left")?
+    wait_for_box(lease, "c", "right")?
     suspend(lease)?
-    deliver_step("a", step("3", "ok:"))?
+    let next = deliver_again("a")?
+    decide(next, step("race", "null"), ["left"])?
+    // Another decision for the same attempt isn't stored, so it ends no wait.
+    let other = durable.Heap.write_decision(next, step("race", "1"), VERSION, ["right"]) catch { _ => fail Broken { detail: "a second decision was refused" } }
+    expect(other == step("race", "null"), "a second decision replaced the first")?
+    suspend(next)?
     put("b", "late")?
     expect_nothing_due()?
-    // A step whose position starts with the same digit isn't one of its branches.
     put("c", "x")?
     expect_woken("a")?
 }
@@ -593,7 +668,7 @@ priv fn stale_result_keeps_wait() needs { Runtime, SharedState } fails { Broken 
     admit_waiting("a", "b")?
     wake_now("a")?
     let (stale, current) = take_over("a")?
-    expect(write(stale, step("1", "ok:"))?.is_none(), "a step was stored with a stale lease")?
+    expect(write(stale, step("1", "null"))?.is_none(), "a step was stored with a stale lease")?
     suspend(current)?
     put("b", "x")?
     expect_woken("a")?
@@ -604,7 +679,7 @@ priv fn change_before_deadline() needs { Runtime, SharedState } fails { Broken }
     expect_nothing_due()?
     put("b", "one")?
     let lease = claim_one("a")?
-    store(lease, step("1", "ok:"))?
+    store(lease, step("1", "null"))?
     suspend(lease)?
     advance(1_000)
     expect_nothing_due()?
@@ -618,8 +693,8 @@ priv fn deadline_passes() needs { Runtime, SharedState } fails { Broken } {
     let seen = stored_box("b")?
     put("b", "late")?
     // A change that came before the timeout was stored has to be seen.
-    expect(change_with_step(lease, step("1", "timed-out:"), "b", seen, .Keep)? is .Some(false), "a timeout was stored for a store that has changed")?
-    expect(change_with_step(lease, step("1", "timed-out:"), "b", stored_box("b")?, .Keep)? is .Some(true), "a timeout was refused")?
+    expect(change_with_step(lease, step("1", "null"), "b", seen, .Keep)? is .Some(false), "a timeout was stored for a store that has changed")?
+    expect(change_with_step(lease, step("1", "null"), "b", stored_box("b")?, .Keep)? is .Some(true), "a timeout was refused")?
     suspend(lease)?
     // The change came during the delivery, and its wake is kept.
     expect_woken("a")?
@@ -647,10 +722,9 @@ priv fn wait_is_whole() needs { Runtime, SharedState } fails { Broken } {
     admit("a")?
     let lease = claim_one("a")?
     let _ = seen_box("b")?
-    let attempt = durable.Attempt { lease: lease.clone(), record: waiting_step("1") }
     inject(.Wait)?
     let done = try {
-        durable.StoreSteps.write(attempt, box_key("b"), stored_box("b")?, .Watch)?
+        durable.StoreSteps.write(store_write(lease, waiting_step("1")), "workflow", box_key("b"), stored_box("b")?, .Watch, .None)?
         true
     } catch {
         durable.Infrastructure { .. } => false,
