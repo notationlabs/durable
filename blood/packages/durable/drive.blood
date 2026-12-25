@@ -16,7 +16,13 @@ pub fn no_turns(_delivery: Delivery) -> Finished { .Stopped }
 pub fn drive(delivery: Delivery) -> Finished needs { Turns, Step, Branches, std.tasks.Tasks } {
     if Branches.errand() is .Some(errand) {
         Step.resume(errand.progress)
-        replay_call(errand.number, delivery)
+        Step.begin_run(.Some(errand.number))
+        let _ = Turns.run(delivery)
+        while Step.is_rehearsing() {
+            Step.begin_run(.None)
+            let _ = Turns.run(delivery)
+        }
+        Step.end_call()
         Branches.land(Step.landing(errand))
         return .Stopped
     }
@@ -61,12 +67,8 @@ pub fn drive(delivery: Delivery) -> Finished needs { Turns, Step, Branches, std.
 }
 
 priv fn make_call(number: u64, delivery: Delivery, inbox: std.sync.Channel<bool>) needs { Turns, Step } {
-    replay_call(number, delivery)
-    let _ = inbox.try_send(true)
-}
-
-priv fn replay_call(number: u64, delivery: Delivery) needs { Turns, Step } {
     Step.begin_run(.Some(number))
     let _ = Turns.run(delivery)
     Step.end_call()
+    let _ = inbox.try_send(true)
 }

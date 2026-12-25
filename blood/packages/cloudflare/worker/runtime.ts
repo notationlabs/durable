@@ -36,6 +36,7 @@ type Errand = { number: number };
 
 /** The operations that `CasStoreClient` has for its subclasses. */
 type StoreOperations = {
+  createInstanceId(): string;
   readStore(params: { definition: { name: string }; id: string }): Promise<StoreSnapshot<unknown> | undefined>;
   insertStore(params: {
     definition: { name: string };
@@ -342,7 +343,7 @@ export class Runtime {
     "write-cancellation": ({ records, workflow_version }) =>
       this.#writeCancellation(records, workflow_version),
 
-    "new-id": () => crypto.randomUUID(),
+    "new-instance": () => this.#stores.createInstanceId(),
     "read-store": async (key: StoreKey) => {
       const found = await this.#stores.readStore({ definition: { name: key.name }, id: key.id });
       return found && fromSnapshot(found);

@@ -72,7 +72,7 @@ priv struct StoreWrite {
 /// layer. After a crash in between, the step finds its receipt.
 priv layer StoreSteps: durable.StoreSteps needs { Host } {
     fn read(key: durable.StoreKey) -> Option<durable.StoredState> fails { durable.Infrastructure } { look("read-store", key)? }
-    fn new_instance() -> str fails { durable.Infrastructure } { look("new-id", true)? }
+    fn new_instance() -> str fails { durable.Infrastructure } { look("new-instance", true)? }
     fn create(key: durable.StoreKey, first: durable.StoredState) -> durable.StoredState fails { durable.Infrastructure } {
         look("create-store", StoreAndState { key: key.clone(), first: first.clone() })?
     }

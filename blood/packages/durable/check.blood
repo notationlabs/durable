@@ -724,6 +724,7 @@ priv fn walk<R>(
         }
         Trials.begin(delivery, point.state(), point.path.now, point.answers, point.turn())
         let end = run(point.upgraded)
+        while Step.is_rehearsing() { end = run(point.upgraded) }
         if point.call.is_none() {
             loop {
                 match Step.next_move(std.u64.MAX) {

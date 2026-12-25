@@ -838,6 +838,7 @@ fn Replay.close(mut r: Replay, now: u64, opened: Opened, has_raised: bool) -> Cl
             r.drop_wanted(key)
             r.wait(.Call)?
         }
+        if r.rehearses.is_some() { r.wait(.Stopped)? }
         let decision = Decision { verdict: verdict.clone() }
         if verdict.index() is .Some(index) {
             decision.keys = r.groups[group].keys_outside(index)
@@ -977,6 +978,29 @@ fn Replay.has_room(r: Replay, call: Call) -> bool {
             }
         }
         busy.contains(p.branch) || busy.len() < limit
+    }
+}
+
+/// Answers with the call of a run that begins. A step that raises the failure of a race, or
+/// a cancellation, needs what its branches raised. That isn't recorded, so in a program that
+/// resumes a delivery the main run comes first, until it finds nothing new.
+fn Replay.rehearse(mut r: Replay, call: Option<u64>) -> Option<u64> {
+    if call.is_some() {
+        if r.groups.is_empty() && r.has_raising_decision() {
+            r.rehearses = call
+            return .None
+        }
+        return call
+    }
+    if r.has_news { return .None }
+    std.mem.take(mut r.rehearses)
+}
+
+fn Replay.has_raising_decision(r: Replay) -> bool {
+    r.records.keys().any { key =>
+        let record = r.records.lookup(key) ?? return false
+        if !(record.kind is .Some(kind) && (kind == "all" || kind == "race")) { return false }
+        (Response.parse(record.response) ?? .Other("")) is .Decision(d) && (d.verdict is .Failed || d.verdict is .Cancelled { .. })
     }
 }
 
