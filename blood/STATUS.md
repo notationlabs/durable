@@ -17,7 +17,7 @@ Work paused on 2026-12-24, after the fixes for the second review were merged int
 - `DispatcherOptions` multiplies some times without a check, such as `stop_ms`. From reading, a very large value ends the process.
 - A program that provides `durable_host.Serving` and never serves ignores SIGTERM. Only the docs warn about it.
 - A step that is saved while another process writes blocks the program's reads, because there is one connection.
-- There is no Cloudflare package yet. `probes/wasm` runs a workflow in `workerd`. [PLAN.md](PLAN.md) says what the next step is.
+- `packages/cloudflare` is only tested in `workerd` on a local computer. Nobody has deployed it.
 - The commits limit the speed. Saving several steps in one commit would help most.
 
 `PARITY.md` lists what TypeScript has and Blood doesn't.

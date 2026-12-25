@@ -63,16 +63,42 @@ Decisions 3, 4 and 6 were overruled by the rule above, and were removed. Their n
 | **H. Retention** | `docs/core/retention.md` | B, D, E, F |
 | **I. Conformance.** A suite that every runtime passes, from `packages/runtime-conformance` | `docs/authoring/conformance.md` | B, D, E, F, H |
 | **J. Docs.** A Blood version of each page's examples, each one compiled and tested, and a parity table | `/docs` | All |
-| **K. Cloudflare.** Find out what is possible with WebAssembly before building anything | `docs/environments/cloudflare-*.md` | B |
+| **K. Cloudflare.** Run workflows in Workers, and keep the state of a native program in a Durable Object | `docs/environments/cloudflare-*.md` | B |
 
-### Cloudflare: what is known so far
+### Cloudflare: what works, and what is left
 
-Workflows run in the runtime of Cloudflare Workers since Blood 0.0.22, but there is no package for it yet. `probes/wasm` builds the `contact` example for `wasm32-unknown-unknown` and runs it in `workerd`, with its steps in memory and the CRM in JavaScript. The retries and the failure after five attempts are as in the tests of `contact`.
+Workflows in Blood run in Cloudflare Workers, as a WebAssembly module that is called by the unchanged TypeScript package. The package is `packages/cloudflare`, the example is `examples/signup`, and [the page](docs/environments/cloudflare-execution.md) explains how to use them.
 
-- **A call to JavaScript can be asynchronous.** The probe wraps the call in `WebAssembly.Suspending` and the export in `WebAssembly.promising` (JSPI), so a service in Blood waits for a promise. This works in `workerd` 1.20261012.1. Node 24.19 doesn't have it.
-- Up to Blood 0.0.19 the build was refused because `pthread_self` could be reached.
-- The next step is a Worker that runs deliveries for the TypeScript `DispatcherObject`, over the protocol in `packages/cloudflare/src/remote-delivery.ts`. The Durable Object then keeps the records, and Blood needs no storage there. This is untested.
-- Branches use threads, which `wasm32-unknown-unknown` doesn't have. A way to run them there is still needed.
+The first idea was that a Blood module answers the protocol in `packages/cloudflare/src/remote-delivery.ts`. It would have needed a second implementation of the lease renewal, the hand-over, the abort and the reports. So the package does something smaller. `bloodWorkflows(module)` returns a TypeScript router, in which each workflow is a generator that passes the delivery to Blood. `DispatcherObject`, `WorkflowObject`, `WorkflowService` and `workflowQueueConsumer` can't tell the difference, and the two languages can share a router.
+
+- **Records.** Each layer of `durable_cloudflare.Worker` sends its request to `worker/runtime.ts`, which calls the client of the TypeScript runtime. Blood writes nothing to a database there.
+- **Calls to JavaScript** wait for a promise with `WebAssembly.Suspending` and `WebAssembly.promising` (JSPI). `workerd` has it without a flag. Node 24.19 doesn't.
+- **Branches** need no threads. `durable.Branches` has operations that send a call to another worker, and the Worker makes each call in an instance of its own. That instance has no state, so it replays the workflow up to the call. If a combinator before the call raised a failure or a cancellation, one replay isn't enough, because what the branches raised isn't recorded. `Replay.rehearse` then runs the workflow without making anything until it finds nothing new.
+- **A trap** ends the delivery with an `InfrastructureError`. The lease is released, and the execution is delivered again with a growing delay. A native program ends instead, and its leases expire.
+- **Cost.** A new instance takes about 0.08 ms in Node on the development computer, and has 1,088 KiB of memory.
+
+What is tested, with `npm ci && npm test` in `probes/cloudflare`. Everything runs in `workerd` 1.20261217.1, on the SQLite of a Durable Object:
+
+- The comparisons of `probes/interop` with Blood as WebAssembly. They change the language after each delivery, in both directions, and compare the records. 3,810 runs have no differences.
+- The real `DispatcherObject` with each of its four destinations and the real clock: steps, delays, branches, children, stores, cancellations, and a change of the language in the middle of an execution. Also a forced cancellation, a step that is longer than its lease, a trap, errors from JavaScript, `fetch`, and 100 executions at once.
+
+What is left:
+
+- Nobody has deployed it to Cloudflare yet. The memory limit of 128 MB and the CPU limits aren't tested.
+- `@notation/durable-blood-cloudflare` isn't published. The example installs it from its folder.
+- `fetch` reads whole bodies as text. Bytes and streams need a function of the author.
+- The router has no types for the workflows, so a TypeScript SDK doesn't check their IDs and params.
+- A native program can't keep its state in a Durable Object yet, as the next section explains.
+
+### Cloudflare: a native program with a `RuntimeObject`
+
+`connectRemoteRuntime` lets a TypeScript process keep its state in a Durable Object, through a WebSocket. The same is practical for a native Blood program, but it isn't built. `npm test remote` in `probes/cloudflare` starts a real `RuntimeObject`. The program in `probes/remote` connects with a token, gets the `hello` message, and then creates a store, reads it, and claims executions. A read took 122 µs on the same computer.
+
+- **The transport exists.** `http.WsConn` can send the `Authorization` header, and does `wss://`. Blood's TLS isn't audited.
+- **The messages are simple.** A call has a client, a method, and its arguments in the encoding of durable values, which `packages/durable` can write and read.
+- **The layers have the right size.** The remote runtime takes the place of `Heap`, `Executions`, `Leases`, `Stores`, `Effects`, `Children` and `Pruning`. `packages/cloudflare/runtime.blood` already has the calls that a delivery makes, and `worker/runtime.ts` shows which method belongs to each of them.
+- **Most of the work is the connection.** A task has to own the socket and pass replies to the threads that wait for them. After a disconnect, it has to send unanswered calls again with the same ID, and confirm the replies that it got. It also has to take the time from the object, react to a `wake`, and send a `ping`.
+- **`packages/conformance` can test it**, with one connection for each suite.
 
 ### Docs: how the pages are checked
 
@@ -165,7 +191,7 @@ These defaults of `CheckOptions` limit the proof:
 
 ### What is rebuilt
 
-The port was rebuilt on 2026-12-24 and 2026-12-25, because its first design had no keys that the author writes. All areas in the table under [Work](#work) are on the new core now, except K (Cloudflare). [PARITY.md](PARITY.md) lists the differences that are left.
+The port was rebuilt on 2026-12-24 and 2026-12-25, because its first design had no keys that the author writes. All areas in the table under [Work](#work) are on the new core now. [PARITY.md](PARITY.md) lists the differences that are left.
 
 These parts are on the keys, tables and records of the TypeScript runtime:
 

@@ -2,7 +2,7 @@
 
 This page compares the port with each page of the TypeScript docs in `/docs`. A row that says "Works" has the same behaviour, unless it names a difference. Rows with "Different" or "Missing" are the gaps that are left.
 
-The largest gaps are Cloudflare, worker processes, and errors that a TypeScript workflow can catch and a Blood workflow can't. [PLAN.md](PLAN.md#findings) has the reasons for the differences.
+The largest gaps are the state of a native program on Cloudflare, worker processes, and errors that a TypeScript workflow can catch and a Blood workflow can't. [PLAN.md](PLAN.md#findings) has the reasons for the differences.
 
 ## Steps
 
@@ -40,7 +40,7 @@ The largest gaps are Cloudflare, worker processes, and errors that a TypeScript 
 | An error that isn't caught fails the execution | A failure does. A trap, such as an index that is out of range, ends the program | Different. The lease expires, and the execution is delivered again until it reaches the delivery limit |
 | Times with a fraction of a millisecond | Whole milliseconds | Different. An execution row with a fraction isn't read |
 | The SQLite file | The same tables and records | Works in both directions for these steps, and for stores, effects and children, also in branches. See `probes/interop` |
-| `handOverAfter` of the Cloudflare runtime | None | Missing. A delivery runs until the workflow waits or ends |
+| `handOverAfter` of the Cloudflare runtime | The same option of `WorkflowService` and `workflowQueueConsumer` | Works on Cloudflare. In a native program, a delivery runs until the workflow waits or ends |
 
 ## Concurrency
 
@@ -222,10 +222,13 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 
 ## Cloudflare
 
-Blood has no runtime for Cloudflare. See [PLAN.md](PLAN.md#cloudflare-what-is-known-so-far).
+Workflows in Blood run as WebAssembly in a Worker with the TypeScript package. See [PLAN.md](PLAN.md#cloudflare-what-works-and-what-is-left) for what is tested, and [Cloudflare Execution](docs/environments/cloudflare-execution.md).
 
 | TypeScript | Blood | Status |
 |---|---|---|
-| `RuntimeObject`, `createDispatcherObject` | None | Missing |
-| `inDispatcher`, `toDurableObject`, `toService`, `toQueue` | None | Missing |
-| `connectRemoteRuntime` | None | Missing. `durable_http.Remote` starts and observes executions over HTTP, and can't run them |
+| A router of workflows | `bloodWorkflows(module, { functions })` returns one | Works in the four destinations, also mixed with workflows in TypeScript. The router has no types for the workflows |
+| `DispatcherObject`, `inDispatcher`, `toDurableObject`, `toService`, `toQueue` | The TypeScript package itself | Works |
+| `fetch` and bindings in a step | `durable_cloudflare.fetch`, and `durable_cloudflare.Js.call` for a function in JavaScript | Works. `fetch` reads whole bodies as text |
+| Branches on the event loop | Each step of a branch runs in an instance of its own. `branchConcurrency` is 6 | Different. Each instance needs at least 1.1 MB. Calculations in branches don't run at the same time in either language |
+| An error in the code fails the execution | A trap ends the delivery, and the execution is delivered again with a growing delay | Different, and `maxExpiredDeliveries` doesn't limit it. In a native program, the delivery limit does |
+| `RuntimeObject`, `connectRemoteRuntime` | None | Missing. `probes/remote` shows that a native program can use the protocol. `durable_http.Remote` starts and observes executions over HTTP, and can't run them |
