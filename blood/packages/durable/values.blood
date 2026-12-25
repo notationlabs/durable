@@ -108,7 +108,7 @@ priv fn compare_utf16(a: str, b: str) -> Ordering {
     a.len().cmp(b.len())
 }
 
-/// The largest integer below which each one is a different JavaScript number.
+/// `Number.MAX_SAFE_INTEGER` of JavaScript. A larger integer can become another number there.
 priv const MAX_SAFE: u64 = 9_007_199_254_740_991
 
 /// `text` as JavaScript writes the number. An integer that a JavaScript number can't
@@ -314,8 +314,7 @@ impl std.Json for BigInt {
 }
 
 /// The entries of a JavaScript `Map`, in their order. If a key is there twice, the last value
-/// is written. A Blood `Map` is written as a plain
-/// object.
+/// is written. A Blood `Map` is written as a plain object.
 @derive(Eq)
 pub struct Entries<K, V> {
     pub entries: Vec<(K, V)>
@@ -349,7 +348,8 @@ impl<K: std.Json, V: std.Json> std.Json for Entries<K, V> {
     fn absent() -> Entries<K, V> fails { std.json.Bad } { fail bad_value("a map") }
 }
 
-/// The values of a JavaScript `Set`, in their order. Each value is written once. A Blood `Vec` is an array.
+/// The values of a JavaScript `Set`, in their order. Each value is written once. A Blood
+/// `Vec` is written as an array.
 @derive(Eq)
 pub struct Values<T> {
     pub values: Vec<T>

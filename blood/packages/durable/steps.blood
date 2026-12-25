@@ -47,8 +47,8 @@ pub fn Step.run_unit(key: str, block: () -> ()) needs { Step } fails { WorkflowC
 /// back into a failure, and [[durable.Failure]] writes it. A block has one type of failure,
 /// so use an enum if there are several.
 ///
-/// A failure with a [[durable.Retry]] is recorded only as the last attempt. Until then the
-/// delivery ends, and the step runs again after the interval.
+/// A failure with a [[durable.Retry]] becomes the result of the step only at the last
+/// attempt. Until then the delivery ends, and the step runs again after the interval.
 pub fn Step.try_run<T: std.Json, F: Failure>(
     key: str,
     raise: (move F) -> () fails E,

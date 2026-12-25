@@ -158,7 +158,7 @@ priv fn is_error_key(key: str) -> bool {
     false
 }
 
-/// The members of a value that has to be a plain object. One with its own `$$type` member
+/// The members of a value that has to be a plain object. One with its own `$type` member
 /// comes in a tag.
 priv fn checked_object(value: std.json.Value) -> Vec<Member> fails { BadWire } {
     let .Some(tag) = value.get_view("$$type") else { return checked_members(value)? }
@@ -167,7 +167,7 @@ priv fn checked_object(value: std.json.Value) -> Vec<Member> fails { BadWire } {
     checked_members(member_of(value, "value")?)?
 }
 
-/// An object with its own `$$type` member is wrapped, so that it is never read as
+/// An object with its own `$type` member is wrapped, so that it is never read as
 /// a tag.
 priv fn tagged_if_ambiguous(move members: Vec<Member>) -> str {
     let ambiguous = false

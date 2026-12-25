@@ -151,7 +151,7 @@ test "a file that can't be opened has a reason" {
     }
 }
 
-/// Uses the connection again and again until `calm` has done all of its transactions.
+/// Uses the connection again and again until the calm task has done all of its transactions.
 priv fn hurry(is_done: std.sync.WaitFlag) needs { durable_db.Connection } fails { sql.Error } {
     while !is_done.is_set() {
         provide { durable_db.Over } { let _ = sql.scalar<i64>("SELECT n FROM t", [])? }

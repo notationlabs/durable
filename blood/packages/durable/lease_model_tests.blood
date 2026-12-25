@@ -1,6 +1,6 @@
 namespace durable
 
-// Two workers share one execution. The model tries every order in which they, the
+// Two workers deliver the same execution. The model tries every order in which they, the
 // clock, a store and the faults can act, and runs the transitions of
 // execution.blood, which the storage runs too.
 //
@@ -41,7 +41,7 @@ priv enum ModelEnd {
     Cancelled
 }
 
-/// What a worker does next. `Crashed` workers and idle ones are the same.
+/// What a worker does next. A worker that crashed is `Idle` too.
 @derive(Eq, Hash)
 priv enum WorkerJob {
     Idle
