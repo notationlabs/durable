@@ -152,9 +152,6 @@ pub fn Step.delay(key: str, ms: u64) needs { Step } fails { WorkflowCancelled, S
         .Recorded(.Delay { .. }) => (),
         .Recorded(_) => unfit(key, "it isn't a delay")?,
         .Open(step) => {
-            if step.unfinished is .Some(.Delay { wake_at, .. }) {
-                return Step.suspend(.Some(wake_at))?
-            }
             let wake_at = Step.now() + ms
             if ms == 0 {
                 return Step.settle(step, passed_response(wake_at))?

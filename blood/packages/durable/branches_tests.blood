@@ -1,321 +1,111 @@
 namespace durable
 
-// Branches with kinds of step that `branches.blood` doesn't know of, as other
-// parts of Durable would write them.
+// Steps with branches, over several deliveries and with the calls on threads. The records
+// are in memory. The probe `interop` compares the same behaviour with the TypeScript runtime.
 
-/// Where messages come from.
-priv shareable service Post {
-    fn read() -> Option<str> fails { Stopped }
+@derive(Eq, Failure, Sample)
+enum LabFailure {
+    Broke { message: str }
+    Busy { message: str, retry: Retry }
 }
 
-/// The message has arrived, or it hasn't yet.
-priv layer Post.Checked: Post needs { Step, Explorer } {
-    fn read() -> Option<str> fails { Stopped } {
-        let record = ask(Question {
-            call: "Post.read",
-            takes_effect: false,
-            idempotent: false,
-            outcomes: [
-                Outcome { name: "a message", record: "hello" },
-                Outcome { name: "nothing yet", record: "" },
-            ],
-        })?
-        if record.is_empty() { .None } else { .Some(record) }
-    }
+/// Something outside that branches call. A name says how the call turns out: `bad..` fails,
+/// `busy..` fails with a retry, and `slow..` takes a while.
+shareable service Lab {
+    fn call(name: str) -> str fails { LabFailure }
+    /// The calls so far, in alphabetical order.
+    fn calls() -> str
+    /// The most calls at the same time.
+    fn most() -> u64
 }
 
-/// Waits for a message, and returns an empty text at the deadline.
-priv fn message(within: Option<u64>) -> str needs { Step, Post } fails { Stopped } {
-    let step = match Step.begin("message", "")? {
-        .Settled(result) => return result.clone(),
-        .Open(step) => step.clone(),
-    }
-    if Post.read()? is .Some(text) {
-        Step.settle(step, text)?
-        return text.clone()
-    }
-    if step.state.is_none() {
-        Step.hold(step, "", if within is .Some(ms) { .After(ms) } else { .Never })?
-    }
-    if within.is_none() || !step.is_due() {
-        Step.suspend(step.wake_at)?
-    }
-    Step.settle(step, "")?
-    ""
+struct Bench {
+    log: Vec<str> = []
+    running: u64 = 0
+    most: u64 = 0
 }
 
-@derive(Copy, Eq, std.Json, Sample)
-priv struct Declined {}
+/// Each call waits until `together` of them are running, but not forever.
+layer Lab.Fake(together: u64): Lab needs { std.sys.Clock } {
+    let bench: std.sync.Shared<std.sync.Mutex<Bench>> = std.sync.Shared.new_mutex<Bench>(Bench {})
 
-/// A payment, which can be declined.
-priv fn pay(card: str) needs { Step, Explorer } fails { Declined, Stopped } {
-    let begun = begin_call("pay $card")?
-    let record = if recorded(begun) is .Some(old) {
-        old.clone()
-    } else {
-        let asked = ask(Question {
-            call: "pay $card",
-            takes_effect: true,
-            idempotent: true,
-            outcomes: failed_outcomes<Declined>("Declined", unit_outcomes()),
-        })?
-        keep(begun, asked, no_retries())?
-    }
-    if failed_as(record, "Declined") {
-        fail Declined {}
-    }
-}
-
-priv fn deadline_first() -> End<str> needs { Step, Branches, Post } {
-    try {
-        match Step.race2({ => Step.delay(100)? }, { => message(.None)? })? {
-            .First(_) => .Done("late"),
-            .Second(text) => .Done(text),
+    fn call(name: str) -> str fails { LabFailure } {
+        std.sync.Shared.with_mutex(bench) { mut b =>
+            b.log.push(name.clone())
+            b.running += 1
+            b.most = std.num.max(b.most, b.running)
         }
-    } catch {
-        AllBranchesFailed {} => .Failed("AllBranchesFailed"),
-        Stopped.Waiting => .Stopped,
-        Stopped.Cancelled => .Cancelled,
-    }
-}
-
-priv fn deadline_story(result: str, at: u64) -> str {
-    provide { Checker, Post.Checked } {
-        explore(.{}, { => deadline_first() }, { path, end =>
-            if end is .Done(text) && text == result && path.now == at { .Some("found") } else { .None }
-        })
-    }.text()
-}
-
-test "a message that is there when the deadline passes still wins" {
-    assert deadline_story("hello", 0) == "found\n  Post.read -> a message"
-    assert deadline_story("hello", 100) == "found\n  Post.read -> nothing yet\n  100 ms pass\n  Post.read -> a message"
-    assert deadline_story("late", 100) == "found\n  Post.read -> nothing yet\n  100 ms pass\n  Post.read -> nothing yet"
-    assert deadline_story("late", 0).starts_with("proved")
-}
-
-priv fn two_waits() -> End<u64> needs { Step, Branches, Post } {
-    try {
-        let (a, b) = Step.all2({ => message(.Some(100))? }, { =>
-            let first = message(.Some(50))?
-            let second = message(.Some(50))?
-            !first.is_empty() || !second.is_empty()
-        })?
-        .Done(if !a.is_empty() { 1 } else { 0 } + if b { 1 } else { 0 })
-    } catch { Stopped.Waiting => .Stopped, Stopped.Cancelled => .Cancelled }
-}
-
-test "waits in branches overlap" {
-    provide { Checker, Post.Checked } {
-        check(.{}, { => two_waits() }, { path, end =>
-            if path.now > 100 {
-                .Some("the waits came one after another")
-            } else if end is .Done(0) && path.now != 100 {
-                .Some("ended before the deadlines")
-            } else {
-                .None
-            }
-        })
-    }
-}
-
-priv fn pays_with_the_first() -> End<()> needs { Step, Branches, Explorer } {
-    try {
-        let _ = Step.race2({ => pay("a")? }, { => pay("b")? })?
-        .Done(())
-    } catch {
-        Declined {} | AllBranchesFailed {} => .Failed("Declined"),
-        Stopped.Waiting => .Stopped,
-        Stopped.Cancelled => .Cancelled,
-    }
-}
-
-test "the checker finds a race that pays twice" {
-    let text = provide { Checker } {
-        explore(.{ crashes: 0 }, { => pays_with_the_first() }, { path, _end =>
-            if count(path, "pay") > 1 { .Some("paid twice") } else { .None }
-        })
-    }.text()
-    assert text == "paid twice\n  pay a -> ok\n  pay b -> ok"
-}
-
-priv fn pays_both() -> End<()> needs { Step, Branches, Explorer } {
-    try {
-        let _ = Step.all2({ => pay("a")? }, { => pay("b")? })?
-        .Done(())
-    } catch {
-        Declined {} => .Failed("Declined"),
-        Stopped.Waiting => .Stopped,
-        Stopped.Cancelled => .Cancelled,
-    }
-}
-
-priv fn lost_both(lost_calls: u64) -> str {
-    provide { Checker } {
-        explore(.{ lost_calls }, { => pays_both() }, { path, _end =>
-            if path.records.is_empty() && count(path, "pay") == 2 && path.story[path.story.len() - 1].ends_with("dies") { .Some("lost both") } else { .None }
-        })
-    }.text()
-}
-
-test "a crash can lose the records of several calls" {
-    assert lost_both(1).starts_with("proved")
-    assert lost_both(2) == "lost both\n  pay a -> ok\n  pay b -> ok, then the worker dies"
-}
-
-test "a call isn't repeated because another branch went on" {
-    provide { Checker } {
-        check(.{}, { => pays_both() }, { path, end =>
-            if count(path, "pay a") > 1 || count(path, "pay b") > 1 {
-                .Some("paid twice")
-            } else if end is .Done(_) && count(path, "pay") != 2 {
-                .Some("didn't pay")
-            } else {
-                .None
-            }
-        })
-    }
-}
-
-priv fn nested() -> End<str> needs { Step, Branches, Post, Explorer } {
-    try {
-        let (_, text) = Step.all2(
-            { =>
-                let _ = Step.all2({ => pay("a")? }, { => pay("b")? }) catch {
-                    Declined {} => ((), ()),
-                    _ => ?,
-                }
-            },
-            { =>
-                match Step.race2({ => message(.None)? }, { => Step.delay(100)? })? {
-                    .First(text) => text,
-                    .Second(_) => "late",
-                }
-            },
-        )?
-        Step.delay(10)?
-        .Done(text)
-    } catch {
-        AllBranchesFailed {} => .Failed("AllBranchesFailed"),
-        Stopped.Waiting => .Stopped,
-        Stopped.Cancelled => .Cancelled,
-    }
-}
-
-test "combinators can be nested" {
-    provide { Checker, Post.Checked } {
-        check(.{ crashes: 0 }, { => nested() }, { path, end =>
-            if end is .Done(text) && text == "late" && path.now != 110 {
-                .Some("the deadline and the delay took ${path.now} ms")
-            } else if end is .Failed(name) {
-                .Some("failed with $name")
-            } else {
-                .None
-            }
-        })
-    }
-}
-
-priv fn both_orders(swapped: bool) -> End<()> needs { Step, Branches, Explorer } {
-    let cards: Vec<str> = if swapped { ["b", "a"] } else { ["a", "b"] }
-    try {
-        let _ = Step.all_of(cards) { card => pay(card)? }?
-        .Done(())
-    } catch {
-        Declined {} => .Failed("Declined"),
-        Stopped.Waiting => .Stopped,
-        Stopped.Cancelled => .Cancelled,
-    }
-}
-
-test "a deploy that changes the order of branches is found" {
-    let text = provide { Checker } {
-        upgrade(.{}, { => both_orders(false) }, { => both_orders(true) }, { _path, _end => .None })
-    }.text()
-    assert text.starts_with("the new code doesn't fit the journal\n")
-}
-
-priv fn empty() -> End<str> needs { Step, Branches } {
-    let none: Vec<u64> = []
-    try {
-        let nothing = Step.all_of(none) { n => n + 1 }?
-        if !nothing.is_empty() {
-            return .Done("a result")
+        for _ in 0..400 {
+            let all_here = std.sync.Shared.with_mutex(bench) { mut b => b.most >= together }
+            if all_here { break }
+            std.sys.Clock.sleep(std.time.millis(5))
         }
-        let won = Step.race_of(none) { n => n + 1 }?
-        .Done("${won.index}")
-    } catch {
-        AllBranchesFailed {} => .Failed("AllBranchesFailed"),
-        Stopped.Waiting => .Stopped,
-        Stopped.Cancelled => .Cancelled,
+        if name.starts_with("slow") { std.sys.Clock.sleep(std.time.millis(30)) }
+        std.sync.Shared.with_mutex(bench) { mut b => b.running -= 1 }
+        if name.starts_with("bad") { fail LabFailure.Broke { message: name.clone() } }
+        if name.starts_with("busy") { fail LabFailure.Busy { message: name.clone(), retry: .{ max_attempts: 9, interval_ms: 100 } } }
+        name.upper()
+    }
+    fn calls() -> str {
+        std.sync.Shared.with_mutex(bench) { mut b =>
+            let log = b.log.clone()
+            log.sort()
+            std.text.join(log, " ")
+        }
+    }
+    fn most() -> u64 { std.sync.Shared.with_mutex(bench) { mut b => b.most } }
+}
+
+/// A step whose key is also what it calls.
+fn task(name: str) -> str needs { Step, Lab } fails { LabFailure, WorkflowCancelled, Stopped } {
+    Step.try_run(name, LabFailure.raise) { try Lab.call(name) }?
+}
+
+/// The record of a step with branches.
+fn decided(h: std.sync.Shared<std.sync.Mutex<History>>, key: str) -> str {
+    std.sync.Shared.with_mutex(h) { mut history =>
+        for r in history.records {
+            if r.key == key { return r.response.clone() }
+        }
+        "none"
     }
 }
 
-test "all of no branches returns, and a race of none fails" {
-    provide { Checker } {
-        check(.{}, { => empty() }, { _path, end =>
-            if end is .Failed(name) && name == "AllBranchesFailed" || end is .Stopped { .None } else { .Some("it had a winner") }
-        })
-    }
+fn sorted_keys(h: std.sync.Shared<std.sync.Mutex<History>>) -> str {
+    let all: Vec<str> = keys(h).split(" ")
+    all.sort()
+    std.text.join([key.clone() for key in all if key != RESULT_KEY], " ")
 }
 
-test "a run for one call enters only the branch of the call" {
+@derive(Workflow)
+fn two_of(a: str, b: str) -> str needs { Step, Lab, Branches } fails { LabFailure, WorkflowCancelled, Stopped } {
+    let (x, y) = Step.all2("both", { => task(a)? }, { => task(b)? })?
+    "$x $y"
+}
+
+test "all2 makes both calls at the same time and returns both values" {
     let h = std.sync.Shared.new_mutex<History>(History.new())
     defer std.sync.Shared.release_mutex(move h)
-    provide { History.Store(h.share()), Step.Live } {
-        Step.start(delivery_of("workflow", "{}"))
-        Step.use_threads(8)
-        Step.start_turn(0)
-        let found = Step.open_group(.All, 100, 8)?
-        assert found.order.len() == 100
-        assert Step.enter_branch(mut found, 42)
-        let waits = try {
-            if Step.begin("call", "Post.send")? is .Open(step) {
-                Step.before_call(step)?
-            }
-            false
-        } catch { Stopped.Waiting | Stopped.Cancelled => true }
-        assert waits
-        Step.branch_raised(mut found, 42)
-        Step.interrupt_group(mut found)
-        assert Step.end_turn(0, "").calls == 1
-
-        Step.start_turn(1)
-        assert Step.open_group(.All, 100, 8)?.order == [42]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, History.Store(h.share()), Step.Live, Branches.Live, Lab.Fake(2) } {
+        let params = two_of.params("a", "b")
+        assert text(two_of.deliver(next(h, 0, params))?) == "completed \"A B\""
+        assert Lab.most() == 2 && Lab.calls() == "a b"
+        assert decided(h, "both") == "{\"decision\":\"fulfilled\",\"type\":\"branches-decision\"}"
+        assert text(two_of.deliver(next(h, 0, params))?) == "completed \"A B\""
+        assert Lab.calls() == "a b"
     }
 }
 
-/// Makes a turn 0 in which a branch finds the call `Post.send`, and returns how many
-/// calls it plans.
-priv fn plan_send() -> u64 needs { Step } fails { Stopped } {
-    Step.start_turn(0)
-    let found = Step.open_group(.All, 1, 8)?
-    if Step.enter_branch(mut found, 0) {
-        let _ = try {
-            if Step.begin("call", "Post.send")? is .Open(step) {
-                Step.before_call(step)?
-            }
-        }
-        Step.branch_raised(mut found, 0)
-    }
-    Step.interrupt_group(mut found)
-    Step.end_turn(0, "").calls
-}
-
-test "a run that a failed write ends early doesn't park the execution" {
+test "the first failure stops the other branches and is raised again by a replay" {
     let h = std.sync.Shared.new_mutex<History>(History.new())
     defer std.sync.Shared.release_mutex(move h)
-    provide { History.Store(h.share()), Step.Live } {
-        Step.start(delivery_of("workflow", "{}"))
-        Step.use_threads(8)
-        assert plan_send()? == 1
-        // This run doesn't find the call, so the next one replays every node.
-        Step.start_turn(1)
-        let _ = Step.end_turn(1, "")
-        assert plan_send()? == 1
-        Step.start_turn(2)
-        let _ = try Step.abort("a write in another branch failed")
-        let _ = Step.end_turn(2, "")
-        assert Step.finish(.None) is .Aborted(_)
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, History.Store(h.share()), Step.Live, Branches.Live, Lab.Fake(2) } {
+        let params = two_of.params("slow", "bad")
+        assert text(two_of.deliver(next(h, 0, params))?).starts_with("failed Broke: bad")
+        // The slow call was running, so it is recorded, and a replay stops there.
+        assert decided(h, "both") == "{\"decision\":\"rejected\",\"held\":[\"slow\"],\"index\":1,\"keys\":[\"slow\"],\"type\":\"branches-decision\"}"
+        assert sorted_keys(h) == "bad both slow"
+        assert text(two_of.deliver(next(h, 0, params))?).starts_with("failed Broke: bad")
+        assert Lab.calls() == "bad slow"
     }
 }

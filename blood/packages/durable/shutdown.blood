@@ -26,14 +26,24 @@ pub layer Step.HandsOver: Step needs { Step, Clock, Shutdown } {
     }
     fn begin(kind: str, key: str) -> Begun fails { WorkflowCancelled, Stopped } {
         let begun = Step.begin(kind, key)?
-        // A delay that has begun only waits.
-        if begun is .Open(step) && !(step.unfinished is .Some(.Delay { .. })) {
+        if begun is .Open(step) && !step.is_call {
             if has_run.load(std.sync.Ordering.SeqCst) && Shutdown.is_requested() {
                 Step.suspend(.Some(Clock.now()))?
             }
             has_run.store(true, std.sync.Ordering.SeqCst)
         }
         begun
+    }
+    fn next_move(at_once: u64) -> Move {
+        let next = Step.next_move(at_once)
+        if next is .Calls(call) {
+            if has_run.load(std.sync.Ordering.SeqCst) && Shutdown.is_requested() {
+                Step.postpone(call, Clock.now())
+                return Step.next_move(at_once)
+            }
+            has_run.store(true, std.sync.Ordering.SeqCst)
+        }
+        next
     }
     ..
 }
