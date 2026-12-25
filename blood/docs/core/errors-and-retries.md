@@ -2,7 +2,7 @@
 
 # Errors & Retries
 
-A failure in Blood is part of the signature. When an activity raises a failure, Durable records it as the outcome of the step, so later [deliveries]{term} raise the same failure and don't run the operation again. To retry a failure before the workflow gets it, name the failure in the attribute of the operation.
+Workflows handle failures with `catch`. When a step fails, Notation Durable records the failure as that step's outcome, so later [deliveries]{term} raise the same failure at the same step without running the block again. To retry transient failures before the workflow gets them, give the failure a `durable.Retry`.
 
 This workflow updates a contact in a CRM. If the CRM is unavailable, Durable tries again up to five times. If the CRM refuses the contact, the workflow tells support:
 
@@ -11,64 +11,95 @@ This workflow updates a contact in a CRM. If the CRM is unavailable, Durable tri
 ```blood [contact/contact.blood]
 @derive(durable.Workflow)
 pub fn sync_contact(
-    customer: str,
-) -> Status needs { Crm, Mailer } fails { Unavailable, durable.Stopped } {
-    Crm.upsert_contact(customer) catch {
-        InvalidContact { field } => {
-            Mailer.send_invalid_contact(customer, field)?
-            return .Invalid
+    @durable.Workflow(name: "customerId") customer: str,
+) -> Contact needs { durable.Step, Crm, Mailer } fails { CrmFailure, durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.try_run_unit("push-to-crm", CrmFailure.raise) { try Crm.upsert_contact(customer) } catch {
+        CrmFailure.InvalidContact { field } => {
+            durable.Step.run_unit("email-support") { Mailer.send_invalid_contact(customer, field) }?
+            return Contact { status: .Invalid }
         },
         _ => ?,
     }
-    .Synced
+    Contact { status: .Synced }
 }
 ```
 
 ```blood [contact/contact.blood (services)]
-@derive(std.Json, durable.Sample)
-pub struct InvalidContact {
-    pub field: str
+@derive(Eq, durable.Failure, durable.Sample)
+pub enum CrmFailure {
+    @durable.Failure(name: "InvalidContactError")
+    InvalidContact { field: str }
+    /// The step asks five times, a minute apart.
+    @durable.Failure(name: "RetryableError")
+    Unavailable {
+        message: str = "CRM unavailable"
+        retry: durable.Retry = durable.Retry { max_attempts: 5, interval_ms: 60_000 }
+    }
 }
-
-@derive(std.Json, durable.Sample)
-pub struct Unavailable {}
 
 @derive(durable.Activity)
 pub service Crm {
-    @durable.Activity(idempotent, retry: "Unavailable", attempts: 5, interval: 60000)
-    fn upsert_contact(customer: str) fails { InvalidContact, Unavailable, durable.Stopped }
-    fn is_recorded() -> bool { false }
+    @durable.Activity(idempotent)
+    fn upsert_contact(customer: str) fails { CrmFailure }
 }
 
 @derive(durable.Activity)
 pub service Mailer {
-    fn send_invalid_contact(customer: str, field: str) fails { durable.Stopped }
-    fn is_recorded() -> bool { false }
+    fn send_invalid_contact(customer: str, field: str)
 }
 ```
 
 ::
 
-An operation can run more than once, so it must be safe to repeat. Here, `upsert_contact` updates the same contact each time, so it is marked as `idempotent`. For a payment, use an [external effect](./external-effects.md).
+The block of a step can run more than once, so it must be safe to repeat. Here, `upsert_contact` updates the same contact each time. For a payment, use an [external effect](./external-effects.md).
 
-## Failures across replays
+## Steps that can fail
 
-When `upsert_contact` raises `InvalidContact`, Durable saves the failure with its fields as the outcome of the step. If the workflow waits later and replays, the step raises the saved failure again and doesn't call the CRM.
+`durable.Step.run` accepts only a block that can't fail. A block that can fail goes into `durable.Step.try_run`, or into `durable.Step.try_run_unit` if it returns nothing:
 
-A `catch` block runs in every delivery that reaches it. Its actions are activities like all others, so Durable records them too.
+::dont[The block can fail, and the step can't record that]
+
+```blood [refused/needs_try_run.blood]
+durable.Step.run_unit("push-to-crm") { Crm.upsert_contact(customer)? }?
+```
+
+```text [refused/needs_try_run.txt]
+this `fail` raises a type the signature does not name
+```
+
+::
+
+::do[`try_run_unit` records the failure]
+
+```blood [refused/unhandled.blood]
+durable.Step.try_run_unit("push-to-crm", InvalidContact.raise) { try Crm.upsert_contact(customer) }?
+```
+
+::
+
+- `try` turns the failure into a value, so that Durable can record exactly what the block returned or failed with.
+- `InvalidContact.raise` turns the recorded value back into a failure of the workflow. `@derive(durable.Failure)` writes it.
+
+A block has one type of failure. If it can fail in several ways, use an enum such as `CrmFailure`.
+
+## Catching step failures across replays
+
+When `push-to-crm` fails with `InvalidContact`, Durable saves the failure as the step's recorded outcome and raises it in the workflow. If the workflow later suspends and [replays]{term}, `push-to-crm` reads its recorded failure and raises it again without calling the CRM.
+
+Code in a `catch` block runs on every delivery that reaches it. Keep all side effects, such as `Mailer.send_invalid_contact`, inside a step.
 
 `_ => ?` at the end of a `catch` passes every other failure on. This includes `durable.Stopped`, which has to reach Durable.
 
 ## Uncaught failures
 
-A failure that leaves the workflow ends the [execution]{term} with the status `.Failed`. The compiler makes sure that the signature lists every such failure:
+A failure that leaves the workflow ends the [execution]{term} with the status `.Failed`, and Durable stores the failure in the execution's `outcome`. The compiler makes sure that the signature lists every such failure:
 
 ::dont[`InvalidContact` isn't handled, and isn't in `fails`]
 
 ```blood [refused/unhandled.blood]
 @derive(durable.Workflow)
-fn sync_contact(customer: str) needs { Crm } fails { durable.Stopped } {
-    Crm.upsert_contact(customer)?
+fn sync_contact(customer: str) needs { durable.Step, Crm } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.try_run_unit("push-to-crm", InvalidContact.raise) { try Crm.upsert_contact(customer) }?
 }
 ```
 
@@ -78,78 +109,88 @@ fn sync_contact(customer: str) needs { Crm } fails { durable.Stopped } {
 
 ::
 
-::do[The workflow handles `InvalidContact`, and lists `Unavailable`]
+The caller gets the failure with its type. Here, the CRM is still unavailable after five attempts, and `sync_contact` does not handle that failure:
 
-```blood [contact/contact.blood]
-@derive(durable.Workflow)
-pub fn sync_contact(
+```blood [sync_customer.blood]
+/// Syncs a contact, and says what came of it.
+pub fn sync_customer(
     customer: str,
-) -> Status needs { Crm, Mailer } fails { Unavailable, durable.Stopped } {
-    Crm.upsert_contact(customer) catch {
-        InvalidContact { field } => {
-            Mailer.send_invalid_contact(customer, field)?
-            return .Invalid
-        },
+) -> str needs { durable.Executions, std.sys.Clock, std.tasks.Tasks } fails { durable.NotCompleted } {
+    try {
+        match contact.sync_contact.trigger_and_wait(customer)?.status {
+            .Synced => "The contact is up to date",
+            .Invalid => "Support will look at the contact",
+        }
+    } catch {
+        contact.CrmFailure.Unavailable { message, .. } => "Could not sync the contact: $message",
+        contact.CrmFailure.InvalidContact { field } => "The CRM refused the field $field",
         _ => ?,
     }
-    .Synced
 }
 ```
 
-::
+`trigger_and_wait` raises `durable.NotCompleted` if the execution has no result for another reason, such as a cancellation. [Executions](./executions.md#reading-an-execution) explains how to read the outcome yourself.
 
-The caller gets the failure with its type. `sync_contact.result(outcome)` raises `Unavailable` if the CRM stayed unavailable, and `durable.NoResult` if the execution has no result for another reason:
+### What the record of a failure keeps
 
-```blood [contact/contact_tests.blood]
-let answer = try { sync_contact.result(played.outcome)? is .Synced } catch {
-    Unavailable {} => false,
-    durable.NoResult.Failed(_) | durable.NoResult.Cancelled { .. } | durable.NoResult.Unfinished => true,
-}
-```
+A failure is recorded as a JavaScript error, so that a TypeScript worker can read it too. `@derive(durable.Failure)` writes these parts:
 
-| Failure | Meaning |
-| :--- | :--- |
-| A failure in the `fails` of the workflow | The workflow raised it |
-| `durable.NoResult.Failed(failure)` | The execution failed in another way, for example because it reached the delivery limit |
-| `durable.NoResult.Cancelled` | The execution was [cancelled](./cancellation.md) |
-| `durable.NoResult.Unfinished` | The execution hasn't ended |
+- **`name`** – The name of the struct or the variant. `@durable.Failure(name: "InvalidContactError")` sets another one.
+- **`message`** – The field `message`. Without one, the message is the name.
+- **`code`** – The field `code`, when it is a `str` or an `Option<str>`.
+- **Custom fields** – All other fields. `@durable.Failure(name: "..")` on a field sets its name in the record.
 
-## Retrying
+If the recorded failure doesn't fit the type in the code, the delivery [diverges](./replay-stability.md#type-changes) with `STEP_SCHEMA_CHANGED`.
 
-The attribute `@durable.Activity` sets how an operation retries:
+## Retrying with `durable.Retry`
+
+A failure with a field of the type `durable.Retry` runs the step again before the workflow gets it:
 
 ```blood [contact/contact.blood]
-@durable.Activity(idempotent, retry: "Unavailable", attempts: 5, interval: 60000)
-fn upsert_contact(customer: str) fails { InvalidContact, Unavailable, durable.Stopped }
+Unavailable {
+    message: str = "CRM unavailable"
+    retry: durable.Retry = durable.Retry { max_attempts: 5, interval_ms: 60_000 }
+}
 ```
 
 | Option | Behavior |
 | :--- | :--- |
-| `retry` | The names of the failures to retry, such as `"Unavailable, Busy"` |
-| `attempts` | The maximum number of calls, including the first one |
-| `interval` | The milliseconds between two calls. With `0`, the next call follows at once |
+| `max_attempts` | Maximum number of runs for the block, including the first attempt |
+| `interval_ms` | Fixed milliseconds to wait between failed attempts |
 
-The execution waits between two attempts, and uses no task. The interval is always the same, without backoff or jitter.
+The field has a default here, so `fail CrmFailure.Unavailable {}` uses this policy. The code that raises the failure can also choose another policy.
 
-- **No attempts left** – Durable records the last failure, and the workflow gets it.
-- **Another failure** – A failure that `retry` doesn't name ends the retries at once.
+Any positive `interval_ms` suspends the execution between attempts and wakes it after that fixed interval. With `0`, the next attempt is due at once. Durable does not add backoff or jitter.
 
-The attempts are counted over all of the failures that `retry` names, and all of them have the same interval. In TypeScript, each `RetryableError` can bring its own policy.
+`durable.RetryableError` is a ready-made failure with a `message` and a `retry`. [`durable.Step.poll`](./steps.md#durablesteppoll) raises it after its last check.
 
-This rule also applies to polling. See [Steps](./steps.md#polling).
+### Retry exhaustion and mixed failures
 
-> [!NOTE]
-> Numbers in an attribute can't contain `_`, so write `60000` and not `60_000`.
+Each attempt takes its retry policy from the failure of that attempt:
+
+- **Attempts exhausted** – Once the final attempt fails, the step records that failure and raises it in the workflow.
+- **Failure without a policy** – A failure without a `durable.Retry` ends the retries immediately, and the step records and raises it.
+- **Changing policy** – A failure with a smaller `max_attempts` stops the retries once the total attempt count reaches that new limit.
+
+Only `run`, `poll` and their `try_` forms retry. A failure with a `durable.Retry` that the workflow raises outside a step fails the execution like any other. [External effects](./external-effects.md) configure their own retry schedule directly on the effect step.
+
+## Failures without a type of their own
+
+`durable.Thrown` stands for any recorded error. It has the `name`, the `message`, the `code` and the `fields`. Use it for errors that your code has no type for, such as those that a TypeScript worker recorded.
+
+An enum can have a variant with only a `durable.Thrown`. It receives each error that no other variant has the name of:
+
+```blood [failures.blood]
+/// What the CRM steps of the TypeScript workflow recorded.
+@derive(Eq, durable.Failure, durable.Sample)
+pub enum RecordedFailure {
+    @durable.Failure(name: "InvalidContactError")
+    InvalidContact { field: str }
+    /// Every other error.
+    Other(durable.Thrown)
+}
+```
 
 ## Traps
 
-A trap, such as an index outside a list, isn't a failure. It ends the whole program, and Durable delivers the execution again when its [lease]{term} expires. This has no limit, unless you set `max_expired_deliveries` on the dispatcher. The execution then fails with `DeliveryLimitError`. In TypeScript, an unexpected error in a worker only fails the workflow. See [Running a program](../environments/running-a-program.md#traps).
-
-## Compared with TypeScript
-
-| TypeScript | Blood |
-| :--- | :--- |
-| `throw new RetryableError(message, { maxAttempts, retryInterval })` in the step | `retry`, `attempts` and `interval` on the operation |
-| `registerErrorClass`, so that `instanceof` works after a replay | Not needed, because the type is in `fails` |
-| `message`, `stack` and `cause` are recorded | Only the fields of the failure are recorded |
-| `catch (err)` can receive any value | `catch` handles the failures in the signature |
+A trap, such as an index outside a list, isn't a failure, and a workflow can't catch it. A trap ends the whole process. Durable delivers the execution again when its [lease]{term} has expired, so the same trap can happen again. The option `max_expired_deliveries` of the worker sets a limit, after which the execution fails with `DeliveryLimitError`. See [Running a Program](../environments/running-a-program.md#traps).

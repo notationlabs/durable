@@ -1,0 +1,17 @@
+namespace errors_and_retries
+
+/// Syncs a contact, and says what came of it.
+pub fn sync_customer(
+    customer: str,
+) -> str needs { durable.Executions, std.sys.Clock, std.tasks.Tasks } fails { durable.NotCompleted } {
+    try {
+        match contact.sync_contact.trigger_and_wait(customer)?.status {
+            .Synced => "The contact is up to date",
+            .Invalid => "Support will look at the contact",
+        }
+    } catch {
+        contact.CrmFailure.Unavailable { message, .. } => "Could not sync the contact: $message",
+        contact.CrmFailure.InvalidContact { field } => "The CRM refused the field $field",
+        _ => ?,
+    }
+}

@@ -2,7 +2,7 @@
 
 # Child Workflows
 
-A workflow can start another workflow as a step. The child runs as its own execution, with its own ID, step records and lifecycle. It is linked to the execution of the parent.
+A workflow can start another workflow registered in the same [router]{term="workflow router"} as a step. Each child workflow runs as its own execution with its own execution ID, step records, and lifecycle, linked to the parent execution.
 
 Here, `place_order` ships an order through the child `ship_order`, and cancels the order if it can't be shipped:
 
@@ -13,10 +13,10 @@ Here, `place_order` ships an order through the child `ship_order`, and cancels t
 @derive(durable.Workflow)
 pub fn place_order(
     order: str,
-) -> Option<str> needs { Orders, durable.Step, durable.Children } fails { durable.JoinError, durable.Stopped } {
-    try { .Some(ship_order.call(order)?) } catch {
+) -> Option<str> needs { Orders, durable.Step, durable.Children } fails { durable.ChildError, durable.WorkflowCancelled, durable.Stopped } {
+    try { .Some(ship_order.call("ship", ship_order.child(order))?) } catch {
         Lost {} | Refused {} => {
-            Orders.cancel(order)?
+            durable.Step.run_unit("cancel") { Orders.cancel(order) }?
             .None
         },
         _ => ?,
@@ -24,105 +24,132 @@ pub fn place_order(
 }
 ```
 
-```blood [shipping/shipping.blood (types)]
+```blood [shipping/shipping.blood (child)]
 /// Ships an order, and returns its tracking number.
 @derive(durable.Workflow, durable.Child)
-pub fn ship_order(order: str) -> str needs { Courier, durable.Step } fails { Lost, Refused, durable.Stopped } {
-    let label = Courier.buy_label(order)?
-    durable.Step.delay(60_000)?
-    Courier.collect(label)?
+pub fn ship_order(
+    order: str,
+) -> str needs { Courier, durable.Step } fails { Lost, Refused, durable.WorkflowCancelled, durable.Stopped } {
+    let label = durable.Step.try_run("buy-label", Refused.raise) { try Courier.buy_label(order) }?
+    durable.Step.delay("until-pickup", 60_000)?
+    durable.Step.try_run_unit("collect", Lost.raise) { try Courier.collect(label) }?
     label
 }
 ```
 
 ::
 
-The derive `durable.Child` on `ship_order` writes the functions with which a parent starts it. The parent lists `durable.Children` in `needs`.
+- `@derive(durable.Child)` on `ship_order` writes `ship_order.call`, `start` and `join` for its parents.
+- `ship_order.child(order)` makes the request, with the workflow ID and the params of the child.
+- The parent lists `durable.Children` in its `needs`.
 
 ## `call`
 
-`ship_order.call(order)` starts the child, waits until it ends, and returns its result. The compiler checks the arguments and the result, because `call` is a function of `ship_order`.
+`ship_order.call(key, child)` starts the child workflow, suspends the parent while the child runs, and returns the child's result under the step key.
 
-The ID of the child in the [router]{term="workflow router"} is the name of the function with hyphens, here `ship-order`. The worker needs the layer `ship_order.Route`, and the compiler doesn't check this. Without it, the child fails with `UnknownWorkflow`.
+The compiler checks the params and the result, because both functions belong to `ship_order`. It doesn't check that the worker has the layer `ship_order.Route`. Without this layer, the child fails in its first delivery.
 
-Durable identifies the child by the parent and the position of the step. If a [delivery]{term} ends after the child was started but before the step was recorded, the next delivery gets the same child and doesn't start a second one.
+Durable identifies each child start by the parent's execution ID and the step key. If a [delivery]{term} fails after starting the child but before recording the step result, the next delivery repeats the start request and receives the same child execution ID instead of creating a second child.
 
-`call` is a start and a join, so it has two step records. In TypeScript it has one.
+Once the child finishes, the parent wakes, records the result under the step key, and returns that recorded value on [replay]{term} without starting or joining again.
 
 ## `start` and `join`
 
-Call `start` and `join` separately if the parent has other work while the child runs:
+`call` combines starting a child and waiting for it under one [step key]{term}. When a parent needs to run other work while the child executes, launch multiple children, or wait on an execution started elsewhere, call `start` and `join` separately:
 
 ```blood [shipping/shipping.blood]
 /// Sends the receipt while the order is on its way.
 @derive(durable.Workflow)
 pub fn place_order_with_receipt(
     order: str,
-) -> str needs { Orders, durable.Step, durable.Children } fails { Lost, Refused, durable.JoinError, durable.Stopped } {
-    audit_order.start_detached(order)?
-    let shipment = ship_order.start(order)?
-    Orders.send_receipt(order)?
-    ship_order.join(shipment)?
+) -> str needs { Orders, durable.Step, durable.Children } fails { Lost, Refused, durable.ChildError, durable.WorkflowCancelled, durable.Stopped } {
+    let _ = audit_order.start("audit", audit_order.child(order).as_detached())?
+    let shipment = ship_order.start("ship", ship_order.child(order))?
+    durable.Step.run_unit("send-receipt") { Orders.send_receipt(order) }?
+    ship_order.join("shipped", shipment)?
 }
 ```
 
-- `start` returns the execution ID of the child, and doesn't wait.
-- `join` waits until the execution ends, and returns its result.
+`ship_order.start(key, child)` records the execution ID of the child and returns it immediately, without waiting for the child to finish.
 
-A workflow can join any execution of `ship_order`, also one that it didn't start. Several workflows can join the same execution.
+`ship_order.join(key, execution_id)` suspends until the execution reaches a [terminal status]{term} and returns its result. If the result doesn't fit the type of `ship_order`, the parent [diverges](./replay-stability.md#type-changes).
+
+Any workflow can join any execution ID – including executions started by a trigger or over HTTP – and multiple workflows can join the same target simultaneously.
 
 ## Deadlines
 
-`call_within` and `join_within` wait for a limited time. They return `.None` when it has passed:
+`call_by` and `join_by` take a deadline. They return `.None` if the deadline passes before the child ends:
 
 ```blood [shipping/shipping.blood]
 /// Tells the customer about a delay after three days.
 @derive(durable.Workflow)
 pub fn place_order_with_deadline(
     order: str,
-) -> Option<str> needs { Orders, durable.Step, durable.Children } fails { Lost, Refused, durable.JoinError, durable.Stopped } {
-    let tracking = ship_order.call_within(3 * DAY, order)?
+) -> Option<str> needs { Orders, durable.Step, durable.Children } fails { Lost, Refused, durable.ChildError, durable.WorkflowCancelled, durable.Stopped } {
+    let tracking = ship_order.call_by("ship", .After(3 * DAY), ship_order.child(order))?
     if tracking.is_none() {
-        Orders.send_delay_notice(order)?
+        durable.Step.run_unit("send-delay-notice") { Orders.send_delay_notice(order) }?
     }
     tracking
 }
 ```
 
-The deadline is a number of milliseconds, counted from the first delivery that waits. TypeScript takes a timestamp instead, which a Blood workflow can't compute because it can't read the clock.
+| Deadline | Meaning |
+| :--- | :--- |
+| `.After(ms)` | Milliseconds from the first delivery that waits |
+| `.At(time)` | A time in milliseconds since the epoch, compared against the runtime clock |
 
-Durable looks at the child before it looks at the clock. A child that has ended therefore returns its result, even if the deadline has also passed.
+The first delivery that waits records the deadline, so later replays reuse the recorded time. Durable checks the child's status before checking the clock, so a child that has ended returns its result even if the deadline has also passed.
 
-A deadline doesn't stop the child. If you want to look at the child or cancel it after the deadline, use `start` and then `join_within`, because `call_within` doesn't return the ID.
+A failed or cancelled child still raises its failure when there is a deadline.
 
-## Detached children
+A deadline does not stop or cancel the child execution – it continues running in the background. Because `call_by` does not return the child's execution ID, use `start` followed by `join_by` if you need to inspect or cancel the child after the deadline.
 
-A child gets the context of its parent, and a link to it. If the parent is cancelled, Durable cancels its children too. `start_detached` starts a child that goes on:
+## Child lifecycle and detached children
+
+Every child started by a workflow inherits the parent's request context and records a link to the parent execution and step key.
+
+By default, cancelling a parent execution propagates cancellation to every non-detached child execution. Use `as_detached()` so that the child runs independently of parent cancellation:
 
 ```blood [shipping/shipping.blood]
-audit_order.start_detached(order)?
+let _ = audit_order.start("audit", audit_order.child(order).as_detached())?
 ```
 
-There is no `call` for a detached child. Use `start_detached` and `join`. See [Cancellation](./cancellation.md#child-workflow-propagation).
+See [Cancellation](./cancellation.md#child-workflow-propagation) for how parent-to-child cancellation propagates across execution trees.
 
-## When a child fails
+## Child error propagation
 
-The failures of the child keep their types. `place_order` handles `Lost` and `Refused`, which are in the `fails` of `ship_order`. In TypeScript, they are the `cause` of a `WorkflowJoinError`.
+The failures of the child are raised in the parent with their own types. `place_order` catches `Lost` and `Refused`, which are in the `fails` of `ship_order`.
 
-Every other problem is a `durable.JoinError`:
+Every other problem is a `durable.ChildError`. It has a `message`, the `execution_id` of the child, and one of these codes:
 
-| Variant | Cause |
+| Code | In the record | Cause |
+| :--- | :--- | :--- |
+| `.Failed` | `JOINED_EXECUTION_FAILED` | The child failed with an error that isn't in its `fails`, such as `DeliveryLimitError`. The error is in `cause` |
+| `.Cancelled` | `JOINED_EXECUTION_CANCELLED` | The child was cancelled, with optional `reason` and `source` |
+| `.NotFound` | `JOIN_TARGET_NOT_FOUND` | No execution exists with the given ID |
+| `.Pruned` | `JOIN_TARGET_PRUNED` | The child was [pruned](./retention.md), so its outcome is no longer kept |
+| `.JoinedItself` | `JOIN_SELF` | The execution passed its own ID to `join` |
+| `.StartMismatch` | `START_REQUEST_MISMATCH` | See [Deploy changes](#deploy-changes) |
+| `.InvalidStart` | `INVALID_START_PARAMETERS` | The workflow ID of the request is empty |
+
+Durable does not detect mutual join cycles between two executions. Two executions joining each other remain suspended until cancelled or until a deadline passes.
+
+## Children in another language
+
+`ship_order.call` needs the function `ship_order` in the code of the parent. For a child that only a TypeScript worker runs, use the functions of `durable.Step`:
+
+| Function | Description |
 | :--- | :--- |
-| `.Failed { execution_id, failure }` | The child failed in a way that isn't in its `fails`, such as `DeliveryLimitError` |
-| `.Cancelled { execution_id, reason, source }` | The child was cancelled |
-| `.NotFound { execution_id }` | There is no execution with this ID |
-| `.Itself { execution_id }` | The execution tried to join itself |
+| `durable.Step.call_child<T>(key, request)?` | Starts a child and returns its result as a `T` |
+| `durable.Step.start_child(key, request)?` | Starts a child and returns its execution ID |
+| `durable.Step.join<T>(key, execution_id)?` | Waits for an execution and returns its result as a `T` |
 
-Durable doesn't find two executions that wait for each other. They wait until one of them is cancelled, or reaches a deadline.
+The request is a `durable.ChildRequest` with the `workflow_id` and the `params` as text, which `durable.encode_value` makes. Every failure of such a child is a `durable.ChildError` with a `cause`.
 
 ## Deploy changes
 
-A deploy can change a parent while its step isn't finished:
+Once a step has sent a start request for a step key, its request is fixed until the step finishes:
 
-- **Another child, other arguments or another detached mode** – The delivery [diverges](./replay-stability.md#divergence). The code is `NONDETERMINISTIC_REPLAY` if the start was recorded, and `START_REQUEST_MISMATCH` if the child was started but the step wasn't recorded.
-- **A new or removed deadline** – This is safe while the join waits. If the join has already ended at its deadline, removing the deadline diverges.
+- **Changed start request** – If a new deploy alters the target workflow, params, or detached mode on an unfinished start step, the step raises `durable.ChildError` with the code `.StartMismatch`.
+- **Removed deadline** – If a step ended at its deadline, code without the deadline diverges. Choose a new step key when you add or remove a deadline on a join that has finished.

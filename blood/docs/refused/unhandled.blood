@@ -1,17 +1,16 @@
 namespace refused
 
-@derive(std.Json)
+@derive(durable.Failure, durable.Sample)
 struct InvalidContact {
     field: str
 }
 
 @derive(durable.Activity)
 service Crm {
-    fn upsert_contact(customer: str) fails { InvalidContact, durable.Stopped }
-    fn is_recorded() -> bool { false }
+    fn upsert_contact(customer: str) fails { InvalidContact }
 }
 
 @derive(durable.Workflow)
-fn sync_contact(customer: str) needs { Crm } fails { durable.Stopped } {
-    Crm.upsert_contact(customer)?
+fn sync_contact(customer: str) needs { durable.Step, Crm } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.try_run_unit("push-to-crm", InvalidContact.raise) { try Crm.upsert_contact(customer) }?
 }

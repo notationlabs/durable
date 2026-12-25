@@ -1,8 +1,8 @@
 namespace refused
 
 @derive(durable.Workflow)
-fn welcome(email: str) needs { durable.Step } fails { durable.Stopped } {
-    durable.Step.delay(1_000)?
+fn welcome(email: str) needs { durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.delay("wait", 1_000)?
 }
 
 fn start() needs { durable.Executions } fails { durable.TriggerError, durable.Infrastructure } {

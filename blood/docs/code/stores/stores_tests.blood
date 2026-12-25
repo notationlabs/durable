@@ -22,6 +22,7 @@ priv bundle Runtime = {
     read_conversation.Route,
     record_entry.Route,
     close_conversation.Route,
+    withdraw.Route,
 }
 
 priv fn run(trigger: durable.Trigger) -> durable.RunOutcome needs { durable.Executions, durable.Leases, durable.Router, std.Log } fails { durable.TriggerError, durable.ExecutionPruned, durable.Infrastructure } {
@@ -58,6 +59,21 @@ test "a conversation is closed only if nobody has written since the snapshot" {
         let _ = run(append_message.trigger("busy", "busy"))?
         assert !close_conversation.result(run(close_conversation.trigger("busy"))?)?
         assert durable.Stores.store<Conversation>("busy").get()?.state.status == .Open
+    }
+}
+
+test "an account that would be overdrawn stays as it was" {
+    provide { Runtime } {
+        durable.Stores.store<Account>("7").update { mut state => state.cents = 300 }?
+        assert withdraw.result(run(withdraw.trigger("7", 100))?)? == 200
+        let is_refused = try {
+            let _ = withdraw.result(run(withdraw.trigger("7", 500))?)?
+            false
+        } catch {
+            Overdrawn { message } => message == "Only 200 cents are left",
+            _ => ?,
+        }
+        assert is_refused && durable.Stores.store<Account>("7").get()?.state.cents == 200
     }
 }
 
