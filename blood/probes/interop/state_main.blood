@@ -2,7 +2,7 @@ namespace interop.state
 
 // `interop.state.main` is what state.ts runs for each thing that Blood does:
 //
-//     deliver DB CALLS NOW ID     makes one delivery with one step in it
+//     deliver DB CALLS NOW ID WHOLE   makes one delivery, with one step in it if not WHOLE
 //     claim DB CALLS NOW ID       takes the lease and dies
 //     start DB CALLS NOW ID KEY WORKFLOW HOW   starts a child for a step, and dies
 //     late DB CALLS NOW ID like deliver, and the execution is cancelled after the claim
@@ -11,13 +11,22 @@ namespace interop.state
 //     store DB NOW WHAT ID ARG    changes a store from outside
 //     begin DB NOW ORDER AMOUNT   records a payment that isn't made
 //     settle DB NOW ORDER PAID    settles a payment
+//     work DB MS                  delivers what is due for some time, next to a worker of
+//                                 TypeScript, with several calls at the same time
 //     prune DB NOW WORKFLOW COMPLETED FAILED CANCELLED STORES   prunes the executions of a
 //                                 workflow, with a period or `-` for each status
 //     look DB CALLS NOW ID WORKFLOW   notes what a client gets for an execution that is pruned
 
+/// Asks a delivery to stop after its first step.
+layer StopsIf(asks: bool): durable.Shutdown {
+    fn is_requested() -> bool { asks }
+    fn give_up() {}
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.Log.Null, log.Stderr(.{}) } {
-        try { run(std.os.args())?; 0 } catch {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, log.Stderr(.{}) } {
+        let args = std.os.args()
+        try { if args[0] == "work" { work_for(args[1], std.num.parse_u64(args[2]) ?? 0)? } else { run(args)? }; 0 } catch {
             durable.Infrastructure { message } => interop.report(message),
             durable.TriggerError { message, .. } => interop.report(message),
             durable.ExecutionPruned { .. } => interop.report("pruned"),
@@ -25,7 +34,7 @@ pub fn main() -> u8 {
     }
 }
 
-fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { durable.Infrastructure, durable.TriggerError, durable.ExecutionPruned } {
+fn run(args: Vec<str>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { durable.Infrastructure, durable.TriggerError, durable.ExecutionPruned } {
     let is_delivery = args[0] == "deliver" || args[0] == "claim" || args[0] == "start" || args[0] == "late" || args[0] == "look"
     let now = std.num.parse_u64(args[if is_delivery { 3 } else { 2 }]) ?? fail durable.Infrastructure { message: "NOW has to be a number" }
     provide { durable_sqlite.File(args[1], .{}), interop.At(now), durable.Stored, durable.Stores.Stored, durable.EffectSteps.Stored, durable.Children.Stored } {
@@ -47,10 +56,10 @@ fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Lo
                 let filter = durable.ClaimFilter { execution_ids: .Some([args[4].clone()]) }
                 let claimed = durable.Leases.claim_due(.{ filter })?
                 match args[0] {
-                    "deliver" => deliver(args[2], claimed)?,
+                    "deliver" => deliver(args[2], args[5] == "true", claimed)?,
                     "late" => {
                         let _ = durable.Executions.cancel(args[4], .{ reason: .Some("stop") })?
-                        deliver(args[2], claimed)?
+                        deliver(args[2], false, claimed)?
                     },
                     "start" => {
                         let child = durable.ChildRequest { workflow_id: args[6].clone(), params: work.params(args[7]) }
@@ -59,6 +68,26 @@ fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Lo
                     _ => (),
                 }
             },
+        }
+    }
+}
+
+fn work_for(path: str, ms: u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { durable.Infrastructure } {
+    provide {
+        durable_sqlite.File(path, .{}),
+        durable.Clock.System,
+        durable.Stored,
+        durable.StoreSteps.Stored,
+        durable.Children.Stored,
+        durable.Step.Live,
+        durable.Branches.Live,
+        durable.Router.Empty,
+        shares_state.Route,
+        work.Route,
+    } {
+        for _ in 0..ms / 2 {
+            let _ = durable.dispatch_due(.{ concurrency: 2 })?
+            std.sys.Clock.sleep(std.time.millis(2))
         }
     }
 }
@@ -88,10 +117,10 @@ fn refusal(trigger: durable.Trigger) -> str needs { durable.Executions } fails {
     "accepted"
 }
 
-fn deliver(calls: str, claimed: durable.Claimed) needs { durable_db.Connection, durable.Clock, durable.Leases, durable.Heap, durable.EffectSteps, durable.Children, std.sys.Fs, std.sys.Random } fails { durable.Infrastructure } {
+fn deliver(calls: str, is_whole: bool, claimed: durable.Claimed) needs { std.tasks.Tasks, durable_db.Connection, durable.Clock, durable.Leases, durable.Heap, durable.EffectSteps, durable.Children, std.sys.Fs, std.sys.Random } fails { durable.Infrastructure } {
     provide {
         interop.World.File(calls),
-        interop.Stops,
+        StopsIf(!is_whole),
         durable.StoreSteps.Stored,
         durable.Step.Live,
         durable.Step.HandsOver,
@@ -110,6 +139,17 @@ fn deliver(calls: str, claimed: durable.Claimed) needs { durable_db.Connection, 
         family.Route,
         joins.Route,
         cleans.Route,
+        // The rows depend on which branch is first at a store, and TypeScript also starts the
+        // calls in their order. "Two workers at once" has calls that overlap.
+        durable.Branches.Limited(1),
+        first_of.Route,
+        last_waits.Route,
+        together.Route,
+        fails_beside.Route,
+        nested.Route,
+        news.Route,
+        pairs.Route,
+        shares_state.Route,
     } {
         for delivery in claimed.deliveries {
             try {

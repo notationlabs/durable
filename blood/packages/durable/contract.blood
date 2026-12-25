@@ -112,6 +112,9 @@ pub shareable service Heap {
     /// one. It never replaces a record. The first write of an execution also stores
     /// `workflow_version`.
     fn write_step(lease: Lease, record: StepRecord, workflow_version: u64) -> StepRecord fails { LeaseLost, Infrastructure }
+    /// Stores how a step with branches ended, like `write_step`. In the same write it removes
+    /// what the steps `held` wait for, because their branches were abandoned.
+    fn write_decision(lease: Lease, record: StepRecord, workflow_version: u64, held: Vec<str>) -> StepRecord fails { LeaseLost, Infrastructure }
     /// Stores that the execution received its cancellation at these steps, in one write.
     /// Answers like `write_step`.
     fn write_cancellation(lease: Lease, records: Vec<StepRecord>, workflow_version: u64) -> Vec<StepRecord> fails { LeaseLost, Infrastructure }

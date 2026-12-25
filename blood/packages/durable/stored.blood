@@ -52,6 +52,9 @@ pub layer Stored: Executions, Leases, Heap, Pruning needs { durable_db.Connectio
     fn write_step(lease: Lease, record: StepRecord, workflow_version: u64) -> StepRecord fails { LeaseLost, Infrastructure } {
         provide { durable_db.Over } { store_step(lease, record, workflow_version)? }
     }
+    fn write_decision(lease: Lease, record: StepRecord, workflow_version: u64, held: Vec<str>) -> StepRecord fails { LeaseLost, Infrastructure } {
+        provide { durable_db.Over } { store_decision(lease, record, workflow_version, held)? }
+    }
     fn write_cancellation(lease: Lease, records: Vec<StepRecord>, workflow_version: u64) -> Vec<StepRecord> fails { LeaseLost, Infrastructure } {
         provide { durable_db.Over } { store_received(lease, records, workflow_version)? }
     }
@@ -376,6 +379,15 @@ priv fn read_latest_steps(execution_id: str) -> Recorded needs { sql.Db } fails 
 priv fn store_step(lease: Lease, record: StepRecord, workflow_version: u64) -> StepRecord needs { sql.Db } fails { LeaseLost, Infrastructure } {
     try {
         sql.tx_write { tx => write_step(tx, lease, record, workflow_version)? }?
+    } catch {
+        LeaseLost {} => fail LeaseLost {},
+        e => fail storage_failed(e),
+    }
+}
+
+priv fn store_decision(lease: Lease, record: StepRecord, workflow_version: u64, held: Vec<str>) -> StepRecord needs { sql.Db } fails { LeaseLost, Infrastructure } {
+    try {
+        sql.tx_write { tx => write_decision(tx, lease, record, workflow_version, held)? }?
     } catch {
         LeaseLost {} => fail LeaseLost {},
         e => fail storage_failed(e),

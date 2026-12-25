@@ -14,7 +14,7 @@ layer At(ms: u64): durable.Clock { fn now() -> u64 { ms } }
 /// `interop cancel DB NOW ID` cancels one. `interop work DB MS` delivers what is due for some
 /// time, next to a worker of TypeScript, with one step in each delivery.
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.Log.Null, log.Stderr(.{}) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, log.Stderr(.{}) } {
         let args = std.os.args()
         try { if args[0] == "work" { work(args[1], std.num.parse_i64(args[2]) ?? 0)? } else { run(args)? }; 0 } catch {
             durable.Infrastructure { message } => report(message),
@@ -24,7 +24,7 @@ pub fn main() -> u8 {
     }
 }
 
-fn work(path: str, ms: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { durable.Infrastructure } {
+fn work(path: str, ms: i64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { durable.Infrastructure } {
     provide {
         durable_sqlite.File(path, .{}),
         durable.Clock.System,
@@ -33,7 +33,9 @@ fn work(path: str, ms: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, s
         durable.Step.Live,
         durable.Step.HandsOver,
         durable.Router.Empty,
+        durable.Branches.Live,
         shares.Route,
+        shares_branches.Route,
     } {
         for _ in 0..ms / 2 {
             let _ = durable.dispatch_due(.{ concurrency: 1 })?
@@ -44,7 +46,7 @@ fn work(path: str, ms: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, s
 
 fn report(message: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln(message); 1 }
 
-fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { durable.Infrastructure, durable.TriggerError, durable.ExecutionPruned } {
+fn run(args: Vec<str>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { durable.Infrastructure, durable.TriggerError, durable.ExecutionPruned } {
     let time_at: u64 = if args[0] == "deliver" || args[0] == "claim" { 3 } else { 2 }
     let now = std.num.parse_u64(args[time_at]) ?? fail durable.Infrastructure { message: "NOW has to be a number" }
     provide { durable_sqlite.File(args[1], .{}), At(now), durable.Stored } {
@@ -55,6 +57,18 @@ fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Lo
                     "failsLate" => fails_late.trigger(()),
                     "exhausts" => exhausts.trigger(()),
                     "diverges" => diverges.trigger(()),
+                    "checks" => checks.trigger(()),
+                    "rejects" => rejects.trigger(()),
+                    "settles" => settles.trigger(()),
+                    "races" => races.trigger(()),
+                    "allFail" => all_fail.trigger(()),
+                    "deploys" => deploys.trigger(()),
+                    "dagFails" => dag_fails.trigger(()),
+                    "cancelsBranches" => cancels_branches.trigger(()),
+                    "cancelsDag" => cancels_dag.trigger(()),
+                    "changesBranches" => changes_branches.trigger(()),
+                    "patchesBranch" => patches_branch.trigger(()),
+                    "repeatsKey" => repeats_key.trigger(()),
                     _ => cancels.trigger(()),
                 }
                 let _ = durable.Executions.trigger(trigger.with_id(args[4]))?
@@ -72,6 +86,19 @@ fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Lo
                 exhausts.Route,
                 cancels.Route,
                 diverges.Route,
+                durable.Branches.Live,
+                checks.Route,
+                rejects.Route,
+                settles.Route,
+                races.Route,
+                all_fail.Route,
+                deploys.Route,
+                dag_fails.Route,
+                cancels_branches.Route,
+                cancels_dag.Route,
+                changes_branches.Route,
+                patches_branch.Route,
+                repeats_key.Route,
             } {
                 for delivery in durable.Leases.claim_due(.{})?.deliveries {
                     let outcome = try { durable.Router.deliver(delivery)? } catch {

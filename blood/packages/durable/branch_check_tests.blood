@@ -1,0 +1,193 @@
+namespace durable
+
+// The checker, for workflows with branches.
+
+@derive(Copy, Eq, Failure, Sample)
+struct Refused {}
+
+@derive(Activity)
+shareable service Bank {
+    fn pay(card: str) fails { Refused }
+    @durable.Activity(idempotent)
+    fn hold(card: str) fails { Refused }
+    fn release(card: str)
+}
+
+fn pay(card: str) needs { Step, Bank } fails { Refused, WorkflowCancelled, Stopped } {
+    Step.try_run_unit("pay-$card", Refused.raise) { try Bank.pay(card) }?
+}
+
+fn hold(card: str) needs { Step, Bank } fails { Refused, WorkflowCancelled, Stopped } {
+    Step.try_run_unit("hold-$card", Refused.raise) { try Bank.hold(card) }?
+}
+
+fn release(card: str) needs { Step, Bank } fails { WorkflowCancelled, Stopped } {
+    Step.run_unit("release-$card") { Bank.release(card) }?
+}
+
+@derive(Workflow)
+fn pays_first(_p: ()) needs { Step, Branches, Bank } fails { Refused, AllBranchesFailed, WorkflowCancelled, Stopped } {
+    let _ = Step.race2("pay", { => pay("a")? }, { => pay("b")? })?
+}
+
+test "the checker finds a race that pays twice" {
+    provide { Checker, Branches.Live, Bank.Checked } {
+        let options = CheckOptions { crashes: 0, cancels: false }
+        assert explore(options, { => pays_first.run(()) }, { path, _end =>
+            if Bank.pay_count(path) > 1 { .Some("paid twice") } else { .None }
+        }).text() == """
+            paid twice
+              Bank.pay "a" -> ok
+              Bank.pay "b" -> ok
+            """
+        // The other call may also not have begun.
+        assert explore(options, { => pays_first.run(()) }, { path, end =>
+            if end is .Done(_) && path.story[path.story.len() - 1].starts_with("step") && Bank.pay_count(path) == 1 { .Some("paid once") } else { .None }
+        }).text() == """
+            paid once
+              Bank.pay "a" -> ok
+              step "pay-b" doesn't begin
+            """
+    }
+}
+
+@derive(Workflow)
+fn pays_in_time(_p: ()) -> bool needs { Step, Branches, Bank } fails { Refused, AllBranchesFailed, WorkflowCancelled, Stopped } {
+    match Step.race2("pay", { => pay("a")? }, { => Step.delay("too-late", 1_000)? })? {
+        .First(_) => true,
+        .Second(_) => false,
+    }
+}
+
+test "the checker lets a deadline pass while the worker is gone" {
+    provide { Checker, Branches.Live, Bank.Checked } {
+        assert explore(.{ cancels: false }, { => pays_in_time.run(()) }, { path, end =>
+            if end is .Done(false) && Bank.pay_count(path) > 0 { .Some("paid, but too late") } else { .None }
+        }).text() == """
+            paid, but too late
+              Bank.pay "a" -> ok, then the worker dies
+              the worker stops
+              1000 ms pass
+            """
+        check(.{ crashes: 0, cancels: false }, { => pays_in_time.run(()) }, { path, end =>
+            if end is .Done(false) && Bank.pay_count(path) > 0 { .Some("paid, but too late") } else { .None }
+        })
+    }
+}
+
+/// It releases the first one only if the variable says that it's held.
+@derive(Workflow)
+fn holds_both(_p: ()) needs { Step, Branches, Bank } fails { Refused, WorkflowCancelled, Stopped } {
+    let is_held = false
+    try {
+        let _ = Step.all2("hold", { =>
+            hold("a")?
+            is_held = true
+        }, { => pay("b")? })?
+    } catch {
+        Refused {} => {
+            if is_held { release("a")? }
+            fail Refused {}
+        },
+        _ => ?,
+    }
+}
+
+/// What is still held at the end.
+fn leaks(path: Path) -> bool { Bank.hold_count(path) != Bank.release_count(path) }
+
+test "the checker tries a branch that is still running when another one fails" {
+    provide { Checker, Branches.Live, Bank.Checked } {
+        // The branch had made its call, but didn't go on after it.
+        assert explore(.{ crashes: 0, cancels: false }, { => holds_both.run(()) }, { path, end =>
+            if end is .Failed(_) && leaks(path) { .Some("still held") } else { .None }
+        }).text() == """
+            still held
+              Bank.pay "b" -> Refused
+              Bank.hold "a" -> ok
+            """
+    }
+}
+
+/// It releases both, whatever has happened to them.
+@derive(Workflow)
+fn holds_safely(_p: ()) needs { Step, Branches, Bank } fails { Refused, WorkflowCancelled, Stopped } {
+    try {
+        let _ = Step.all2("hold", { => hold("a")? }, { => hold("b")? })?
+    } catch {
+        Refused {} => {
+            let _ = Step.all2("release", { => release("a")? }, { => release("b")? })?
+            fail Refused {}
+        },
+        _ => ?,
+    }
+}
+
+test "the checker proves a rule for every order, crash and cancellation" {
+    provide { Checker, Branches.Live, Bank.Checked } {
+        check(.{}, { => holds_safely.run(()) }, { path, end =>
+            if end is .Failed(_) && Bank.release_count(path) < Bank.hold_count(path) { .Some("still held") } else { .None }
+        })
+    }
+}
+
+@derive(Workflow)
+fn nests(_p: ()) -> u64 needs { Step, Branches, Bank } fails { Refused, AllBranchesFailed, WorkflowCancelled, Stopped } {
+    let (_, first) = Step.all2(
+        "both",
+        { => let _ = Step.all2("pays", { => pay("a")? }, { => pay("b")? })? },
+        { =>
+            match Step.race2("waits", { => Step.delay("short", 50)? }, { => Step.delay("long", 100)? })? {
+                .First(_) => 1u64,
+                .Second(_) => 2u64,
+            }
+        },
+    )?
+    Step.delay("last", 10)?
+    first
+}
+
+test "the checker follows nested branches" {
+    provide { Checker, Branches.Live, Bank.Checked } {
+        check(.{ crashes: 0 }, { => nests.run(()) }, { path, end =>
+            if Bank.pay_count(path) > 2 {
+                .Some("paid too often")
+            } else if end is .Done(n) && path.now < 60 {
+                .Some("$n won at ${path.now}")
+            } else {
+                .None
+            }
+        })
+    }
+}
+
+@derive(Workflow)
+fn graphs(_p: ()) needs { Step, Branches, Bank } fails { Refused, WorkflowCancelled, Stopped } {
+    Step.graph("cards") { g =>
+        let a = g.node("a") { => hold("a")? }?
+        let b = g.node("b") { => hold("b")? }?
+        let _ = g.after2("pay", a, b) { _, _ => pay("a")? }?
+        ()
+    }?
+}
+
+test "the checker follows a graph" {
+    provide { Checker, Branches.Live, Bank.Checked } {
+        check(.{}, { => graphs.run(()) }, { path, _end =>
+            if Bank.pay_count(path) > 0 && Bank.hold_count(path) < 2 { .Some("paid without holding both") } else { .None }
+        })
+    }
+}
+
+@derive(Workflow)
+fn pays_shorter(_p: ()) needs { Step, Branches, Bank } fails { Refused, AllBranchesFailed, WorkflowCancelled, Stopped } {
+    let _ = Step.race2("pay", { => pay("a")? }, { => pay("c")? })?
+}
+
+test "a deploy that changes a branch is found" {
+    provide { Checker, Branches.Live, Bank.Checked } {
+        let options = CheckOptions { crashes: 0, cancels: false }
+        let text = upgrade(options, { => pays_first.run(()) }, { => pays_shorter.run(()) }, { _path, _end => .None }).text()
+        assert text.starts_with("the new code doesn't fit the recorded steps: ")
+    }
+}

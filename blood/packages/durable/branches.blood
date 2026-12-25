@@ -1,14 +1,17 @@
 namespace durable
 
-// Branches of a workflow that run together. A branch is a closure with steps.
+// The functions of a workflow for branches that run together. They follow `step.all`,
+// `step.race` and `step.dag`, and branch.blood has how a delivery runs them.
 //
-// A combinator never returns while a branch still waits. It raises `Stopped`,
-// and the workflow runs again from the start when a branch can go on.
+// A closure can't be stored in Blood, and generic code can't catch what it raises. So each
+// function enters all branches in one go, whatever the earlier ones raise, and what a branch
+// raises leaves the function.
 
-/// How the calls of branches are made. A workflow lists it in `needs` when it
-/// uses branches, and its services have to be `shareable`.
+/// Runs the branches of workflows on threads. A workflow with branches lists it in `needs`.
+/// The services that it needs then have to be `shareable`.
 pub shareable service Branches {
-    /// How many calls a delivery can make at the same time.
+    /// How many steps in branches a delivery runs at the same time, whatever the
+    /// workflow asks for.
     fn at_once() -> u64
 }
 
@@ -16,69 +19,139 @@ pub layer Branches.Live: Branches {
     fn at_once() -> u64 { 64 }
 }
 
-/// The checker has all of the calls made at the same time.
-pub layer Branches.Checked: Branches {
-    fn at_once() -> u64 { std.u64.MAX }
+/// For tests that need another limit.
+pub layer Branches.Limited(limit: u64): Branches {
+    fn at_once() -> u64 { std.num.max(limit, 1) }
+}
+
+/// The options of [[durable.Step.all_of]] and its relatives.
+@derive(Copy, Eq)
+pub struct AllOptions {
+    /// How many branches can have a step running at the same time.
+    pub at_once: u64 = std.u64.MAX
+    /// Lets every branch run to its end, also if another one fails. A branch then returns
+    /// its failure as a value, which `try` makes:
+    ///
+    /// ```blood
+    /// let quotes = durable.Step.all_of("quotes", carriers, .{ settles: true }) { carrier =>
+    ///     try durable.Step.try_run("quote-$carrier", QuoteFailure.raise) { try Rates.quote(carrier) }
+    /// }?
+    /// ```
+    pub settles: bool = false
+}
+
+priv fn AllOptions.request(o: AllOptions, key: str, count: u64) -> Request {
+    let combinator: Combinator = if o.settles { .Settle } else { .All }
+    Request { key: key.clone(), combinator, at_once: o.at_once, after: [[] for _ in 0..count] }
 }
 
 /// Every branch of a race failed, or the race had no branches.
-@derive(Copy, Eq, std.Json, Sample)
-pub struct AllBranchesFailed {}
-
-/// Runs each branch and returns what they returned.
-///
-/// If a branch fails, the others start no more steps, and the failure is
-/// raised. `at_once` limits how many of the branches can make a call at the
-/// same time.
-pub fn Step.all2<A, B>(
-    a: () -> A from {} fails E,
-    b: () -> B from {} fails E,
-    at_once: u64 = std.u64.MAX,
-) -> (A, B) needs { Step, Branches } fails { E, Stopped } {
-    let va: Option<A> = .None
-    let vb: Option<B> = .None
-    let group = open(.All, 2, at_once)?
-    run_group(mut group) { i =>
-        if i == 0 { va = .Some(a()?) } else { vb = .Some(b()?) }
-    }?
-    (returned(move va)?, returned(move vb)?)
+@derive(Eq)
+pub struct AllBranchesFailed {
+    pub message: str
+    /// What each branch raised. A failure that no step has recorded is only a plain error here.
+    pub errors: Vec<Thrown>
 }
 
-/// `Step.all2` for three branches.
+pub fn AllBranchesFailed.of(key: str, errors: Vec<Thrown>) -> AllBranchesFailed {
+    let message = if errors.is_empty() { "Race \"$key\" has no branches" } else { "Every branch of race \"$key\" failed" }
+    AllBranchesFailed { message, errors: errors.clone() }
+}
+
+impl Failure for AllBranchesFailed {
+    fn to_thrown(e: AllBranchesFailed) -> Thrown {
+        let error = Thrown.new("WorkflowRaceError", e.message)
+        error.code = .Some("ALL_BRANCHES_FAILED")
+        let errors = std.text.join([each.encode() for each in e.errors], ",")
+        error.record = .Some("{\"$$type\":\"error\",\"code\":\"ALL_BRANCHES_FAILED\",\"errors\":[$errors],\"message\":${std.json.encode(e.message)},\"name\":\"WorkflowRaceError\"}")
+        error
+    }
+    fn from_thrown(thrown: Thrown) -> Option<AllBranchesFailed> {
+        if thrown.name != "WorkflowRaceError" {
+            return .None
+        }
+        let errors = if thrown.record is .Some(text) { try { errors_in(text)? } catch { std.json.Bad { .. } => [] } } else { [] }
+        .Some(AllBranchesFailed { message: thrown.message.clone(), errors })
+    }
+    fn retry(_e: AllBranchesFailed) -> Option<Retry> { .None }
+}
+
+priv fn errors_in(record: str) -> Vec<Thrown> fails { std.json.Bad } {
+    let value = std.json.Value.parse(record)?
+    let found = value.get("errors") ?? return []
+    let .List { items } = found else { return [] }
+    [Thrown.decode(items[i].encode())? for i in 0..items.len()]
+}
+
+impl Sample for AllBranchesFailed {
+    fn sample(i: u64) -> Option<Self> {
+        if i == 0 { .Some(AllBranchesFailed.of("race", [Thrown.new("Error", "failed")])) } else { .None }
+    }
+}
+
+/// Runs both branches at the same time and returns what they returned.
+///
+/// ```blood
+/// let (in_stock, score) = durable.Step.all2(
+///     "checks",
+///     { => durable.Step.run("stock") { Warehouse.has(item) }? },
+///     { => durable.Step.run("fraud") { Fraud.score(card) }? },
+/// )?
+/// ```
+///
+/// The key names the step itself. Its branches have steps with keys of their own.
+///
+/// If a branch fails, the others start no more steps, and the step raises the failure. A
+/// step that is running then is still recorded before the workflow goes on.
+pub fn Step.all2<A, B>(
+    key: str,
+    a: () -> A from {} fails E,
+    b: () -> B from {} fails E,
+    options: AllOptions = AllOptions {},
+) -> (A, B) needs { Step, Branches } fails { E, WorkflowCancelled, Stopped } {
+    let va: Option<A> = .None
+    let vb: Option<B> = .None
+    run_all(options.request(key, 2)) { i =>
+        if i == 0 { va = .Some(a()?) } else { vb = .Some(b()?) }
+    }?
+    (present(move va)?, present(move vb)?)
+}
+
+/// [[durable.Step.all2]] for three branches.
 pub fn Step.all3<A, B, C>(
+    key: str,
     a: () -> A from {} fails E,
     b: () -> B from {} fails E,
     c: () -> C from {} fails E,
-    at_once: u64 = std.u64.MAX,
-) -> (A, B, C) needs { Step, Branches } fails { E, Stopped } {
+    options: AllOptions = AllOptions {},
+) -> (A, B, C) needs { Step, Branches } fails { E, WorkflowCancelled, Stopped } {
     let va: Option<A> = .None
     let vb: Option<B> = .None
     let vc: Option<C> = .None
-    let group = open(.All, 3, at_once)?
-    run_group(mut group) { i =>
+    run_all(options.request(key, 3)) { i =>
         match i {
             0 => va = .Some(a()?),
             1 => vb = .Some(b()?),
             _ => vc = .Some(c()?),
         }
     }?
-    (returned(move va)?, returned(move vb)?, returned(move vc)?)
+    (present(move va)?, present(move vb)?, present(move vc)?)
 }
 
-/// `Step.all2` for four branches.
+/// [[durable.Step.all2]] for four branches.
 pub fn Step.all4<A, B, C, D>(
+    key: str,
     a: () -> A from {} fails E,
     b: () -> B from {} fails E,
     c: () -> C from {} fails E,
     d: () -> D from {} fails E,
-    at_once: u64 = std.u64.MAX,
-) -> (A, B, C, D) needs { Step, Branches } fails { E, Stopped } {
+    options: AllOptions = AllOptions {},
+) -> (A, B, C, D) needs { Step, Branches } fails { E, WorkflowCancelled, Stopped } {
     let va: Option<A> = .None
     let vb: Option<B> = .None
     let vc: Option<C> = .None
     let vd: Option<D> = .None
-    let group = open(.All, 4, at_once)?
-    run_group(mut group) { i =>
+    run_all(options.request(key, 4)) { i =>
         match i {
             0 => va = .Some(a()?),
             1 => vb = .Some(b()?),
@@ -86,22 +159,33 @@ pub fn Step.all4<A, B, C, D>(
             _ => vd = .Some(d()?),
         }
     }?
-    (returned(move va)?, returned(move vb)?, returned(move vc)?, returned(move vd)?)
+    (present(move va)?, present(move vb)?, present(move vc)?, present(move vd)?)
 }
 
-/// Runs a branch for each item, and returns what they returned, in the order of
-/// `items`. The items have to be the same on every delivery.
+/// Runs a branch for each item, and returns what they returned, in the order of `items`.
+///
+/// ```blood
+/// let sent = durable.Step.all_of("notify", suppliers, .{ at_once: 5 }) { supplier =>
+///     durable.Step.run("notify-$supplier") { Email.send(supplier) }?
+/// }?
+/// ```
+///
+/// The items have to be the same on every delivery.
 pub fn Step.all_of<T, R>(
+    key: str,
     items: Vec<T>,
-    at_once: u64 = std.u64.MAX,
+    options: AllOptions = AllOptions {},
     branch: T -> R from {} fails E,
-) -> Vec<R> needs { Step, Branches } fails { E, Stopped } {
+) -> Vec<R> needs { Step, Branches } fails { E, WorkflowCancelled, Stopped } {
     let found: Vec<Option<R>> = [Option<R>.None for _ in items]
-    let group = open(.All, items.len(), at_once)?
-    run_group(mut group) { i => found[i] = .Some(branch(items[i])?) }?
-    let out: Vec<R> = Vec.with_capacity(items.len())
+    run_all(options.request(key, items.len())) { i => found[i] = .Some(branch(items[i])?) }?
+    collected(move found)?
+}
+
+priv fn collected<R>(move found: Vec<Option<R>>) -> Vec<R> fails { Stopped } {
+    let out: Vec<R> = Vec.with_capacity(found.len())
     for value in move found {
-        out.push(returned(move value)?)
+        out.push(present(move value)?)
     }
     out
 }
@@ -127,239 +211,343 @@ pub struct Winner<R> {
     pub value: R
 }
 
-/// Runs both branches until one of them returns. The other one starts no more
-/// steps after that.
+/// Runs both branches until one of them returns. The other one starts no more steps after
+/// that.
 ///
-/// A branch that fails doesn't end the race. If both of them fail, it raises
-/// `AllBranchesFailed`. A delay can win against a step that waits, but not
-/// against a call that is being made.
+/// ```blood
+/// let first = durable.Step.race2(
+///     "answer",
+///     { => durable.Step.run("ask") { Desk.ask(question) }? },
+///     { => durable.Step.delay("too-late", 60_000)? },
+/// )?
+/// ```
+///
+/// A branch that fails doesn't end the race. If all of them fail, the step raises
+/// [[durable.AllBranchesFailed]].
+///
+/// Use nothing that the losing branch changed. A replay doesn't enter it.
 pub fn Step.race2<A, B>(
+    key: str,
     a: () -> A from {} fails E,
     b: () -> B from {} fails E,
-) -> First2<A, B> needs { Step, Branches } fails { E, AllBranchesFailed, Stopped } {
+) -> First2<A, B> needs { Step, Branches } fails { E, AllBranchesFailed, WorkflowCancelled, Stopped } {
     let won: Option<First2<A, B>> = .None
-    let group = open(.Race, 2, std.u64.MAX)?
-    run_group(mut group) { i =>
+    run_race(key, 2) { i =>
         if i == 0 { won = .Some(.First(a()?)) } else { won = .Some(.Second(b()?)) }
     }?
-    winner(group, move won)?
+    present(move won)?
 }
 
-/// `Step.race2` for three branches.
+/// [[durable.Step.race2]] for three branches.
 pub fn Step.race3<A, B, C>(
+    key: str,
     a: () -> A from {} fails E,
     b: () -> B from {} fails E,
     c: () -> C from {} fails E,
-) -> First3<A, B, C> needs { Step, Branches } fails { E, AllBranchesFailed, Stopped } {
+) -> First3<A, B, C> needs { Step, Branches } fails { E, AllBranchesFailed, WorkflowCancelled, Stopped } {
     let won: Option<First3<A, B, C>> = .None
-    let group = open(.Race, 3, std.u64.MAX)?
-    run_group(mut group) { i =>
+    run_race(key, 3) { i =>
         match i {
             0 => won = .Some(.First(a()?)),
             1 => won = .Some(.Second(b()?)),
             _ => won = .Some(.Third(c()?)),
         }
     }?
-    winner(group, move won)?
+    present(move won)?
 }
 
-/// Races a branch for each item. The items have to be the same on every
-/// delivery.
+/// Races a branch for each item. The items have to be the same on every delivery.
 pub fn Step.race_of<T, R>(
+    key: str,
     items: Vec<T>,
     branch: T -> R from {} fails E,
-) -> Winner<R> needs { Step, Branches } fails { E, AllBranchesFailed, Stopped } {
+) -> Winner<R> needs { Step, Branches } fails { E, AllBranchesFailed, WorkflowCancelled, Stopped } {
     let won: Option<Winner<R>> = .None
-    let group = open(.Race, items.len(), std.u64.MAX)?
-    run_group(mut group) { i => won = .Some(Winner { index: i, value: branch(items[i])? }) }?
-    winner(group, move won)?
+    run_race(key, items.len()) { i => won = .Some(Winner { index: i, value: branch(items[i])? }) }?
+    present(move won)?
 }
 
-/// What a node of a graph returned, if it has.
+@derive(Copy, Eq)
+pub struct GraphOptions {
+    /// How many nodes can have a step running at the same time.
+    pub at_once: u64 = std.u64.MAX
+}
+
+/// The nodes of a graph, as they are declared.
+pub struct Graph {
+    priv key: str
+    priv ids: Set<str> = Set.new()
+}
+
+/// A node of a graph, with what it returned. `Graph.get` reads it.
 pub struct Node<T> {
     priv value: Option<T>
     priv index: u64
-    /// The position of the graph.
-    priv group: str
 }
 
-/// Runs nodes that can depend on each other. `build` declares them with
-/// `g.node` and `g.after`, and a node starts when those it depends on have
-/// returned. Nodes that don't depend on each other run together.
+/// Runs nodes that can depend on each other. `build` declares them, and a node starts when
+/// those it depends on have returned. Nodes that don't depend on each other run at the same
+/// time.
 ///
-/// The step ends when every node has returned, also those that `build` doesn't
-/// use. If a node fails, the others start no more steps, and the failure is
-/// raised. `build` has to declare the same nodes in the same order on every
-/// delivery.
+/// ```blood
+/// let url = durable.Step.graph("deploy") { g =>
+///     let queue = g.node("queue") { => durable.Step.run("create-queue") { Cloud.queue(app) }? }?
+///     let table = g.node("table") { => durable.Step.run("create-table") { Cloud.table(app) }? }?
+///     let api = g.after2("api", queue, table) { queue, table =>
+///         durable.Step.run("create-api") { Cloud.api(queue, table) }?
+///     }?
+///     g.get(api)?
+/// }?
+/// ```
+///
+/// Declare every node before the first `g.get`. The step ends when every node has returned,
+/// also those that `build` doesn't use. If a node fails, the others start no more steps, and
+/// the step raises the failure. A replay then enters no node that was declared after the one
+/// that failed, so use nothing that such a node changed.
+///
+/// [[durable.Step.graph_of]] is faster for a graph with hundreds of nodes.
 pub fn Step.graph<R>(
-    at_once: u64 = std.u64.MAX,
-    build: (mut Group) -> R from {} fails E,
-) -> R needs { Step, Branches } fails { E, Stopped } {
-    let group = open(.Graph, 0, at_once)?
+    key: str,
+    options: GraphOptions = GraphOptions {},
+    build: (mut Graph) -> R from {} fails E,
+) -> R needs { Step, Branches } fails { E, WorkflowCancelled, Stopped } {
+    let entry = Step.open_branches(Request { key: key.clone(), combinator: .Graph, at_once: options.at_once, is_built: true })?
+    let graph = Graph { key: key.clone() }
     let out = {
-        errdefer Step.interrupt_group(mut group)
-        build_graph(mut group, build)?
+        errdefer close_raised()
+        if entry.raises is .Cancelled(why) {
+            // What is raised first counts, whatever the nodes raise.
+            defer { let _ = build(mut graph)? }
+            fail why.clone()
+        }
+        build(mut graph)?
     }
-    Step.close_group(mut group)?
-    out
+    Step.close_branches(false)?
+    move out
 }
 
-priv fn build_graph<R>(mut group: Group, build: (mut Group) -> R from {} fails E) -> R fails { E, Stopped } {
-    if group.is_cancelled() {
-        // What is raised first counts, whatever the nodes raise.
-        defer { let _ = build(mut group)? }
-        fail Stopped.Cancelled
-    }
-    build(mut group)?
-}
-
-/// Declares a node that depends on no other.
-pub fn Group.node<T>(
-    mut g: Group,
+/// Declares a node that depends on no other. The ID tells the nodes of this graph apart.
+pub fn Graph.node<T>(
+    mut g: Graph,
+    id: str,
     run: () -> T from {} fails E,
 ) -> Node<T> needs { Step } fails { E, Stopped } {
-    g.start([], run)?
-}
-
-priv fn Group.start<T>(
-    mut g: Group,
-    move deps: Vec<u64>,
-    run: () -> T from {} fails E,
-) -> Node<T> needs { Step } fails { E, Stopped } {
-    let index = g.size
-    let node: Node<T> = Node { value: .None, index, group: g.step.position.clone() }
-    g.size += 1
-    g.depends_on = move deps
-    if g.wants(index) && Step.enter_branch(mut g, index) {
-        {
-            errdefer Step.branch_raised(mut g, index)
-            node.value = .Some(run()?)
-        }
-        if !Step.branch_returned(mut g, index)? {
-            node.value = .None
-        }
-    }
-    node
+    g.add(id, []) { => .Some(run()?) }?
 }
 
 /// Declares a node that starts when `dep` has returned, with its value.
-pub fn Group.after<D, T>(
-    mut g: Group,
+pub fn Graph.after<D, T>(
+    mut g: Graph,
+    id: str,
     dep: Node<D>,
     run: D -> T from {} fails E,
 ) -> Node<T> needs { Step } fails { E, Stopped } {
-    let .Some(value) = dep.value else { return g.not_yet() }
-    g.start([dep.index]) { => run(value)? }?
+    g.add(id, [dep.index]) { =>
+        if dep.value is .Some(x) { .Some(run(x)?) } else { .None }
+    }?
 }
 
-/// `g.after` for a node that depends on two others.
-pub fn Group.after2<D, F, T>(
-    mut g: Group,
+/// [[durable.Graph.after]] for a node that depends on two others.
+pub fn Graph.after2<D, F, T>(
+    mut g: Graph,
+    id: str,
     first: Node<D>,
     second: Node<F>,
     run: (D, F) -> T from {} fails E,
 ) -> Node<T> needs { Step } fails { E, Stopped } {
-    let .Some(x) = first.value else { return g.not_yet() }
-    let .Some(y) = second.value else { return g.not_yet() }
-    g.start([first.index, second.index]) { => run(x, y)? }?
+    g.add(id, [first.index, second.index]) { =>
+        if first.value is .Some(x) && second.value is .Some(y) { .Some(run(x, y)?) } else { .None }
+    }?
 }
 
-/// `g.after` for a node that depends on any number of others.
-pub fn Group.after_all<D: std.Clone, T>(
-    mut g: Group,
+/// [[durable.Graph.after]] for a node that depends on three others.
+pub fn Graph.after3<D, F, G, T>(
+    mut g: Graph,
+    id: str,
+    first: Node<D>,
+    second: Node<F>,
+    third: Node<G>,
+    run: (D, F, G) -> T from {} fails E,
+) -> Node<T> needs { Step } fails { E, Stopped } {
+    g.add(id, [first.index, second.index, third.index]) { =>
+        if first.value is .Some(x) && second.value is .Some(y) && third.value is .Some(z) { .Some(run(x, y, z)?) } else { .None }
+    }?
+}
+
+/// [[durable.Graph.after]] for a node that depends on any number of others with values of
+/// one type.
+pub fn Graph.after_all<D: std.Clone, T>(
+    mut g: Graph,
+    id: str,
     deps: Vec<Node<D>>,
     run: Vec<D> -> T from {} fails E,
 ) -> Node<T> needs { Step } fails { E, Stopped } {
-    let values: Vec<D> = []
-    for dep in deps {
-        if dep.value is .Some(value) {
-            values.push(value.clone())
+    g.add(id, [dep.index for dep in deps]) { =>
+        let values: Vec<D> = []
+        for dep in deps {
+            if dep.value is .Some(x) { values.push(x.clone()) }
         }
-    }
-    if values.len() < deps.len() {
-        return g.not_yet()
-    }
-    g.start([dep.index for dep in deps]) { => run(values)? }?
+        if values.len() == deps.len() { .Some(run(values)?) } else { .None }
+    }?
 }
 
-/// The value of a node. `build` ends with it, after it has declared every node,
-/// because the nodes that come later wait for this one. In another node, only that
-/// node waits.
-pub fn Node.get<T: std.Clone>(node: Node<T>) -> T needs { Step } fails { Stopped } {
+/// The value of a node, for the end of `build`. In another node the compiler refuses it.
+/// Name the node as a dependency there.
+pub fn Graph.get<T: std.Clone>(_g: Graph, node: Node<T>) -> T needs { Step } fails { Stopped } {
     if node.value is .Some(value) {
         return value.clone()
     }
-    Step.await_node(node.group)
-    fail Stopped.Waiting
+    Step.await_node()
+    fail Stopped {}
 }
 
-/// Counts a node that can't start yet.
-priv fn Group.not_yet<T>(mut g: Group) -> Node<T> {
-    let index = g.size
-    g.size += 1
-    Node { value: .None, index, group: g.step.position.clone() }
-}
-
-priv fn open(combinator: Combinator, size: u64, at_once: u64) -> Group needs { Step, Branches } fails { Stopped } {
-    Step.open_group(combinator, size, std.num.min(at_once, Branches.at_once()))?
-}
-
-/// Runs the branches, of which `run` is given the number, and ends the step.
-priv fn run_group(mut group: Group, run: u64 -> () fails E) needs { Step } fails { E, Stopped } {
-    {
-        errdefer Step.interrupt_group(mut group)
-        run_branches(mut group, run)?
+priv fn Graph.add<T>(
+    mut g: Graph,
+    id: str,
+    after: Vec<u64>,
+    run: () -> Option<T> from {} fails E,
+) -> Node<T> needs { Step } fails { E, Stopped } {
+    let index = g.ids.len()
+    check_id(mut g.ids, id)?
+    let node: Node<T> = Node { value: .None, index }
+    if Step.add_node(after) {
+        errdefer Step.leave_branch(true)
+        node.value = run()?
+        Step.leave_branch(false)
     }
-    Step.close_group(mut group)?
+    move node
 }
 
-priv fn run_branches(mut group: Group, run: u64 -> () fails E) needs { Step } fails { E, Stopped } {
-    if group.is_cancelled() {
-        // The branches still run, for the variables that they set. What is raised
-        // first counts, whatever the branches raise.
-        defer run_range(mut group, 0, group.order.len(), run)?
-        fail Stopped.Cancelled
+priv fn check_id(mut ids: Set<str>, id: str) needs { Step } fails { Stopped } {
+    if id.is_empty() {
+        Step.break_off(Thrown.new("Error", "step.dag requires a non-empty node ID"))?
     }
-    run_range(mut group, 0, group.order.len(), run)?
+    if !ids.insert(id.clone()) {
+        Step.break_off(Thrown.new("Error", "step.dag node IDs must be unique: \"$id\" is declared twice"))?
+    }
 }
 
-/// Runs the branches from number `from` of the order up to number `to`. A closure's
-/// failure can't be caught in Blood, so the later branches run in a `defer`, whatever
-/// the earlier ones raise. The first failure is the one that is raised in the end.
+/// A node of [[durable.Step.graph_of]].
+@derive(Eq)
+pub struct Job {
+    pub id: str
+    /// The IDs of the nodes that have to return first. They come earlier in the list.
+    pub after: Vec<str> = []
+}
+
+/// Runs a graph whose nodes are data, such as a build plan. `run` gets a node, and what the
+/// nodes in its `after` returned. Returns the values of all nodes, in the order of `jobs`.
 ///
-/// It halves the range instead of taking one branch at a time. Each level of the
-/// recursion adds a step to every call of `run`, and with a level for each branch most
-/// of the time went there.
-priv fn run_range(mut group: Group, from: u64, to: u64, run: u64 -> () fails E) needs { Step } fails { E, Stopped } {
+/// ```blood
+/// let made = durable.Step.graph_of("build", plan) { job, inputs =>
+///     durable.Step.run("build-${job.id}") { Builder.build(job.id, inputs) }?
+/// }?
+/// ```
+///
+/// The jobs have to be the same on every delivery.
+pub fn Step.graph_of<R: std.Clone>(
+    key: str,
+    jobs: Vec<Job>,
+    options: GraphOptions = GraphOptions {},
+    run: (Job, Vec<R>) -> R from {} fails E,
+) -> Vec<R> needs { Step, Branches } fails { E, WorkflowCancelled, Stopped } {
+    let after = needed_jobs(key, jobs)?
+    let found: Vec<Option<R>> = [Option<R>.None for _ in jobs]
+    run_all(Request { key: key.clone(), combinator: .Graph, at_once: options.at_once, after: after.clone() }) { i =>
+        let values: Vec<R> = []
+        for d in after[i] {
+            if found[d] is .Some(value) { values.push(value.clone()) }
+        }
+        found[i] = .Some(run(jobs[i], values)?)
+    }?
+    collected(move found)?
+}
+
+/// The places of the jobs that each job needs.
+priv fn needed_jobs(key: str, jobs: Vec<Job>) -> Vec<Vec<u64>> needs { Step } fails { Stopped } {
+    let ids: Set<str> = Set.new()
+    let places: Map<str, u64> = Map.new()
+    let out: Vec<Vec<u64>> = []
+    for i in 0..jobs.len() {
+        let after: Vec<u64> = []
+        for id in jobs[i].after {
+            if places.lookup(id) is .Some(place) {
+                after.push(place)
+            } else {
+                Step.break_off(Thrown.new("Error", "Node \"${jobs[i].id}\" of graph \"$key\" needs \"$id\", which has to come before it"))?
+            }
+        }
+        check_id(mut ids, jobs[i].id)?
+        places.insert(jobs[i].id.clone(), i)
+        out.push(move after)
+    }
+    out
+}
+
+/// Ends a step whose branches raised something. That counts, and not the `Stopped` of this
+/// function.
+priv fn close_raised() needs { Step } {
+    let _ = try Step.close_branches(true)
+}
+
+/// Runs the branches, of which `run` gets the number, and ends the step.
+priv fn run_all(request: Request, run: u64 -> () fails E) needs { Step } fails { E, WorkflowCancelled, Stopped } {
+    let entry = Step.open_branches(request)?
+    {
+        errdefer close_raised()
+        if entry.raises is .Cancelled(why) {
+            // The branches still run, for the variables that they set. What is raised first
+            // counts, whatever they raise.
+            defer run_range(entry.order, 0, entry.order.len(), run)?
+            fail why.clone()
+        }
+        run_range(entry.order, 0, entry.order.len(), run)?
+    }
+    Step.close_branches(false)?
+}
+
+priv fn run_race(key: str, count: u64, run: u64 -> () fails E) needs { Step } fails { E, AllBranchesFailed, WorkflowCancelled, Stopped } {
+    let entry = Step.open_branches(Request { key: key.clone(), combinator: .Race, after: [[] for _ in 0..count] })?
+    {
+        errdefer close_raised()
+        if entry.raises is .Lost(why) {
+            defer run_range(entry.order, 0, entry.order.len(), run)?
+            fail why.clone()
+        }
+        if entry.raises is .Cancelled(why) {
+            defer run_range(entry.order, 0, entry.order.len(), run)?
+            fail why.clone()
+        }
+        run_range(entry.order, 0, entry.order.len(), run)?
+    }
+    Step.close_branches(false)?
+}
+
+/// Runs the branches from place `from` of the order up to place `to`. The later branches run
+/// in a `defer`, whatever the earlier ones raise, and what is raised first is raised in the
+/// end.
+///
+/// It halves the range, because each level of the recursion adds a call around every branch.
+priv fn run_range(order: Vec<u64>, from: u64, to: u64, run: u64 -> () fails E) needs { Step } fails { E } {
     if from == to {
         return
     }
     if to - from > 1 {
         let middle = from + (to - from) / 2
-        defer run_range(mut group, middle, to, run)?
-        run_range(mut group, from, middle, run)?
+        defer run_range(order, middle, to, run)?
+        run_range(order, from, middle, run)?
         return
     }
-    let branch = group.order[from]
-    if Step.enter_branch(mut group, branch) {
-        {
-            errdefer Step.branch_raised(mut group, branch)
-            run(branch)?
-        }
-        let _ = Step.branch_returned(mut group, branch)?
+    if Step.enter_branch(order[from]) {
+        errdefer Step.leave_branch(true)
+        run(order[from])?
+        Step.leave_branch(false)
     }
 }
 
-priv fn winner<R>(group: Group, move won: Option<R>) -> R fails { AllBranchesFailed, Stopped } {
-    if group.decision is .Some(d) && d.how is .NoneWon {
-        fail AllBranchesFailed {}
-    }
-    returned(move won)?
-}
-
-priv fn returned<T>(move value: Option<T>) -> T fails { Stopped } {
+priv fn present<T>(move value: Option<T>) -> T fails { Stopped } {
     match move value {
         .Some(v) => move v,
-        .None => fail Stopped.Waiting,
+        .None => fail Stopped {},
     }
 }

@@ -1,0 +1,312 @@
+namespace interop
+
+// The workflows of interop.ts with branches.
+
+/// A step whose key is what it calls.
+fn call(key: str) needs { durable.Step, World } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.run_unit(key) { let _ = World.call(key) }?
+}
+
+/// A step that calls something without success.
+fn refused(key: str, message: str, sku: str) needs { durable.Step, World } fails { ShopFailure, durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.try_run_unit(key, ShopFailure.raise) {
+        let _ = World.call(key)
+        .Err(.OutOfStock { message: message.clone(), sku: sku.clone(), code: "E_STOCK" })
+    }?
+}
+
+fn message_of(failure: ShopFailure) -> str {
+    match failure {
+        .OutOfStock { message, .. } => message.clone(),
+        .Busy { message, .. } => message.clone(),
+    }
+}
+
+@derive(durable.Workflow)
+fn checks(@durable.Workflow(id: "checks") _p: ()) -> str needs { durable.Step, durable.Branches, World } fails { ShopFailure, durable.WorkflowCancelled, durable.Stopped } {
+    let (stock, score, notes) = durable.Step.all3(
+        "checks",
+        { => durable.Step.run("stock") { World.call("stock") > 0 }? },
+        { =>
+            durable.Step.delay("settle", 500)?
+            let score = durable.Step.try_run("score", ShopFailure.raise) {
+                if World.call("score") < 3 {
+                    .Err(.Busy { message: "The shop is busy", retry: .{ max_attempts: 4, interval_ms: 1_000 } })
+                } else {
+                    .Ok(7u64)
+                }
+            }?
+            call("score-again")?
+            score
+        },
+        { =>
+            let items: Vec<str> = ["a", "b", "c"]
+            durable.Step.all_of("notes", items, .{ at_once: 2 }) { item =>
+                durable.Step.run("note-$item") { "$item${World.call("note-$item")}" }?
+            }?
+        },
+    )?
+    call("after")?
+    "$stock $score ${std.text.join(notes, "")}"
+}
+
+@derive(durable.Workflow)
+fn rejects(@durable.Workflow(id: "rejects") _p: ()) -> str needs { durable.Step, durable.Branches, World } fails { ShopFailure, durable.AllBranchesFailed, durable.WorkflowCancelled, durable.Stopped } {
+    let reserved = false
+    let shipped = "shipped"
+    try {
+        let _ = durable.Step.all3(
+            "ship",
+            { =>
+                call("reserve")?
+                reserved = true
+                call("pack")?
+                durable.Step.delay("dry", 5_000)?
+                call("load")?
+            },
+            { =>
+                durable.Step.delay("truck", 50)?
+                refused("truck-ship", "No truck", "truck")?
+            },
+            { =>
+                let _ = durable.Step.race2("slow", { => durable.Step.delay("slow-1", 9_000)? }, { => durable.Step.delay("slow-2", 8_000)? })?
+            },
+        )?
+    } catch {
+        ShopFailure.OutOfStock { message, .. } => shipped = message.clone(),
+        _ => ?,
+    }
+    if reserved { call("release")? }
+    shipped
+}
+
+@derive(durable.Workflow)
+fn settles(@durable.Workflow(id: "settles") _p: ()) -> str needs { durable.Step, durable.Branches, World } fails { durable.WorkflowCancelled, durable.Stopped } {
+    let carriers: Vec<str> = ["dhl", "ups", "post"]
+    let settled = durable.Step.all_of("quotes", carriers, .{ settles: true }) { carrier =>
+        try {
+            let length = durable.Step.try_run("quote-$carrier", ShopFailure.raise) {
+                let _ = World.call("quote-$carrier")
+                if carrier == "ups" { .Err(.OutOfStock { message: "No quote", sku: carrier.clone(), code: "E_STOCK" }) } else { .Ok(carrier.len()) }
+            }?
+            "$length"
+        } catch {
+            ShopFailure.OutOfStock { message, .. } => message,
+            ShopFailure.Busy { message, .. } => message,
+            _ => ?,
+        }
+    }?
+    std.text.join(settled, " ")
+}
+
+@derive(durable.Workflow)
+fn races(@durable.Workflow(id: "races") _p: ()) -> str needs { durable.Step, durable.Branches, World } fails { durable.RetryableError, durable.AllBranchesFailed, durable.WorkflowCancelled, durable.Stopped } {
+    let answer = match durable.Step.race3(
+        "answer",
+        { =>
+            call("ask")?
+            durable.Step.poll("wait-for-answer", .{ max_attempts: 10, interval_ms: 400 }) { World.call("wait-for-answer") > 9 }?
+            "answered"
+        },
+        { =>
+            durable.Step.delay("too-late", 1_000)?
+            call("give-up")?
+            "too late"
+        },
+        { => durable.Step.delay("way-too-late", 100_000)? },
+    )? {
+        .First(text) => "0 $text",
+        .Second(text) => "1 $text",
+        .Third(_) => "2",
+    }
+    let second = durable.Step.race2("second", { => durable.Step.delay("long", 700)? }, { => durable.Step.run("quick") { World.call("quick") }? })?
+    "$answer ${if second is .First(_) { "0" } else { "1" }}"
+}
+
+@derive(durable.Workflow)
+fn all_fail(@durable.Workflow(id: "allFail") _p: ()) needs { durable.Step, durable.Branches, World } fails { ShopFailure, durable.AllBranchesFailed, durable.WorkflowCancelled, durable.Stopped } {
+    try {
+        let _ = durable.Step.race2("first", { => refused("a", "No a", "a")? }, { => refused("b", "No b", "b")? })?
+    } catch {
+        durable.AllBranchesFailed { message, errors } => {
+            let _ = durable.Step.run("note") { "WorkflowRaceError $message ${errors.len()}" }?
+        },
+        _ => ?,
+    }
+    let _ = durable.Step.race2(
+        "last",
+        { => let _ = durable.Step.all2("pair", { => refused("c", "No c", "c")? }, { => durable.Step.delay("wait", 60)? })? },
+        { => refused("d", "No d", "d")? },
+    )?
+}
+
+fn create(name: str) -> str needs { durable.Step, World } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.run("create-$name") { "$name${World.call("create-$name")}" }?
+}
+
+@derive(durable.Workflow)
+fn deploys(@durable.Workflow(id: "deploys") _p: ()) -> str needs { durable.Step, durable.Branches, World } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.graph("deploy") { g =>
+        let queue = g.node("queue") { => create("queue")? }?
+        let table = g.node("table") { =>
+            let name = create("table")?
+            durable.Step.delay("warm-up", 300)?
+            name
+        }?
+        let function = g.after2("fn", queue, table) { q, t => create("fn-$q-$t")? }?
+        let _ = g.after("alarm", queue) { q =>
+            durable.Step.graph("alarm-parts") { parts =>
+                let topic = parts.node("topic") { => create("topic-$q")? }?
+                let rule = parts.after("rule", topic) { t => create("rule-$t")? }?
+                parts.get(rule)?
+            }?
+        }?
+        let api = g.after("api", function) { f => create("api-$f")? }?
+        g.get(api)?
+    }?
+}
+
+@derive(durable.Workflow)
+fn dag_fails(@durable.Workflow(id: "dagFails") _p: ()) needs { durable.Step, durable.Branches, World } fails { ShopFailure, durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.graph("graph") { g =>
+        let a = g.node("a") { => durable.Step.run("a") { "a${World.call("a")}" }? }?
+        let _ = g.node("b") { =>
+            let _ = durable.Step.run("b") { "b${World.call("b")}" }?
+            durable.Step.delay("b-wait", 10_000)?
+        }?
+        let c = g.after("c", a) { _ =>
+            durable.Step.delay("c-wait", 100)?
+            refused("c", "No c", "c")?
+        }?
+        let d = g.after("d", c) { _ => call("d")? }?
+        let e = g.after2("e", a, d) { _, _ => call("e")? }?
+        g.get(e)?
+    }?
+}
+
+fn cleans(name: str, ms: u64) needs { durable.Step, World } fails { durable.WorkflowCancelled, durable.Stopped } {
+    try {
+        call(name)?
+        durable.Step.delay("$name-wait", ms)?
+    } catch {
+        durable.WorkflowCancelled { reason, source } => {
+            call("$name-undo")?
+            durable.Step.delay("$name-undo-wait", 20)?
+            call("$name-undo-2")?
+            fail durable.WorkflowCancelled { reason, source }
+        },
+        _ => ?,
+    }
+}
+
+@derive(durable.Workflow)
+fn cancels_branches(@durable.Workflow(id: "cancelsBranches") _p: ()) needs { durable.Step, durable.Branches, World } fails { durable.AllBranchesFailed, durable.WorkflowCancelled, durable.Stopped } {
+    call("start")?
+    try {
+        let _ = durable.Step.all3(
+            "trip",
+            { => cleans("hotel", 2_000)? },
+            { => let _ = durable.Step.race2("travel", { => cleans("train", 3_000)? }, { => cleans("plane", 1_500)? })? },
+            { => call("letter")? },
+        )?
+        call("pay")?
+    } catch {
+        durable.WorkflowCancelled { reason, source } => {
+            durable.Step.run_unit("refund") { let _ = World.call("refund ${reason ?? "-"}") }?
+            fail durable.WorkflowCancelled { reason, source }
+        },
+        _ => ?,
+    }
+}
+
+@derive(durable.Workflow)
+fn cancels_dag(@durable.Workflow(id: "cancelsDag") _p: ()) needs { durable.Step, durable.Branches, World } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.graph("graph") { g =>
+        let a = g.node("a") { =>
+            try {
+                call("a")?
+                durable.Step.delay("a-wait", 500)?
+            } catch {
+                durable.WorkflowCancelled { .. } => call("a-undo")?,
+                _ => ?,
+            }
+        }?
+        let b = g.node("b") { => call("b")? }?
+        let c = g.after("c", b) { _ =>
+            call("c")?
+            durable.Step.delay("c-wait", 400)?
+        }?
+        let d = g.after2("d", a, c) { _, _ => call("d")? }?
+        g.get(d)?
+    }?
+}
+
+fn waits(change: str, key: str) needs { durable.Step, World } fails { durable.WorkflowCancelled, durable.Stopped } {
+    call(key)?
+    durable.Step.delay("$key-wait", 100)?
+    if change != "shorter branch" || key != "a" { call("$key-2")? }
+    if change == "longer branch" && key == "a" { call("a-3")? }
+}
+
+fn fails_second(change: str) needs { durable.Step, World } fails { ShopFailure, durable.WorkflowCancelled, durable.Stopped } {
+    call("c")?
+    durable.Step.delay("c-wait", 50)?
+    durable.Step.try_run_unit("c-fail", ShopFailure.raise) {
+        let _ = World.call("c-fail")
+        if change != "fixed" { .Err(.OutOfStock { message: "No c", sku: "c", code: "E_STOCK" }) } else { .Ok(()) }
+    }?
+    if change == "goes on" { call("c-more")? }
+}
+
+@derive(durable.Workflow)
+fn changes_branches(@durable.Workflow(id: "changesBranches") _p: ()) needs { durable.Step, durable.Branches, World } fails { ShopFailure, durable.AllBranchesFailed, durable.WorkflowCancelled, durable.Stopped } {
+    let change = World.change()
+    let keys: Vec<str> = match change {
+        "more branches" => ["a", "b", "n"],
+        "less branches" => ["a"],
+        _ => ["a", "b"],
+    }
+    match change {
+        "all to race" => { let _ = durable.Step.race_of("both", keys) { key => waits(change, key)? }? },
+        "renamed" => { let _ = durable.Step.all_of("both-2", keys) { key => waits(change, key)? }? },
+        _ => { let _ = durable.Step.all_of("both", keys) { key => waits(change, key)? }? },
+    }
+    let parts: Vec<str> = match change {
+        "moved" => ["d", "c"],
+        "removed" => ["c"],
+        _ => ["c", "d"],
+    }
+    let _ = try {
+        let _ = durable.Step.all_of("fails", parts) { part => if part == "c" { fails_second(change)? } else { call(part)? } }?
+        "done"
+    } catch {
+        ShopFailure.OutOfStock { message, .. } => message.clone(),
+        _ => ?,
+    }
+    call("end")?
+}
+
+@derive(durable.Workflow)
+fn patches_branch(@durable.Workflow(id: "patchesBranch") _p: ()) needs { durable.Step, durable.Branches, World } fails { durable.WorkflowCancelled, durable.Stopped } {
+    call("first")?
+    let only: Vec<str> = ["a"]
+    let _ = durable.Step.all_of("both", only) { key => if durable.Step.patched("p")? { call(key)? } }?
+}
+
+@derive(durable.Workflow)
+fn repeats_key(@durable.Workflow(id: "repeatsKey") _p: ()) needs { durable.Step, durable.Branches, World } fails { durable.WorkflowCancelled, durable.Stopped } {
+    let _ = durable.Step.all2("both", { => call("a")? }, { => call("a")? })?
+}
+
+/// Workers of both languages run it at the same time. Each step says who ran it.
+@derive(durable.Workflow)
+fn shares_branches(@durable.Workflow(id: "sharesBranches") _p: ()) -> str needs { durable.Step, durable.Branches } fails { durable.AllBranchesFailed, durable.WorkflowCancelled, durable.Stopped } {
+    let numbers: Vec<u64> = [0, 1, 2]
+    let parts = durable.Step.all_of("both", numbers) { n =>
+        let who = durable.Step.run<str>("before-$n") { "b" }?
+        let _ = durable.Step.race2("race-$n", { => durable.Step.delay("pause-$n", 10 + 5 * n)? }, { => durable.Step.delay("never-$n", 1_000_000)? })?
+        who.push(durable.Step.run<str>("after-$n") { "b" }?)
+        who
+    }?
+    std.text.join(parts, "")
+}
