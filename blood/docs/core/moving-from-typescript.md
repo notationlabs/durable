@@ -74,7 +74,7 @@ Suppose that order 42 has reserved its stock in TypeScript, and waits in `packin
 | Names of stores | `defineStore("conversation", ..)` | `@durable.Store(name: "conversation")` |
 | Fields of results and states | `holdId` | `@std.Json(rename: "holdId")` |
 
-A rewrite follows the same rules as [any other deploy](./replay-stability.md). If a recorded step is missing in the new code, or its record does not fit the type, the execution is parked with a [divergence](./replay-stability.md#divergence). It continues when you have corrected the code and [cleared the divergence](./replay-stability.md#clearing-a-divergence).
+A rewrite follows the same rules as [any other deploy](./replay-stability.md). If a recorded step is missing in the new code, or its record does not fit the type, the execution is parked with a [divergence](./replay-stability.md#divergence). It continues when you have corrected the code and [cleared the divergence](./replay-stability.md#divergence-clearing-a-divergence).
 
 ## Types
 
@@ -110,8 +110,8 @@ pub struct NoCourier {
 }
 ```
 
-- **`Date`, `Map`, `Set` and `bigint`** have [types of their own](./step-values.md#values-that-typescript-records), such as `durable.Date`.
-- **Optional fields** are an `Option`. Blood reads a missing field, `undefined` and `null` as `.None`, and writes `.None` as `null`. TypeScript code that compares with `undefined` sees this difference after a [rollback](#moving-back).
+- **`Date`, `Map`, `Set` and `bigint`** have [types of their own](./step-values.md#durable-types-values-that-typescript-records), such as `durable.Date`.
+- **Optional fields** are an `Option`. Blood reads a missing field, `undefined` and `null` as `.None`, and writes `.None` as `null`. TypeScript code that compares with `undefined` sees this difference after a [rollback](#deploying-the-rewrite-moving-back).
 - **A union of strings** is an enum with `@std.Json(rename_all: "lowercase")`.
 - **A union of objects**, such as `{ type: "paid", chargeId: string }`, has no matching enum, because Blood writes an enum with fields in another shape. Use a struct with the field `type` and an `Option` for each of the other fields.
 - **An error** is a type with `durable.Failure`. Blood compares the recorded name and reads the other fields. `durable.Thrown` accepts any error, such as a `TypeError`.

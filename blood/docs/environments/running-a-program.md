@@ -33,7 +33,7 @@ These are the options of `durable.work` that you use most:
 | `lease_ms` | 30,000 | How long a [lease]{term} lasts without a renewal |
 | `max_expired_deliveries` | No limit | How many deliveries in a row can end in a [crash](#traps) before the execution fails |
 | `stop_ms` | 20,000 | How long a step can go on after the program [has to stop](#graceful-shutdown) |
-| `filter` | All executions | Which executions to run. See [Local SQLite](./local-sqlite.md#scoping-work-with-filter) |
+| `filter` | All executions | Which executions to run. See [Local SQLite](./local-sqlite.md#sharing-one-sqlite-file-across-processes-scoping-work-with-filter) |
 | `retain` | None | How long to keep executions. See [Execution Retention](../core/retention.md) |
 
 The worker has one more thread than `concurrency`, which renews the leases. With `retain`, it has another one, which prunes.

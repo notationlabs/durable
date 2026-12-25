@@ -245,7 +245,7 @@ A limit of 0 or a malformed cursor raises `durable.ListRequestError`.
 
 ## Clearing a divergence
 
-`durable.Executions.clear_divergence(execution_id)` removes a parked execution's `divergence` and makes it due now. See [Replay Stability](./replay-stability.md#clearing-a-divergence).
+`durable.Executions.clear_divergence(execution_id)` removes a parked execution's `divergence` and makes it due now. See [Replay Stability](./replay-stability.md#divergence-clearing-a-divergence).
 
 ## Writing SDK-agnostic helpers
 

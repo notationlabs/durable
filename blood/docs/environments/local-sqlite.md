@@ -46,7 +46,7 @@ In WAL mode, SQLite maintains two companion files alongside the main database fi
 
 Multiple processes on the same machine can share a single SQLite file. Each process runs its own worker, and any process sharing the file can claim and deliver any due [execution]{term} – including executions admitted by another process.
 
-Some of these processes can run TypeScript, because both languages use the same tables. A workflow then needs to have the same ID and the same steps in both languages, or its executions need a [filter](#scoping-work-with-filter). See [Moving from TypeScript](../core/moving-from-typescript.md).
+Some of these processes can run TypeScript, because both languages use the same tables. A workflow then needs to have the same ID and the same steps in both languages, or its executions need a [filter](#sharing-one-sqlite-file-across-processes-scoping-work-with-filter). See [Moving from TypeScript](../core/moving-from-typescript.md).
 
 Concurrent writes across processes wait up to 5 seconds for the SQLite write lock before they fail. The option `.{ busy_ms: 10_000 }` of `durable_sqlite.File` changes this limit. While a write waits, the other reads and writes of its program wait too, because they share the connection.
 

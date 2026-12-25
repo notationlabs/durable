@@ -174,7 +174,7 @@ Order 42 started under version 2, so it keeps the `charge` step and replays with
 
 `durable.Step.patched(id)` makes a smaller change than a version. It answers one question: did this execution reach this point before or after the patch was deployed?
 
-The shop wants to email a receipt after the charge. The new step goes between `charge` and `courier`, which would make order 42 diverge (see [Example: a renamed step](#example-a-renamed-step)). With a patch, it does not:
+The shop wants to email a receipt after the charge. The new step goes between `charge` and `courier`, which would make order 42 diverge (see [Example: a renamed step](#divergence-example-a-renamed-step)). With a patch, it does not:
 
 ```blood [stability/stability.blood]
 durable.Step.run_unit("charge") { Payments.charge(order) }?
