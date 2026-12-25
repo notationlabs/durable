@@ -21,7 +21,7 @@ done
 bad=0
 for o in 0 1 2 3; do wait "${pids[$o]}" || bad=1; done
 ended=$(sqlite3 "$db" "SELECT count(*) FROM executions WHERE status = 'completed'")
-calls=$(sqlite3 "$db" "SELECT count(*) FROM steps WHERE kind = 'call' AND done = 1")
+calls=$(sqlite3 "$db" "SELECT count(*) FROM step_responses WHERE step_kind = 'run' AND step_done = 1")
 claims=$(sqlite3 "$db" "SELECT sum(lease_token) FROM executions")
 packed=$(cat "$dir"/*.err | grep -c '^packing')
 integrity=$(sqlite3 "$db" "PRAGMA integrity_check")

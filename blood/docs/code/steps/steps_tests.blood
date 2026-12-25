@@ -3,7 +3,7 @@ namespace steps
 test "every overdue invoice gets a reminder" {
     provide { durable.Checker, Invoices.Checked } {
         durable.check(.{}, { => reminders.run("customer-1") }, { path, end =>
-            let overdue = if path.records.is_empty() { 0 } else { path.records[0].result.split("\"email\"").len() - 1 }
+            let overdue = if path.records.is_empty() { 0 } else { path.records[0].response.split("\"email\"").len() - 1 }
             if end is .Done(_) && Invoices.send_reminder_count(path) < overdue {
                 .Some("forgot an invoice")
             } else {

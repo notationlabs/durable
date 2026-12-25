@@ -20,7 +20,7 @@ priv layer Warehouse.Slow: Warehouse needs { std.sys.Clock, std.sys.Stdio } {
 
 /// Runs the workflow on one thread.
 priv fn serve(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Serving } fails { durable.Infrastructure } {
-    provide { durable.Worker, Warehouse.Slow, Warehouse.Recorded, ship.Route } {
+    provide { durable.Worker, Warehouse.Slow, ship.Route } {
         worker.run()?
     }
 }

@@ -1,8 +1,8 @@
 namespace local_sqlite
 
 @derive(durable.Workflow)
-pub fn ship(order: str) -> str needs { durable.Step } fails { durable.Stopped } {
-    durable.Step.delay(0)?
+pub fn ship(order: str) -> str needs { durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.delay("settle", 0)?
     "shipped $order"
 }
 

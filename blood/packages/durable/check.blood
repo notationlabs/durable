@@ -520,8 +520,10 @@ priv fn walk<R>(
             }
         }
         if deploys && !point.upgraded {
-            let states: Vec<Lasting> = [point.state()]
-            for state in seen.writes { states.push(state.clone()) }
+            let states = seen.writes.clone()
+            // In the middle of a block, a deploy without a record is a crash, and
+            // `died` has that.
+            if point.answers.is_empty() { states.push(point.state()) }
             for state in states {
                 let deployed = point.at_state(state)
                 if seen.received && state != point.state() { deployed.cancel = .Delivered }
