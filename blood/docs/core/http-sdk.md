@@ -1,10 +1,14 @@
 # HTTP SDK
 
-`durable_http.Client` calls a Durable [HTTP server](./http-server.md) to start, read, list, wait for and cancel [executions]{term} from a process that can't open the database. The server can be written in Blood or TypeScript.
+`durable_http.Client` calls a Notation Durable [HTTP server](./http-server.md) to start, inspect, list, wait on, cancel, and clear the divergence of [executions]{term} from processes that cannot access the database directly. The server can be written in Blood or in TypeScript.
+
+The client runs in native programs. For a browser, use the [TypeScript SDK](../../../docs/core/http-sdk.md).
 
 ## Creating a client
 
-`Client.new` takes the URL of the routes, with the `base_path` of the server. `with_bearer` adds a token to every request:
+Create a client per server URL or per authenticated user session:
+
+::code-group
 
 ```blood [exports.blood]
 pub fn client_for_user(url: str, session_token: str) -> durable_http.Client {
@@ -19,13 +23,8 @@ pub fn start_export(
     durable.TriggerError,
     durable_http.RequestError,
 } {
-    let ack = client.trigger(.{
-        workflow_id: executions.export_report.id(),
-        execution_id: .Some("export:$account_id:$month"),
-        idempotent: true,
-        params: executions.export_report.params(account_id, month),
-    })?
-    ack.execution_id
+    let trigger = executions.export_report.trigger(account_id, month).once("export:$account_id:$month")
+    client.trigger(trigger)?.execution_id
 }
 
 pub fn cancel_export(
@@ -39,14 +38,6 @@ pub fn cancel_export(
 }
 ```
 
-| Function | Purpose |
-| :--- | :--- |
-| `Client.new(url)` | The address of the routes, without `/` at the end |
-| `with_bearer(token)` | Sends the header `Authorization: Bearer ..` |
-| `with_header(name, value)` | Sends another header |
-
-Creating a client sends no request. The functions that send one need `http.Client`, which is a service of Blood's HTTP package. This program provides a layer for it:
-
 ```blood [main.blood]
 const URL: str = "https://durable.example.com/durable"
 
@@ -58,15 +49,28 @@ pub fn main() {
 }
 ```
 
+::
+
+| Function | Purpose |
+| :--- | :--- |
+| `Client.new(url)` | Base URL of the Durable routes including any server `base_path`, without `/` at the end |
+| `with_bearer(token)` | Sends the header `Authorization: Bearer ..` with every request |
+| `with_header(name, value)` | Sends another header with every request |
+
+Creating a client performs no network requests. The functions that send requests need `http.Client`, a service of Blood's `http` package. `main` provides these layers for it:
+
 | Layer | What it does |
 | :--- | :--- |
-| `durable_host.Live` | The network, the clock and the certificates that the computer trusts |
+| `durable_host.Live` | Provides the network, the clock and the certificates that the computer trusts |
 | `http.DnsLookup` | Finds the address of a host name |
 | `http.ClientFetch(.{})` | Sends the requests |
 
-### Servers without TLS or in a private network
+> [!WARNING]
+> Blood is pre-alpha software, and its TLS implementation has not been audited.
 
-`http.ClientFetch(.{})` refuses a URL that starts with `http://`, and a server with a private address, such as `127.0.0.1` or `10.0.0.5`. Every request then raises `durable_http.RequestError`. Pass this config to `http.ClientFetch` to allow both, for example for a server on your own computer:
+### Servers in a private network
+
+By default, `http.ClientFetch` refuses URLs that start with `http://`, and servers with a private address such as `127.0.0.1`. Every request then raises `durable_http.RequestError`. Pass this config to allow both:
 
 ```blood [internal.blood]
 /// For a server in a private network without TLS.
@@ -75,37 +79,25 @@ pub fn internal_network() -> http.ClientFetchConfig {
 }
 ```
 
-`allow_http` sends tokens and results without encryption, so don't use it on a network that you don't trust.
+Do not use `allow_http` on a network that you do not trust, because the client then sends tokens and results without encryption.
 
-### Timeouts
+## Triggering and waiting for results
 
-The timeouts are part of the client, because a request to `/wait` can take long. A request fails if the client can't connect within 10 seconds, or if the server sends nothing for 5 minutes. To limit a whole wait, pass a timeout to [`wait`](#operations).
-
-> [!WARNING]
-> The HTTP package of Blood says that its TLS isn't ready for production.
-
-The compiler has no router type to check a trigger with. `executions.export_report.params(..)` checks the params, if the client's program can import the package with the workflow. The workflow ID is ordinary text.
-
-## Operations
+The client has the same operations as [`durable.Executions`](./executions.md), with the same arguments and return values:
 
 | Method | Behavior |
 | :--- | :--- |
-| `trigger(trigger)?` | Starts an execution, and returns its ID |
-| `poll(id)?` | Reads an execution once |
-| `wait(id, timeout)?` | Waits until the execution ends, or the time is over |
-| `wait_for_result<T>(id)?` | Waits without a limit, and returns the result as `T` |
-| `list(request)?` | Returns a page of executions |
-| `list_pruned(request)?` | Returns a page of tombstones |
-| `cancel(id, options)?` | Requests a cancellation |
-| `clear_divergence(id)?` | Makes a parked execution run again |
+| `trigger` | [Admits]{term="admission"} an execution and returns a `durable.TriggerAck` |
+| `poll` | Reads the current execution once |
+| `wait` | Waits for a terminal outcome or a timeout |
+| `wait_for_result<T>` | Waits without a timeout for an execution and returns its result as a `T` |
+| `list`, `list_pruned` | Page through executions, or tombstones, newest first |
+| `cancel` | Records a graceful or forced cancellation request |
+| `clear_divergence` | Removes a parked execution's divergence and makes it due now |
 
-The arguments and results have the same types as those of [`durable.Executions`](./executions.md), such as `durable.Trigger` and `durable.Execution`. Only `execution.details` is always `.None`, because the server doesn't send the params, the context and the delivery counts.
+`execution.details` is always `.None`, because the server does not send the params and the context.
 
-`poll`, `wait`, `cancel` and `clear_divergence` return `.None` for an unknown ID. `poll`, `wait` and `cancel` raise `durable.ExecutionPruned` for a pruned execution.
-
-## Waiting for a result
-
-`wait` returns the execution. If the program can import the workflow, `<fn>.result` turns the outcome into the result or a failure of the workflow, as it does for a local execution:
+If your program can import the workflow, use `wait` with the workflow's `result` function. It returns the typed result, or raises the workflow's failure:
 
 ```blood [wait_for_export.blood]
 /// Returns the URL of the file, or a message for the user.
@@ -119,7 +111,7 @@ pub fn wait_for_export(
         executions.export_report.result(outcome)?
     } catch {
         executions.QuotaExceeded { limit } => "You can export $limit reports a month",
-        durable.NoResult.Failed(failure) => "The export failed: ${failure.name}",
+        durable.NoResult.Failed(error) => "The export failed: ${error.message}",
         durable.NoResult.Cancelled { .. } => "The export was cancelled",
         durable.NoResult.Unfinished => "The export needs more time",
         durable.ExecutionPruned { .. } => "The export is too old",
@@ -128,17 +120,17 @@ pub fn wait_for_export(
 }
 ```
 
-The server ends each request after its `max_wait`. `wait` then sends another one, until the execution has ended or the timeout is over. In the second case, `execution.outcome` is `.None`. To stop a wait earlier, cancel the task that waits.
+Without the workflow, use `wait_for_result<T>`. It raises `durable.NoResult` if there is no result, and `durable_http.UnknownExecution` if the execution ID does not exist. To trigger a workflow that your program cannot import, write the `durable.Trigger` yourself, with the workflow ID as text.
 
-### Without the workflow
+### Automatic loop across server `max_wait`
 
-`wait_for_result<T>` reads the result as a type that you choose. It raises `durable.NoResult.Failed` or `durable.NoResult.Cancelled` if there is no result, and `durable_http.UnknownExecution` for an unknown ID.
+The HTTP server caps each wait request at its configured `max_wait` duration, returning a timed-out status when the cap expires. Both `wait` and `wait_for_result` loop with follow-up requests until the execution finishes or your client-side timeout elapses.
 
-`NoResult.Failed` contains the name of the failure and its fields as JSON. `failure.decode<E>(name)` reads it as a type, and returns `.None` if the failure has another name or shape. TypeScript uses `registerErrorClass` for this.
+To stop a wait earlier, cancel the task that waits.
 
-## Code that works locally and over HTTP
+## SDK-agnostic helpers
 
-`durable_http.Remote(client)` is a layer for `durable.Executions` that sends requests to the server. A function that needs `durable.Executions`, such as `cancel_if_active` in [Executions](./executions.md#code-that-works-locally-and-over-http), can then use the server:
+`durable_http.Remote(client)` is a layer for `durable.Executions` that sends requests to the server. Functions that need `durable.Executions`, such as [`cancel_if_active`](./executions.md#writing-sdk-agnostic-helpers), then run over HTTP:
 
 ```blood [remote_queries.blood]
 pub fn abort_export(
@@ -149,34 +141,26 @@ pub fn abort_export(
 }
 ```
 
-`durable.wait` and `durable.trigger_and_wait` work with this layer too. They use `/wait`, so they don't send a request for every read.
+`durable.wait` and `durable.trigger_and_wait` work with this layer too.
 
-The functions of `durable.Executions` can't raise `RequestError`. The layer raises `durable.Infrastructure` instead, and the message says what happened. Use the client itself if your program has to tell a denial from a lost connection.
+The operations of `durable.Executions` cannot raise a `RequestError`, so the layer raises `durable.Infrastructure` with a message. Use the client itself if your program has to tell a denial from a lost connection.
 
-## Failures of a request
+## Error handling
 
-| Failure | Cause |
+### Reading workflow failures
+
+The HTTP server preserves the fields of an error across the wire. `result` of the workflow turns the error into the workflow's own failure type, such as `executions.QuotaExceeded` above. If your program cannot import the workflow, `durable.NoResult.Failed` has the error as a [`durable.Thrown`](./errors-and-retries.md#failures-without-a-type-of-their-own), with its `name`, `message` and `code`.
+
+### HTTP route errors
+
+| Response | Client behavior |
 | :--- | :--- |
-| `durable.TriggerError` | The server refused the trigger. `code` says why |
-| `durable.ListRequestError` | The server refused the arguments of `list` |
-| `durable_http.RequestError` | Every other problem, with a `message` |
+| Missing execution | Returns `.None` from `poll`, `wait`, `cancel` and `clear_divergence` |
+| Pruned execution | Raises `durable.ExecutionPruned` from `poll`, `wait` and `cancel` |
+| Admission error | Raises `durable.TriggerError` with the server's `code` |
+| List validation error | Raises `durable.ListRequestError` |
+| Any other error | Raises `durable_http.RequestError` with `status`, `message` and optional `code` |
 
-The `status` of a `RequestError` says what kind of problem it is:
+Upstream or misconfigured proxy 404 errors still raise `RequestError`. Only a server missing-execution response becomes `.None`.
 
-| `status` | Cause |
-| :--- | :--- |
-| `.Some(401)` or another number | An error response, such as a denial. It can also have a `code` |
-| `.None` | The request couldn't be sent, no complete response came back, or the response isn't what a Durable server sends |
-
-If there is no `status`, or it comes from a proxy, such as `502`, you don't know whether a trigger was saved. Choose the ID and set `idempotent`, as `start_export` does. You can then send the same trigger again.
-
-A `404` from a proxy is a `RequestError`. Only the answer of a Durable server that the execution doesn't exist becomes `.None`.
-
-## Compared with TypeScript
-
-| TypeScript | Blood |
-| :--- | :--- |
-| `createHttpSdkFactory<Router>()` | `durable_http.Client.new(url)`, without the types of the router |
-| Runs in a browser | Runs in a native program |
-| `execution.waitForResult()` on the handle of a trigger | `client.wait_for_result<T>(id)?`, or `<fn>.result` with the outcome of `client.wait` |
-| `signal` | Cancelling the task |
+The `status` is `.None` if the client could not send the request or did not get a complete response. The execution may still have been admitted. Choose the execution ID and use `once`, as `start_export` does, so that the same trigger can be sent again.

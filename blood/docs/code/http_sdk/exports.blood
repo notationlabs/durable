@@ -12,13 +12,8 @@ pub fn start_export(
     durable.TriggerError,
     durable_http.RequestError,
 } {
-    let ack = client.trigger(.{
-        workflow_id: executions.export_report.id(),
-        execution_id: .Some("export:$account_id:$month"),
-        idempotent: true,
-        params: executions.export_report.params(account_id, month),
-    })?
-    ack.execution_id
+    let trigger = executions.export_report.trigger(account_id, month).once("export:$account_id:$month")
+    client.trigger(trigger)?.execution_id
 }
 
 pub fn cancel_export(

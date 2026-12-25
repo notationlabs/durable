@@ -133,7 +133,15 @@ It returns `.Some(true)` if it cleared a divergence, `.Some(false)` if there was
 
 The next delivery replays the execution on the code deployed by then. If that code still diverges, the delivery sets `divergence` again with a new `detected_at`.
 
-BRANCHES1
+### Inside combinators
+
+The steps in the branches of a [combinator](./concurrent-steps.md) finish in a different order on each delivery, so the check before each step does not apply inside a branch. These checks still cover combinators:
+
+- A settled combinator whose branches no longer reach its recorded decision diverges. For example, an `all2` recorded that every branch returned, and a branch now fails.
+- Before the delivery ends, every recorded step must be consumed. An unsettled combinator whose branch step was renamed diverges at that point.
+
+**Detection inside an unsettled combinator happens late.** The check runs only at the end of the delivery, so a new branch step may already have run and been recorded. If `place_order` renames a step inside an `all2` that has not settled, the renamed step runs before the delivery diverges. Gate changes to branches on a [workflow version](#workflow-versions).
+
 ## Workflow versions
 
 A workflow can declare a version on its first parameter. The first step record of each execution keeps the version, and every later delivery exposes the recorded version as `durable.Step.event().workflow_version`, whatever version the current code declares:
@@ -193,7 +201,12 @@ A second `patched` call with the same ID in the same delivery returns the same a
 
 A marker counts as a recorded step. Keep the `patched` call in the code while any execution that recorded the marker can still be delivered. Without the call the marker stays unconsumed, and the execution diverges.
 
-BRANCHES2
+### Patches inside combinators
+
+Inside a branch, whether the execution passed a point depends on how the branches interleave. A `patched` call inside a branch therefore fails the branch with the code `PATCH_IN_COMBINATOR`, and records nothing.
+
+Call `durable.Step.patched` before the combinator and use the result in the branches, or gate the change on `workflow_version`.
+
 ## Type changes
 
 Replay reads a recorded value with the type that the code has now. If the value no longer fits, the delivery diverges with the code `STEP_SCHEMA_CHANGED`. This also happens if a recorded failure is no longer one that the block can raise.
