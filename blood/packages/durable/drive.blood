@@ -2,8 +2,8 @@ namespace durable
 
 // Makes a delivery of a workflow with branches. branch.blood says how the runs work together.
 
-/// Runs a workflow once. `durable.Workflow` writes a layer for each workflow with branches,
-/// because a thread can't take a closure.
+/// Runs a workflow once. `durable.Workflow` writes a layer of it for each workflow, because a
+/// thread can't take a closure.
 pub shareable service Turns {
     fn run(delivery: Delivery) -> Finished
 }

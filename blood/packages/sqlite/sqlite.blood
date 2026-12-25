@@ -51,7 +51,7 @@ priv struct Pool {
 }
 
 /// A database file that several processes can use at once. The file and its folder are
-/// created if they don't exist. `durable` has one connection to it for each `File` layer.
+/// created if they don't exist. Each `File` layer has its own connection.
 pub layer File(path: str, options: Options): durable_db.Connection needs { std.sys.Fs, std.sys.Clock } fails { durable.Infrastructure } {
     let pool: Pool = open_file_pool(path, options)?
     defer close_pool(move pool)
