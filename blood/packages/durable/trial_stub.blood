@@ -1,7 +1,0 @@
-namespace durable
-pub shareable service Explorer { fn x() }
-pub fn trial_delivery(given: str, version: u64) -> Delivery needs { Explorer, Step } { delivery_of("workflow", given) }
-pub fn trial_param<T: std.Json>(delivery: Delivery, name: str, is_option: bool) -> T needs { Step } fails { Stopped } { find_param<T>(delivery.params, name, is_option) ?? fail Stopped {} }
-pub fn delivery_of(workflow_id: str, params: str) -> Delivery {
-    Delivery { workflow_id: workflow_id.clone(), lease: Lease { execution_id: "execution", token: 1, expires_at: std.u64.MAX }, params: params.clone() }
-}

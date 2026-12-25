@@ -1,193 +1,195 @@
 namespace durable
 
-// A new kind of step, written as another part of Durable would write it. It
-// waits for a message until a deadline.
-
-/// Where messages come from.
-priv service Inbox {
-    fn read() -> Option<str> fails { Stopped }
+@derive(Eq, Failure, Sample)
+enum ShopFailure {
+    Declined
+    Busy { retry: Retry = Retry { max_attempts: 2, interval_ms: 100 } }
 }
 
-/// The message has arrived, or it hasn't yet.
-priv layer Inbox.Checked: Inbox needs { Step, Explorer } {
-    fn read() -> Option<str> fails { Stopped } {
-        let record = ask(Question {
-            call: "Inbox.read",
-            takes_effect: false,
-            idempotent: false,
-            outcomes: [
-                Outcome { name: "a message", record: "hello" },
-                Outcome { name: "nothing yet", record: "" },
-            ],
-        })?
-        if record.is_empty() { .None } else { .Some(record) }
-    }
+@derive(Activity)
+service Shop {
+    @durable.Activity(idempotent)
+    fn reserve(item: str) -> u64 fails { ShopFailure }
+    fn charge(pence: u64) fails { ShopFailure }
+    @durable.Activity(idempotent)
+    fn is_packed() -> bool
 }
 
-/// Returns `.None` if the deadline passes first.
-priv fn message_within(ms: u64) -> Option<str> needs { Step, Inbox } fails { Stopped } {
-    let step = match Step.begin("message", "")? {
-        .Settled(result) => return if result.is_empty() { .None } else { .Some(result.clone()) },
-        .Open(step) => step.clone(),
-    }
-    if Inbox.read()? is .Some(message) {
-        Step.settle(step, message)?
-        return .Some(message.clone())
-    }
-    if step.state.is_none() {
-        Step.hold(step, "", .After(ms))?
-    }
-    if !step.is_due() {
-        Step.suspend(step.wake_at)?
-    }
-    Step.settle(step, "")?
-    .None
+@derive(Workflow)
+fn buys(item: str) -> u64 needs { Step, Shop } fails { ShopFailure, RetryableError, WorkflowCancelled, Stopped } {
+    let n = Step.try_run("reserve", ShopFailure.raise) { try Shop.reserve(item) }?
+    Step.delay("think", 500)?
+    Step.poll("packed", .{ max_attempts: 2, interval_ms: 50 }) { Shop.is_packed() }?
+    n
 }
 
-priv fn waits_twice() -> End<u64> needs { Step, Inbox } {
-    try {
-        let first = message_within(100)?
-        let second = message_within(50)?
-        .Done(if first.is_some() { 1 } else { 0 } + if second.is_some() { 1 } else { 0 })
-    } catch { why => end_stopped(why) }
+fn once<R>(path: Path, _end: End<R>) -> Option<str> {
+    if Shop.reserve_count(path) > 1 { .Some("reserved twice") } else if Shop.charge_count(path) > 1 { .Some("charged twice") } else { .None }
 }
 
-priv fn story_of(messages: u64) -> str {
-    provide { Checker, Inbox.Checked } {
-        explore(.{}, { => waits_twice() }, { path, end =>
-            if end is .Done(n) && n == messages { .Some("${path.now} ms") } else { .None }
+fn no_rule<R>(_path: Path, _end: End<R>) -> Option<str> { .None }
+
+test "it proves that an idempotent call takes effect once" {
+    provide { Checker, Shop.Checked } {
+        check(.{}, { => buys.run("tea") }, { path, end =>
+            if end is .Done(_) && Shop.reserve_count(path) == 0 { .Some("done without a reservation") } else { once(path, end) }
         })
-    }.text()
+    }
 }
 
-test "the checker tries a message before the deadline, at the deadline and never" {
-    assert story_of(2) == "0 ms\n  Inbox.read -> a message\n  Inbox.read -> a message"
-    assert story_of(0) == """
-        150 ms
-          Inbox.read -> nothing yet
-          100 ms pass
-          Inbox.read -> nothing yet
-          Inbox.read -> nothing yet
-          50 ms pass
-          Inbox.read -> nothing yet
+fn story(rule: (Path, End<u64>) -> Option<str>) -> str {
+    provide { Checker, Shop.Checked } {
+        explore(CheckOptions { crashes: 0, cancels: false }, { => buys.run("tea") }, rule).text()
+    }
+}
+
+test "it follows delays, retries and polls" {
+    assert story({ path, end => if end is .Done(_) { .Some("done at ${path.now}") } else { .None } }) == """
+        done at 500
+          Shop.reserve "tea" -> 1
+          500 ms pass
+          Shop.is_packed -> true
         """
-    assert story_of(3).starts_with("proved")
+    assert story({ path, end => if end.failed_with<u64, RetryableError>() is .Some(_) { .Some("gave up at ${path.now}") } else { .None } }) == """
+        gave up at 550
+          Shop.reserve "tea" -> 1
+          500 ms pass
+          Shop.is_packed -> false
+          50 ms pass
+          Shop.is_packed -> false
+        """
+    assert story({ path, end => if end.failed_with<u64, ShopFailure>() is .Some(.Busy { .. }) { .Some("busy at ${path.now}") } else { .None } }) == """
+        busy at 100
+          Shop.reserve "tea" -> Busy {"maxAttempts":2,"retryInterval":100}
+          100 ms pass
+          Shop.reserve "tea" -> Busy {"maxAttempts":2,"retryInterval":100}
+        """
 }
 
-/// Asks twice before it records anything.
-priv fn asks_twice() -> End<str> needs { Step, Inbox } {
-    try {
-        match Step.begin("pair", "")? {
-            .Settled(result) => .Done(result.clone()),
-            .Open(step) => {
-                let first = Inbox.read()? ?? "-"
-                let second = Inbox.read()? ?? "-"
-                Step.settle(step, "$first $second")?
-                .Done("$first $second")
-            },
-        }
-    } catch { why => end_stopped(why) }
+@derive(Workflow)
+fn pays(_p: ()) needs { Step, Shop } fails { ShopFailure, WorkflowCancelled, Stopped } {
+    Step.try_run_unit("charge", ShopFailure.raise) { try Shop.charge(100) }?
 }
 
-test "a step can ask more than once before its record" {
-    let text = provide { Checker, Inbox.Checked } {
-        explore(.{}, { => asks_twice() }, { _path, end =>
-            if end is .Done("- hello") { .Some("found") } else { .None }
-        })
-    }.text()
-    assert text == "found\n  Inbox.read -> nothing yet\n  Inbox.read -> a message"
-}
-
-test "the checker finds a workflow that catches Stopped" {
-    let text = provide { Checker, Inbox.Checked } {
-        explore(.{}, { => End.Done(message_within(5) ?? .None) }, { _path, _end => .None })
-    }.text()
-    assert text.starts_with("the workflow caught durable.Stopped")
-}
-
-/// Whether a recorded result makes the execution diverge when it is read.
-priv fn no_longer_fits(result: str) -> bool {
-    provide { Checker } {
-        Trials.begin(Lasting {}, 0, [], .None)
-        Step.start(delivery_of("workflow", "{}"))
-        let read = try {
-            revive_ok<u64>(result)?
-            true
-        } catch { Stopped.Waiting | Stopped.Cancelled => false }
-        let ending = Step.finish(.None)
-        !read && ending is .Diverged(d) && d.code == STEP_SCHEMA_CHANGED
+test "it finds a call that a crash repeats" {
+    provide { Checker, Shop.Checked } {
+        assert explore(.{}, { => pays.run(()) }, { path, end => once(path, end) }).text() == """
+            charged twice
+              Shop.charge 100 -> ok, then the worker dies
+              Shop.charge 100 -> ok
+            """
     }
 }
 
-test "a recorded value that no longer fits its type diverges" {
-    assert !no_longer_fits("ok:12")
-    assert no_longer_fits("ok:\"twelve\"")
-    assert no_longer_fits("Lost:{}")
-    assert no_longer_fits("")
+/// It releases what it has reserved when it is cancelled.
+@derive(Workflow)
+fn holds(_p: ()) needs { Step, Shop } fails { ShopFailure, WorkflowCancelled, Stopped } {
+    let _ = Step.try_run("reserve", ShopFailure.raise) { try Shop.reserve("tea") }?
+    Step.delay("think", 500)?
+    Step.try_run_unit("charge", ShopFailure.raise) { try Shop.charge(100) }?
 }
 
-/// A kind of step can have a type parameter.
-priv fn Step.constant<T: std.Json>(value: T) -> T needs { Step } fails { Stopped } {
-    match Step.begin("constant", "")? {
-        .Settled(result) => revive_ok<T>(result)?,
-        .Open(step) => {
-            Step.settle(step, ok_record<T>(value))?
-            revive_ok<T>(ok_record<T>(value))?
-        },
+test "it cancels before each step" {
+    provide { Checker, Shop.Checked } {
+        assert explore(.{ crashes: 0 }, { => holds.run(()) }, { path, end =>
+            if end is .Cancelled && Shop.reserve_count(path) > Shop.charge_count(path) { .Some("still reserved") } else { .None }
+        }).text() == """
+            still reserved
+              Shop.reserve "tea" -> 1
+              the execution is cancelled
+            """
     }
 }
 
-test "a kind of step can be generic" {
-    provide { Checker } {
-        Trials.begin(Lasting {}, 0, [], .None)
-        Step.start(delivery_of("workflow", "{}"))
-        assert Step.constant(7u64)? == 7 && Step.constant("text")? == "text"
+@derive(Workflow)
+fn strays(_p: ()) -> bool needs { Step, Shop } fails { WorkflowCancelled, Stopped } {
+    let packed = Shop.is_packed()
+    Step.delay("wait", 10)?
+    packed
+}
+
+@derive(Workflow)
+fn swallows(_p: ()) needs { Step } {
+    let _: Option<()> = try Step.delay("wait", 10)
+}
+
+@derive(Workflow)
+fn repeats(_p: ()) needs { Step } fails { WorkflowCancelled, Stopped } {
+    for _ in 0..2 { Step.delay("wait", 10)? }
+}
+
+@derive(Workflow)
+fn wanders(_p: ()) needs { Step } fails { WorkflowCancelled, Stopped } {
+    if Step.now() == 0 { Step.delay("first", 10)? } else { Step.delay("other", 10)? }
+}
+
+test "it finds the mistakes that no workflow may make" {
+    provide { Checker, Shop.Checked } {
+        let options = CheckOptions { cancels: false }
+        assert explore(options, { => strays.run(()) }, { path, end => no_rule(path, end) }).text().starts_with("Shop.is_packed was called outside the block of a step")
+        assert explore(options, { => swallows.run(()) }, { path, end => no_rule(path, end) }).text().starts_with("the workflow caught `durable.Stopped`")
+        assert explore(options, { => repeats.run(()) }, { path, end => no_rule(path, end) }).text().starts_with("Step key \"wait\" is already used")
+        assert explore(options, { => wanders.run(()) }, { path, end => no_rule(path, end) }).text().starts_with("the workflow took another path when it was replayed: Step \"other\" would run, but replay did not reach recorded step \"first\"")
     }
 }
 
-/// Raises the cancellation without one.
-priv fn cancels_itself() -> End<u64> { .Cancelled }
-
-/// Takes the cancellation for a wait that is over.
-priv fn swallows_everything() -> End<u64> needs { Step } {
-    Step.delay(5) ?? ()
-    .Done(1)
+@derive(Workflow)
+fn holds_renamed(_p: ()) needs { Step, Shop } fails { ShopFailure, WorkflowCancelled, Stopped } {
+    let _ = Step.try_run("hold", ShopFailure.raise) { try Shop.reserve("tea") }?
+    Step.delay("think", 500)?
+    Step.try_run_unit("charge", ShopFailure.raise) { try Shop.charge(100) }?
 }
 
-test "the checker finds a workflow that raises a cancellation itself" {
-    let text = provide { Checker } { explore(.{}, { => cancels_itself() }, { _path, _end => .None }) }.text()
-    assert text.starts_with("the workflow raised durable.Stopped.Cancelled, but nobody")
+/// It asks before it charges, but not in an execution that has charged already.
+@derive(Workflow)
+fn holds_patched(_p: ()) needs { Step, Shop } fails { ShopFailure, WorkflowCancelled, Stopped } {
+    let _ = Step.try_run("reserve", ShopFailure.raise) { try Shop.reserve("tea") }?
+    Step.delay("think", 500)?
+    if Step.patched("ask")? {
+        let _ = Step.run("ask") { Shop.is_packed() }?
+    }
+    Step.try_run_unit("charge", ShopFailure.raise) { try Shop.charge(100) }?
 }
 
-test "a catch for everything is found, because it catches the wait too" {
-    let text = provide { Checker } { explore(.{ cancels: false }, { => swallows_everything() }, { _path, _end => .None }) }.text()
-    assert text.starts_with("the workflow caught durable.Stopped.Waiting")
+@derive(Workflow)
+fn holds_changed(_p: ()) needs { Step, Shop } fails { ShopFailure, WorkflowCancelled, Stopped } {
+    let _ = Step.try_run("reserve", ShopFailure.raise) { try Shop.reserve("tea") }?
+    Step.delay("think", 500)?
+    let _ = Step.run("ask") { Shop.is_packed() }?
+    Step.try_run_unit("charge", ShopFailure.raise) { try Shop.charge(100) }?
 }
 
-/// One wait, two calls to an inbox, and nothing to undo.
-priv fn waits_then_reads() -> End<u64> needs { Step, Inbox } {
-    try {
-        Step.delay(5)?
-        let _ = message_within(10)?
-        .Done(1)
-    } catch { why => end_stopped(why) }
+/// The step returns something else.
+@derive(Workflow)
+fn holds_retyped(_p: ()) needs { Step, Shop } fails { ShopFailure, WorkflowCancelled, Stopped } {
+    let _: str = Step.try_run("reserve", ShopFailure.raise) { let n = Shop.reserve("tea") catch { e => return .Err(e) }; .Ok("$n") }?
+    Step.delay("think", 500)?
+    Step.try_run_unit("charge", ShopFailure.raise) { try Shop.charge(100) }?
 }
 
-/// Whether the checker tries a cancellation after `before`.
-priv fn cancels_after(before: str) -> bool {
-    let story = "${before}the execution is cancelled"
-    provide { Checker, Inbox.Checked } {
-        explore(.{ crashes: 0 }, { => waits_then_reads() }, { path, end =>
-            if end is .Cancelled && std.text.join(path.story, "; ") == story { .Some("found") } else { .None }
-        })
-    }.text().starts_with("found")
+@derive(Workflow)
+fn buys_more(item: str, count: u64) -> u64 needs { Step, Shop } fails { ShopFailure, RetryableError, WorkflowCancelled, Stopped } {
+    buys(item)? * count
 }
 
-test "the checker cancels before the first step, in each wait, and between the steps" {
-    assert cancels_after("")
-    assert cancels_after("5 ms pass; ")
-    assert cancels_after("5 ms pass; Inbox.read -> nothing yet; ")
-    // No step is left after these.
-    assert !cancels_after("5 ms pass; Inbox.read -> a message; ")
-    assert !cancels_after("5 ms pass; Inbox.read -> nothing yet; 10 ms pass; Inbox.read -> nothing yet; ")
+test "it checks a deploy" {
+    provide { Checker, Shop.Checked } {
+        let options = CheckOptions { crashes: 0, cancels: false }
+        let renamed = upgrade(options, { => holds.run(()) }, { => holds_renamed.run(()) }, { path, end => no_rule(path, end) }).text()
+        assert renamed.starts_with("the new code doesn't fit the recorded steps: Step \"hold\" would run, but replay did not reach recorded step \"reserve\"")
+        let changed = upgrade(options, { => holds.run(()) }, { => holds_changed.run(()) }, { path, end => no_rule(path, end) }).text()
+        assert changed.starts_with("the new code doesn't fit the recorded steps: Step \"ask\" would run, but replay did not reach recorded step \"charge\"")
+        let retyped = upgrade(options, { => holds.run(()) }, { => holds_retyped.run(()) }, { path, end => no_rule(path, end) }).text()
+        assert retyped.starts_with("the new code doesn't fit the recorded steps: The record of step \"reserve\"")
+        let params = upgrade(options, { => buys.run("tea") }, { => buys_more.run("tea", 2) }, { path, end => no_rule(path, end) }).text()
+        assert params.starts_with("the new code doesn't fit the stored params: The stored param `count`")
+        assert upgrade(.{}, { => holds.run(()) }, { => holds_patched.run(()) }, { path, end => no_rule(path, end) }) is .Proved { .. }
+    }
+}
+
+test "it says when it couldn't look at every path" {
+    provide { Checker, Shop.Checked } {
+        let report = explore(.{ max_calls: 1 }, { => holds.run(()) }, { path, end => no_rule(path, end) })
+        assert report is .Bounded { .. }
+    }
 }
