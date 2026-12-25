@@ -6,7 +6,7 @@ namespace durable
 struct Refused {}
 
 @derive(Activity)
-service Bank {
+shareable service Bank {
     fn pay(card: str) fails { Refused }
     @durable.Activity(idempotent)
     fn hold(card: str) fails { Refused }

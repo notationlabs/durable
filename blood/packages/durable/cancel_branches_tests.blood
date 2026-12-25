@@ -7,7 +7,7 @@ namespace durable
 struct Declined {}
 
 @derive(Activity)
-service Deed {
+shareable service Deed {
     @durable.Activity(idempotent)
     fn act(name: str)
 }
