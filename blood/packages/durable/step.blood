@@ -234,7 +234,8 @@ fn Replay.end(mut r: Replay, why: Ending) fails { Stopped } {
 
 /// Raises `Stopped` again if the workflow caught it.
 fn Replay.assert_running(r: Replay) fails { Stopped } {
-    if r.ended.is_some() || r.run.frames[r.run.top()].waits.is_some() {
+    let top = r.run.top()
+    if r.ended.is_some() || r.run.frames[top].waits.is_some() || r.run.frames[top].is_broken {
         fail Stopped {}
     }
 }
@@ -393,10 +394,10 @@ fn Replay.want(mut r: Replay, now: u64, step: OpenStep) fails { Stopped } {
         r.wait(.Until(.Some(at)))?
     }
     let is_known = r.flying.any({ c => c.key == step.key }) || r.wanted.any({ c => c.key == step.key })
-    if !is_known {
-        r.wanted.push(Call { key: step.key.clone(), kind: step.kind.clone(), number: 0, path: r.path() })
-    }
     let top = r.run.top()
+    if !is_known {
+        r.add_wanted(Call { number: 0, key: step.key.clone(), kind: step.kind.clone(), path: r.path(), depth: r.run.frames[top].trail.depth })
+    }
     r.run.frames[top].looks = step.unfinished is .Some(.Wait { .. })
     r.wait(.Call)?
 }
@@ -445,9 +446,16 @@ fn Replay.suspend(mut r: Replay, wake_at: Option<u64>) fails { Stopped } {
 fn Replay.patch(mut r: Replay, now: u64, id: str) -> Option<bool> fails { Stopped } {
     r.assert_running()?
     let key = "$PATCH_PREFIX$id"
-    if r.run.top() > 0 {
+    let top = r.run.top()
+    if top > 0 {
         // Whether a branch gets here before the others are done differs between deliveries.
-        r.end(.Broken(patch_in_branch(id, key)))?
+        if r.limit(key) is .Before {
+            r.wait(.Stopped)?
+        }
+        r.run.frames[top].trail.reached.push(Reached { depth: r.run.frames[top].trail.depth, key: key.clone() })
+        r.run.frames[top].trail.error = .Some(patch_in_branch(id, key).encode())
+        r.run.frames[top].is_broken = true
+        fail Stopped {}
     }
     if r.patches.lookup(key) is .Some(answer) {
         return .Some(answer)
@@ -472,7 +480,11 @@ fn Replay.ending(r: Replay) -> Ending {
         return why.clone()
     }
     match r.run.frames[0].waits {
-        .None => .Ran,
+        .None => if r.run.frames[0].is_broken {
+            .Broken(Thrown.decode(r.run.frames[0].trail.error ?? "") ?? Thrown.new("Error", "a branch failed"))
+        } else {
+            .Ran
+        },
         .Some(.Until(at)) => .Waiting(at),
         .Some(_) => .Aborted("the delivery ended, but a branch can't go on"),
     }

@@ -72,7 +72,7 @@ pub fn decision_response(d: Decision) -> str {
 }
 
 priv fn stopping_response(name: str, index: u64, d: Decision) -> str {
-    "{\"decision\":\"$name\",\"held\":${std.json.encode(d.held)},\"index\":$index,\"keys\":${std.json.encode(d.keys)},\"type\":\"branches-decision\"}"
+    "{\"decision\":\"$name\",\"index\":$index,\"held\":${std.json.encode(d.held)},\"keys\":${std.json.encode(d.keys)},\"type\":\"branches-decision\"}"
 }
 
 priv fn parse_decision(record: std.json.Cursor) -> Decision fails { std.json.Bad } {
@@ -133,6 +133,7 @@ struct Branch {
     priv looks: bool = false
     priv end: Trail = Trail {}
     priv held: Vec<str> = []
+    priv is_broken: bool = false
 }
 
 /// What a branch has gone through in a run.
@@ -365,6 +366,9 @@ pub struct Call {
     pub kind: str
     /// The branches around it, from the outermost.
     pub path: Vec<Place>
+    /// How many steps the branch has behind it. The calls with the fewest are made first, which
+    /// is about the order of TypeScript.
+    pub depth: u64
 }
 
 /// Whether the step changes only what it records, apart from its block. Others can register
@@ -401,6 +405,8 @@ struct Opened {
     priv chosen: Set<u64> = Set.new()
     priv known: u64 = 0
     priv nodes: u64 = 0
+    /// The branches that returned in this run, so that others can have their values.
+    priv returned: Set<u64> = Set.new()
     /// Whether a node raised, so that the later ones aren't declared.
     priv was_cut: bool = false
     /// Whether the graph asked for the value of a node that has none.
@@ -416,6 +422,8 @@ struct Frame {
     priv at: Option<str> = .None
     priv held_inside: Vec<str> = []
     priv waits: Option<Wait> = .None
+    /// The branch raised a failure that its workflow can't declare.
+    priv is_broken: bool = false
     priv looks: bool = false
 }
 
@@ -678,6 +686,13 @@ fn Replay.enter_branch(mut r: Replay, branch: u64) -> bool {
     if !(r.run.opened[last].mode is .Looks) && !r.groups[group].can_start(branch) {
         return false
     }
+    if !r.groups[group].branches[branch].after.all({ i => r.run.opened[last].returned.contains(i) }) {
+        // The next run enters them as well.
+        if is_main {
+            r.groups[group].branches[branch].has_news = true
+        }
+        return false
+    }
     r.run.opened[last].branch = .Some(branch)
     r.run.opened[last].entered += 1
     let top = r.run.top()
@@ -708,7 +723,11 @@ fn Replay.leave_branch(mut r: Replay, has_raised: bool) {
     let last = r.run.opened.len() - 1
     let branch = r.run.opened[last].branch ?? return
     r.run.opened[last].branch = .None
-    if has_raised { r.run.opened[last].was_cut = true }
+    if has_raised {
+        r.run.opened[last].was_cut = true
+    } else {
+        let _ = r.run.opened[last].returned.insert(branch)
+    }
     if r.run.call.is_some() {
         return
     }
@@ -720,6 +739,7 @@ fn Replay.leave_branch(mut r: Replay, has_raised: bool) {
         if frame.at is .Some(key) { held.push(key.clone()) }
         held.append_cloned(frame.held_inside)
     }
+    r.groups[group].branches[branch].is_broken = frame.is_broken
     r.groups[group].branches[branch].status = status
     r.groups[group].branches[branch].looks = frame.looks
     r.groups[group].branches[branch].held = held
@@ -819,6 +839,9 @@ fn Replay.leave_group(mut r: Replay, group: u64) {
     r.passed(key, response)
     let top = r.run.top()
     r.run.frames[top].held_inside = []
+    if r.groups[group].decision is .Some(d) && d.verdict is .Rejected { index } {
+        r.run.frames[top].is_broken = r.groups[group].branches[index].is_broken
+    }
 }
 
 /// Adds what the branches went through to the branch around the step.
@@ -870,6 +893,13 @@ fn Replay.close_raising(mut r: Replay, now: u64, group: u64, verdict: Verdict) -
     r.groups[group].is_complete = true
     r.repeat()?
     .Stops
+}
+
+/// Adds a call in the order in which they are made.
+fn Replay.add_wanted(mut r: Replay, move call: Call) {
+    let place = r.wanted.len()
+    while place > 0 && r.wanted[place - 1].depth > call.depth { place -= 1 }
+    let _ = try r.wanted.insert(place, move call)
 }
 
 /// Forgets the steps in `key` that haven't started.
