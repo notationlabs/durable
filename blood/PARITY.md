@@ -1,6 +1,6 @@
 # Parity with TypeScript
 
-Only the parts under "What is rebuilt" in [PLAN.md](PLAN.md#what-is-rebuilt) work now, which includes the section on steps. The other sections describe the design before the steps had keys.
+Only the parts under "What is rebuilt" in [PLAN.md](PLAN.md#what-is-rebuilt) work now, which includes the sections on steps, effects, stores, children and cancellation. The other sections describe the design before the steps had keys.
 
 ## Steps
 
@@ -29,7 +29,7 @@ Only the parts under "What is rebuilt" in [PLAN.md](PLAN.md#what-is-rebuilt) wor
 | `NONDETERMINISTIC_REPLAY` | The same | Works. `clearDivergence` belongs to the runtime |
 | `PATCH_IN_COMBINATOR` | The same code, but it parks the execution | Works |
 | Step keys | The same keys | Works. An empty or repeated key fails the execution. There are no steps without a key |
-| The SQLite file | The same tables and records | Works in both directions for the steps in this table. See `probes/interop` |
+| The SQLite file | The same tables and records | Works in both directions for these steps, and for stores, effects and children. See `probes/interop` |
 | `handOverAfter` of the Cloudflare runtime | None | Missing. A delivery runs until the workflow waits or ends |
 
 ## Concurrency
@@ -56,19 +56,15 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 
 | TypeScript | Blood | Status |
 |---|---|---|
-| `step.effect(key, { .. })` | `@durable.Activity(effect: "acme:charge:{order}", ..)` on the operation. The workflow only calls it | Works |
-| `effectId` | The text in `effect`, with arguments in braces. The real layer gets it from `Payments.charge_id(..)` | Works |
-| `operation` | The name of the operation, or `operation: ".."` | Works |
-| `input` | All of the arguments | Works |
-| `lookup` | Another operation of the service, named by `lookup:`. It returns the result, or raises a failure from `fails_on`, `durable.NotMade` or `durable.OutcomeUnknown`. Any other failure means that the outcome isn't known | Works |
-| `perform` | The operation itself | Works |
-| `retryIn`, `maxAttempts` | `interval`, `attempts` | Works |
-| `failsOn` | `fails_on: "Declined, Expired"`, by the name of the failure | Works. It can't look at a value in the failure |
-| `EFFECT_OUTCOME_UNKNOWN`, `EFFECT_REQUEST_MISMATCH` | The failures `durable.OutcomeUnknown` and `durable.RequestMismatch` | Works |
-| `INVALID_EFFECT_REQUEST` | The code doesn't compile | Not needed |
-| `EffectClient` | The service `durable.Effects`, with the layer `durable.Effects.Stored` | Works |
-| `getEffect`, conflict reports | `durable.Effects.read_effect(id)` | Works |
-| No lookup or payment after a lost lease | None | Missing. See the findings in PLAN.md |
+| `step.effect(key, { .. })` | `durable.Step.effect(key, request, lookup, perform)?`, `try_effect` if the operation can fail, and `effect_unit` if it returns nothing | Works |
+| `effectId`, `operation`, `input`, `retryIn`, `maxAttempts` | The fields of `durable.EffectRequest`. `input` is a struct | Works |
+| `lookup` | A closure that returns `durable.Found` | Works. `Unknown` stands for an error that is thrown |
+| `perform` | A closure that returns `durable.Performed` | Works. `Unknown` stands for an error that isn't in `failsOn` |
+| `failsOn` | `Performed.Failed(failure)` | Works |
+| `WorkflowEffectError` | `durable.EffectError` | Works, with the same codes |
+| `EffectClient` | The service `durable.EffectSteps` | Works |
+| `getEffect`, conflict reports | `durable.Effects.read(id)` | Works |
+| No lookup or payment after a lost lease | The same | Works |
 | No equivalent | `durable.check` tries crashes, unknown outcomes, a lookup that is behind, and a worker that is overtaken | Works |
 
 ## Stores
@@ -80,17 +76,18 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 | `step.store(definition, { id })` | `durable.Step.store<Conversation>(id)` | Works |
 | `step.store(definition)` | `durable.Step.own_store<Conversation>()` | Works |
 | `get`, `select` | The same | Works |
-| `update` | `update`, or `update_returning` for a value | Works. It doesn't return the state or the versions |
+| `update` | `update`, or `update_and_get` for the new state and the versions | Works |
 | `updateFrom`, `deleteFrom` | `update_from`, `delete_from` | Works. A conflict is the failure `StoreChanged` |
 | `when` | `when` for a condition, `when_some` for a value | Works |
 | `when` with a `deadline` | `when_by`, `when_some_by`, with `.After(ms)` or `.At(time)` | Works |
 | `take(key, selector, claim)` | `take`, with one closure that selects and claims | Works |
-| Path tracking | Each change of a store wakes its waiters | Different. The workflow looks again and waits on |
+| Path tracking | A workflow in Blood waits for each change of the store | Different. It looks again and waits on. Waiters from TypeScript are woken as in TypeScript |
+| An updater or selector that throws | `try_update`, `try_select`, `try_take` and others | Works |
 | `runtime.stores.store(definition, id)` | `durable.Stores.store<Conversation>(id)` | Works |
 | `RuntimeStore.get`, `update`, `updateFrom`, `deleteFrom` | `get`, `update`, `update_from`, `delete_from` | Works. A closure can raise a failure |
 | `listStores`, `deleteStore` | `durable.Stores.list<T>()`, `durable.Stores.delete<T>(id)` | Works |
 | `StoreValidationError`, `WorkflowValueError` | The type of the state | Not needed |
-| `Date`, `Map` and `Set` in a state | `u64` for a time, `Map`, and a `Vec` instead of a `Set` | Different. `Set` has no `std.Json` |
+| `Date`, `Map`, `Set` and `bigint` in a state | `durable.Date` and the other types in `values.blood` | Works |
 | `deleteExecutionData` | None | Not needed. `Pruning.prune` deletes the data in the write that makes the tombstone |
 
 ## Checking
@@ -137,32 +134,28 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 | TypeScript | Blood | Status |
 |---|---|---|
 | A workflow that others can start | `@derive(durable.Workflow, durable.Child)` | Works |
-| `step.call(key, { workflowId, params })` | `ship_order.call(order)?` | Works, as two steps |
-| `step.start` | `ship_order.start(order)?`, which returns the execution ID | Works |
-| `{ detached: true }` | `ship_order.start_detached(order)?` | Works. Join it to wait for its result |
-| `step.join(key, executionId)` | `ship_order.join(id)?` | Works for any execution of the workflow |
-| `{ deadline }`, `TimedJoinResult` | `ship_order.call_within(ms, order)?`, `ship_order.join_within(id, ms)?` | Works. The deadline is a duration, and the result is an `Option` |
+| `step.call(key, { workflowId, params })` | `ship_order.call(key, ship_order.child(order))?`, or `durable.Step.call_child<T>(key, request)?` for a workflow in TypeScript | Works |
+| `step.start` | `ship_order.start(key, ship_order.child(order))?`, which returns the execution ID, or `Step.start_child` | Works |
+| `{ detached: true }` | `ship_order.child(order).as_detached()` | Works |
+| `step.join(key, executionId)` | `ship_order.join(key, id)?`, or `Step.join<T>(key, id)?` | Works |
+| `{ deadline }`, `TimedJoinResult` | `call_by(key, deadline, child)?`, `join_by(key, deadline, id)?` | Works. The result is an `Option` |
 | `err.cause` of `JOINED_EXECUTION_FAILED` | The failures in the child's `fails` | Works |
-| `JOINED_EXECUTION_FAILED`, for a failure that isn't declared | `JoinError.Failed` | Works |
-| `JOINED_EXECUTION_CANCELLED`, `JOIN_TARGET_NOT_FOUND`, `JOIN_SELF` | `JoinError.Cancelled`, `.NotFound`, `.Itself` | Works |
-| `JOIN_TARGET_PRUNED` | `JoinError.Pruned` | Works, and the checker tries it |
-| `INVALID_START_PARAMETERS` | The arguments of the function | Not needed |
-| `START_REQUEST_MISMATCH` | The same code, but it parks the execution | Works |
+| `WorkflowStartError`, `WorkflowJoinError` | `durable.ChildError` | Works, with the same codes |
 | The parent in an execution view | `Execution.parent` | Works |
-| No equivalent | The checker tries each result and failure of a child, a cancelled child, and one that takes too long | Works |
+| No equivalent | The checker tries each result and failure of a child, a cancelled child, a pruned one, and one that takes too long | Works |
 
 ## Cancellation
 
 | TypeScript | Blood | Status |
 |---|---|---|
 | `sdk.cancel(id, { reason, force })` | `durable.Executions.cancel(id, .{ reason, force })` | Works |
-| `WorkflowCancelledError` in a workflow | `durable.Stopped.Cancelled` | Works |
-| `err.reason`, `err.source` | `durable.Step.cancellation()` | Works |
+| `WorkflowCancelledError` in a workflow | `durable.WorkflowCancelled` | Works |
+| `err.reason`, `err.source` | The fields `reason` and `source` | Works |
 | Cleanup steps that wait or retry | The same | Works |
-| Propagation to children, `source` | The same | Works |
+| Propagation to children, `source` | The same | Works. A worker whose execution was cancelled by force can't start a child, and in TypeScript it can |
 | `execution.cancellation` | The same | Works |
 | `WorkflowCancelledError` from a wait helper | `RunOutcome.Cancelled` and `NoResult.Cancelled`, with the reason and the source | Works |
-| Cancellation inside `step.all`, `step.race`, `step.dag` | The same | Works. Each branch cleans up, and then the combinator raises the cancellation |
+| Cancellation inside `step.all`, `step.race`, `step.dag` | The same | Not ported yet. Each branch cleans up, and then the combinator raises the cancellation |
 | No equivalent | The checker cancels at every step, also after a call that wasn't recorded | Works |
 | No equivalent | The model of the lease protocol also cancels, with and without force | Works |
 

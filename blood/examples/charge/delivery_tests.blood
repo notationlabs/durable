@@ -23,36 +23,34 @@ priv fn Books.accept(mut b: Books, effect_id: str) -> str {
     b.charges.lookup(effect_id) ?? ""
 }
 
-priv layer Provider(books: view std.sync.Shared<std.sync.Mutex<Books>>): Payments needs { durable.Step } {
-    fn charge(order: str, pence: u64) -> str fails { Declined, durable.OutcomeUnknown, durable.Stopped } {
-        let id = Payments.charge_id(order, pence)
+priv layer Payments.Scripted(books: view std.sync.Shared<std.sync.Mutex<Books>>): Payments needs { durable.Step } {
+    fn charge(effect_id: str, _order: str, _pence: u64) -> durable.Performed<str, Declined> {
         let (answer, charge) = std.sync.Shared.with_mutex(books) { mut b =>
             let answer = b.answer("charge", "works")
             let is_made = answer == "works" || answer == "times out" || answer == "dies after"
-            (answer, if is_made { b.accept(id) } else { "" })
+            (answer, if is_made { b.accept(effect_id) } else { "" })
         }
         match answer {
-            "declines" => fail Declined { reason: "no funds" },
-            "times out" | "is down" => fail durable.OutcomeUnknown {},
-            "dies after" | "dies before" => durable.Step.abort("the worker died")?,
-            _ => (),
+            "declines" => .Failed(Declined { reason: "no funds" }),
+            "works" => .Settled(charge),
+            "dies after" | "dies before" => {
+                die()
+                .Unknown
+            },
+            _ => .Unknown,
         }
-        charge
     }
 
-    fn find_charge(effect_id: str) -> str fails { durable.NotMade, durable.OutcomeUnknown } {
+    fn find_charge(effect_id: str) -> durable.Found<str, Declined> {
         let (answer, found) = std.sync.Shared.with_mutex(books) { mut b => (b.answer("find", "works"), b.charges.lookup(effect_id)) }
-        if answer == "is down" {
-            fail durable.OutcomeUnknown {}
-        }
-        found ?? fail durable.NotMade {}
+        if answer == "is down" { return .Unknown }
+        if found is .Some(charge) { .Settled(charge.clone()) } else { .NotFound }
     }
 }
 
-priv layer Workflows: durable.Router needs { durable.Step, Payments } {
-    fn deliver(delivery: durable.Delivery) -> durable.RunOutcome fails { durable.LeaseLost, durable.Infrastructure } {
-        charge_order.deliver(delivery)?
-    }
+/// Ends the delivery as if the worker had died, so that nothing more is recorded.
+priv fn die() needs { durable.Step } {
+    let _ = try durable.Step.wrote(.Some(.Aborted("the worker died")))
 }
 
 /// Runs one execution for each of `amounts`, all for the same order. A second
@@ -61,7 +59,7 @@ priv layer Workflows: durable.Router needs { durable.Step, Payments } {
 priv fn play(amounts: Vec<u64>) -> str needs { durable.Executions, durable.Leases, durable.Router, durable.Clock.Control, std.Log } fails { durable.ExecutionPruned, durable.Infrastructure, durable.TriggerError } {
     for i in 0..amounts.len() {
         let _ = durable.Executions.trigger(durable.Trigger {
-            workflow_id: "charge",
+            workflow_id: charge_order.id(),
             params: charge_order.params("42", amounts[i]),
             execution_id: .Some("$i"),
         })?
@@ -132,7 +130,7 @@ priv fn cases() -> Vec<Case> {
             charges: 0,
         },
         Case { name: "executions with the same effect ID share the payment", amounts: [1200, 1200], ends: "$PAID $PAID after 0 s", calls: "charge" },
-        Case { name: "another amount is refused before any call", amounts: [1200, 1300], ends: "$PAID RequestMismatch after 0 s", calls: "charge" },
+        Case { name: "another amount is refused before any call", amounts: [1200, 1300], ends: "$PAID WorkflowEffectError after 0 s", calls: "charge" },
     ]
 }
 
@@ -142,17 +140,10 @@ test "a payment is looked up before it is made again" {
         let books = std.sync.Shared.new_mutex<Books>(Books { script: c.script.clone() })
         defer std.sync.Shared.release_mutex(move books)
         let ends = provide {
-            std.sys.Clock.Fixed,
-            std.sys.Random.Fixed,
-            std.Log.Null,
             durable_sqlite.Memory,
-            durable.Clock.Manual,
-            durable.Stored,
-            durable.Effects.Stored,
-            durable.Step.Live,
-            Provider(books),
-            Payments.Recorded,
-            Workflows,
+            durable.TestWorker,
+            Payments.Scripted(books),
+            charge_order.Route,
         } {
             play(c.amounts)?
         }

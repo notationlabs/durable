@@ -11,15 +11,15 @@ priv layer Assistant.Fake: Assistant needs { durable.Stores } {
 }
 
 priv fn open_again() needs { durable.Stores } fails { durable.Infrastructure } {
-    durable.Stores.store<Conversation>("busy").update { mut state => state.is_open = true }?
+    durable.Stores.store<Conversation>("busy").update { mut state => state.status = .Open }?
 }
 
 priv bundle Runtime = {
     durable_sqlite.Memory,
     durable.TestWorker,
     Assistant.Fake,
-    Assistant.Recorded,
     append_message.Route,
+    read_conversation.Route,
     record_entry.Route,
     close_conversation.Route,
 }
@@ -35,7 +35,8 @@ test "executions share a conversation" {
     provide { Runtime } {
         assert append_message.result(run(append_message.trigger("7", "hello"))?)? == 1
         assert append_message.result(run(append_message.trigger("7", "again"))?)? == 2
-        assert durable.Stores.store<Conversation>("7").get()?.state.messages[0].text == "hello"
+        let read = read_conversation.result(run(read_conversation.trigger("7"))?)?
+        assert read.version == 2 && read.message is .Some(message) && message.text == "again"
     }
 }
 
@@ -52,11 +53,11 @@ test "a conversation is closed only if nobody has written since the snapshot" {
         let _ = run(append_message.trigger("7", "hello"))?
         assert close_conversation.result(run(close_conversation.trigger("7"))?)?
         let closed = durable.Stores.store<Conversation>("7").get()?
-        assert !closed.state.is_open && closed.state.messages[1].text == "1 messages"
+        assert closed.state.status == .Closed && closed.state.messages[1].text == "1 messages"
 
         let _ = run(append_message.trigger("busy", "busy"))?
         assert !close_conversation.result(run(close_conversation.trigger("busy"))?)?
-        assert durable.Stores.store<Conversation>("busy").get()?.state.is_open
+        assert durable.Stores.store<Conversation>("busy").get()?.state.status == .Open
     }
 }
 

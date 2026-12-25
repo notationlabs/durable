@@ -155,7 +155,7 @@ pub fn Step.delay(key: str, ms: u64) needs { Step } fails { WorkflowCancelled, S
             if step.unfinished is .Some(.Delay { wake_at, .. }) {
                 return Step.suspend(.Some(wake_at))?
             }
-            let wake_at = Step.now() + ms
+            let wake_at = Deadline.After(ms).time(Step.now())
             if ms == 0 {
                 return Step.settle(step, passed_response(wake_at))?
             }
@@ -179,7 +179,7 @@ priv fn settle_failure<F: Failure>(step: OpenStep, failure: F) -> F needs { Step
     let error = failure.to_thrown().encode()
     let retry = failure.retry()
     if retry is .Some(policy) && policy.max_attempts > step.attempt + 1 {
-        let wake_at = Step.now() + policy.interval_ms
+        let wake_at = Deadline.After(policy.interval_ms).time(Step.now())
         Step.hold(step, error_response(error, retry, .Some(wake_at)), .Some(wake_at))?
     }
     Step.settle(step, error_response(error, retry, .None))?

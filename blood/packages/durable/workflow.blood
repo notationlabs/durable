@@ -50,6 +50,11 @@ pub fn end_cancelled<R>() -> End<R> { .Cancelled }
 ///   what the workflow does. Everything else that can go wrong is a `NotCompleted`.
 /// - `<fn>.id` is the ID of the workflow.
 /// - `<fn>.params` turns the arguments into the `params` of a trigger.
+/// - `<fn>.child` turns the arguments into a [[durable.ChildRequest]], with which another
+///   workflow starts this one. See [[durable.Child]].
+/// - `<fn>.start_count(path)` is for the rules of the checker. It counts the children of this
+///   workflow that were started, and `<fn>.completed_count(path)` those that returned a
+///   result to a parent that started them.
 /// - `<fn>.result` turns the outcome of an execution into what the workflow
 ///   returned, or raises its failure.
 /// - `<fn>.deliver` makes a delivery for a worker.
@@ -83,6 +88,9 @@ pub fn end_cancelled<R>() -> End<R> { .Cancelled }
         "fn {T}.params",
         "fn {T}.result",
         "fn {T}.id",
+        "fn {T}.child",
+        "fn {T}.start_count",
+        "fn {T}.completed_count",
         "fn {T}.trigger",
         "fn {T}.trigger_and_wait",
         "layer {T}.Route",
@@ -126,6 +134,10 @@ pub fn end_cancelled<R>() -> End<R> { .Cancelled }
         and_workflow,
         Trigger,
         trigger_of,
+        ChildRequest,
+        child_request,
+        Path,
+        count,
         Executions,
         completed_outcome,
         completed_failure,
@@ -143,7 +155,7 @@ pub struct WorkflowAttrs {
 }
 
 /// The services of Durable that a workflow can't use, because their calls aren't recorded.
-priv const OUTSIDE_SERVICES: [str; 5] = ["durable.Clock", "durable.Executions", "durable.Heap", "durable.Leases", "durable.Stores"]
+priv const OUTSIDE_SERVICES: [str; 6] = ["durable.Clock", "durable.Effects", "durable.Executions", "durable.Heap", "durable.Leases", "durable.Stores"]
 
 pub fn derive_workflow(s: std.meta.Schema) -> std.meta.DerivePlan {
     try { workflow_items(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
@@ -304,6 +316,15 @@ priv fn workflow_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         param.attrs = []
         taken.push(move param)
     }
+    let child = generic_call(s, mut b, "durable.child_request", [], [id, object])?
+    let child_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.ChildRequest")?)
+    let path_param = read_param("path", std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.Path")?))
+    let count_ty = std.meta.u64_ty(mut b)
+    let first = std.meta.param(mut b, 0)
+    let start_call = std.meta.str_lit(mut b, "start ${shape.id}")
+    let join_call = std.meta.str_lit(mut b, "join ${shape.id}")
+    let start_count = generic_call(s, mut b, "durable.count", [], [first, start_call])?
+    let completed_count = generic_call(s, mut b, "durable.count", [], [first, join_call])?
     let borrowed: Vec<std.meta.ParamSig> = [read_param(p.name, p.ty) for p in sig.params]
     let trigger_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.Trigger")?)
     let owned_id = generic_call(s, mut b, "durable.own", [], [id])?
@@ -315,6 +336,9 @@ priv fn workflow_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         function("${info.name}.params", borrowed, str_ty, [], object),
         function("${info.name}.result", [read_param("outcome", outcome_ty)], ret, [], result),
         function("${info.name}.id", [], str_ty, [], owned_id),
+        function("${info.name}.child", borrowed, child_ty, [], child),
+        function("${info.name}.start_count", [path_param.clone()], count_ty, [], start_count),
+        function("${info.name}.completed_count", [path_param.clone()], count_ty, [], completed_count),
         function("${info.name}.trigger", borrowed, trigger_ty, [], trigger),
         function("${info.name}.trigger_and_wait", borrowed, ret, wait_needs, completed),
         route,

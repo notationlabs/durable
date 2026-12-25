@@ -2,12 +2,12 @@ namespace introduction
 
 @derive(durable.Workflow)
 pub fn expense(
-    expense_id: str,
+    @durable.Workflow(name: "expenseId") expense_id: str,
     email: str,
-) needs { Email, durable.Step, durable.StoreSteps } fails { durable.Stopped } {
+) needs { Email, durable.Step, durable.StoreSteps } fails { durable.WorkflowCancelled, durable.Stopped } {
     let approval = durable.Step.store<Approval>(expense_id)
 
-    approval.when { state => state.approved }?
+    approval.when("approved") { state => state.approved }?
 
-    Email.send(email, "Expense approved")?
+    durable.Step.run_unit("send-email") { Email.send(email, "Expense approved") }?
 }

@@ -109,6 +109,13 @@ pub fn Thrown.field<T: std.Json>(t: Thrown, name: str) -> Option<T> {
     try field_of<T>(t, name)
 }
 
+/// The error that led to this one, if it came from a record.
+pub fn Thrown.cause(t: Thrown) -> Option<Thrown> {
+    let record = t.record ?? return .None
+    let cause: Option<Thrown> = try { .Some(Thrown.decode(raw_text(std.json.Cursor.new(std.bytes.of_str(record)).field("cause")?)?)?) } catch { std.json.Bad { .. } => .None }
+    cause
+}
+
 impl std.Show for Thrown {
     fn show(x: Thrown, mut out: str) {
         out.push(x.name)

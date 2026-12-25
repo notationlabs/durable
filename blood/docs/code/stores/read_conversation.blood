@@ -1,0 +1,19 @@
+namespace stores
+
+@derive(Eq, std.Json)
+pub struct LastMessage {
+    /// How often the conversation has changed.
+    pub version: u64
+    pub message: Option<Message>
+}
+
+@derive(durable.Workflow)
+pub fn read_conversation(
+    @durable.Workflow(name: "conversationId") conversation_id: str,
+) -> LastMessage needs { durable.Step, durable.StoreSteps } fails { durable.WorkflowCancelled, durable.Stopped } {
+    let conversation = durable.Step.store<Conversation>(conversation_id)
+
+    let snapshot = conversation.get("load")?
+    let message = conversation.select("last-message") { state => (try state.messages.get(state.messages.len() - 1)).ok() }?
+    LastMessage { version: snapshot.version, message }
+}

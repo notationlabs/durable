@@ -1,0 +1,19 @@
+namespace durable
+
+// What the checker keeps of the parts of the runtime that aren't step records.
+
+/// The state outside the steps on a path of the checker.
+@derive(Eq, std.Json)
+pub struct World {
+    pub stores: Vec<KeptStore> = []
+    /// How many stores were ever made.
+    pub made: u64 = 0
+    /// The numbers of the events of `Outside` that have happened.
+    pub happened: Vec<u64> = []
+    pub effects: Vec<KeptEffect> = []
+    /// The effect whose `lookup` or `perform` is running.
+    pub calling: Option<str> = .None
+    pub children: Vec<KeptChild> = []
+    /// How the executions that steps have waited for ended.
+    pub ends: Vec<KeptEnd> = []
+}

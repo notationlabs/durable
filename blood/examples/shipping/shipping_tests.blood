@@ -1,7 +1,7 @@
 namespace shipping
 
 test "an order that can't be shipped is cancelled" {
-    provide { durable.Checker, Orders.Checked } {
+    provide { durable.Checker, Orders.Checked, durable.Children.Checked } {
         durable.check(.{}, { => place_order.run("42") }, { path, end =>
             if end is .Done(.None) && Orders.cancel_count(path) != 1 {
                 .Some("didn't cancel the order")
@@ -18,7 +18,7 @@ test "an order that can't be shipped is cancelled" {
 
 /// The first path on which the order gets to the end that `is_it` describes.
 priv fn story(is_it: (durable.Path, durable.End<Option<str>>) -> bool) -> str {
-    provide { durable.Checker, Orders.Checked } {
+    provide { durable.Checker, Orders.Checked, durable.Children.Checked } {
         durable.explore(.{ crashes: 0, cancels: false }, { => place_order_with_deadline.run("42") }, { path, end =>
             if is_it(path, end) { .Some("found") } else { .None }
         })
@@ -29,28 +29,28 @@ test "the checker tries each way in which a child can turn out" {
     assert story({ _path, end => end is .Done(.Some(_)) }) == """
         found
           start ship-order {"order":"42"} -> ok
-          join ship-order 0 -> "example"
+          join ship-order ship -> "example"
         """
-    assert story({ _path, end => end is .Failed("Lost") }) == """
+    assert story({ _path, end => end.failed_with<Option<str>, Lost>().is_some() }) == """
         found
           start ship-order {"order":"42"} -> ok
-          join ship-order 0 -> Lost:{}
+          join ship-order ship -> Lost
         """
     assert story({ path, end => end is .Done(.None) && path.now == 3 * DAY }) == """
         found
           start ship-order {"order":"42"} -> ok
-          join ship-order 0 -> it still runs
+          join ship-order ship -> it still runs
           259200000 ms pass
-          join ship-order 0 -> it still runs
+          join ship-order ship -> it still runs
           Orders.send_delay_notice "42" -> ok
         """
-    assert story({ path, end => end is .Failed("JoinError") && path.now == 0 }).contains("it reaches the delivery limit")
+    assert story({ path, end => end.failed_with<Option<str>, durable.ChildError>().is_some() && path.now == 0 }).contains("it reaches the delivery limit")
     // The child is looked at before the clock.
-    assert story({ path, end => end is .Done(.Some(_)) && path.now > 0 }).ends_with("259200000 ms pass\n  join ship-order 0 -> \"example\"")
+    assert story({ path, end => end is .Done(.Some(_)) && path.now > 0 }).ends_with("259200000 ms pass\n  join ship-order ship -> \"example\"")
 }
 
 test "a wait without a deadline goes on when the child ends" {
-    let text = provide { durable.Checker, Orders.Checked } {
+    let text = provide { durable.Checker, Orders.Checked, durable.Children.Checked } {
         durable.explore(.{ crashes: 0, cancels: false }, { => place_order.run("42") }, { path, end =>
             if end is .Done(.Some(_)) && path.effects.len() == 3 { .Some("found") } else { .None }
         })
@@ -58,24 +58,24 @@ test "a wait without a deadline goes on when the child ends" {
     assert text == """
         found
           start ship-order {"order":"42"} -> ok
-          join ship-order 0 -> it still runs
-          join ship-order 0 -> "example"
+          join ship-order ship -> it still runs
+          join ship-order ship -> "example"
         """
 }
 
 /// Waits for a shipment that it didn't start.
 @derive(durable.Workflow)
-priv fn waits_for_any(id: str) -> str needs { durable.Step, durable.Children } fails { Lost, Refused, durable.JoinError, durable.Stopped } {
-    ship_order.join(id)?
+priv fn waits_for_any(id: str) -> str needs { durable.Step, durable.Children } fails { Lost, Refused, durable.ChildError, durable.WorkflowCancelled, durable.Stopped } {
+    ship_order.join("ship", id)?
 }
 
 test "an execution that somebody else started can be missing" {
-    let text = provide { durable.Checker } {
+    let text = provide { durable.Checker, durable.Children.Checked } {
         durable.explore(.{ cancels: false }, { => waits_for_any.run("order-7") }, { path, end =>
-            if end is .Failed("JoinError") && path.story[0].contains("no such") { .Some("found") } else { .None }
+            if end.failed_with<str, durable.ChildError>().is_some() && path.story[0].contains("no such") { .Some("found") } else { .None }
         })
     }.text()
-    assert text == "found\n  join ship-order order-7 -> there is no such execution"
+    assert text == "found\n  join order-7 -> there is no such execution"
 }
 
 test "the ID of a workflow is its name with hyphens" {

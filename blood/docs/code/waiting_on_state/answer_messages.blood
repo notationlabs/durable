@@ -1,0 +1,38 @@
+namespace waiting_on_state
+
+const MINUTE: u64 = 60_000
+
+@derive(durable.Activity)
+pub service Replies {
+    @durable.Activity(idempotent)
+    fn send(message: stores.Message)
+}
+
+/// Answers each message, and closes the conversation after 30 minutes without one.
+@derive(durable.Workflow)
+pub fn answer_messages(
+    @durable.Workflow(name: "conversationId") conversation_id: str,
+) needs { Replies, durable.Step, durable.StoreSteps } fails { durable.WorkflowCancelled, durable.Stopped } {
+    let conversation = durable.Step.store<stores.Conversation>(conversation_id)
+    let turn: u64 = 0
+    loop {
+        let has_message = conversation.when_by("wait:$turn", .After(30 * MINUTE)) { state => !state.inbox.is_empty() }?
+        if has_message {
+            let message = conversation.take("take:$turn") { mut state => next_message(mut state) }?
+            durable.Step.run_unit("reply:$turn") { Replies.send(message) }?
+        } else {
+            // A message can arrive after the wait has ended, so the update looks again.
+            let after = conversation.update_and_get("close:$turn") { mut state =>
+                if state.inbox.is_empty() { state.status = .Closed }
+            }?
+            if after.state.status == .Closed { return }
+        }
+        turn += 1
+    }
+}
+
+priv fn next_message(mut state: stores.Conversation) -> Option<stores.Message> {
+    let message = state.inbox.remove(0) ?? return .None
+    state.messages.push(message.clone())
+    .Some(message)
+}
