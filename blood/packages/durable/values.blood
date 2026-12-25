@@ -324,7 +324,8 @@ impl std.Json for BigInt {
     fn absent() -> BigInt fails { std.json.Bad } { fail bad_value("a bigint") }
 }
 
-/// The entries of a JavaScript `Map`, in their order. A Blood `Map` is written as a plain
+/// The entries of a JavaScript `Map`, in their order. If a key is there twice, the last value
+/// is written. A Blood `Map` is written as a plain
 /// object.
 @derive(Eq)
 pub struct Entries<K, V> {
@@ -333,10 +334,14 @@ pub struct Entries<K, V> {
 
 impl<K: std.Json, V: std.Json> std.Json for Entries<K, V> {
     fn to_json(x: Entries<K, V>, mut out: [u8], mut at: u64) {
-        let pairs: Vec<std.json.Value> = []
+        // Like `Map.set`: a key that is there already gets the new value, and keeps its place.
+        let merged: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new()
         for (key, value) in x.entries {
-            pairs.push(list_of([value_of(key), value_of(value)]))
+            let name = value_of(key)
+            merged.insert(encode_value(name), list_of([name, value_of(value)]))
         }
+        let pairs: Vec<std.json.Value> = []
+        merged.for_each { _, pair => pairs.push(pair.clone()) }
         std.Json.to_json(marked("map", "entries", list_of(pairs)), mut out, mut at)
     }
     fn from_json(bytes: [u8], mut at: u64) -> Entries<K, V> fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
@@ -355,7 +360,7 @@ impl<K: std.Json, V: std.Json> std.Json for Entries<K, V> {
     fn absent() -> Entries<K, V> fails { std.json.Bad } { fail bad_value("a map") }
 }
 
-/// The values of a JavaScript `Set`, in their order. A Blood `Vec` is an array.
+/// The values of a JavaScript `Set`, in their order. Each value is written once. A Blood `Vec` is an array.
 @derive(Eq)
 pub struct Values<T> {
     pub values: Vec<T>
@@ -363,7 +368,13 @@ pub struct Values<T> {
 
 impl<T: std.Json> std.Json for Values<T> {
     fn to_json(x: Values<T>, mut out: [u8], mut at: u64) {
-        std.Json.to_json(marked("set", "values", value_of(x.values)), mut out, mut at)
+        let seen: Set<str> = Set.new()
+        let distinct: Vec<std.json.Value> = []
+        for item in x.values {
+            let value = value_of(item)
+            if seen.insert(encode_value(value)) { distinct.push(value) }
+        }
+        std.Json.to_json(marked("set", "values", list_of(distinct)), mut out, mut at)
     }
     fn from_json(bytes: [u8], mut at: u64) -> Values<T> fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
     fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Values<T> fails { std.json.Bad } {

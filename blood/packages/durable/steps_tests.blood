@@ -356,3 +356,37 @@ test "a value that JSON can't store fails the execution, and leaves its store un
         assert Stores.store<Rate>("shared").get()?.state == Rate {}
     }
 }
+
+test "a step's store has the ID that it was opened with" {
+    assert Step.store<Rate>("eur-usd").id() == "eur-usd"
+}
+
+@derive(std.Json)
+struct Amount {
+    value: f64
+}
+
+@derive(Workflow)
+fn convert(place: str) -> f64 needs { Step, EffectSteps } fails { EffectError, WorkflowCancelled, Stopped } {
+    let zero: f64 = 0.0
+    let input = Amount { value: if place == "input" { zero / zero } else { 1.0 } }
+    let request = EffectRequest { effect_id: "convert:$place", operation: "convert-v1", input, retry_in_ms: 1_000 }
+    Step.effect("convert", request, { _ => Found<f64, NoFailure>.Settled(2.0) }, { _ => Performed<f64, NoFailure>.Settled(1.0 / zero) })?
+}
+
+test "an effect refuses an input that JSON can't store, and looks up a result that it can't" {
+    provide { TestWorker, durable_sqlite.Memory, convert.Route } {
+        let refused = Executions.trigger(convert.trigger("input"))?.execution_id
+        assert dispatch_due(.{})? == 1
+        let .Some(.Failed(error)) = (Executions.poll(refused)? ?? fail Infrastructure { message: "gone" }).outcome else { fail Infrastructure { message: "an input that can't be stored was accepted" } }
+        assert error.message == "step.effect \"convert\": input is not a durable value"
+        assert Effects.read("convert:input")?.is_none()
+
+        let id = Executions.trigger(convert.trigger("result"))?.execution_id
+        assert dispatch_due(.{})? == 1
+        assert (Effects.read("convert:result")? ?? fail Infrastructure { message: "gone" }).outcome.is_none()
+        Clock.Control.advance(60_000)
+        assert dispatch_due(.{})? == 1
+        assert (Executions.poll(id)? ?? fail Infrastructure { message: "gone" }).outcome == .Some(.Completed("2"))
+    }
+}
