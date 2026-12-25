@@ -457,8 +457,13 @@ priv fn row_state(r: ExecutionRow) -> ExecutionState fails { sql.Error } {
 }
 
 pub fn load_execution(tx: sql.Tx, execution_id: str) -> Option<ExecutionState> needs { sql.Db } fails { sql.Error } {
+    let (_, state) = load_execution_with_rowid(tx, execution_id)? ?? return .None
+    .Some(state)
+}
+
+pub fn load_execution_with_rowid(tx: sql.Tx, execution_id: str) -> Option<(u64, ExecutionState)> needs { sql.Db } fails { sql.Error } {
     let row = tx.query_opt<ExecutionRow>(sql"SELECT ${row_columns()} FROM executions WHERE execution_id = $execution_id")? ?? return .None
-    .Some(row_state(row)?)
+    .Some((row.sequence, row_state(row)?))
 }
 
 /// Stores a new execution. Answers `false` if the ID is in use, and changes nothing.
@@ -510,8 +515,43 @@ priv fn extras_of(e: ExecutionState) -> Extras {
 /// Writes what can change of an execution, which has to exist.
 pub fn save_execution(tx: sql.Tx, e: ExecutionState) needs { sql.Db } fails { sql.Error } {
     let rowid = tx.scalar<u64>(sql"SELECT rowid FROM executions WHERE execution_id = ${e.execution_id}")?
+    save_execution_at(tx, rowid, e)?
+}
+
+/// Writes what can change of an execution at its known `rowid`.
+pub fn save_execution_at(tx: sql.Tx, rowid: u64, e: ExecutionState) needs { sql.Db } fails { sql.Error } {
     let x = extras_of(e)
     let _ = tx.exec(sql"UPDATE executions SET status = ${e.status.as_str()}, outcome = ${e.outcome}, updated_at = ${e.updated_at}, due_at = ${e.due_at}, claimed_due_at = ${e.claimed_due_at}, lease_token = ${e.lease_token}, lease_expires_at = ${e.lease_expires_at}, unacknowledged_delivery_count = ${e.unacknowledged}, expired_delivery_count = ${e.expired}, redeliver_at = ${e.redeliver_at}, next_claim_at = ${e.next_claim_at()}, workflow_version = ${e.workflow_version}, cancellation_reason = ${x.reason}, cancellation_source = ${x.source}, cancellation_forced = ${x.forced}, cancellation_requested_at = ${x.requested_at}, cancellation_delivered_at = ${x.delivered_at}, divergence_code = ${x.code}, divergence_step_key = ${x.step_key}, divergence_message = ${x.message}, divergence_detected_at = ${x.detected_at} WHERE rowid = $rowid")?
+}
+
+/// Writes only the columns that `ExecutionState.claim` changes for a leased execution,
+/// avoiding unnecessary index writes on `status`, `workflow_id`, and `divergence_code`.
+pub fn save_claimed_at(tx: sql.Tx, rowid: u64, e: ExecutionState) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"UPDATE executions SET due_at = ${e.due_at}, claimed_due_at = ${e.claimed_due_at}, lease_token = ${e.lease_token}, lease_expires_at = ${e.lease_expires_at}, unacknowledged_delivery_count = ${e.unacknowledged}, expired_delivery_count = ${e.expired}, redeliver_at = ${e.redeliver_at}, next_claim_at = ${e.next_claim_at()} WHERE rowid = $rowid")?
+}
+
+/// Writes only the columns that `ExecutionState.renew` changes.
+pub fn save_renewed_at(tx: sql.Tx, rowid: u64, e: ExecutionState) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"UPDATE executions SET lease_expires_at = ${e.lease_expires_at}, next_claim_at = ${e.next_claim_at()} WHERE rowid = $rowid")?
+}
+
+@derive(sql.Row)
+pub struct LeaseStepRow {
+    pub row: u64
+    pub lease_token: u64
+    pub lease_expires_at: Option<StoredMs>
+    pub workflow_version: Option<u64>
+    pub unacknowledged_delivery_count: u64
+    pub expired_delivery_count: u64
+}
+
+/// Checks `lease` without decoding all 30 columns of `executions`.
+pub fn load_lease_step(tx: sql.Tx, lease: Lease) -> LeaseStepRow needs { sql.Db } fails { LeaseLost, sql.Error } {
+    let row = tx.query_opt<LeaseStepRow>(sql"SELECT rowid AS row, lease_token, lease_expires_at, workflow_version, unacknowledged_delivery_count, expired_delivery_count FROM executions WHERE execution_id = ${lease.execution_id}")? ?? fail LeaseLost {}
+    if row.lease_expires_at.is_none() || row.lease_token != lease.token {
+        fail LeaseLost {}
+    }
+    row
 }
 
 @derive(sql.Row)
@@ -541,8 +581,13 @@ priv fn row_record(r: StepRow) -> StepRecord {
 /// The execution, if `lease` is its current lease. Every write of a delivery
 /// checks this in the transaction of the write.
 pub fn load_held(tx: sql.Tx, lease: Lease) -> ExecutionState needs { sql.Db } fails { LeaseLost, sql.Error } {
-    if load_execution(tx, lease.execution_id)? is .Some(e) && e.is_held_by(lease) {
-        return e.clone()
+    let (_, e) = load_held_with_rowid(tx, lease)?
+    e
+}
+
+pub fn load_held_with_rowid(tx: sql.Tx, lease: Lease) -> (u64, ExecutionState) needs { sql.Db } fails { LeaseLost, sql.Error } {
+    if load_execution_with_rowid(tx, lease.execution_id)? is .Some((rowid, e)) && e.is_held_by(lease) {
+        return (rowid, e.clone())
     }
     fail LeaseLost {}
 }
@@ -556,21 +601,54 @@ pub fn stored_attempt(tx: sql.Tx, execution_id: str, record: StepRecord) -> Opti
 /// Stores an attempt at a step, and removes the waiters of a step that is done.
 /// Answers with the stored attempt, which is an earlier write if there was one.
 pub fn write_step(tx: sql.Tx, lease: Lease, record: StepRecord, workflow_version: u64) -> StepRecord needs { sql.Db } fails { LeaseLost, sql.Error } {
-    let before = load_held(tx, lease)?
-    let id = lease.execution_id.clone()
-    if stored_attempt(tx, id, record)? is .Some(stored) {
-        return stored
+    let held = load_lease_step(tx, lease)?
+    write_step_checked(tx, lease.execution_id, held, record, workflow_version)?
+}
+
+/// Stores an attempt after `held` has already proved the lease in this transaction.
+pub fn write_step_checked(tx: sql.Tx, id: str, held: LeaseStepRow, record: StepRecord, workflow_version: u64) -> StepRecord needs { sql.Db } fails { sql.Error } {
+    let inserted = tx.exec(sql"INSERT INTO step_responses (execution_id, step_key, step_attempt, step_done, step_response, step_kind) VALUES ($id, ${record.key}, ${record.attempt}, ${record.done}, ${record.response}, ${record.kind}) ON CONFLICT (execution_id, step_key, step_attempt) DO NOTHING")?
+    if inserted == 0 {
+        return stored_attempt(tx, id, record)? ?? record.clone()
     }
-    let _ = tx.exec(sql"INSERT INTO step_responses (execution_id, step_key, step_attempt, step_done, step_response, step_kind) VALUES ($id, ${record.key}, ${record.attempt}, ${record.done}, ${record.response}, ${record.kind})")?
-    let after = before.clone()
-    after.stored_step(record.done, workflow_version)
-    if after != before {
-        save_execution(tx, after)?
+    let set_version = held.workflow_version.is_none()
+    let reset_counts = record.done && (held.unacknowledged_delivery_count > 0 || held.expired_delivery_count > 0)
+    if set_version || reset_counts {
+        let ver = held.workflow_version ?? workflow_version
+        let unack = if record.done { 0u64 } else { held.unacknowledged_delivery_count }
+        let exp = if record.done { 0u64 } else { held.expired_delivery_count }
+        let _ = tx.exec(sql"UPDATE executions SET workflow_version = $ver, unacknowledged_delivery_count = $unack, expired_delivery_count = $exp WHERE rowid = ${held.row}")?
     }
     if record.done {
-        remove_waiters(tx, id, .Some(record.key.clone()))?
+        remove_step_waiters(tx, id, record)?
     }
     record.clone()
+}
+
+/// Removes waiters that `record` could have registered. Steps at attempt 0 whose kind
+/// never registers a waiter skip the waiter tables altogether.
+priv fn remove_step_waiters(tx: sql.Tx, execution_id: str, record: StepRecord) needs { sql.Db } fails { sql.Error } {
+    if record.attempt == 0 {
+        if record.kind is .Some(kind) {
+            match kind {
+                "run" | "poll" | "delay" | "patched" | "result" | "start" | "store.get" | "store.select" | "store.update" | "store.updateFrom" | "store.deleteFrom" => return,
+                "effect" => {
+                    remove_effect_waiters(tx, execution_id, .Some(record.key.clone()))?
+                    return
+                },
+                "join" | "call" => {
+                    remove_join_waiters(tx, execution_id, .Some(record.key.clone()))?
+                    return
+                },
+                "store.when" | "store.take" => {
+                    remove_store_waiters(tx, execution_id, .Some(record.key.clone()))?
+                    return
+                },
+                _ => (),
+            }
+        }
+    }
+    remove_waiters(tx, execution_id, .Some(record.key.clone()))?
 }
 
 /// Like `write_step`, for a decision that ends the steps `held`. It removes what they wait for.
@@ -595,18 +673,44 @@ priv struct StoreWaiterRow {
     store_id: str
 }
 
-/// Removes what a step waits for, or what all steps of the execution wait for.
-pub fn remove_waiters(tx: sql.Tx, execution_id: str, key: Option<str>) needs { sql.Db } fails { sql.Error } {
-    let steps = if key is .Some(k) { sql"execution_id = $execution_id AND step_key = $k" } else { sql"execution_id = $execution_id" }
-    for w in tx.query_as<WaiterRow>(sql"SELECT step_key, target_execution_id AS target FROM join_waiters WHERE $steps")? {
+priv fn remove_join_waiters(tx: sql.Tx, execution_id: str, key: Option<str>) needs { sql.Db } fails { sql.Error } {
+    let rows = if key is .Some(k) {
+        tx.query_as<WaiterRow>(sql"SELECT step_key, target_execution_id AS target FROM join_waiters WHERE execution_id = $execution_id AND step_key = $k")?
+    } else {
+        tx.query_as<WaiterRow>(sql"SELECT step_key, target_execution_id AS target FROM join_waiters WHERE execution_id = $execution_id")?
+    }
+    for w in rows {
         let _ = tx.exec(sql"DELETE FROM join_waiters WHERE target_execution_id = ${w.target} AND execution_id = $execution_id AND step_key = ${w.step_key}")?
     }
-    for w in tx.query_as<WaiterRow>(sql"SELECT step_key, effect_id AS target FROM effect_waiters WHERE $steps")? {
+}
+
+priv fn remove_effect_waiters(tx: sql.Tx, execution_id: str, key: Option<str>) needs { sql.Db } fails { sql.Error } {
+    let rows = if key is .Some(k) {
+        tx.query_as<WaiterRow>(sql"SELECT step_key, effect_id AS target FROM effect_waiters WHERE execution_id = $execution_id AND step_key = $k")?
+    } else {
+        tx.query_as<WaiterRow>(sql"SELECT step_key, effect_id AS target FROM effect_waiters WHERE execution_id = $execution_id")?
+    }
+    for w in rows {
         let _ = tx.exec(sql"DELETE FROM effect_waiters WHERE effect_id = ${w.target} AND execution_id = $execution_id AND step_key = ${w.step_key}")?
     }
-    for w in tx.query_as<StoreWaiterRow>(sql"SELECT step_key, store_name, store_id FROM store_waiters WHERE $steps")? {
+}
+
+priv fn remove_store_waiters(tx: sql.Tx, execution_id: str, key: Option<str>) needs { sql.Db } fails { sql.Error } {
+    let rows = if key is .Some(k) {
+        tx.query_as<StoreWaiterRow>(sql"SELECT step_key, store_name, store_id FROM store_waiters WHERE execution_id = $execution_id AND step_key = $k")?
+    } else {
+        tx.query_as<StoreWaiterRow>(sql"SELECT step_key, store_name, store_id FROM store_waiters WHERE execution_id = $execution_id")?
+    }
+    for w in rows {
         let _ = tx.exec(sql"DELETE FROM store_waiters WHERE store_name = ${w.store_name} AND store_id = ${w.store_id} AND execution_id = $execution_id AND step_key = ${w.step_key}")?
     }
+}
+
+/// Removes what a step waits for, or what all steps of the execution wait for.
+pub fn remove_waiters(tx: sql.Tx, execution_id: str, key: Option<str>) needs { sql.Db } fails { sql.Error } {
+    remove_join_waiters(tx, execution_id, key)?
+    remove_effect_waiters(tx, execution_id, key)?
+    remove_store_waiters(tx, execution_id, key)?
 }
 
 // What follows can change an execution on behalf of another one, such as a waiter of an
@@ -619,15 +723,15 @@ priv fn is_active() -> sql.Query { sql"status NOT IN ('completed', 'failed', 'ca
 /// Makes an execution due at `at`, unless it is due earlier. Answers `false` if it
 /// has ended or there is none.
 pub fn wake_execution(tx: sql.Tx, execution_id: str, at: u64, now: u64) -> bool needs { sql.Db } fails { sql.Error } {
-    let found = load_execution(tx, execution_id) catch {
+    let found = load_execution_with_rowid(tx, execution_id) catch {
         sql.Error.Decode => return wake_unread(tx, execution_id, at, now)?,
         e => fail e,
     }
-    let e = found ?? return false
+    let (rowid, e) = found ?? return false
     if !e.wake(at, now) {
         return false
     }
-    save_execution(tx, e)?
+    save_execution_at(tx, rowid, e)?
     true
 }
 
@@ -647,6 +751,11 @@ pub fn save_ended(tx: sql.Tx, e: ExecutionState, now: u64) needs { sql.Db } fail
     announce_end(tx, e.execution_id, now)?
 }
 
+pub fn save_ended_at(tx: sql.Tx, rowid: u64, e: ExecutionState, now: u64) needs { sql.Db } fails { sql.Error } {
+    save_execution_at(tx, rowid, e)?
+    announce_end(tx, e.execution_id, now)?
+}
+
 priv fn announce_end(tx: sql.Tx, execution_id: str, now: u64) needs { sql.Db } fails { sql.Error } {
     remove_waiters(tx, execution_id, .None)?
     for waiter in tx.query_as<IdRow>(sql"SELECT DISTINCT execution_id FROM join_waiters WHERE target_execution_id = $execution_id")? {
@@ -657,7 +766,7 @@ priv fn announce_end(tx: sql.Tx, execution_id: str, now: u64) needs { sql.Db } f
 /// Cancels an execution and its descendants, except those below a detached child or
 /// one that has ended.
 pub fn cancel_execution(tx: sql.Tx, execution_id: str, request: CancelRequest, now: u64) needs { sql.Db } fails { sql.Error } {
-    let found = load_execution(tx, execution_id) catch {
+    let found = load_execution_with_rowid(tx, execution_id) catch {
         sql.Error.Decode => {
             if cancel_unread(tx, execution_id, request, now)? is .Some(inherited) {
                 cancel_children(tx, execution_id, inherited, now)?
@@ -666,14 +775,14 @@ pub fn cancel_execution(tx: sql.Tx, execution_id: str, request: CancelRequest, n
         },
         e => fail e,
     }
-    let e = found ?? return
+    let (rowid, e) = found ?? return
     if !e.cancel(request, now) {
         return
     }
     if e.status.is_terminal() {
-        save_ended(tx, e, now)?
+        save_ended_at(tx, rowid, e, now)?
     } else {
-        save_execution(tx, e)?
+        save_execution_at(tx, rowid, e)?
     }
     cancel_children(tx, execution_id, e.inherited_request(), now)?
 }

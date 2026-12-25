@@ -33,6 +33,9 @@ pub fn canonical(text: str) -> Option<str> { canonical_with(text, false) }
 pub fn canonical_record(text: str) -> Option<str> { canonical_with(text, true) }
 
 priv fn canonical_with(text: str, has_tags: bool) -> Option<str> {
+    if text == "[]" || text == "{}" || text == "true" || text == "false" || text == "null" || is_safe_plain_int(text) {
+        return .Some(text.clone())
+    }
     let value = (try std.json.Value.parse(text)).ok() ?? return .None
     let out = ""
     write_canonical(mut out, value, has_tags)

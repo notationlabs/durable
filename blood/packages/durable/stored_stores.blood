@@ -42,6 +42,9 @@ pub layer StoreSteps.Stored: StoreSteps needs { durable_db.Connection, Clock, st
             try { receipt_query(key, execution_id, step_key).query_opt<ReceiptRow>()? } catch { e => fail storage_failed(e) }
         }.map { move row => row.result.clone() }
     }
+    fn read_with_receipt(key: StoreKey, execution_id: str, step_key: str) -> (Option<str>, Option<StoredState>) fails { Infrastructure } {
+        provide { durable_db.Over } { read_store_with_receipt(key, execution_id, step_key)? }
+    }
     fn write(step: StepWrite, workflow_id: str, key: StoreKey, seen: StoredState, change: StoreChange, receipt: Option<str>) -> bool fails { LeaseLost, Infrastructure } {
         provide { durable_db.Over } { write_store_step(step, workflow_id, key, seen, change, receipt)? }
     }
@@ -76,6 +79,19 @@ priv fn stored_state(r: StoreRow) -> StoredState {
 priv fn read_store(key: StoreKey) -> Option<StoredState> needs { sql.Db } fails { Infrastructure } {
     let row = try { store_query(key).query_opt<StoreRow>()? } catch { e => fail storage_failed(e) }
     if row is .Some(r) { .Some(stored_state(r)) } else { .None }
+}
+
+priv fn read_store_with_receipt(key: StoreKey, execution_id: str, step_key: str) -> (Option<str>, Option<StoredState>) needs { sql.Db } fails { Infrastructure } {
+    try {
+        sql.tx { tx =>
+            if tx.query_opt<ReceiptRow>(receipt_query(key, execution_id, step_key))? is .Some(r) {
+                return (.Some(r.result.clone()), .None)
+            }
+            let row = tx.query_opt<StoreRow>(store_query(key))?
+            let state: Option<StoredState> = if row is .Some(r) { .Some(stored_state(r)) } else { .None }
+            (.None, state)
+        }?
+    } catch { e => fail storage_failed(e) }
 }
 
 priv fn create_store(key: StoreKey, first: StoredState) -> StoredState needs { sql.Db } fails { Infrastructure } {
@@ -214,15 +230,15 @@ priv fn write_store(key: StoreKey, seen: StoredState, change: StoreChange) -> bo
 priv struct AttemptTaken {}
 
 /// Checks before a kind of step changes tables of its own in the transaction of its record.
-/// First the lease, so that a worker that lost it can't change anything. Answers `false` if
+/// First the lease, so that a worker that lost it can't change anything. Answers `.None` if
 /// the attempt is stored already, together with the change.
-pub fn begins_attempt(tx: sql.Tx, step: StepWrite) -> bool needs { sql.Db } fails { LeaseLost, AttemptTaken, sql.Error } {
-    let held = load_held(tx, step.lease)?
-    let earlier = stored_attempt(tx, held.execution_id, step.record)? ?? return true
+priv fn begins_attempt_row(tx: sql.Tx, step: StepWrite) -> Option<LeaseStepRow> needs { sql.Db } fails { LeaseLost, AttemptTaken, sql.Error } {
+    let held = load_lease_step(tx, step.lease)?
+    let earlier = stored_attempt(tx, step.lease.execution_id, step.record)? ?? return .Some(held)
     if earlier.response != step.record.response || earlier.done != step.record.done {
         fail AttemptTaken {}
     }
-    false
+    .None
 }
 
 priv fn attempt_taken(step: StepWrite) -> Infrastructure {
@@ -240,15 +256,13 @@ priv fn write_store_step(
     let id = step.lease.execution_id.clone()
     try {
         sql.tx_write { tx =>
-            if !begins_attempt(tx, step)? {
-                return true
-            }
+            let held = begins_attempt_row(tx, step)? ?? return true
             if receipt is .Some(result) {
                 // A TypeScript worker that lost its lease can have changed the store since.
-                if tx.query_opt<ReceiptRow>(receipt_query(key, id, step.record.key))?.is_some() {
+                let inserted = tx.exec(sql"INSERT INTO store_applied_steps (store_name, store_id, execution_id, step_key, result) VALUES (${key.name}, ${key.id}, $id, ${step.record.key}, $result) ON CONFLICT (store_name, store_id, execution_id, step_key) DO NOTHING")?
+                if inserted == 0 {
                     return false
                 }
-                let _ = tx.exec(sql"INSERT INTO store_applied_steps (store_name, store_id, execution_id, step_key, result) VALUES (${key.name}, ${key.id}, $id, ${step.record.key}, $result)")?
             }
             if !change_store(tx, key, seen, change, Clock.now())? {
                 fail StoreMoved {}
@@ -256,7 +270,7 @@ priv fn write_store_step(
             if change is .Watch {
                 let _ = tx.exec(sql"INSERT INTO store_waiters (workflow_id, execution_id, step_key, store_name, store_id, since_version, read_paths) VALUES ($workflow_id, $id, ${step.record.key}, ${key.name}, ${key.id}, ${seen.version}, $WHOLE_STATE) ON CONFLICT (store_name, store_id, execution_id, step_key) DO UPDATE SET since_version = excluded.since_version, read_paths = excluded.read_paths")?
             }
-            let _ = write_step(tx, step.lease, step.record, step.workflow_version)?
+            let _ = write_step_checked(tx, id, held, step.record, step.workflow_version)?
             true
         }?
     } catch {
