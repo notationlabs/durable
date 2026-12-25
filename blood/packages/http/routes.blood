@@ -320,7 +320,7 @@ priv fn flag_member(body: std.json.Value, key: str, code: str) -> Option<bool> f
 }
 
 priv fn id_member(body: std.json.Value, code: str) -> str fails { BadRequest } {
-    let id = text_member(body, "executionId", code)? ?? ""
+    let id = if member(body, "executionId") is .Some(found) { found.as_str() ?? "" } else { "" }
     if id.is_empty() {
         fail BadRequest { code: code.clone(), message: "executionId must be a non-empty string" }
     }
