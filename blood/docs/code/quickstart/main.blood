@@ -4,7 +4,7 @@ const FILE: str = "durable.sqlite"
 
 /// Runs workflows on one thread. The worker calls it once for each of its threads.
 fn serve(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Serving } fails { durable.Infrastructure } {
-    provide { durable.Worker, Email.Printed, Email.Recorded, onboarding.Route } {
+    provide { durable.Worker, Email.Printed, onboarding.Route } {
         worker.run()?
     }
 }

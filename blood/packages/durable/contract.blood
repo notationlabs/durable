@@ -10,41 +10,33 @@ pub struct Infrastructure {
     pub message: str
 }
 
-/// One attempt at a step of an execution.
+/// One attempt at a step of an execution, as both runtimes store it. `Response` reads the
+/// `response`.
 @derive(Eq, std.Json)
 pub struct StepRecord {
-    /// Where the step is in the execution, such as `3`, or `3.0.1` in a branch.
-    pub position: str
-    /// The kind of step, such as `call` or `delay`. It is part of the stored
-    /// format, so it can't be renamed.
-    pub kind: str
-    /// What was asked for, with its arguments. Replay has to ask for the same.
-    pub request: str
+    pub key: str
+    /// The kind of step, such as `run` or `delay`. `.None` for a record from before the
+    /// TypeScript runtime stored it.
+    pub kind: Option<str>
+    /// Counts from 0.
     pub attempt: u64
     /// A step that isn't done runs again in a later delivery.
     pub done: bool
-    pub result: str
-    /// When the step has to be looked at again, in milliseconds since the epoch.
-    pub wake_at: Option<u64>
-    /// The version of the workflow that the execution started with. Every record
-    /// of an execution has the same one.
-    pub workflow_version: u64 = 1
-    /// The execution was cancelled at this step, so the step has no result. It is
-    /// done, and replay raises `Stopped.Cancelled` at it again.
-    pub cancelled: bool = false
+    pub response: str
 }
 
-/// A failure as it is stored and sent. `value` is its JSON.
-@derive(Eq, Hash, std.Json)
-pub struct Failure {
-    pub name: str
-    pub value: str
+/// What is recorded of an execution when a delivery starts.
+pub struct Recorded {
+    /// The latest attempt of each step.
+    pub steps: Vec<StepRecord> = []
+    /// Set from the first step record on.
+    pub workflow_version: Option<u64> = .None
 }
 
 @derive(Eq, Hash, std.Json)
 pub struct Divergence {
     pub code: str
-    pub position: Option<str>
+    pub step_key: Option<str>
     pub message: str
     pub detected_at: u64
 }
@@ -52,10 +44,9 @@ pub struct Divergence {
 /// How a delivery ended.
 @derive(Eq)
 pub enum RunOutcome {
-    /// `result` is JSON, or empty for a workflow that returns nothing. `null` is a
-    /// value, such as `Option.None`.
+    /// `result` is a value as `encode_value` writes it.
     Completed { result: str }
-    Failed { failure: Failure }
+    Failed { error: Thrown }
     /// `source` is the execution where the cancellation began, if that was another
     /// one.
     Cancelled { reason: Option<str>, source: Option<str> }
@@ -101,10 +92,10 @@ pub struct Delivery {
     pub workflow_id: str
     /// It names the execution too.
     pub lease: Lease
-    /// The arguments of the workflow, as a JSON object.
+    /// The arguments of the workflow, as `encode_value` writes an object.
     pub params: str = "{}"
-    /// What the trigger attached to the execution, as a JSON object.
-    pub context: str = "{}"
+    /// What the trigger attached to the execution, as a list of `[name, value]` pairs.
+    pub context: str = "[]"
     /// The cancellation, as it was when the lease was claimed. The workflow
     /// receives it if it has no `delivered_at`.
     pub cancellation: Option<Cancellation> = .None
@@ -116,12 +107,14 @@ pub struct LeaseLost {}
 
 /// The step records of executions.
 pub shareable service Heap {
-    /// The latest attempt of each step, in the order in which the steps began.
-    fn read_steps(execution_id: str) -> Vec<StepRecord> fails { Infrastructure }
-    /// Stores an attempt and returns the stored one, which is an earlier write if
-    /// there was one. It never replaces a record. A record that is `cancelled` also
-    /// marks the cancellation of the execution as delivered.
-    fn write_step(lease: Lease, record: StepRecord) -> StepRecord fails { LeaseLost, Infrastructure }
+    fn read_steps(execution_id: str) -> Recorded fails { Infrastructure }
+    /// Stores an attempt and returns the stored one, which is an earlier write if there was
+    /// one. It never replaces a record. The first write of an execution also stores
+    /// `workflow_version`.
+    fn write_step(lease: Lease, record: StepRecord, workflow_version: u64) -> StepRecord fails { LeaseLost, Infrastructure }
+    /// Stores that the execution received its cancellation at these steps, in one write.
+    /// Answers like `write_step`.
+    fn write_cancellation(lease: Lease, records: Vec<StepRecord>, workflow_version: u64) -> Vec<StepRecord> fails { LeaseLost, Infrastructure }
 }
 
 /// The time of the runtime, in milliseconds since the epoch.
@@ -140,6 +133,4 @@ pub layer Clock.System: Clock needs { std.sys.Clock } {
 pub service Router {
     fn deliver(delivery: Delivery) -> RunOutcome fails { LeaseLost, Infrastructure }
     fn workflow_ids() -> Vec<str> { [] }
-    /// The services of the workflows whose layer `Recorded` is missing.
-    fn unrecorded() -> Vec<str> { [] }
 }

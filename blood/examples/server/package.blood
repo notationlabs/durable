@@ -8,4 +8,5 @@ Package {
         Dep { name: "durable_sqlite", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
+    unloaded: ["examples/server/*"]
 }

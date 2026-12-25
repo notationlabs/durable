@@ -1,0 +1,409 @@
+namespace durable
+
+// How values are written in records. The format is that of `durableValueCodec` in
+// packages/core/src/base/durable-value.ts, so both runtimes can read each record, and
+// equal values have equal text.
+//
+// A value goes through `std.Json` first. The types at the end of this file stand for the
+// JavaScript values that JSON doesn't have. They mark themselves with the key `MARK`,
+// which can't be confused with a key of the app.
+
+priv const MARK: str = "\u{0}durable"
+
+/// The text of `value` in a record.
+pub fn encode_value<T: std.Json>(value: T) -> str {
+    canonical(std.json.encode(value)) ?? UNDEFINED
+}
+
+/// Reads a value from a record.
+pub fn decode_value<T: std.Json>(text: str) -> T fails { std.json.Bad } {
+    std.json.decode<T>(plain(text)?)?
+}
+
+/// What a step or a workflow without a result has in its record.
+pub const UNDEFINED: str = "{\"$$type\":\"undefined\"}"
+
+/// The JSON in `text`, in the form that a record has. `.None` if it isn't JSON.
+pub fn canonical(text: str) -> Option<str> { canonical_with(text, false) }
+
+/// Like `canonical`, for text that is in the form of a record already, but whose keys can
+/// have another order.
+pub fn canonical_record(text: str) -> Option<str> { canonical_with(text, true) }
+
+priv fn canonical_with(text: str, has_tags: bool) -> Option<str> {
+    let value = (try std.json.Value.parse(text)).ok() ?? return .None
+    let out = ""
+    write_canonical(mut out, value, has_tags)
+    .Some(out)
+}
+
+priv fn write_canonical(mut out: str, value: std.json.Value, has_tags: bool) {
+    match value {
+        .Number(number) => out.push(canonical_number(number.text)),
+        .List { items } => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                write_canonical(mut out, items.get(i), has_tags)
+            }
+            out.push("]")
+        },
+        .Object { keys, values } => {
+            if keys.len() == 2 && keys.get(0) == MARK {
+                write_tag(mut out, values.get(0).as_str() ?? "", keys.get(1), values.get(1))
+                return
+            }
+            let order: Vec<(str, u64)> = []
+            let is_tag = false
+            for i in 0..keys.len() {
+                is_tag = is_tag || (!has_tags && keys.get(i) == "$$type")
+                order.push((keys.get(i).clone(), i))
+            }
+            order.sort_by { a, b => compare_utf16(a.0, b.0) }
+            // Without this, the object would be read as a tag.
+            if is_tag { out.push("{\"$$type\":\"object\",\"value\":") }
+            out.push("{")
+            let is_first = true
+            for (key, i) in order {
+                if !is_first { out.push(",") }
+                is_first = false
+                out.push(std.json.encode(key))
+                out.push(":")
+                write_canonical(mut out, values.get(i), has_tags)
+            }
+            out.push(if is_tag { "}}" } else { "}" })
+        },
+        _ => out.push(value.encode()),
+    }
+}
+
+/// `$type` sorts before the only other key that a tag has.
+priv fn write_tag(mut out: str, tag: str, key: str, value: std.json.Value) {
+    if tag == "error" {
+        // It is the text of the error already.
+        out.push(value.as_str() ?? "null")
+        return
+    }
+    out.push("{\"$$type\":${std.json.encode(tag)},${std.json.encode(key)}:")
+    write_canonical(mut out, value, false)
+    out.push("}")
+}
+
+/// The order of the UTF-16 code units, in which JavaScript sorts keys. It differs from
+/// the order of the bytes for characters that UTF-16 writes as two units, which sort
+/// before U+E000.
+priv fn compare_utf16(a: str, b: str) -> Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x != y {
+            if x >= 0xEE && y >= 0xEE && (x >= 0xF0) != (y >= 0xF0) {
+                return y.cmp(x)
+            }
+            return x.cmp(y)
+        }
+    }
+    a.len().cmp(b.len())
+}
+
+/// The largest integer below which each one is a different JavaScript number.
+priv const MAX_SAFE: u64 = 9_007_199_254_740_991
+
+/// `text` as JavaScript writes the number. An integer that a JavaScript number can't
+/// have becomes a `bigint`. `std.Json` writes a float with a point or an exponent, so it
+/// can be told from an integer.
+priv fn canonical_number(text: str) -> str {
+    if text.contains(".") || text.contains("e") || text.contains("E") {
+        return js_number(text)
+    }
+    let digits: str = if text.starts_with("-") { text[1..].clone() } else { text.clone() }
+    if digits == "0" {
+        return "0"
+    }
+    if (std.num.parse_u64(digits) ?? std.u64.MAX) <= MAX_SAFE {
+        return text.clone()
+    }
+    "{\"$$type\":\"bigint\",\"value\":\"$text\"}"
+}
+
+/// A decimal number with its shortest digits, laid out as JavaScript does it. See
+/// https://tc39.es/ecma262/#sec-numeric-types-number-tostring.
+priv fn js_number(text: str) -> str {
+    let negative = text.starts_with("-")
+    let unsigned: str = if negative { text[1..].clone() } else { text.clone() }
+    let mark = unsigned.find("e") ?? (unsigned.find("E") ?? unsigned.len())
+    let mantissa: str = unsigned[..mark].clone()
+    let power = "0"
+    if mark < unsigned.len() {
+        let written: str = unsigned[mark + 1..].clone()
+        power = written.replace("+", "")
+    }
+    let exponent = std.num.parse_i64(power) ?? return text.clone()
+    // A float has an exponent of three digits at most, but this can be any JSON.
+    if exponent > 100_000 || exponent < -100_000 {
+        return text.clone()
+    }
+    let point = (mantissa.find(".") ?? mantissa.len()).to_i64() + exponent
+    let digits = mantissa.replace(".", "")
+    let start: u64 = 0
+    while start < digits.len() && digits.byte(start) == '0' {
+        start += 1
+        point -= 1
+    }
+    let end = digits.len()
+    while end > start && digits.byte(end - 1) == '0' {
+        end -= 1
+    }
+    if start == end {
+        return "0"
+    }
+    let shown: str = digits[start..end].clone()
+    let sign = if negative { "-" } else { "" }
+    let count = shown.len().to_i64()
+    if count <= point && point <= 21 {
+        return "$sign$shown${zeros(point - count)}"
+    }
+    if 0 < point && point <= 21 {
+        let whole = point.to_u64()
+        return "$sign${shown[..whole]}.${shown[whole..]}"
+    }
+    if -6 < point && point <= 0 {
+        return "${sign}0.${zeros(-point)}$shown"
+    }
+    let e = point - 1
+    let fraction = if count > 1 { ".${shown[1..]}" } else { "" }
+    "$sign${shown[..1]}${fraction}e${if e < 0 { "-" } else { "+" }}${if e < 0 { -e } else { e }}"
+}
+
+priv fn zeros(count: i64) -> str {
+    let out = ""
+    for _ in 0..count { out.push("0") }
+    out
+}
+
+/// The JSON that `std.Json` reads, from the text of a record. `undefined` becomes `null`,
+/// so an `Option` reads both as `.None`, and a `bigint` becomes a number.
+pub fn plain(text: str) -> str fails { std.json.Bad } {
+    if !text.contains("$$type") {
+        return text.clone()
+    }
+    let out = ""
+    write_plain(mut out, std.json.Value.parse(text)?)?
+    out
+}
+
+priv fn write_plain(mut out: str, value: std.json.Value) fails { std.json.Bad } {
+    match value {
+        .List { items } => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                write_plain(mut out, items.get(i))?
+            }
+            out.push("]")
+        },
+        .Object { .. } => match value.get_view("$$type") {
+            .None => write_plain_fields(mut out, value)?,
+            .Some(tag) => write_plain_tag(mut out, tag.as_str() ?? "", value)?,
+        },
+        _ => out.push(value.encode()),
+    }
+}
+
+priv fn write_plain_fields(mut out: str, object: std.json.Value) fails { std.json.Bad } {
+    let .Object { keys, values } = object else { fail bad_value("an object") }
+    out.push("{")
+    for i in 0..keys.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode(keys.get(i)))
+        out.push(":")
+        write_plain(mut out, values.get(i))?
+    }
+    out.push("}")
+}
+
+priv fn write_plain_tag(mut out: str, tag: str, value: std.json.Value) fails { std.json.Bad } {
+    match tag {
+        "undefined" => out.push("null"),
+        "object" => write_plain_fields(mut out, value.get("value") ?? fail bad_value("a value"))?,
+        "bigint" => out.push((value.get("value") ?? fail bad_value("a value")).as_str() ?? fail bad_value("digits")),
+        "date" | "map" | "set" => {
+            let key = if tag == "map" { "entries" } else if tag == "set" { "values" } else { "value" }
+            out.push("{${std.json.encode(MARK)}:\"$tag\",\"$key\":")
+            write_plain(mut out, value.get(key) ?? fail bad_value(key))?
+            out.push("}")
+        },
+        "error" => out.push("{${std.json.encode(MARK)}:\"error\",\"text\":${std.json.encode(value.encode())}}"),
+        _ => fail bad_value("a known $$type"),
+    }
+}
+
+priv fn bad_value(expected: str) -> std.json.Bad {
+    std.json.Bad { at: 0, expected: expected.clone(), found: .Other }
+}
+
+/// `others`, which is a JSON object, with one more field.
+pub fn with_param<T: std.Json>(others: str, name: str, value: T) -> str {
+    let start: view str = others[0..others.len() - 1]
+    let comma = if start.len() > 1 { "," } else { "" }
+    "$start$comma${std.json.encode(name)}:${std.json.encode(value)}}"
+}
+
+/// What a type of this file writes for `std.Json`.
+priv fn marked(tag: str, key: str, value: std.json.Value) -> std.json.Value {
+    let object = std.json.object()
+    object.push(MARK, .Str(tag.clone()))
+    object.push(key, value.clone())
+    std.json.ObjectBuilder.finish(move object)
+}
+
+priv fn unmarked(value: std.json.Value, tag: str, key: str) -> std.json.Value fails { std.json.Bad } {
+    if value.get_view(MARK) is .Some(found) && (found.as_str() ?? "") == tag {
+        return value.get(key) ?? fail bad_value(key)
+    }
+    fail bad_value("a $tag")
+}
+
+/// A JavaScript `Date`, in milliseconds since the epoch.
+@derive(Copy, Eq, Hash)
+pub struct Date {
+    pub ms: i64
+}
+
+impl std.Json for Date {
+    fn to_json(x: Date, mut out: [u8], mut at: u64) {
+        std.Json.to_json(marked("date", "value", .Str(date_text(x.ms))), mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Date fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Date fails { std.json.Bad } {
+        let value: std.json.Value = std.Json.from_json_at(bytes, mut at, depth)?
+        let text = unmarked(value, "date", "value")?.as_str() ?? fail bad_value("a date")
+        Date { ms: date_ms(text) ?? fail bad_value("a date") }
+    }
+    fn absent() -> Date fails { std.json.Bad } { fail bad_value("a date") }
+}
+
+/// A JavaScript `bigint`. A `u64` or an `i64` is written as a number if a JavaScript
+/// number can have its value, so use this type where the TypeScript code expects a
+/// `bigint`. Each integer type reads both.
+@derive(Copy, Eq, Hash)
+pub struct BigInt {
+    pub value: i64
+}
+
+impl std.Json for BigInt {
+    fn to_json(x: BigInt, mut out: [u8], mut at: u64) {
+        std.Json.to_json(marked("bigint", "value", .Str("${x.value}")), mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> BigInt fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> BigInt fails { std.json.Bad } {
+        BigInt { value: std.Json.from_json_at(bytes, mut at, depth)? }
+    }
+    fn absent() -> BigInt fails { std.json.Bad } { fail bad_value("a bigint") }
+}
+
+/// The entries of a JavaScript `Map`, in their order. A Blood `Map` is written as a plain
+/// object.
+@derive(Eq)
+pub struct Entries<K, V> {
+    pub entries: Vec<(K, V)>
+}
+
+impl<K: std.Json, V: std.Json> std.Json for Entries<K, V> {
+    fn to_json(x: Entries<K, V>, mut out: [u8], mut at: u64) {
+        let pairs: Vec<std.json.Value> = []
+        for (key, value) in x.entries {
+            pairs.push(list_of([value_of(key), value_of(value)]))
+        }
+        std.Json.to_json(marked("map", "entries", list_of(pairs)), mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Entries<K, V> fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Entries<K, V> fails { std.json.Bad } {
+        let value: std.json.Value = std.Json.from_json_at(bytes, mut at, depth)?
+        let .List { items } = unmarked(value, "map", "entries")? else { fail bad_value("entries") }
+        let entries: Vec<(K, V)> = []
+        for i in 0..items.len() {
+            let pair = items.get(i)
+            let key = pair.at(0) ?? fail bad_value("a key")
+            let item = pair.at(1) ?? fail bad_value("a value")
+            entries.push((std.json.decode<K>(key.encode())?, std.json.decode<V>(item.encode())?))
+        }
+        Entries { entries: move entries }
+    }
+    fn absent() -> Entries<K, V> fails { std.json.Bad } { fail bad_value("a map") }
+}
+
+/// The values of a JavaScript `Set`, in their order. A Blood `Vec` is an array.
+@derive(Eq)
+pub struct Values<T> {
+    pub values: Vec<T>
+}
+
+impl<T: std.Json> std.Json for Values<T> {
+    fn to_json(x: Values<T>, mut out: [u8], mut at: u64) {
+        std.Json.to_json(marked("set", "values", value_of(x.values)), mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Values<T> fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Values<T> fails { std.json.Bad } {
+        let value: std.json.Value = std.Json.from_json_at(bytes, mut at, depth)?
+        Values { values: std.json.decode<Vec<T>>(unmarked(value, "set", "values")?.encode())? }
+    }
+    fn absent() -> Values<T> fails { std.json.Bad } { fail bad_value("a set") }
+}
+
+priv fn value_of<T: std.Json>(value: T) -> std.json.Value {
+    std.json.Value.parse(std.json.encode(value)) ?? .Null
+}
+
+priv fn list_of(values: Vec<std.json.Value>) -> std.json.Value {
+    .List { items: values.items.clone() }
+}
+
+/// `ms` as `Date.toISOString` writes it.
+priv fn date_text(ms: i64) -> str {
+    let day = std.i64.div_floor(ms, DAY_MS)
+    let rest = ms - day * DAY_MS
+    let date = std.time.civil_from_days(std.num.clamp(day, std.time.CIVIL_MIN_DAY, std.time.CIVIL_MAX_DAY))
+    let year = date.year.to_i64()
+    let shown_year = if year >= 0 && year <= 9_999 {
+        padded(year, 4)
+    } else if year < 0 {
+        "-${padded(-year, 6)}"
+    } else {
+        "+${padded(year, 6)}"
+    }
+    "$shown_year-${padded(date.month.to_i64(), 2)}-${padded(date.day.to_i64(), 2)}T${padded(rest / 3_600_000, 2)}:${padded(rest / 60_000 % 60, 2)}:${padded(rest / 1_000 % 60, 2)}.${padded(rest % 1_000, 3)}Z"
+}
+
+priv const DAY_MS: i64 = 86_400_000
+
+priv fn padded(n: i64, width: u64) -> str {
+    let digits = "$n"
+    "${zeros((width - std.num.min(width, digits.len())).to_i64())}$digits"
+}
+
+/// Reads what `date_text` writes, and refuses other forms, as TypeScript does.
+priv fn date_ms(text: str) -> Option<i64> {
+    let split = text.find("T") ?? return .None
+    let day: str = text[..split].clone()
+    let sign: i64 = if day.starts_with("-") { -1 } else { 1 }
+    let unsigned: str = if day.starts_with("-") || day.starts_with("+") { day[1..].clone() } else { day.clone() }
+    let parts = unsigned.split("-")
+    let time: str = text[split + 1..].clone()
+    let clock = time.replace("Z", "").replace(".", ":").split(":")
+    if parts.len() != 3 || clock.len() != 4 {
+        return .None
+    }
+    let numbers: Vec<i64> = []
+    for part in parts { numbers.push(std.num.parse_i64(part) ?? return .None) }
+    for part in clock { numbers.push(std.num.parse_i64(part) ?? return .None) }
+    // Larger numbers don't fit the types below.
+    if numbers[0] > 275_760 || numbers[1] < 0 || numbers[1] > 99 || numbers[2] < 0 || numbers[2] > 99 {
+        return .None
+    }
+    let month = std.time.Month.check(numbers[1].to_u8()) ?? return .None
+    let day_of_month = std.time.Day.check(numbers[2].to_u8()) ?? return .None
+    let date = std.time.date((sign * numbers[0]).to_i32(), month, day_of_month) ?? return .None
+    let ms = std.time.days_from_civil(date) * DAY_MS + numbers[3] * 3_600_000 + numbers[4] * 60_000 + numbers[5] * 1_000 + numbers[6]
+    if date_text(ms) == text { .Some(ms) } else { .None }
+}

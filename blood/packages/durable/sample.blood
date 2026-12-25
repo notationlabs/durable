@@ -3,7 +3,8 @@ namespace durable
 /// The values that the checker tries for a type. For an enum it is every
 /// variant, and for text and numbers it is one example. For a `Vec` or a `Map` it is an
 /// empty one and those with one entry, and a `Vec` also has one with all samples of its
-/// type. Implement it by hand to choose other values.
+/// type. A field of the type `durable.Retry` keeps its default. Implement it by hand to
+/// choose other values.
 @deriver(derive_sample, uses: [sample_at, sample_count, sample_some, sample_none])
 pub trait Sample {
     /// Sample number `i`, or `.None` after the last one.
@@ -120,6 +121,23 @@ impl<K: Sample + std.Eq + std.Hash, V: Sample> Sample for Map<K, V> {
     }
 }
 
+/// Two attempts, a second apart.
+impl Sample for Retry {
+    fn sample(i: u64) -> Option<Self> { if i == 0 { .Some(Retry { max_attempts: 2, interval_ms: 1_000 }) } else { .None } }
+}
+
+impl Sample for Thrown {
+    fn sample(i: u64) -> Option<Self> { if i == 0 { .Some(Thrown.new("Error", "example")) } else { .None } }
+}
+
+impl Sample for Date {
+    fn sample(i: u64) -> Option<Self> { if i == 0 { .Some(Date { ms: 0 }) } else { .None } }
+}
+
+impl Sample for BigInt {
+    fn sample(i: u64) -> Option<Self> { if i == 0 { .Some(BigInt { value: 1 }) } else { .None } }
+}
+
 pub fn sample_count<T: Sample>() -> u64 {
     let n: u64 = 0
     loop {
@@ -196,6 +214,9 @@ priv fn sample_fields(
     let inits: Vec<std.meta.FieldInit> = []
     let total = std.meta.u64_lit(mut b, 1)
     for f in fields {
+        if is_policy(s, f) {
+            continue
+        }
         let value = generic_call(s, mut b, "durable.sample_at", [f.ty], [at, total])?
         inits.push(std.meta.FieldInit { name: f.name.clone(), value })
         let count = generic_call(s, mut b, "durable.sample_count", [f.ty], [])?
@@ -204,20 +225,8 @@ priv fn sample_fields(
     (inits, total)
 }
 
-priv fn make_variant(
-    mut b: std.meta.Builder,
-    ty: std.meta.Def,
-    v: std.meta.Variant,
-    inits: Vec<std.meta.FieldInit>,
-) -> std.meta.Expr {
-    if v.positional {
-        return std.meta.push_expr(mut b, .Call {
-            callee: ty,
-            type_args: [],
-            has_member: true,
-            member: v.name.clone(),
-            args: [std.meta.CallArg { convention: .Move, value: f.value } for f in inits],
-        })
-    }
-    std.meta.push_expr(mut b, .EnumInit { ty, type_args: [], variant: v.name.clone(), fields: inits.clone() })
+/// Whether the field has a policy that the author chose, which the checker should follow.
+priv fn is_policy(s: std.meta.Schema, f: std.meta.Field) -> bool {
+    let .Named { def, .. } = std.meta.ty_node(s, f.ty) else { return false }
+    std.meta.def_info(s, def).path == "durable.Retry" && !(f.default is .Required)
 }

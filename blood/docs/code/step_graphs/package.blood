@@ -1,4 +1,5 @@
 Package {
     name: "step_graphs"
     deps: [Dep { name: "durable", caps: [.Clock] }]
+    unloaded: ["docs/code/step_graphs/*"]
 }
