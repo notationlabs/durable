@@ -15,6 +15,19 @@ pub fn encode_value<T: std.Json>(value: T) -> str {
     canonical(std.json.encode(value)) ?? UNDEFINED
 }
 
+/// Like `encode_value`, but `.None` if the text can't be read as a `T` again. JSON has no
+/// `NaN` and no infinite numbers, so they become `null`.
+pub fn durable_text<T: std.Json>(value: T) -> Option<str> {
+    let text = encode_value(value)
+    if (try decode_value<T>(text)).is_ok() { .Some(text) } else { .None }
+}
+
+/// The `WorkflowValueError` of the TypeScript API.
+pub fn value_error(step_key: str, label: str) -> Thrown {
+    let error = Thrown.new("WorkflowValueError", "$label is not a durable value: it can't be read back as its type")
+    thrown_field(thrown_code(error, .Some("INVALID_STEP_VALUE")), "stepKey", step_key)
+}
+
 /// Reads a value from a record.
 pub fn decode_value<T: std.Json>(text: str) -> T fails { std.json.Bad } {
     std.json.decode<T>(plain(text)?)?

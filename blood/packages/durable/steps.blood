@@ -165,9 +165,17 @@ pub fn Step.delay(key: str, ms: u64) needs { Step } fails { WorkflowCancelled, S
 /// Records the value, and returns what a replay reads, so that the first delivery can't see
 /// something else.
 priv fn settle_value<T: std.Json>(step: OpenStep, value: T) -> T needs { Step } fails { Stopped } {
-    let text = encode_value(value)
+    let text = recordable(step.key, "Step \"${step.key}\" result", value)?
     Step.settle(step, result_response(text))?
     recorded_value<T>(step.key, .Result(text))?
+}
+
+/// The text of `value` in a record. If it can't be read back, the execution fails before
+/// anything is recorded, because the function of the workflow can't catch this.
+priv fn recordable<T: std.Json>(key: str, label: str, value: T) -> str needs { Step } fails { Stopped } {
+    if durable_text(value) is .Some(text) { return text.clone() }
+    Step.break_off(value_error(key, label))?
+    fail Stopped {}
 }
 
 /// Records the failure, and returns what a replay reads. If the step is retried, the

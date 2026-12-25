@@ -2,7 +2,7 @@
 
 # Step Values
 
-Notation Durable records every step result, workflow param, workflow result and store state, and reads the recorded value on [replay]{term}. In Blood, a value can be recorded if its type has `std.Json`. The compiler checks this, so a value can't turn out to be unsupported at runtime.
+Notation Durable records every step result, workflow param, workflow result and store state, and reads the recorded value on [replay]{term}. In Blood, a value can be recorded if its type has `std.Json`. The compiler checks this.
 
 This workflow reserves stock, and gets a result with several types in it:
 
@@ -140,6 +140,12 @@ pub struct Reservation {
 ```
 
 ::
+
+### Numbers that JSON doesn't have
+
+`NaN` and infinite numbers are values of `f64`, but JSON can't store them. If a step or a workflow returns such a number, the execution fails with a `WorkflowValueError`, which has the code `INVALID_STEP_VALUE` and the key of the step. An update of a store with such a state also fails, and the store doesn't change.
+
+In an `Option<f64>`, such a number is recorded as a missing value.
 
 ## Decode-copy guarantees
 
