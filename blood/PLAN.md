@@ -6,16 +6,43 @@ Everything that the TypeScript docs (`/docs`) promise should have an equivalent 
 
 The TypeScript source, its docs and its tests define the behaviour. When they disagree with this plan about behaviour, follow them. When they disagree about the shape of the API, follow SCOPE.md.
 
+## Compatibility with TypeScript
+
+The maintainer set this rule on 2026-12-24. It takes priority over everything else in this plan, in SCOPE.md and under Findings:
+
+> Any workflow that was authored in TypeScript can be rewritten in Blood and redeployed without any migration of running workflows.
+
+So a Blood worker opens the SQLite file of the TypeScript runtime, and goes on with the executions in it. The TypeScript source is the specification of what is stored:
+
+- **Steps have the keys that the author writes**, at the call, as in TypeScript. There is no key from a position or from a call site. Replay, divergence, patches and versions follow `docs/core/replay-stability.md`. A deploy that moves a step whose record exists must work wherever it works in TypeScript.
+- **The tables, the step records and the encoding of values and errors are the same**, byte for byte where TypeScript compares them, such as the request of an idempotent trigger. This includes dates, maps, sets, errors, stores, effects, children, waiters, the keys and decisions of combinators and graphs, retention and leases.
+- **An author can give a workflow any ID**, because the ID is stored.
+- **It works in both directions.** An execution that Blood has continued can go on in TypeScript, so that a deploy can be undone. Both can use the file at the same time.
+- **The policy of a retry belongs to the failure**, like `RetryableError`, and not to the operation.
+- **`run` stores what its block returns or fails with**, as `step.run` stores the result of its function, and not what a service call inside it returned.
+
+The proof is a test with the real TypeScript packages. It stops an execution after each of its steps, goes on in the other language, and compares the end, the records and the calls that were made with those of an execution that stayed in one language. It does this in both directions.
+
+The author writes a step like this. The exact form can change if Blood requires it, but the key and the block stay at the call:
+
+```blood
+let id = durable.Step.run("create-contact") { Crm.create(email)? }?
+```
+
+A cancellation is a failure with a type of its own, `durable.WorkflowCancelled`, which a workflow can catch and fail with again. It isn't a variant of `durable.Stopped`, which is the signal that a workflow waits and must never be caught.
+
+What the port did well stays: outside work only through services in `needs`, `durable.check` that tries every way in which a step can end, typed failures, and the worker in a few lines.
+
 ## Decisions
 
-These are settled. If one turns out not to work in Blood, record why under [Findings](#findings) and choose the nearest thing that does.
+Decisions 3, 4 and 6 were overruled by the rule above, and were removed. Their numbers are kept. Decision 1 stands, except that the call of an activity is wrapped in a step with a key. Findings about positions describe the old design.
 
 1. **Activities are services.** `@derive(durable.Activity)` is the equivalent of `step.run`. There is no inline step that takes a closure, because its body could use the clock or the network without the workflow's `needs` showing it as an activity.
 2. **Everything else that TypeScript has on `step` is on a service called `durable.Step`** or is a free function in `durable`, such as `durable.Step.delay(ms)`. A workflow that uses it lists it in `needs`.
-3. **Steps have positions and not keys.** A record stores the position, the kind and the request with its arguments. A request that doesn't match its record is a divergence, and parks the execution as in TypeScript.
-4. **Retries are declared on the operation**, with the failure that can be retried, the number of attempts and the interval. The workflow does not change.
+3. Overruled.
+4. Overruled.
 5. **A store is a type** with a derive. Selectors and updaters are closures that are passed to a call. Blood has no proxies, so a commit wakes every waiter of the store, and the waiter's selector runs again.
-6. **A branch has its own positions** below the position of its combinator, so branches can run in any order.
+6. Overruled.
 7. **The checker is part of the product.** A new kind of step is finished only when `durable.check` tries each way in which it can turn out, for example a message that arrives before a deadline, after it, and never.
 8. **Times are milliseconds since the epoch** in `u64`, and the runtime's clock is a service, so tests can control it.
 
