@@ -58,6 +58,8 @@ pub fn Step.store<T: Store>(id: str) -> WorkflowStore<T> {
     WorkflowStore { key: store_key<T>(id) }
 }
 
+pub fn WorkflowStore.id<T: Store>(s: WorkflowStore<T>) -> str { s.key.id.clone() }
+
 /// Opens a store that belongs to this execution, because it has the same ID.
 pub fn Step.own_store<T: Store>() -> WorkflowStore<T> needs { Step } {
     WorkflowStore { key: store_key<T>(Step.event().execution_id) }
