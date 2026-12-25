@@ -26,7 +26,7 @@ priv const DAY: u64 = 86_400_000
 
 /// Runs workflows on one thread.
 priv fn work(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Serving } fails { durable.Infrastructure } {
-    provide { durable.Worker, Email.Printed, approval.Email.Recorded, approval.expense.Route } {
+    provide { durable.Worker, Email.Printed, approval.expense.Route } {
         worker.run()?
     }
 }
