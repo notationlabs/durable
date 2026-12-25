@@ -10,6 +10,12 @@ namespace durable
 // steps. A layer that checks them belongs next to `Checker.Trial`, and its state belongs in
 // `Point`.
 
+// In a workflow with branches, a point is also between two runs of a delivery. The checker
+// doesn't use threads. It takes each call that is being made in turn as the next one to
+// return, and then has the main run go on, as `drive` does. Two calls can also return
+// before the main run looks at them, but then it finds the same as after the first one,
+// and the second one is a call that the decision came too late for.
+
 /// A result that a call can have.
 @derive(Eq, std.Json)
 pub struct Outcome {
@@ -61,8 +67,18 @@ pub shareable service Explorer {
     fn delivery(given: str) -> Delivery
     /// The number of the outcome that this path has for the next call.
     fn choose(question: Question) -> u64
+    /// Where the delivery goes on, or `.None` if this isn't its first run at this point.
+    fn turn() -> Option<Turn>
     /// Tells the checker about a call outside the block of a step.
     fn stray(call: str)
+}
+
+/// A place in a delivery where the checker goes on.
+@derive(Eq)
+pub struct Turn {
+    pub progress: Progress = Progress {}
+    /// The call that the run makes.
+    pub call: Option<u64> = .None
 }
 
 pub fn with_arg<T: std.Json>(call: str, arg: T) -> str { "$call ${std.json.encode(arg)}" }
@@ -79,7 +95,13 @@ pub fn ask_call(call: str, idempotent: bool, outcomes: Vec<Outcome>) -> u64 need
 /// Begins a run of the checker, for the code that `durable.Workflow` writes.
 pub fn trial_delivery(given: str, version: u64) -> Delivery needs { Explorer, Step } {
     let delivery = Explorer.delivery(given)
-    Step.start(delivery, version)
+    if Explorer.turn() is .Some(turn) {
+        Step.start(delivery, version)
+        Step.resume(turn.progress)
+        Step.begin_run(turn.call)
+    } else {
+        Step.begin_run(.None)
+    }
     delivery
 }
 
@@ -103,7 +125,7 @@ pub struct Lasting {
 
 /// Starts and ends the runs of the checker.
 pub shareable service Trials {
-    fn begin(delivery: Delivery, state: Lasting, now: u64, answers: Vec<Answer>)
+    fn begin(delivery: Delivery, state: Lasting, now: u64, answers: Vec<Answer>, turn: Turn)
     fn end() -> Seen
 }
 
@@ -132,6 +154,7 @@ priv struct Trial {
     /// How many of the answers the run has used.
     priv used: u64 = 0
     priv asked: Option<Question> = .None
+    priv turn: Option<Turn> = .None
     priv received: bool = false
     priv fault: Option<str> = .None
 }
@@ -173,7 +196,11 @@ pub layer Checker.Trial: Heap, Clock, Explorer, Trials {
 
     fn write_cancellation(_lease: Lease, records: Vec<StepRecord>, workflow_version: u64) -> Vec<StepRecord> fails { LeaseLost, Infrastructure } {
         std.sync.Shared.with_mutex(trial) { mut t =>
+            let before = t.writes.clone()
             for record in records { let _ = t.write(record, workflow_version)? }
+            // It is one transaction.
+            t.writes = move before
+            t.writes.push(t.state.clone())
             t.received = true
             records.clone()
         }
@@ -208,6 +235,10 @@ pub layer Checker.Trial: Heap, Clock, Explorer, Trials {
         }
     }
 
+    fn turn() -> Option<Turn> {
+        std.sync.Shared.with_mutex(trial) { mut t => std.mem.take(mut t.turn) }
+    }
+
     fn stray(call: str) {
         std.sync.Shared.with_mutex(trial) { mut t =>
             if t.fault.is_none() {
@@ -216,7 +247,7 @@ pub layer Checker.Trial: Heap, Clock, Explorer, Trials {
         }
     }
 
-    fn begin(delivery: Delivery, state: Lasting, now: u64, answers: Vec<Answer>) {
+    fn begin(delivery: Delivery, state: Lasting, now: u64, answers: Vec<Answer>, turn: Turn) {
         std.sync.Shared.with_mutex(trial) { mut t =>
             let next = Trial {
                 delivery: delivery.clone(),
@@ -224,6 +255,7 @@ pub layer Checker.Trial: Heap, Clock, Explorer, Trials {
                 state: state.clone(),
                 now,
                 answers: answers.clone(),
+                turn: .Some(turn.clone()),
             }
             std.mem.swap(mut t, mut next)
         }
@@ -281,6 +313,9 @@ pub struct CheckOptions {
     /// The longest path to try, in calls, waits and crashes.
     pub max_calls: u64 = 100
     pub max_points: u64 = 100_000
+    /// Continues only once from two paths that differ in the order of their effects. Set it
+    /// to `false` for a rule about that order, which can take many more points.
+    pub merge_orders: bool = true
     /// What the trigger attached to the execution. `Trigger.with_context` makes it.
     pub context: str = "[]"
 }
@@ -323,6 +358,10 @@ priv struct Point {
     priv cancel: CancelStage = .Never
     /// Whether the new code has been deployed.
     priv upgraded: bool = false
+    /// How far the delivery has got, if this point is in the middle of one.
+    priv progress: Progress = Progress {}
+    /// The call that returns next. Without one, the main run goes on.
+    priv call: Option<Call> = .None
 }
 
 /// The parts of a point that decide what can follow, and what a rule can see.
@@ -336,9 +375,11 @@ priv struct Identity {
     priv cancel: CancelStage
     priv upgraded: bool
     priv now: u64
+    priv progress: Progress
+    priv call: Option<str>
 }
 
-priv fn Point.identity(p: Point) -> str {
+priv fn Point.identity(p: Point, merge_orders: bool) -> str {
     let id = Identity {
         state: p.state(),
         effects: p.path.effects.clone(),
@@ -348,7 +389,17 @@ priv fn Point.identity(p: Point) -> str {
         cancel: p.cancel,
         upgraded: p.upgraded,
         now: p.path.now,
+        progress: p.progress.clone(),
+        call: if p.call is .Some(call) { .Some(call.key.clone()) } else { .None },
     }
+    if merge_orders {
+        id.effects.sort_by { a, b => a.call.cmp(b.call).then(a.outcome.name.cmp(b.outcome.name)) }
+        id.unrecorded.sort_by { a, b => a.call.cmp(b.call).then(a.outcome.name.cmp(b.outcome.name)) }
+    }
+    // The order in which the calls began doesn't change what follows.
+    for i in 0..id.progress.flying.len() { id.progress.flying[i].number = 0 }
+    id.progress.flying.sort_by { a, b => a.key.cmp(b.key) }
+    id.progress.suspended.sort_by { a, b => a.key.cmp(b.key) }
     id.state.records.sort_by { a, b => a.key.cmp(b.key) }
     std.json.encode(id)
 }
@@ -365,7 +416,7 @@ priv struct Frontier {
 
 /// Adds a point, unless the same one was reached before in another way.
 priv fn Frontier.add(mut f: Frontier, p: Point) {
-    if !f.known.insert(p.identity()) {
+    if !f.known.insert(p.identity(f.options.merge_orders)) {
         return
     }
     if f.points.len() >= f.options.max_points || p.path.story.len() > f.options.max_calls {
@@ -391,6 +442,8 @@ priv fn Point.next_delivery(p: Point) -> Point {
     let out = p.clone()
     out.answers = []
     out.in_block = []
+    out.progress = Progress {}
+    out.call = .None
     out
 }
 
@@ -452,6 +505,55 @@ priv fn Point.died(p: Point) -> Point {
     out
 }
 
+/// The points where the next delivery begins after the worker died or stopped at `p`. That
+/// can take so long that a delay in another branch is over.
+priv fn Point.later(p: Point) -> Vec<Point> {
+    let out: Vec<Point> = [p.clone()]
+    let first: Option<u64> = .None
+    for record in p.path.records {
+        if record.kind != .Some("delay") { continue }
+        if (Response.parse(record.response) ?? .Other("")) is .Delay { wake_at, passed: false } && wake_at > p.path.now {
+            first = .Some(std.num.min(first ?? wake_at, wake_at))
+        }
+    }
+    if first is .Some(at) {
+        let next = p.clone()
+        next.path.story.push("${at - p.path.now} ms pass")
+        next.path.now = at
+        out.push(next)
+    }
+    out
+}
+
+/// The points after a main run, while calls are being made. Any of them can be the next to
+/// return. A call that a decision came before may also not have begun.
+priv fn Point.returns(p: Point) -> Vec<Point> {
+    let out: Vec<Point> = []
+    for call in p.progress.flying {
+        let next = p.clone()
+        next.call = .Some(call.clone())
+        out.push(next)
+        if call.is_abandoned {
+            let stopped = p.clone()
+            stopped.progress.flying = p.progress.flying.filter { c => c.key != call.key }
+            stopped.path.story.push("step \"${call.key}\" doesn't begin")
+            out.push(stopped)
+        }
+    }
+    out
+}
+
+priv fn Point.turn(p: Point) -> Turn {
+    let turn = Turn { progress: p.progress.clone() }
+    if p.call is .Some(call) {
+        turn.call = .Some(call.number)
+        for i in 0..turn.progress.flying.len() {
+            if turn.progress.flying[i].number == call.number { turn.progress.flying[i].has_begun = true }
+        }
+    }
+    turn
+}
+
 /// Tries every path through a workflow, shortest first. `run` makes one delivery
 /// of it. `rule` returns the rule that is broken at a point, if any. It must depend
 /// on the state in `Path`, and not on its `story`, because the checker continues
@@ -498,9 +600,29 @@ priv fn walk<R>(
             context: options.context.clone(),
             cancellation: point.cancellation(),
         }
-        Trials.begin(delivery, point.state(), point.path.now, point.answers)
+        Trials.begin(delivery, point.state(), point.path.now, point.answers, point.turn())
         let end = run(point.upgraded)
-        let ending = Step.finish(if end is .Failed(error) { .Some(error.clone()) } else { .None })
+        if point.call.is_none() {
+            loop {
+                match Step.next_move(std.u64.MAX) {
+                    .Runs => end = run(point.upgraded),
+                    .Calls(_) => (),
+                    .Waits => break,
+                    .Ends => break,
+                }
+            }
+        }
+        // A call without an answer goes on from here.
+        let progress = Step.progress()
+        if Step.is_early() { end = .Stopped }
+        if point.call.is_some() { Step.end_call() }
+        let is_flying = point.call.is_some() || !progress.flying.is_empty()
+        let ending: Ending = if is_flying {
+            Step.problem() ?? .Waiting(.None)
+        } else {
+            Step.finish(if end is .Failed(error) { .Some(error.clone()) } else { .None })
+        }
+        let progress_after = Step.progress()
         let seen = Trials.end()
         params = seen.params.clone()
 
@@ -513,6 +635,10 @@ priv fn walk<R>(
 
         let after = if seen.writes.is_empty() { point.clone() } else { point.at_state(seen.state) }
         if seen.received { after.cancel = .Delivered }
+        if !seen.writes.is_empty() || seen.asked.is_none() {
+            after.progress = if seen.asked.is_some() { progress.clone() } else { progress_after.clone() }
+            after.call = if seen.asked.is_some() { point.call.clone() } else { .None }
+        }
         // A worker can stop between any two records, for example for a deploy.
         for state in seen.writes {
             let between = point.at_state(state)
@@ -539,7 +665,22 @@ priv fn walk<R>(
         if seen.asked is .Some(question) {
             for next in after.after_call(question) {
                 frontier.add(next)
-                if next.crashes < options.crashes { frontier.add_both(next.died()) }
+                if next.crashes < options.crashes {
+                    for later in next.died().later() { frontier.add_both(later) }
+                }
+            }
+            continue
+        }
+        if is_flying {
+            if point.call.is_some() {
+                frontier.add(after)
+            } else {
+                for next in after.returns() { frontier.add(next) }
+            }
+            if point.call.is_some() && !seen.writes.is_empty() {
+                let stopped = after.next_delivery()
+                stopped.path.story.push("the worker stops")
+                for later in stopped.later() { frontier.add(later) }
             }
             continue
         }

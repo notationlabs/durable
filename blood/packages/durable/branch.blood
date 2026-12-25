@@ -142,6 +142,8 @@ struct Trail {
     /// How many steps come one after another. The keys of nested branches are listed in the
     /// order of their depth, which is about the order in which TypeScript reaches them.
     priv depth: u64 = 0
+    /// How many steps have a result, one after another. See `Call.passed`.
+    priv passed: u64 = 0
     /// The number of the latest record, counted from the start of the delivery. The branch
     /// with the lowest number was done first.
     priv latest: u64 = 0
@@ -190,6 +192,21 @@ fn Group.can_start(g: Group, branch: u64) -> bool {
     }
 }
 
+/// The branches with news that a run can get to. The others depend on one that still waits,
+/// or that never returns.
+fn Group.news(g: Group) -> Vec<bool> {
+    // Whether the branch has returned, or could return in this run.
+    let can_return: Vec<bool> = []
+    let out: Vec<bool> = []
+    for i in 0..g.branches.len() {
+        let is_ready = g.branches[i].after.all { d => can_return[d] }
+        let has_returned = g.branches[i].status is .Returned && !g.branches[i].end.is_cancelled
+        out.push(is_ready && g.branches[i].has_news)
+        can_return.push(is_ready && (has_returned || g.branches[i].has_news || g.branches[i].status is .New))
+    }
+    out
+}
+
 /// Adds the branches that `branch` depends on, directly or not.
 fn Group.with_needs(g: Group, branch: u64) -> Vec<u64> {
     let needed: Set<u64> = Set.new()
@@ -212,10 +229,11 @@ fn Group.with_news(g: Group) -> Vec<u64> {
     if !(g.combinator is .Graph) {
         return [i for i in 0..size if g.branches[i].has_news]
     }
+    let news = g.news()
     let chosen: Vec<bool> = Vec.filled(size, false)
     for i in 0..size {
         let can_follow = g.branches[i].status is .New && !g.branches[i].after.is_empty()
-        chosen[i] = g.branches[i].has_news || (can_follow && g.branches[i].after.all { d => chosen[d] || g.branches[d].status is .Returned })
+        chosen[i] = news[i] || (can_follow && g.branches[i].after.all { d => chosen[d] || g.branches[d].status is .Returned })
     }
     for back in 0..size {
         let i = size - 1 - back
@@ -366,9 +384,14 @@ pub struct Call {
     pub kind: str
     /// The branches around it, from the outermost.
     pub path: Vec<Place>
-    /// How many steps the branch has behind it. The calls with the fewest are made first, which
-    /// is about the order of TypeScript.
-    pub depth: u64
+    /// How many steps one after another have results that the branch needed to get here. The
+    /// calls with the fewest are made first, which is about the order of TypeScript.
+    pub passed: u64
+    /// Whether the call has got past the point where a decision could still stop it. Only the
+    /// checker sets this one and the next.
+    pub has_begun: bool = false
+    /// Whether a decision came before the call was done.
+    pub is_abandoned: bool = false
 }
 
 /// Whether the step changes only what it records, apart from its block. Others can register
@@ -411,6 +434,8 @@ struct Opened {
     priv was_cut: bool = false
     /// Whether the graph asked for the value of a node that has none.
     priv asked: bool = false
+    /// Whether the step raises something, whatever the branches do.
+    priv raises: bool = false
 }
 
 /// The workflow itself, or a branch that a run is in.
@@ -442,6 +467,8 @@ struct Run {
     /// `opened`.
     priv frames: Vec<Frame> = [Frame {}]
     priv opened: Vec<Opened> = []
+    /// Whether the workflow got the failure of a branch, although the step isn't over.
+    priv is_early: bool = false
 }
 
 fn Run.top(run: Run) -> u64 { run.frames.len() - 1 }
@@ -551,6 +578,7 @@ fn Replay.passed(mut r: Replay, key: str, response: Response) {
     let has_raised = error.is_some() || response is .Cancelled { .. }
     let has_just_passed = latest > 0 && response is .Delay { .. }
     r.run.frames[top].at = .None
+    r.run.frames[top].trail.passed += 1
     r.run.frames[top].trail.latest = std.num.max(r.run.frames[top].trail.latest, latest)
     if has_just_passed {
         r.run.frames[top].trail.after_delay = true
@@ -581,7 +609,7 @@ fn Replay.open_branches(mut r: Replay, now: u64, request: Request) -> Entry fail
             at_once: std.num.max(request.at_once, 1),
             is_built: request.is_built,
             is_declared: !request.is_built,
-            branches: [Branch { after: after.clone() } for after in request.after],
+            branches: [Branch { after: after.clone() } for after in r.graphs.lookup(key) ?? request.after],
         })
         r.group_at.insert(key.clone(), r.groups.len() - 1)
     }
@@ -624,6 +652,7 @@ fn Replay.enter_group(mut r: Replay, now: u64, group: u64) -> Entry fails { Stop
             opened.mode = .Ended
             entry.order = r.groups[group].final_order()
             entry.raises = r.raises(group, v)
+            opened.raises = !(entry.raises is .Nothing)
             r.consume_keys(group)
         } else {
             entry.order = r.groups[group].with_news()
@@ -697,7 +726,10 @@ fn Replay.enter_branch(mut r: Replay, branch: u64) -> bool {
     r.run.opened[last].entered += 1
     let top = r.run.top()
     let name = "${r.run.frames[top].name}${r.groups[group].step.key}#$branch/"
-    let trail = Trail { depth: r.run.frames[top].trail.depth }
+    let trail = Trail { depth: r.run.frames[top].trail.depth, passed: r.run.frames[top].trail.passed }
+    for i in r.groups[group].branches[branch].after {
+        trail.passed = std.num.max(trail.passed, r.groups[group].branches[i].end.passed)
+    }
     r.run.frames.push(Frame { name, trail })
     true
 }
@@ -758,7 +790,9 @@ enum Closing {
 fn Replay.close_branches(mut r: Replay, now: u64, has_raised: bool) -> Closing {
     let opened = r.run.opened.pop() ?? return .Stops
     // `Stopped` only says that the state has the reason.
-    try { r.close(now, opened, has_raised)? } catch { Stopped {} => .Stops }
+    let closing = try { r.close(now, opened, has_raised)? } catch { Stopped {} => .Stops }
+    if has_raised && !(closing is .Goes) { r.run.is_early = true }
+    closing
 }
 
 fn Replay.close(mut r: Replay, now: u64, opened: Opened, has_raised: bool) -> Closing fails { Stopped } {
@@ -772,7 +806,7 @@ fn Replay.close(mut r: Replay, now: u64, opened: Opened, has_raised: bool) -> Cl
     }
     r.take_in(group)
     let key = r.groups[group].step.key.clone()
-    if r.groups[group].is_built && has_raised && !opened.was_cut && !opened.asked {
+    if r.groups[group].is_built && has_raised && !opened.was_cut && !opened.asked && !opened.raises {
         r.end(plain_error("The function that declares the nodes of graph \"$key\" failed. Only a node can fail."))?
     }
     if opened.mode is .Ended {
@@ -782,7 +816,7 @@ fn Replay.close(mut r: Replay, now: u64, opened: Opened, has_raised: bool) -> Cl
     if !is_cut {
         r.groups[group].is_declared = true
     }
-    if is_cut || r.groups[group].branches.any({ b => b.has_news }) {
+    if is_cut || r.groups[group].news().any({ is_new => is_new }) {
         r.repeat()?
     }
     if r.groups[group].decision is .Some(d) {
@@ -850,6 +884,7 @@ fn Replay.take_in(mut r: Replay, group: u64) {
     let depth = r.run.frames[top].trail.depth
     for i in 0..r.groups[group].branches.len() {
         depth = std.num.max(depth, r.groups[group].branches[i].end.depth)
+        r.run.frames[top].trail.passed = std.num.max(r.run.frames[top].trail.passed, r.groups[group].branches[i].end.passed)
         if r.groups[group].branches[i].end.is_cancelled { r.mark_cancelled() }
         if top > 0 {
             for reached in r.groups[group].branches[i].end.reached { r.run.frames[top].trail.reached.push(reached.clone()) }
@@ -898,7 +933,7 @@ fn Replay.close_raising(mut r: Replay, now: u64, group: u64, verdict: Verdict) -
 /// Adds a call in the order in which they are made.
 fn Replay.add_wanted(mut r: Replay, move call: Call) {
     let place = r.wanted.len()
-    while place > 0 && r.wanted[place - 1].depth > call.depth { place -= 1 }
+    while place > 0 && r.wanted[place - 1].passed > call.passed { place -= 1 }
     let _ = try r.wanted.insert(place, move call)
 }
 
@@ -955,6 +990,7 @@ fn Replay.next_move(mut r: Replay, at_once: u64) -> Option<Move> {
     if r.has_news {
         return .Some(.Runs)
     }
+    r.is_settled = r.parked.is_empty()
     if !r.parked.is_empty() {
         return .None
     }
@@ -1006,7 +1042,10 @@ fn Replay.received(mut r: Replay, records: Vec<StepRecord>) {
             if (Response.parse(record.response) ?? .Other("")) is .Decision(d) { r.groups[group].decide(d, record.attempt) }
         }
     }
-    for p in std.mem.take(mut r.parked) { r.mark_news(p.path) }
+    for p in std.mem.take(mut r.parked) {
+        // Outside of branches, the workflow just goes on.
+        if !p.path.is_empty() { r.mark_news(p.path) }
+    }
 }
 
 /// Puts the execution to sleep at the steps that wait for their turn.
@@ -1034,33 +1073,68 @@ pub struct Patched {
     pub applies: bool
 }
 
+/// The nodes of a graph that is built, by what they depend on.
+@derive(Eq, std.Json)
+pub struct Nodes {
+    pub key: str
+    pub after: Vec<Vec<u64>>
+}
+
 /// What the runs of a delivery know from each other, apart from the records. The checker goes
 /// on from it in another run.
 @derive(Eq, std.Json)
 pub struct Progress {
-    /// The steps with a record from this delivery, in the order of the records.
+    /// The steps with a record from this delivery, in the order of the records. When the
+    /// main run is over, it leaves out those whose order can't matter any more.
     pub written: Vec<str> = []
     pub suspended: Vec<Sleep> = []
     pub flying: Vec<Call> = []
     pub patches: Vec<Patched> = []
+    /// The graphs that calls are being made in.
+    pub graphs: Vec<Nodes> = []
     /// Whether the workflow received the cancellation in this delivery.
     pub has_received: bool = false
 }
 
 fn Replay.progress(r: Replay) -> Progress {
-    let out = Progress { flying: r.flying.clone(), has_received: r.has_received }
-    let written: Vec<(u64, str)> = [(r.written.lookup(key) ?? 0, key.clone()) for key in r.written.keys()]
+    let out = Progress { flying: [Call { is_abandoned: r.is_abandoned(c), ..c.clone() } for c in r.flying], has_received: r.has_received }
+    let deciding: Option<Set<str>> = if r.is_settled { .Some(r.deciding_keys()) } else { .None }
+    let written: Vec<(u64, str)> = [(r.written.lookup(key) ?? 0, key.clone()) for key in r.written.keys() if deciding is .None || (deciding is .Some(found) && found.contains(key))]
     written.sort_by { a, b => a.0.cmp(b.0) }
     out.written = [key.clone() for (_, key) in written]
     out.suspended = [Sleep { key: key.clone(), wake_at: r.suspended.lookup(key) ?? .None } for key in r.suspended.keys()]
+    for group in r.groups {
+        if group.is_built && r.flying.any({ c => c.is_in(group.step.key) }) {
+            out.graphs.push(Nodes { key: group.step.key.clone(), after: [branch.after.clone() for branch in group.branches] })
+        }
+    }
     out.patches = [Patched { key: key.clone(), applies: r.patches.lookup(key) ?? false } for key in r.patches.keys()]
+    out
+}
+
+/// The steps whose order can still decide something. That is which branch of a race returned
+/// first, or which of two failures came first.
+fn Replay.deciding_keys(r: Replay) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for group in r.groups {
+        if group.decision.is_some() { continue }
+        for branch in group.branches {
+            for reached in branch.end.reached {
+                if group.combinator is .Race || branch.end.error.is_some() { let _ = out.insert(reached.key.clone()) }
+            }
+        }
+    }
     out
 }
 
 fn Replay.resume(mut r: Replay, p: Progress) {
     for key in p.written { r.number(key) }
     for s in p.suspended { r.suspended.insert(s.key.clone(), s.wake_at) }
-    for patch in p.patches { r.patches.insert(patch.key.clone(), patch.applies) }
+    for graph in p.graphs { r.graphs.insert(graph.key.clone(), graph.after.clone()) }
+    for patch in p.patches {
+        r.patches.insert(patch.key.clone(), patch.applies)
+        let _ = r.unconsumed.remove(patch.key)
+    }
     r.flying = p.flying.clone()
     for c in p.flying { r.calls = std.num.max(r.calls, c.number) }
     if p.has_received {
