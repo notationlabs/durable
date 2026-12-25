@@ -55,8 +55,10 @@ priv enum ExecutionCase {
     SuspendedHasNoOutcome
     @std.Name(text: "outcomes: a result is stored as it was returned")
     ResultIsKept
-    @std.Name(text: "outcomes: a failure keeps its name and its value")
+    @std.Name(text: "outcomes: a failure keeps its name, message, code, cause, fields and stack")
     FailureIsKept
+    @std.Name(text: "outcomes: a failure with a value that is no error is stored as an error")
+    PlainThrow
     @std.Name(text: "outcomes: the first outcome of an execution stays")
     FirstOutcomeStays
     @std.Name(text: "outcomes: an outcome from a stale lease doesn't replace the stored one")
@@ -224,6 +226,7 @@ priv fn run_execution_case(case: ExecutionCase, mut restart: Restart) needs { Ru
         .SuspendedHasNoOutcome => suspended_has_no_outcome()?,
         .ResultIsKept => result_is_kept()?,
         .FailureIsKept => failure_is_kept()?,
+        .PlainThrow => plain_throw()?,
         .FirstOutcomeStays => first_outcome_stays()?,
         .LateOutcomeIsLost => late_outcome_is_lost()?,
         .ErrorChangesNothing => error_changes_nothing()?,
@@ -298,10 +301,10 @@ priv fn unused_id_is_reserved() needs { Runtime } fails { Broken } {
 }
 
 priv fn used_id_is_rejected() needs { Runtime } fails { Broken } {
-    expect_answer(durable.Trigger { context: "{\"tenant\":\"acme\"}", ..event("order-42", "charge-order") }, "accepted", "a trigger with a new ID")?
+    expect_answer(durable.Trigger { context: "[[\"tenant\",\"acme\"]]", ..event("order-42", "charge-order") }, "accepted", "a trigger with a new ID")?
     let before = look("order-42")?
     advance(10)
-    let other = durable.Trigger { params: "{\"order\":43}", context: "{\"tenant\":\"other\"}", ..event("order-42", "refund-order") }
+    let other = durable.Trigger { params: "{\"order\":43}", context: "[[\"tenant\",\"other\"]]", ..event("order-42", "refund-order") }
     expect_answer(other, "EXECUTION_ID_CONFLICT", "a trigger with a used ID")?
     expect_unchanged(before)?
     expect_due("order-42")?
@@ -335,9 +338,10 @@ priv fn new_id_is_chosen() needs { Runtime } fails { Broken } {
 }
 
 priv fn event_is_kept() needs { Runtime } fails { Broken } {
-    // The keys are in alphabetical order, because a storage can sort them.
-    let params = r#"{"empty":{},"float":1.5,"int":42,"large":18446744073709551615,"list":[1,"two",{"three":[null]}],"negative":-3,"nested":{"a":{"b":{"c":"d"}}},"no":false,"nothing":null,"small":-9223372036854775808,"text":"é🚀 \"quoted\"\n","yes":true}"#
-    let context = r#"{"7":{"roles":["admin"]},"count":2,"nothing":null,"tenant":"acme"}"#
+    // A text that says `undefined`, an object with a key of the encoding, and an object that
+    // looks like an error all have to stay what they are.
+    let params = "{\"empty\":{},\"float\":1.5,\"holes\":[1,{\"$$type\":\"undefined\"}],\"int\":42,\"list\":[1,\"two\",{\"three\":[null]}],\"missing\":{\"$$type\":\"undefined\"},\"negative\":-3,\"nested\":{\"a\":{\"b\":{\"c\":\"d\"}}},\"no\":false,\"nothing\":null,\"report\":{\"message\":\"Ship it\",\"name\":\"launch\",\"stack\":\"web\"},\"tagged\":{\"$$type\":\"object\",\"value\":{\"$$type\":\"undefined\"}},\"text\":\"é🚀 \\\"quoted\\\"\\n\",\"yes\":true}"
+    let context = "[[\"tenant\",\"acme\"],[\"count\",2],[\"7\",{\"roles\":[\"admin\"]}],[\"nothing\",{\"$$type\":\"undefined\"}]]"
     expect_answer(durable.Trigger { workflow_id: "charge-order", execution_id: .Some("event"), params: params.clone(), context: context.clone() }, "accepted", "the trigger")?
     let d = look_inside("event")?
     expect_text(d.params, params, "the params")?
@@ -345,12 +349,12 @@ priv fn event_is_kept() needs { Runtime } fails { Broken } {
 
     expect_answer(durable.Trigger { workflow_id: "workflow", execution_id: .Some("bare") }, "accepted", "a trigger without params")?
     let bare = look_inside("bare")?
-    expect_text(bare.params, "{}", "the params of a trigger without params")?
-    expect_text(bare.context, "{}", "the context of a trigger without context")?
+    expect_text(bare.params, durable.UNDEFINED, "the params of a trigger without params")?
+    expect_text(bare.context, "[]", "the context of a trigger without context")?
 }
 
 priv fn delivery_has_event() needs { Runtime } fails { Broken } {
-    let sent = durable.Trigger { params: "{\"order\":42}", context: "{\"tenant\":\"acme\"}", ..event("delivery", "charge-order") }
+    let sent = durable.Trigger { params: "{\"order\":42}", context: "[[\"tenant\",\"acme\"]]", ..event("delivery", "charge-order") }
     expect_answer(sent, "accepted", "the trigger")?
     let claimed = claim_with(.{ limit: 100 })?
     expect_number(claimed.deliveries.len(), 1, "the number of deliveries")?
@@ -359,17 +363,16 @@ priv fn delivery_has_event() needs { Runtime } fails { Broken } {
     expect_number(d.lease.expires_at, durable.Clock.now() + LEASE_MS, "the end of the lease")?
     expect_text(d.workflow_id, "charge-order", "the workflow ID of the delivery")?
     expect_text(d.params, "{\"order\":42}", "the params of the delivery")?
-    expect_text(d.context, "{\"tenant\":\"acme\"}", "the context of the delivery")?
+    expect_text(d.context, "[[\"tenant\",\"acme\"]]", "the context of the delivery")?
 }
 
 priv fn invalid_event_is_refused() needs { Runtime } fails { Broken } {
     let valid = event("invalid", "workflow")
     let refused = [
         ("params that aren't JSON", durable.Trigger { params: "{", ..valid.clone() }),
-        ("params that aren't an object", durable.Trigger { params: "[1]", ..valid.clone() }),
         ("a number that JSON doesn't have", durable.Trigger { params: "{\"n\":NaN}", ..valid.clone() }),
         ("a context that isn't JSON", durable.Trigger { context: "", ..valid.clone() }),
-        ("a context that isn't an object", durable.Trigger { context: "\"acme\"", ..valid.clone() }),
+        ("a context that isn't a list", durable.Trigger { context: "{\"tenant\":\"acme\"}", ..valid.clone() }),
         ("an empty workflow ID", durable.Trigger { workflow_id: "", ..valid.clone() }),
         ("an empty execution ID", durable.Trigger { execution_id: .Some(""), ..valid.clone() }),
     ]
@@ -547,28 +550,38 @@ priv fn suspended_has_no_outcome() needs { Runtime } fails { Broken } {
 priv fn expect_outcome(id: str, want: str) needs { Runtime } fails { Broken } {
     let got = match look(id)?.outcome {
         .Some(.Completed(result)) => "completed $result",
-        .Some(.Failed(failure)) => "failed ${failure.name} ${failure.value}",
+        .Some(.Failed(error)) => "failed ${error.encode()}",
         _ => "neither completed nor failed",
     }
     expect_text(got, want, "the outcome of `$id`")?
 }
 
 priv fn result_is_kept() needs { Runtime } fails { Broken } {
-    let result = r#"{"receipt":"r-1","amount":12.5,"lines":[{"sku":"a"}]}"#
+    let result = "{\"amount\":12.5,\"error\":{\"$$type\":\"error\",\"message\":\"bad input\",\"name\":\"TypeError\"},\"lines\":[{\"sku\":\"a\"}],\"missing\":{\"$$type\":\"undefined\"},\"tagged\":{\"$$type\":\"object\",\"value\":{\"$$type\":\"error\"}}}"
     let _ = admit_ended("receipt", .Completed(result.clone()))?
     expect_status("receipt", "completed")?
     expect_outcome("receipt", "completed $result")?
-    let _ = admit_ended("void", .Completed("null"))?
+    let _ = admit_ended("void", .Completed(durable.UNDEFINED))?
     expect_status("void", "completed")?
-    expect_outcome("void", "completed null")?
+    expect_outcome("void", "completed ${durable.UNDEFINED}")?
 }
 
 priv fn failure_is_kept() needs { Runtime } fails { Broken } {
-    let value = r#"{"gateway":"stripe","cause":{"code":"CARD_DECLINED","message":"card \"declined\""}}"#
-    let _ = admit_ended("a", .Failed(durable.Failure { name: "GatewayTimeout", value: value.clone() }))?
+    let cause = "{\"$$type\":\"error\",\"code\":\"CARD_DECLINED\",\"message\":\"card \\\"declined\\\"\",\"name\":\"PaymentDeclinedError\"}"
+    let text = "{\"$$type\":\"error\",\"cause\":$cause,\"code\":\"TIMEOUT\",\"fields\":{\"gateway\":\"stripe\"},\"message\":\"stripe timed out\",\"name\":\"GatewayTimeoutError\",\"stack\":\"at charge (pay.ts:4)\"}"
+    let error = durable.Thrown.decode(text) ?? fail Broken { detail: "the error of the case isn't one" }
+    let _ = admit_ended("a", .Failed(error))?
     expect_status("a", "failed")?
-    expect_outcome("a", "failed GatewayTimeout $value")?
-    expect_outcome("a", "failed GatewayTimeout $value")?
+    for _ in 0..2 {
+        expect_outcome("a", "failed $text")?
+    }
+}
+
+/// TypeScript code can throw any value, and the outcome has to be an error in both languages.
+priv fn plain_throw() needs { Runtime } fails { Broken } {
+    let thrown = durable.Thrown.decode("\"out of stock\"") ?? fail Broken { detail: "a text can't be thrown" }
+    let _ = admit_ended("a", .Failed(thrown))?
+    expect_outcome("a", "failed ${durable.Thrown.new("Error", "out of stock").encode()}")?
 }
 
 priv fn first_outcome_stays() needs { Runtime } fails { Broken } {
@@ -737,7 +750,7 @@ priv fn expired_stays_current() needs { Runtime } fails { Broken } {
     admit("a")?
     let lease = claim_one("a")?
     advance(REDELIVER_AFTER * 3)
-    store(lease, step("1", "ok:1"))?
+    store(lease, step("1", "1"))?
     let renewed = renew(lease)? ?? fail Broken { detail: "an expired lease that nobody replaced couldn't be renewed" }
     expect_number(renewed.token, lease.token, "the token of the renewed lease")?
     expect_number(renewed.expires_at, durable.Clock.now() + LEASE_MS, "the end of the renewed lease")?
@@ -911,7 +924,7 @@ priv fn limit_fails() needs { Runtime } fails { Broken } {
     let e = look("a")?
     expect_number(e.updated_at, durable.Clock.now(), "the time of the last change")?
     expect_counts("a", 0, 0)?
-    expect(e.outcome is .Some(.Failed(failure)) && failure.name == "DeliveryLimitError" && failure.value.contains("\"code\":\"DELIVERY_LIMIT_REACHED\"") && failure.value.contains("\"deliveries\":$LIMIT"), "the failure should be a DeliveryLimitError with its code and the number of deliveries: ${shown(e)}")?
+    expect(e.outcome is .Some(.Failed(error)) && error.name == "DeliveryLimitError" && durable.code_or_empty(error) == "DELIVERY_LIMIT_REACHED" && error.field<u64>("deliveries") == .Some(LIMIT), "the failure should be a DeliveryLimitError with its code and the number of deliveries: ${shown(e)}")?
     expect(!wake("a", durable.Clock.now())?, "an execution that has ended took a wake")?
     expire()
     expect_nothing_due()?
@@ -955,7 +968,7 @@ priv fn release_is_not_expired() needs { Runtime } fails { Broken } {
 priv fn new_step_resets_limit() needs { Runtime } fails { Broken } {
     admit("a")?
     let lease = use_up_limit("a")?
-    store(lease, step("1", "ok:1"))?
+    store(lease, step("1", "1"))?
     expect_status("a", "running")?
     expect_counts("a", 0, 0)?
     for _ in 1..LIMIT {
@@ -969,7 +982,7 @@ priv fn new_step_resets_limit() needs { Runtime } fails { Broken } {
 priv fn old_step_keeps_limit() needs { Runtime } fails { Broken } {
     admit("a")?
     for _ in 0..LIMIT {
-        store(claim_below_limit("a")?, step("1", "ok:1"))?
+        store(claim_below_limit("a")?, step("1", "1"))?
         expire()
     }
     expect_limit_reached("a")?
@@ -995,11 +1008,11 @@ priv fn outcome_resets_limit() needs { Runtime } fails { Broken } {
 priv fn stale_step_is_lost() needs { Runtime } fails { Broken } {
     admit("a")?
     let (stale, current) = take_over("a")?
-    store(current, step("1", "current"))?
-    for record in [step("1", "stale"), durable.StepRecord { attempt: 2, ..step("1", "stale") }, step("2", "stale")] {
+    store(current, step("1", "\"current\""))?
+    for record in [step("1", "\"stale\""), durable.StepRecord { attempt: 2, ..step("1", "\"stale\"") }, step("2", "\"stale\"")] {
         expect(write(stale, record)?.is_none(), "a step was stored with a stale lease")?
     }
-    expect_steps("a", [step("1", "current")])?
+    expect_steps("a", [step("1", "\"current\"")])?
 }
 
 priv fn stale_outcome_is_lost() needs { Runtime } fails { Broken } {
@@ -1017,23 +1030,23 @@ priv fn stale_outcome_is_lost() needs { Runtime } fails { Broken } {
 priv fn paused_holder_is_lost() needs { Runtime } fails { Broken } {
     admit("a")?
     let paused = claim_one("a")?
-    store(paused, step("1", "before"))?
+    store(paused, step("1", "\"before\""))?
     advance(REDELIVER_AFTER)
     let current = claim_one_on_peer("a")?
     expect_lost(paused)?
-    let stored = try { Peer.write_step(current, step("2", "after"))? } catch {
+    let stored = try { Peer.write_step(current, step("2", "\"after\""), VERSION)? } catch {
         durable.LeaseLost {} => fail Broken { detail: "the peer lost its lease when a stale holder wrote" },
         durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
     }
-    expect_text(stored.result, "after", "the step that the peer stored")?
+    expect(stored == step("2", "\"after\""), "the peer got another record than the one that it stored")?
     expect_text(look_on_peer("a")?.status.as_str(), "running", "the status for the peer")?
-    expect_steps("a", [step("1", "before"), step("2", "after")])?
+    expect_steps("a", [step("1", "\"before\""), step("2", "\"after\"")])?
 }
 
 priv fn same_step_twice() needs { Runtime } fails { Broken } {
     admit("a")?
     let lease = claim_one("a")?
-    let record = durable.StepRecord { wake_at: .Some(9), ..step("1", "ok:{\"receipt\":\"r-1\"}") }
+    let record = step("1", "{\"receipt\":\"r-1\"}")
     store(lease, record)?
     store(lease, record)?
     expect_steps("a", [record.clone()])?
@@ -1042,10 +1055,11 @@ priv fn same_step_twice() needs { Runtime } fails { Broken } {
 priv fn results_are_exact() needs { Runtime } fails { Broken } {
     admit("a")?
     let lease = claim_one("a")?
-    let results = ["ok:0", "ok:1", "ok:1.5", "ok:false", "ok:null", "ok:\"1\"", "1", "", "ok:\"é🚀\"", "ok:{\"b\": 1, \"a\": 2}"]
+    // Any text has to come back as it was written, also one that isn't JSON.
+    let responses = ["0", "1", "1.5", "false", "null", "\"1\"", "", "\"é🚀\"", "{\"b\": 1, \"a\": 2}", durable.result_response("0")]
     let records: Vec<durable.StepRecord> = []
-    for i in 0..results.len() {
-        let record = step("${i + 1}", results[i])
+    for i in 0..responses.len() {
+        let record = durable.StepRecord { response: responses[i].clone(), ..step("${i + 10}", "") }
         store(lease, record)?
         store(lease, record)?
         records.push(record)
@@ -1056,9 +1070,9 @@ priv fn results_are_exact() needs { Runtime } fails { Broken } {
 priv fn stored_step_stays() needs { Runtime } fails { Broken } {
     admit("a")?
     let lease = claim_one("a")?
-    let first = step("1", "r-1")
+    let first = step("1", "\"r-1\"")
     store(lease, first)?
-    expect_written(lease, durable.StepRecord { done: false, ..step("1", "r-2") }, first)?
+    expect_written(lease, durable.StepRecord { done: false, ..step("1", "\"r-2\"") }, first)?
     expect_steps("a", [first.clone()])?
     give_back(lease)?
     expect_steps("a", [first.clone()])?
@@ -1088,7 +1102,7 @@ priv fn charge() -> durable.Trigger {
         execution_id: .Some("order-42"),
         workflow_id: "charge-order",
         params: "{\"amount\":{\"currency\":\"USD\",\"value\":30},\"order\":42}",
-        context: "{\"token\":\"first\"}",
+        context: "[[\"token\",\"first\"]]",
         idempotent: true,
     }
 }
@@ -1115,8 +1129,8 @@ priv fn repeat_is_existing() needs { Runtime } fails { Broken } {
 
 priv fn repeat_ignores_context() needs { Runtime } fails { Broken } {
     expect_answer(charge(), "accepted", "the first idempotent trigger")?
-    expect_answer(durable.Trigger { context: "{\"token\":\"refreshed\"}", ..charge() }, "existing", "a repeat with another context")?
-    expect_text(look_inside("order-42")?.context, "{\"token\":\"first\"}", "the context")?
+    expect_answer(durable.Trigger { context: "[[\"token\",\"refreshed\"]]", ..charge() }, "existing", "a repeat with another context")?
+    expect_text(look_inside("order-42")?.context, "[[\"token\",\"first\"]]", "the context")?
 }
 
 priv fn repeat_ignores_key_order() needs { Runtime } fails { Broken } {
@@ -1139,9 +1153,10 @@ priv fn other_request_is_refused() needs { Runtime } fails { Broken } {
     let others = [
         "{\"amount\":{\"currency\":\"USD\",\"value\":40},\"order\":42}",
         "{\"amount\":{\"currency\":\"USD\",\"value\":30},\"extra\":true,\"order\":42}",
-        "{\"amount\":{\"currency\":\"USD\",\"value\":30},\"note\":null,\"order\":42}",
+        "{\"amount\":{\"currency\":\"USD\",\"value\":30},\"note\":{\"$$type\":\"undefined\"},\"order\":42}",
         "{\"order\":42}",
         "{}",
+        durable.UNDEFINED,
     ]
     for params in others {
         expect_answer(durable.Trigger { params: params.clone(), ..charge() }, "EXECUTION_REQUEST_MISMATCH", "a repeat with the params `$params`")?
@@ -1150,10 +1165,10 @@ priv fn other_request_is_refused() needs { Runtime } fails { Broken } {
     expect_due("order-42")?
     expect_answer(charge(), "existing", "a repeat")?
 
-    // Numbers that are the same as 64-bit floats, and differ as integers.
-    let large = durable.Trigger { execution_id: .Some("large"), params: "{\"id\":9007199254740993}", ..charge() }
-    expect_answer(large, "accepted", "a trigger with a large number")?
-    expect_answer(durable.Trigger { params: "{\"id\":9007199254740992}", ..large.clone() }, "EXECUTION_REQUEST_MISMATCH", "a repeat with another large number")?
+    // No params aren't the same as params without fields.
+    let bare = durable.Trigger { execution_id: .Some("bare"), params: durable.UNDEFINED, ..charge() }
+    expect_answer(bare, "accepted", "a trigger without params")?
+    expect_answer(durable.Trigger { params: "{}", ..bare.clone() }, "EXECUTION_REQUEST_MISMATCH", "a repeat with empty params")?
 }
 
 priv fn repeat_of_plain_trigger() needs { Runtime } fails { Broken } {
@@ -1381,7 +1396,7 @@ priv fn state_after_restart(mut restart: Restart) needs { Runtime } fails { Brok
         admit("in-flight")?
         let _ = claim_one("in-flight")?
         let _ = admit_ended("finished", .Completed("{\"receipt\":\"r-1\"}"))?
-        expect_answer(durable.Trigger { context: "{\"tenant\":\"acme\"}", ..event("admitted", "charge-order") }, "accepted", "the last trigger")?
+        expect_answer(durable.Trigger { context: "[[\"tenant\",\"acme\"]]", ..event("admitted", "charge-order") }, "accepted", "the last trigger")?
         let notes: Vec<str> = []
         for id in ids {
             notes.push(shown(look(id)?))

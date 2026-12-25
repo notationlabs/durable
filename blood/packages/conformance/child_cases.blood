@@ -1,7 +1,7 @@
 namespace durable_conformance
 
 // The cases of packages/runtime-conformance/src/join.ts, and those for `start` in
-// execution.ts.
+// execution.ts. `Step.start_child` refuses a child without a workflow ID.
 
 @derive(Copy, std.Enum)
 priv enum ChildCase {
@@ -15,7 +15,7 @@ priv enum ChildCase {
     ParamsInOtherForm
     @std.Name(text: "start: another workflow, other params or another detached option is refused")
     OtherChild
-    @std.Name(text: "start: a child without a workflow or without an object as its params is refused")
+    @std.Name(text: "start: a child whose params aren't an object is refused")
     InvalidChild
     @std.Name(text: "start: a repeat finds a child that has ended")
     StartAfterEnd
@@ -53,11 +53,11 @@ priv enum ChildCase {
     EndIsWhole
     @std.Name(text: "waits: the result of a step ends its join, and no other")
     ResultEndsJoin
-    @std.Name(text: "waits: a combinator that is decided ends the joins of its branches")
+    @std.Name(text: "waits: the decision of a step with branches ends the joins that it names")
     CombinatorEndsJoin
     @std.Name(text: "waits: a result from a stale lease doesn't end the join")
     StaleResultKeepsJoin
-    @std.Name(text: "waits: a stale lease can't join")
+    @std.Name(text: "waits: a join by a worker that lost its lease makes one delivery at most")
     StaleJoin
     @std.Name(text: "durability: a wake from an end stays after a restart")
     JoinWakeAfterRestart
@@ -117,26 +117,32 @@ priv fn ship(params: str) -> durable.ChildRequest {
 }
 
 /// The ID of the child, or `mismatch`, `lost` or `failed`.
-priv fn start(lease: durable.Lease, position: str, child: durable.ChildRequest) -> str needs { durable.Children } fails { Broken } {
-    try { durable.Children.start_child(lease, position, child)? } catch {
-        durable.StartMismatch { .. } => "mismatch",
+priv fn start(lease: durable.Lease, key: str, child: durable.ChildRequest) -> str needs { durable.Children } {
+    try { started_text(durable.Children.start(lease, key, child)?) } catch {
         durable.LeaseLost {} => "lost",
         durable.Infrastructure { .. } => "failed",
-        durable.Stopped.Waiting | durable.Stopped.Cancelled => fail Broken { detail: "a start stopped the workflow" },
+    }
+}
+
+priv fn started_text(started: durable.Started) -> str {
+    match started {
+        .Child(id) => id.clone(),
+        .Mismatch(_) => "mismatch",
     }
 }
 
 /// Starts a child that wasn't there before, and answers with its ID.
-priv fn start_new(lease: durable.Lease, position: str, child: durable.ChildRequest) -> str needs { durable.Children } fails { Broken } {
-    let id = start(lease, position, child)?
+priv fn start_new(lease: durable.Lease, key: str, child: durable.ChildRequest) -> str needs { durable.Children } fails { Broken } {
+    let id = start(lease, key, child)
     if id == "mismatch" || id == "lost" || id == "failed" || id.is_empty() {
         fail Broken { detail: "the start of a child was answered with `$id`" }
     }
     id
 }
 
-priv fn start_on_peer(lease: durable.Lease, position: str, child: durable.ChildRequest) -> str needs { Peer } fails { Broken } {
-    Peer.start_child(lease, position, child) catch { _ => fail Broken { detail: "the peer couldn't start a child" } }
+priv fn start_on_peer(lease: durable.Lease, key: str, child: durable.ChildRequest) -> str needs { Peer } fails { Broken } {
+    let started = Peer.start_child(lease, key, child) catch { _ => fail Broken { detail: "the peer couldn't start a child" } }
+    started_text(started)
 }
 
 priv fn joined_text(target: durable.JoinTarget) -> str {
@@ -146,29 +152,25 @@ priv fn joined_text(target: durable.JoinTarget) -> str {
         .Pruned => "pruned",
         .Ended(outcome) => match outcome {
             .Completed(result) => "completed $result",
-            .Failed(failure) => "failed ${failure.name} ${failure.value}",
+            .Failed(error) => "failed ${error.encode()}",
             .Cancelled { reason, source } => "cancelled because of ${reason ?? "nothing"} by ${source ?? "itself"}",
             _ => "other",
         },
     }
 }
 
-priv fn request_to_join(target: str) -> durable.JoinRequest {
-    durable.JoinRequest { execution_id: target.clone(), workflow_id: "workflow" }
+priv fn request_to_join(execution_id: str, key: str, target: str) -> durable.JoinRequest {
+    durable.JoinRequest { target: target.clone(), execution_id: execution_id.clone(), step_key: key.clone(), possible: [], has_waited: false }
 }
 
-/// What the holder of the lease finds when it joins `target`, or `lost`.
-priv fn join(lease: durable.Lease, position: str, target: str) -> str needs { durable.Children } fails { Broken } {
-    let found = try { durable.Children.look(lease, position, request_to_join(target))? } catch {
-        durable.LeaseLost {} => return "lost",
-        durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
-        durable.Stopped.Waiting | durable.Stopped.Cancelled => fail Broken { detail: "a join stopped the workflow" },
-    }
+/// What the step `key` finds when it joins `target`.
+priv fn join(lease: durable.Lease, key: str, target: str) -> str needs { durable.Children } fails { Broken } {
+    let found = durable.Children.look(request_to_join(lease.execution_id, key, target)) catch { e => fail failed(e) }
     joined_text(found)
 }
 
-priv fn join_on_peer(lease: durable.Lease, position: str, target: str) -> str needs { Peer } fails { Broken } {
-    let found = Peer.look(lease, position, request_to_join(target)) catch { _ => fail Broken { detail: "the peer couldn't join" } }
+priv fn join_on_peer(lease: durable.Lease, key: str, target: str) -> str needs { Peer } fails { Broken } {
+    let found = Peer.look(request_to_join(lease.execution_id, key, target)) catch { e => fail failed(e) }
     joined_text(found)
 }
 
@@ -177,12 +179,12 @@ priv fn expect_join(lease: durable.Lease, target: str, want: str) needs { durabl
     expect_text(join_on_peer(lease, "1", target)?, want, "the join of `$target` for the peer")?
 }
 
-/// Triggers an execution that waits at `position` for the end of `target`.
-priv fn admit_joiner(id: str, position: str, target: str) needs { Runtime, durable.Children } fails { Broken } {
+/// Triggers an execution that waits at the step `key` for the end of `target`.
+priv fn admit_joiner(id: str, key: str, target: str) needs { Runtime, durable.Children } fails { Broken } {
     admit(id)?
     let lease = claim_one(id)?
-    expect_text(join(lease, position, target)?, "active", "the join of `$target`")?
-    store(lease, waiting_step(position))?
+    expect_text(join(lease, key, target)?, "active", "the join of `$target`")?
+    store(lease, waiting_step(key))?
     suspend(lease)?
 }
 
@@ -191,12 +193,12 @@ priv fn start_is_repeated() needs { Runtime, SharedState } fails { Broken } {
     let lease = claim_one("a")?
     let child = start_new(lease, "1", ship("{\"order\":42}"))?
     expect_text(start_on_peer(lease, "1", ship("{\"order\":42}"))?, child, "the child when the peer starts it again")?
-    expect_text(start(lease, "1", ship("{\"order\":42}"))?, child, "the child when it is started again")?
+    expect_text(start(lease, "1", ship("{\"order\":42}")), child, "the child when it is started again")?
     // The worker died before it recorded the step.
     give_back(lease)?
     expect_due(child)?
     let next = expect_due_in(durable.redelivery_delay(1), "a")?
-    expect_text(start(next, "1", ship("{\"order\":42}"))?, child, "the child in the next delivery")?
+    expect_text(start(next, "1", ship("{\"order\":42}")), child, "the child in the next delivery")?
     expect_nothing_due()?
 }
 
@@ -213,21 +215,23 @@ priv fn each_step_starts() needs { Runtime, SharedState } fails { Broken } {
 }
 
 priv fn child_is_admitted() needs { Runtime, SharedState } fails { Broken } {
-    expect_answer(durable.Trigger { context: "{\"tenant\":\"acme\"}", ..event("a", "charge-order") }, "accepted", "a trigger")?
+    expect_answer(durable.Trigger { context: "[[\"tenant\",\"acme\"],[\"nothing\",{\"$$type\":\"undefined\"}]]", ..event("a", "charge-order") }, "accepted", "a trigger")?
     let lease = claim_one("a")?
     advance(10)
-    let id = start_new(lease, "3.0.1", ship("{\"order\":42,\"items\":[{\"sku\":\"a\"}]}"))?
+    let id = start_new(lease, "ship", ship("{\"order\":42,\"items\":[{\"sku\":\"a\"}]}"))?
     let child = look_on_peer(id)?
     expect_text(child.workflow_id, "ship-order", "the workflow of the child")?
     let inside = details_of(child)?
     expect_text(inside.params, "{\"items\":[{\"sku\":\"a\"}],\"order\":42}", "the params of the child")?
-    expect_text(inside.context, "{\"tenant\":\"acme\"}", "the context of the child")?
+    expect_text(inside.context, "[[\"tenant\",\"acme\"],[\"nothing\",{\"$$type\":\"undefined\"}]]", "the context of the child")?
     expect_text(child.status.as_str(), "admitted", "the status of the child")?
     expect_number(child.admitted_at, durable.Clock.now(), "the time when the child was admitted")?
-    expect(child.parent == .Some(durable.Parent { execution_id: "a", position: "3.0.1", detached: false }), "the child has another parent")?
+    expect(child.parent == .Some(durable.Parent { execution_id: "a", step_key: "ship", detached: false }), "the child has another parent")?
     expect(look("a")?.parent.is_none(), "an execution that was triggered has a parent")?
     let detached = start_new(lease, "4", durable.ChildRequest { detached: true, ..ship("{}") })?
     expect(look(detached)?.parent is .Some(p) && p.detached, "a detached child isn't marked as one")?
+    let bare = start_new(lease, "5", .{ workflow_id: "ship-order" })?
+    expect_text(look_inside(bare)?.params, durable.UNDEFINED, "the params of a child without params")?
     let delivered = claim_with(.{ filter: .{ execution_ids: .Some([id.clone()]) } })?
     expect_text(delivered.deliveries[0].params, inside.params, "the params of the delivery")?
 }
@@ -236,7 +240,7 @@ priv fn params_in_other_form() needs { Runtime, SharedState } fails { Broken } {
     admit("a")?
     let lease = claim_one("a")?
     let id = start_new(lease, "1", ship("{\"order\":42,\"address\":{\"line\":\"1 High St\",\"city\":\"Leeds\"},\"zero\":0}"))?
-    let again = start(lease, "1", ship("{\"zero\":0.0, \"address\":{\"city\":\"Leeds\",\"line\":\"1 High St\"},\"order\":4.2e1}"))?
+    let again = start(lease, "1", ship("{\"zero\":0.0, \"address\":{\"city\":\"Leeds\",\"line\":\"1 High St\"},\"order\":4.2e1}"))
     expect_text(again, id, "the child when its params are in another form")?
     expect_due(id)?
 }
@@ -252,24 +256,25 @@ priv fn other_child() needs { Runtime, SharedState } fails { Broken } {
     for other in [
         durable.ChildRequest { workflow_id: "ship-express", ..request.clone() },
         ship("{\"order\":43}"),
-        ship("{\"order\":42,\"express\":null}"),
+        ship("{\"express\":{\"$$type\":\"undefined\"},\"order\":42}"),
         ship("{}"),
+        ship(durable.UNDEFINED),
         durable.ChildRequest { detached: true, ..request.clone() },
     ] {
-        expect_text(start(lease, "1", other)?, "mismatch", "the start of another child")?
+        expect_text(start(lease, "1", other), "mismatch", "the start of another child")?
     }
-    expect_text(start(lease, "2", request)?, "mismatch", "the start of a child that isn't detached any more")?
+    expect_text(start(lease, "2", request), "mismatch", "the start of a child that isn't detached any more")?
     expect_unchanged(before)?
-    expect_text(start(lease, "1", request)?, id, "the child of the first request")?
-    expect_text(start(lease, "2", durable.ChildRequest { detached: true, ..request.clone() })?, receipt, "the detached child")?
+    expect_text(start(lease, "1", request), id, "the child of the first request")?
+    expect_text(start(lease, "2", durable.ChildRequest { detached: true, ..request.clone() }), receipt, "the detached child")?
     expect_number(claim(100)?.len(), 2, "the number of children that are due")?
 }
 
 priv fn invalid_child() needs { Runtime, SharedState } fails { Broken } {
     admit("a")?
     let lease = claim_one("a")?
-    for other in [ship("[1,2]"), ship("null"), ship("\"params\""), ship("{"), durable.ChildRequest { workflow_id: "", params: "{}" }] {
-        expect_text(start(lease, "1", other)?, "failed", "the start of `${other.workflow_id}` with the params ${other.params}")?
+    for other in [ship("[1,2]"), ship("null"), ship("\"params\""), ship("{")] {
+        expect_text(start(lease, "1", other), "failed", "the start of `${other.workflow_id}` with the params ${other.params}")?
     }
     expect_nothing_due()?
     // The step isn't used up.
@@ -282,8 +287,8 @@ priv fn start_after_end() needs { Runtime, SharedState } fails { Broken } {
     let lease = claim_one("a")?
     let id = start_new(lease, "1", ship("{}"))?
     settle(claim_one(id)?, .Completed("\"shipped\""))?
-    expect_text(start(lease, "1", ship("{}"))?, id, "a child that has ended")?
-    expect_text(start(lease, "1", ship("{\"order\":1}"))?, "mismatch", "the start of another child")?
+    expect_text(start(lease, "1", ship("{}")), id, "a child that has ended")?
+    expect_text(start(lease, "1", ship("{\"order\":1}")), "mismatch", "the start of another child")?
     expect_status(id, "completed")?
     expect_nothing_due()?
 }
@@ -291,10 +296,10 @@ priv fn start_after_end() needs { Runtime, SharedState } fails { Broken } {
 priv fn stale_start() needs { Runtime, SharedState } fails { Broken } {
     admit("a")?
     let (stale, current) = take_over("a")?
-    expect_text(start(stale, "1", ship("{}"))?, "lost", "the start with a stale lease")?
+    expect_text(start(stale, "1", ship("{}")), "lost", "the start with a stale lease")?
     expect_nothing_due()?
     let id = start_new(current, "1", ship("{}"))?
-    expect_text(start(stale, "1", ship("{}"))?, "lost", "a repeated start with a stale lease")?
+    expect_text(start(stale, "1", ship("{}")), "lost", "a repeated start with a stale lease")?
     expect_due(id)?
 }
 
@@ -302,7 +307,7 @@ priv fn start_is_whole() needs { Runtime, SharedState } fails { Broken } {
     admit("a")?
     let lease = claim_one("a")?
     inject(.NewExecution)?
-    let answer = start(lease, "1", ship("{}"))?
+    let answer = start(lease, "1", ship("{}"))
     repair()?
     expect_text(answer, "failed", "a start whose write failed")?
     expect_nothing_due()?
@@ -330,18 +335,18 @@ priv fn start_after_restart(mut restart: Restart) needs { Runtime, SharedState }
     let id = before[0].clone()
     let lease = durable.Lease { execution_id: "a", token: std.num.parse_u64(before[2]) ?? 0, expires_at: durable.Clock.now() + LEASE_MS }
     expect_text(shown(look(id)?), before[1], "the child after a restart")?
-    expect_text(start(lease, "1", ship("{\"order\":1}"))?, id, "the child when it is started again after a restart")?
-    expect_text(start(lease, "1", ship("{\"order\":2}"))?, "mismatch", "the start of another child after a restart")?
+    expect_text(start(lease, "1", ship("{\"order\":1}")), id, "the child when it is started again after a restart")?
+    expect_text(start(lease, "1", ship("{\"order\":2}")), "mismatch", "the start of another child after a restart")?
     expect_due(id)?
 }
 
 priv fn join_ended() needs { Runtime, SharedState } fails { Broken } {
     let _ = admit_ended("completed", .Completed("{\"tracking\":\"TRK-1\"}"))?
-    let _ = admit_ended("failed", .Failed(durable.Failure { name: "Rejected", value: "{\"code\":7}" }))?
+    let _ = admit_ended("failed", .Failed(durable.thrown_code(durable.Thrown.new("Rejected", "no courier"), .Some("NO_COURIER"))))?
     admit("a")?
     let lease = claim_one("a")?
     expect_join(lease, "completed", "completed {\"tracking\":\"TRK-1\"}")?
-    expect_join(lease, "failed", "failed Rejected {\"code\":7}")?
+    expect_join(lease, "failed", "failed {\"$$type\":\"error\",\"code\":\"NO_COURIER\",\"message\":\"no courier\",\"name\":\"Rejected\"}")?
     suspend(lease)?
     expect_nothing_due()?
 }
@@ -404,7 +409,7 @@ priv fn failure_wakes_joiner() needs { Runtime, SharedState } fails { Broken } {
     admit_suspended("target")?
     admit_joiner("a", "1", "target")?
     end_with("target", boom())?
-    expect_join(claim_one("a")?, "target", "failed Boom {}")?
+    expect_join(claim_one("a")?, "target", "failed ${durable.Thrown.new("Error", "boom").encode()}")?
 }
 
 priv fn limit_wakes_joiner() needs { Runtime, SharedState } fails { Broken } {
@@ -417,7 +422,7 @@ priv fn limit_wakes_joiner() needs { Runtime, SharedState } fails { Broken } {
     let lease = claimed.deliveries.get_cloned(0)
     let next = if lease is .Some(d) { d.lease.clone() } else { claim_one("a")? }
     expect_text(next.execution_id, "a", "the execution that was woken")?
-    expect(join(next, "1", "target")?.starts_with("failed DeliveryLimitError "), "the join doesn't show the delivery limit")?
+    expect(join(next, "1", "target")?.contains("\"DELIVERY_LIMIT_REACHED\""), "the join doesn't show the delivery limit")?
 }
 
 priv fn suspension_wakes_nobody() needs { Runtime, SharedState } fails { Broken } {
@@ -493,13 +498,13 @@ priv fn result_ends_join() needs { Runtime, SharedState } fails { Broken } {
     admit_suspended("two")?
     admit("a")?
     let lease = claim_one("a")?
-    for (position, target) in [("1", "one"), ("2", "two")] {
-        expect_text(join(lease, position, target)?, "active", "the join of `$target`")?
+    for (key, target) in [("1", "one"), ("2", "two")] {
+        expect_text(join(lease, key, target)?, "active", "the join of `$target`")?
     }
     store(lease, waiting_step("2"))?
     suspend(lease)?
     admit_joiner("b", "1", "one")?
-    deliver_step("a", step("1", "ok:"))?
+    deliver_step("a", step("1", "null"))?
     end_with("one", .Completed("null"))?
     expect_woken("b")?
     end_with("two", .Completed("null"))?
@@ -511,11 +516,11 @@ priv fn combinator_ends_join() needs { Runtime, SharedState } fails { Broken } {
     admit_suspended("two")?
     admit("a")?
     let lease = claim_one("a")?
-    for (position, target) in [("3.0.1", "one"), ("30.0.1", "two")] {
-        expect_text(join(lease, position, target)?, "active", "the join of `$target`")?
+    for (key, target) in [("left", "one"), ("right", "two")] {
+        expect_text(join(lease, key, target)?, "active", "the join of `$target`")?
     }
+    decide(lease, step("race", "null"), ["left"])?
     suspend(lease)?
-    deliver_step("a", step("3", "ok:"))?
     end_with("one", .Completed("null"))?
     expect_nothing_due()?
     end_with("two", .Completed("null"))?
@@ -527,7 +532,7 @@ priv fn stale_result_keeps_join() needs { Runtime, SharedState } fails { Broken 
     admit_joiner("a", "1", "target")?
     wake_now("a")?
     let (stale, current) = take_over("a")?
-    expect(write(stale, step("1", "ok:"))?.is_none(), "a step was stored with a stale lease")?
+    expect(write(stale, step("1", "null"))?.is_none(), "a step was stored with a stale lease")?
     suspend(current)?
     end_with("target", .Completed("null"))?
     expect_due("a")?
@@ -537,10 +542,12 @@ priv fn stale_join() needs { Runtime, SharedState } fails { Broken } {
     admit_suspended("target")?
     admit("a")?
     let (stale, current) = take_over("a")?
-    store(current, step("1", "timed-out:"))?
+    store(current, step("1", "null"))?
     suspend(current)?
-    expect_text(join(stale, "1", "target")?, "lost", "a join with a stale lease")?
+    expect_text(join(stale, "1", "target")?, "active", "a join after the step was stored")?
     end_with("target", .Completed("null"))?
+    expect_woken("a")?
+    advance(LONG_AFTER)
     expect_nothing_due()?
 }
 
