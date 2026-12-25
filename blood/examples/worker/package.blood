@@ -5,4 +5,5 @@ Package {
         Dep { name: "durable_host", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "durable_sqlite", caps: [.Clock, .Fs, .Stdio] }
     ]
+    unloaded: ["examples/worker/*"]
 }

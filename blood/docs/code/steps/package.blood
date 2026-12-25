@@ -1,4 +1,5 @@
 Package {
     name: "steps"
     deps: [Dep { name: "durable", caps: [.Clock] }]
+    unloaded: ["docs/code/steps/*"]
 }

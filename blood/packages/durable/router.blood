@@ -8,29 +8,16 @@ pub layer Router.Empty: Router {
     fn deliver(delivery: Delivery) -> RunOutcome { unknown_workflow(delivery) }
 }
 
-/// Also delivers the executions that were stored under an old ID, after the function of a
-/// workflow was renamed. The workflow sees its new ID in `Step.event()`.
-///
-/// It only helps with deliveries. Everything else compares the stored ID, so it treats
-/// the two IDs as different workflows:
-///
-/// - A parent that has started the workflow as a child is parked at its next delivery.
-/// - A join of an execution with the old ID raises `JoinError.NotFound`.
-/// - An idempotent trigger is refused if the execution has the old ID.
-/// - Lists, `ClaimFilter` and `Retention` need both IDs.
-///
-/// If this matters, keep the name of the workflow, and only rename the code in it:
-///
-/// ```blood
-/// @derive(durable.Workflow)
-/// pub fn onboarding(email: str) needs { Email } fails { durable.Stopped } { welcome(email)? }
-/// ```
-///
-/// To use it with a renamed function:
+/// Also delivers the executions that were stored under an old ID. The workflow sees its new
+/// ID in `Step.event()`:
 ///
 /// ```blood
 /// provide { .., welcome.Route, durable.Router.Renamed("onboarding", welcome.id()) } { .. }
 /// ```
+///
+/// It only helps with deliveries. Everything else compares the stored ID, so it treats
+/// the two IDs as different workflows. It is easier to rename the function and to keep the
+/// ID with `@durable.Workflow(id: "onboarding")`.
 pub layer Router.Renamed(old: str, new: str): Router needs { Router } {
     fn deliver(delivery: Delivery) -> RunOutcome fails { LeaseLost, Infrastructure } {
         if delivery.workflow_id != old {
@@ -41,7 +28,6 @@ pub layer Router.Renamed(old: str, new: str): Router needs { Router } {
         Router.deliver(renamed)?
     }
     fn workflow_ids() -> Vec<str> { and_workflow(Router.workflow_ids(), old) }
-    fn unrecorded() -> Vec<str> { Router.unrecorded() }
 }
 
 pub fn is_for(delivery: Delivery, workflow_id: str) -> bool {
@@ -54,35 +40,12 @@ pub fn and_workflow(ids: Vec<str>, id: str) -> Vec<str> {
     all
 }
 
-pub fn and_unrecorded(others: Vec<str>, service: str, is_recorded: bool) -> Vec<str> {
-    let all = others.clone()
-    if !is_recorded && !all.contains(service) {
-        all.push(service.clone())
-    }
-    all
-}
-
-/// Ends the delivery before the workflow makes a call that isn't recorded.
-pub fn require_recorded(service: str, is_recorded: bool) needs { Step } fails { Stopped } {
-    if !is_recorded {
-        Step.abort(not_recorded(service))?
-    }
-}
-
-priv fn not_recorded(service: str) -> str {
-    "The calls of `$service` aren't recorded, so a replay would repeat them. Provide `$service.Recorded` next to your own layer"
-}
-
 /// Refuses workers that can't work, before they deliver anything.
 priv fn check_router() needs { Router } fails { Infrastructure } {
-    let unrecorded = Router.unrecorded()
-    if unrecorded.get_cloned(0) is .Some(service) {
-        fail Infrastructure { message: not_recorded(service) }
-    }
     let seen: Set<str> = Set.new()
     for id in Router.workflow_ids() {
         if !seen.insert(id.clone()) {
-            fail Infrastructure { message: "Two workflows have the ID \"$id\". Rename the function of one of them" }
+            fail Infrastructure { message: "Two workflows have the ID \"$id\". Give one of them another `id`" }
         }
     }
 }

@@ -203,21 +203,3 @@ priv fn sample_fields(
     }
     (inits, total)
 }
-
-priv fn make_variant(
-    mut b: std.meta.Builder,
-    ty: std.meta.Def,
-    v: std.meta.Variant,
-    inits: Vec<std.meta.FieldInit>,
-) -> std.meta.Expr {
-    if v.positional {
-        return std.meta.push_expr(mut b, .Call {
-            callee: ty,
-            type_args: [],
-            has_member: true,
-            member: v.name.clone(),
-            args: [std.meta.CallArg { convention: .Move, value: f.value } for f in inits],
-        })
-    }
-    std.meta.push_expr(mut b, .EnumInit { ty, type_args: [], variant: v.name.clone(), fields: inits.clone() })
-}

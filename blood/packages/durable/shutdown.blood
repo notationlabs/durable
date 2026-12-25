@@ -14,14 +14,15 @@ pub layer Shutdown.Never: Shutdown {
     fn give_up() {}
 }
 
-/// Ends a delivery before its next call when the program has to stop. The execution is
-/// due again at once, and another worker replays its steps and makes the call.
+/// Ends a delivery before its next step when the program has to stop. The execution is
+/// due again at once, and another worker replays its steps and goes on.
 pub layer Step.HandsOver: Step needs { Step, Clock, Shutdown } {
-    fn before_call(step: OpenStep) fails { Stopped } {
-        if Shutdown.is_requested() {
+    fn begin(kind: str, key: str) -> Begun fails { WorkflowCancelled, Stopped } {
+        let begun = Step.begin(kind, key)?
+        if begun is .Open { .. } && Shutdown.is_requested() {
             Step.suspend(.Some(Clock.now()))?
         }
-        Step.before_call(step)?
+        begun
     }
     ..
 }

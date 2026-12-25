@@ -5,4 +5,5 @@ Package {
         Dep { name: "durable", caps: [.Clock] }
         Dep { name: "durable_sqlite", caps: [.Clock, .Fs, .Stdio] }
     ]
+    unloaded: ["docs/code/local_sqlite/*"]
 }
