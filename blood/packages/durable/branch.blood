@@ -1,314 +1,1174 @@
 namespace durable
 
-// How branches are run. `branches.blood` has the functions that a workflow
-// calls, and `step.blood` has the state of a delivery.
+// The state of the steps with branches in a delivery. branches.blood has the functions that
+// a workflow calls, and drive.blood makes the delivery.
 //
-// Blood has no coroutines, so a branch that has to wait raises `Stopped`, and
-// the delivery runs the workflow again when there is something new. A run
-// replays what is recorded and goes a little further. This is why a branch
-// starts from its beginning in each run, and never twice in the same run.
+// Blood has no coroutines, so a branch that has to wait raises `Stopped`, and the delivery
+// runs the workflow again from its start when there is something new. The main run makes no
+// calls in branches. It finds the steps that branches want to run, and each of them then
+// gets a run of its own on a thread, which replays the workflow up to the step, runs it and
+// stops. Only the main run decides how a step with branches ends, and it does so when
+// every branch has used up its records, as in packages/sdk/src/internal/branches.ts.
 
+/// Which branches a step has, and what ends it.
 @derive(Copy, Eq)
 pub enum Combinator {
+    /// It ends when every branch has returned, or when one fails.
     All
+    /// It ends when every branch has returned or failed.
+    Settle
+    /// It ends when a branch returns.
     Race
+    /// Like `All`, for branches that depend on others.
     Graph
 }
 
-/// The kind of step that is recorded for it.
-pub fn Combinator.step_kind(c: Combinator) -> str {
-    match c {
-        .All => "all",
-        .Race => "race",
-        .Graph => "graph",
+/// The kind that is recorded. TypeScript stores a graph as `all` too.
+priv fn Combinator.kind(c: Combinator) -> str { if c is .Race { "race" } else { "all" } }
+
+/// How a step with branches ended. The values of the branches aren't recorded, because a
+/// replay gets them from their steps.
+@derive(Eq)
+pub enum Verdict {
+    Fulfilled
+    Settled
+    Rejected { index: u64 }
+    Won { index: u64 }
+    /// Every branch of a race failed.
+    Failed
+    /// The execution was cancelled inside of the step. The error is in the form of a record.
+    Cancelled { error: str }
+}
+
+/// The branch that ended the step.
+fn Verdict.index(v: Verdict) -> Option<u64> {
+    match v {
+        .Rejected { index } => .Some(index),
+        .Won { index } => .Some(index),
+        _ => .None,
     }
 }
 
-@derive(Copy, Eq, std.Json)
-pub enum How {
-    /// Every branch returned.
-    Fulfilled
-    /// A branch of `all` or of a graph failed, and the others were abandoned.
-    Failed
-    /// A branch of a race returned, and the others were abandoned.
-    Won
-    /// Every branch of a race failed.
-    NoneWon
-    /// The execution was cancelled, and each branch has finished its cleanup.
-    Cancelled
-}
-
-/// What a combinator records when it is over. The values of the branches aren't
-/// in it, because replay gets them from the steps of the branches.
-@derive(Eq, std.Json)
+@derive(Eq)
 pub struct Decision {
-    pub how: How
-    /// The branch that failed or won.
-    pub index: u64 = 0
-    /// The calls that the abandoned branches were making. A result that arrives
-    /// later is recorded, but replay stops the branch at the call all the same.
+    pub verdict: Verdict
+    /// The keys that the abandoned branches had reached. A replay stops them at any other.
+    pub keys: Vec<str> = []
+    /// Those of `keys` where a branch was waiting. A replay stops there too, also if the step
+    /// has a result by now.
     pub held: Vec<str> = []
-    /// The nodes of a graph that had returned.
-    pub finished: Vec<u64> = []
 }
 
-/// Why a branch can't go on in this run.
-@derive(Copy, Eq, std.Json)
-pub enum Wait {
+pub fn decision_response(d: Decision) -> str {
+    let name = match d.verdict {
+        .Fulfilled => "fulfilled",
+        .Settled => "settled",
+        .Failed => "failed",
+        .Cancelled { error } => return "{\"decision\":\"cancelled\",\"err\":$error,\"type\":\"branches-decision\"}",
+        .Rejected { index } => return stopping_response("rejected", index, d),
+        .Won { index } => return stopping_response("won", index, d),
+    }
+    "{\"decision\":\"$name\",\"type\":\"branches-decision\"}"
+}
+
+priv fn stopping_response(name: str, index: u64, d: Decision) -> str {
+    "{\"decision\":\"$name\",\"index\":$index,\"held\":${std.json.encode(d.held)},\"keys\":${std.json.encode(d.keys)},\"type\":\"branches-decision\"}"
+}
+
+priv fn parse_decision(record: std.json.Cursor) -> Decision fails { std.json.Bad } {
+    let name = record.field("decision")?.as_str()?
+    let verdict: Verdict = match name {
+        "fulfilled" => .Fulfilled,
+        "settled" => .Settled,
+        "failed" => .Failed,
+        "cancelled" => .Cancelled(raw_text(record.field("err")?)?),
+        "rejected" => .Rejected(record.field("index")?.as_u64()?),
+        "won" => .Won(record.field("index")?.as_u64()?),
+        _ => fail bad_value("decision"),
+    }
+    let decision = Decision { verdict: move verdict }
+    if decision.verdict.index().is_some() {
+        decision.keys = record.field("keys")?.decode<Vec<str>>()?
+        decision.held = record.field("held")?.decode<Vec<str>>()?
+    }
+    decision
+}
+
+/// Why a branch, or the workflow itself, can't go on in this run.
+@derive(Copy, Eq)
+enum Wait {
+    /// A step is running, or is about to.
+    Call
     /// A step waits until this time, or for something without a time.
     Until(Option<u64>)
-    /// A call is being made, or waits for its turn.
-    Call
-    /// A delay in a race is over, and lets the other branches go first.
-    Turn
-    /// The branch failed, and the other branches go on without it.
-    Lost
-    /// A node in the branch needs the value of another node, which has none yet.
-    /// `waits` says whether a step in the branch waits too, and `wake_at` until when.
-    Blocked { waits: bool, wake_at: Option<u64> }
+    /// The branch receives the cancellation as soon as the others are ready for it too.
+    Parked
+    /// A decision stopped the branch.
+    Stopped
 }
 
-/// A branch that this delivery doesn't enter again before it has news.
-@derive(Eq, std.Json)
-pub struct Skipped {
-    /// The start of the positions in the branch, such as `3.0.`.
-    pub prefix: str
-    pub why: Wait
+@derive(Copy, Eq)
+enum Standing {
+    New
+    Returned
+    Raised
+    Waits(Wait)
 }
 
-/// A step that waits in this delivery, whatever happens in other branches.
-@derive(Eq, std.Json)
-pub struct Held {
-    pub position: str
-    pub wake_at: Option<u64>
+/// A key that a branch reached, and how many steps came before it.
+struct Reached {
+    priv depth: u64
+    priv key: str
 }
 
-/// A call that is being made.
-@derive(Eq, std.Json)
-pub struct Flying {
-    pub position: str
-    /// Whether it only looks at something, as a wait does.
-    pub reads: bool
+/// What the main run knows of a branch.
+struct Branch {
+    /// The branches that have to return first.
+    priv after: Vec<u64> = []
+    priv status: Standing = .New
+    /// Whether the next main run has to enter the branch.
+    priv has_news: bool = true
+    /// Whether the branch looks again at something that it waited for in an earlier delivery.
+    /// It counts as a replay, so that a wait that is over wins against a delay.
+    priv looks: bool = false
+    priv end: Trail = Trail {}
+    priv held: Vec<str> = []
+    priv is_broken: bool = false
 }
 
-/// What the runs of the workflow in one delivery know from each other, apart
-/// from the records.
-@derive(Eq, std.Json)
-pub struct Progress {
-    pub held: Vec<Held> = []
-    pub skipped: Vec<Skipped> = []
-    pub flying: Vec<Flying> = []
-    /// The delays that have let the other branches go first.
-    pub gave_way: Vec<str> = []
-    /// The steps that `Step.note_begun` was called for.
-    pub begun: Vec<str> = []
+/// What a branch has gone through in a run.
+struct Trail {
+    priv reached: Vec<Reached> = []
+    /// How many steps come one after another. The keys of nested branches are listed in the
+    /// order of their depth, which is about the order in which TypeScript reaches them.
+    priv depth: u64 = 0
+    /// How many steps have a result, one after another. See `Call.passed`.
+    priv passed: u64 = 0
+    /// The number of the latest record, counted from the start of the delivery. The branch
+    /// with the lowest number was done first.
+    priv latest: u64 = 0
+    /// Whether the last step was a delay that ended in this delivery.
+    priv after_delay: bool = false
+    /// The latest failure that a step raised.
+    priv error: Option<str> = .None
+    priv is_cancelled: bool = false
 }
 
-/// Takes in that the call at `position` has a result, so its branch can go on. So can
-/// the branches that waited for a place among the calls, or for the value of a node.
-pub fn Progress.returned(mut p: Progress, position: str) {
-    p.flying = p.flying.filter { f => f.position != position }
-    let has_calls: Set<str> = Set.new()
-    for f in p.flying {
-        for prefix in branches_around(f.position) {
-            has_calls.insert(prefix.clone())
+/// A step with branches.
+struct Group {
+    priv step: OpenStep
+    priv combinator: Combinator
+    priv at_once: u64
+    /// Whether the nodes are declared one after another, by a function that ends at the first
+    /// one that raises.
+    priv is_built: bool
+    /// Whether a run got to the end of the declarations.
+    priv is_declared: bool = false
+    priv branches: Vec<Branch> = []
+    priv decision: Option<Decision> = .None
+    priv keys: Set<str> = Set.new()
+    priv held: Set<str> = Set.new()
+    /// Whether every branch has ended, for a decision that the step raises.
+    priv is_complete: bool = false
+}
+
+/// Whether the branches start no more steps.
+fn Group.is_closed(g: Group) -> bool {
+    match g.decision {
+        .None => false,
+        .Some(d) => if d.verdict is .Cancelled { .. } { g.is_complete } else { true },
+    }
+}
+
+fn Group.decided_on(g: Group) -> Option<u64> {
+    if g.decision is .Some(d) { d.verdict.index() } else { .None }
+}
+
+fn Group.can_start(g: Group, branch: u64) -> bool {
+    g.branches[branch].after.all { i =>
+        // The execution is over for a branch that received the cancellation, and with it for
+        // those that depend on it.
+        g.branches[i].status is .Returned && !g.branches[i].end.is_cancelled
+    }
+}
+
+/// The branches with news that a run can get to. The others depend on one that still waits,
+/// or that never returns.
+fn Group.news(g: Group) -> Vec<bool> {
+    // Whether the branch has returned, or could return in this run.
+    let can_return: Vec<bool> = []
+    let out: Vec<bool> = []
+    for i in 0..g.branches.len() {
+        let is_ready = g.branches[i].after.all { d => can_return[d] }
+        let has_returned = g.branches[i].status is .Returned && !g.branches[i].end.is_cancelled
+        out.push(is_ready && g.branches[i].has_news)
+        can_return.push(is_ready && (has_returned || g.branches[i].has_news || g.branches[i].status is .New))
+    }
+    out
+}
+
+/// Adds the branches that `branch` depends on, directly or not.
+fn Group.with_needs(g: Group, branch: u64) -> Vec<u64> {
+    let needed: Set<u64> = Set.new()
+    let next: Vec<u64> = [branch]
+    loop {
+        let i = next.pop() ?? break
+        if needed.insert(i) {
+            for d in g.branches[i].after { next.push(d) }
         }
     }
-    p.skipped = p.skipped.filter { s =>
-        s.why is .Lost || (!position.starts_with(s.prefix) && !(s.why is .Blocked { .. }) && !(s.why is .Call && !has_calls.contains(s.prefix)))
+    let out = needed.items()
+    out.sort()
+    out
+}
+
+/// The branches that a main run enters while the step goes on: those with news, those that can
+/// start because of them, and those whose values they need.
+fn Group.with_news(g: Group) -> Vec<u64> {
+    let size = g.branches.len()
+    if !(g.combinator is .Graph) {
+        return [i for i in 0..size if g.branches[i].has_news]
+    }
+    let news = g.news()
+    let chosen: Vec<bool> = Vec.filled(size, false)
+    for i in 0..size {
+        let can_follow = g.branches[i].status is .New && !g.branches[i].after.is_empty()
+        chosen[i] = news[i] || (can_follow && g.branches[i].after.all { d => chosen[d] || g.branches[d].status is .Returned })
+    }
+    for back in 0..size {
+        let i = size - 1 - back
+        if chosen[i] {
+            for d in g.branches[i].after { chosen[d] = true }
+        }
+    }
+    [i for i in 0..size if chosen[i]]
+}
+
+/// The branches in the order in which a run enters them once the step has ended. The branch
+/// that failed comes first, so that its failure is the one that is raised.
+fn Group.final_order(g: Group) -> Vec<u64> {
+    let index = g.decided_on() ?? return [i for i in 0..g.branches.len()]
+    if index >= g.branches.len() {
+        return []
+    }
+    if g.combinator is .Race {
+        return [index]
+    }
+    let order = g.with_needs(index)
+    let first: Set<u64> = Set.new()
+    for i in order { let _ = first.insert(i) }
+    for i in 0..g.branches.len() {
+        if !first.contains(i) { order.push(i) }
+    }
+    order
+}
+
+/// Whether a branch counts as the first one, compared with the one found so far.
+fn Group.is_before(g: Group, branch: u64, other: Option<u64>) -> bool {
+    let o = other ?? return true
+    g.branches[branch].end.latest < g.branches[o].end.latest
+}
+
+/// How the step ends, if its branches have done enough for that.
+fn Group.verdict(g: Group) -> Option<Verdict> {
+    let returned: u64 = 0
+    let raised: u64 = 0
+    let first: Option<u64> = .None
+    let first_in_time: Option<u64> = .None
+    let first_raised: Option<u64> = .None
+    for i in 0..g.branches.len() {
+        match g.branches[i].status {
+            .Returned => {
+                returned += 1
+                if g.is_before(i, first) { first = .Some(i) }
+                if !g.branches[i].end.after_delay && g.is_before(i, first_in_time) { first_in_time = .Some(i) }
+            },
+            .Raised => {
+                raised += 1
+                if g.is_before(i, first_raised) { first_raised = .Some(i) }
+            },
+            _ => (),
+        }
+    }
+    let size = g.branches.len()
+    match g.combinator {
+        .Race => {
+            // A delay that has just ended loses against a branch that returned without one.
+            let winner = if first_in_time.is_some() { first_in_time } else { first }
+            if winner is .Some(index) {
+                .Some(.Won(index))
+            } else if raised == size {
+                .Some(.Failed)
+            } else {
+                .None
+            }
+        },
+        .Settle => if returned + raised == size { .Some(.Settled) } else { .None },
+        .All | .Graph => if first_raised is .Some(index) {
+            .Some(.Rejected(index))
+        } else if returned == size {
+            .Some(.Fulfilled)
+        } else {
+            .None
+        },
     }
 }
 
-/// The start of the positions in each branch that the step at `position` is in, such
-/// as `3.0.` and `3.0.1.2.` for `3.0.1.2.5`.
-pub fn branches_around(position: str) -> Vec<str> {
+/// Whether the branches got to the end that is recorded.
+fn Group.fits(g: Group, verdict: Verdict) -> bool {
+    let size = g.branches.len()
+    match verdict {
+        .Fulfilled => g.branches.all { b => b.status is .Returned },
+        .Settled => g.branches.all { b => b.status is .Returned || b.status is .Raised },
+        .Failed => g.branches.all { b => b.status is .Raised },
+        .Rejected { index } => index < size && g.branches[index].status is .Raised,
+        .Won { index } => index < size && g.branches[index].status is .Returned,
+        .Cancelled { .. } => true,
+    }
+}
+
+/// Why the step can't go on. A branch without a status can't start, because of another one.
+fn Group.why_waiting(g: Group) -> Option<Wait> {
+    let out: Option<Wait> = .None
+    for i in 0..g.branches.len() {
+        let .Waits(why) = g.branches[i].status else { continue }
+        out = .Some(match why {
+            .Call => return .Some(.Call),
+            .Parked => .Parked,
+            .Stopped => if out is .Some(other) { other } else { .Stopped },
+            .Until(at) => match out {
+                .Some(.Until(other)) => .Until(earliest(other, at)),
+                .Some(.Parked) => .Parked,
+                _ => .Until(at),
+            },
+        })
+    }
+    out
+}
+
+/// The keys of all branches except `index`, in the order of the branches.
+fn Group.keys_outside(g: Group, index: u64) -> Vec<str> {
     let out: Vec<str> = []
-    let dots: u64 = 0
-    for i in 0..position.len() {
-        if position.byte(i) == '.' {
-            dots += 1
-            if dots % 2 == 0 {
-                out.push(position[0..i + 1].clone())
+    for i in 0..g.branches.len() {
+        if i != index {
+            let reached = g.branches[i].end.reached.clone()
+            // The sort is stable, so keys of the same depth stay in the order of the branches.
+            reached.sort_by { a, b => a.depth.cmp(b.depth) }
+            for r in reached { out.push(r.key.clone()) }
+        }
+    }
+    out
+}
+
+fn Group.held_outside(g: Group, index: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..g.branches.len() {
+        if i != index { out.append_cloned(g.branches[i].held) }
+    }
+    out
+}
+
+/// A branch of a step.
+@derive(Eq, std.Json)
+pub struct Place {
+    pub key: str
+    pub branch: u64
+}
+
+/// A step that a branch runs, on a thread of its own.
+@derive(Eq, std.Json)
+pub struct Call {
+    /// Counts the calls of a delivery from 1.
+    pub number: u64
+    pub key: str
+    pub kind: str
+    /// The branches around it, from the outermost.
+    pub path: Vec<Place>
+    /// How many steps one after another have results that the branch needed to get here. The
+    /// calls with the fewest are made first, and of those the least nested ones. That is about
+    /// the order of TypeScript.
+    pub passed: u64
+    /// Whether the call has got past the point where a decision could still stop it. Only the
+    /// checker sets this one and the next.
+    pub has_begun: bool = false
+    /// Whether a decision came before the call was done.
+    pub is_abandoned: bool = false
+}
+
+/// Whether the step changes only what it records, apart from its block. Others can register
+/// something that has to wake the execution.
+fn Call.is_local(c: Call) -> bool { c.kind == "run" || c.kind == "poll" || c.kind == "delay" }
+
+fn Call.is_in(c: Call, key: str) -> bool { c.path.any { p => p.key == key } }
+
+/// A step that receives the cancellation.
+struct Parked {
+    priv step: OpenStep
+    priv path: Vec<Place>
+}
+
+@derive(Copy, Eq)
+enum Mode {
+    /// The branches go as far as they can.
+    Goes
+    /// The step has ended, and the branches replay how they came to it.
+    Ended
+    /// The run only looks for its call.
+    Looks
+}
+
+/// A step with branches that a run is in.
+struct Opened {
+    priv group: u64
+    priv mode: Mode
+    /// The branch that the run is in.
+    priv branch: Option<u64> = .None
+    priv entered: u64 = 0
+    /// For a graph that is built, the nodes to enter. A run enters all others that it didn't
+    /// know of.
+    priv chosen: Set<u64> = Set.new()
+    priv known: u64 = 0
+    priv nodes: u64 = 0
+    /// The branches that returned in this run, so that others can have their values.
+    priv returned: Set<u64> = Set.new()
+    /// Whether a node raised, so that the later ones aren't declared.
+    priv was_cut: bool = false
+    /// Whether the graph asked for the value of a node that has none.
+    priv asked: bool = false
+    /// Whether the step raises something, whatever the branches do.
+    priv raises: bool = false
+}
+
+/// The workflow itself, or a branch that a run is in.
+struct Frame {
+    /// Tells the same keys in two branches apart.
+    priv name: str = ""
+    priv trail: Trail = Trail {}
+    /// The step that the branch is at.
+    priv at: Option<str> = .None
+    priv held_inside: Vec<str> = []
+    priv waits: Option<Wait> = .None
+    /// The branch raised a failure that its workflow can't declare.
+    priv is_broken: bool = false
+    priv looks: bool = false
+}
+
+/// One run of the workflow in a delivery.
+struct Run {
+    /// Set in a run for one call.
+    priv call: Option<Call> = .None
+    /// Whether the run has got to its call.
+    priv has_found: bool = false
+    priv requested: Set<str> = Set.new()
+    /// The step whose block is running.
+    priv open: Option<str> = .None
+    /// The record that a kind of step writes itself.
+    priv prepared: Option<StepRecord> = .None
+    /// The first is the workflow, and each other one is a branch of the group before it in
+    /// `opened`.
+    priv frames: Vec<Frame> = [Frame {}]
+    priv opened: Vec<Opened> = []
+    /// Whether the workflow got the failure of a branch, although the step isn't over.
+    priv is_early: bool = false
+}
+
+fn Run.top(run: Run) -> u64 { run.frames.len() - 1 }
+
+/// The branches that the run is in.
+fn Replay.path(r: Replay) -> Vec<Place> {
+    [Place { key: r.groups[o.group].step.key.clone(), branch: o.branch ?? 0 } for o in r.run.opened if o.branch.is_some()]
+}
+
+/// How a run has to enter the branches of a step.
+pub struct Entry {
+    pub order: Vec<u64>
+    /// What the step raises, whatever the branches do.
+    pub raises: Raises = .Nothing
+}
+
+pub enum Raises {
+    Nothing
+    Cancelled(WorkflowCancelled)
+    /// Every branch of the race failed.
+    Lost(AllBranchesFailed)
+}
+
+/// A step with branches, as branches.blood asks for it.
+pub struct Request {
+    pub key: str
+    pub combinator: Combinator
+    pub at_once: u64 = std.u64.MAX
+    /// The branches that each branch depends on.
+    pub after: Vec<Vec<u64>> = []
+    /// Whether the branches are declared one after another with `add_node`.
+    pub is_built: bool = false
+}
+
+/// What a recorded decision says about the step `key` in this branch.
+@derive(Copy, Eq)
+enum Limit {
+    Free
+    /// The branch goes past the step.
+    Passes
+    /// The branch stops before the step.
+    Before
+    /// The branch stops at the step.
+    At
+}
+
+fn Replay.limit(r: Replay, key: str) -> Limit {
+    let out: Limit = .Free
+    for o in r.run.opened {
+        let branch = o.branch ?? continue
+        let decided = r.groups[o.group].decided_on() ?? continue
+        if !(o.mode is .Ended) || decided == branch {
+            continue
+        }
+        if !r.groups[o.group].keys.contains(key) {
+            return .Before
+        }
+        if r.groups[o.group].held.contains(key) {
+            out = .At
+        } else if out is .Free {
+            out = .Passes
+        }
+    }
+    out
+}
+
+/// Whether a step around this point has ended, so that nothing new starts here.
+fn Replay.is_closed(r: Replay) -> bool {
+    r.run.opened.any { o => o.branch.is_some() && r.groups[o.group].is_closed() }
+}
+
+/// Stops the branch, or the workflow, for this run.
+fn Replay.wait(mut r: Replay, why: Wait) fails { Stopped } {
+    let top = r.run.top()
+    r.run.frames[top].waits = .Some(why)
+    fail Stopped {}
+}
+
+/// Makes the next main run enter these branches.
+fn Replay.mark_news(mut r: Replay, path: Vec<Place>) {
+    r.has_news = true
+    for p in path {
+        let group = r.group_at.lookup(p.key) ?? continue
+        if p.branch < r.groups[group].branches.len() {
+            r.groups[group].branches[p.branch].has_news = true
+        }
+    }
+}
+
+/// Has the workflow run again at once.
+fn Replay.repeat(mut r: Replay) fails { Stopped } {
+    let path = r.path()
+    r.mark_news(path)
+    r.wait(.Call)?
+}
+
+/// The recorded outcome of a step can't be reached any more.
+fn Replay.unreachable(mut r: Replay, now: u64, key: str) fails { Stopped } {
+    r.diverge(now, NONDETERMINISTIC_REPLAY, .Some(key.clone()), "Step \"$key\" no longer reaches its recorded outcome on replay")?
+}
+
+/// Takes in that a step has a result, for the end of the branch.
+fn Replay.passed(mut r: Replay, key: str, response: Response) {
+    let latest = r.written.lookup(key) ?? 0
+    let top = r.run.top()
+    let error: Option<str> = if response is .Error { error, .. } { .Some(error.clone()) } else { .None }
+    let has_raised = error.is_some() || response is .Cancelled { .. }
+    let has_just_passed = latest > 0 && response is .Delay { .. }
+    r.run.frames[top].at = .None
+    r.run.frames[top].trail.passed += 1
+    r.run.frames[top].trail.latest = std.num.max(r.run.frames[top].trail.latest, latest)
+    if has_just_passed {
+        r.run.frames[top].trail.after_delay = true
+    } else if latest == 0 || has_raised {
+        r.run.frames[top].trail.after_delay = false
+    }
+    if error.is_some() {
+        r.run.frames[top].trail.error = error
+    }
+}
+
+fn Replay.mark_cancelled(mut r: Replay) {
+    for i in 0..r.run.frames.len() { r.run.frames[i].trail.is_cancelled = true }
+}
+
+fn Replay.open_branches(mut r: Replay, now: u64, request: Request) -> Entry fails { Stopped } {
+    let key = request.key.clone()
+    let kind = request.combinator.kind()
+    if key.is_empty() {
+        r.assert_running()?
+        r.end(plain_error("A step requires a non-empty key"))?
+    }
+    let record = r.request(now, kind, key)?
+    if r.group_at.lookup(key).is_none() {
+        r.groups.push(Group {
+            step: OpenStep { key: key.clone(), kind, attempt: 0, unfinished: .None },
+            combinator: request.combinator,
+            at_once: std.num.max(request.at_once, 1),
+            is_built: request.is_built,
+            is_declared: !request.is_built,
+            branches: [Branch { after: after.clone() } for after in r.graphs.lookup(key) ?? request.after],
+        })
+        r.group_at.insert(key.clone(), r.groups.len() - 1)
+    }
+    let g = r.group_at.lookup(key) ?? 0
+    if record is .Some(found) && r.groups[g].decision.is_none() {
+        let .Decision(decision) = r.response_of(found)? else {
+            r.end(plain_error("Step \"$key\" has a record that is not a combinator decision"))?
+            fail Stopped {}
+        }
+        r.groups[g].decide(decision, found.attempt)
+    }
+    r.enter_group(now, g)?
+}
+
+fn Group.decide(mut g: Group, decision: Decision, attempt: u64) {
+    g.step.attempt = attempt
+    for key in decision.keys { let _ = g.keys.insert(key.clone()) }
+    for key in decision.held { let _ = g.held.insert(key.clone()) }
+    g.decision = .Some(decision.clone())
+}
+
+fn Replay.enter_group(mut r: Replay, now: u64, group: u64) -> Entry fails { Stopped } {
+    let opened = Opened { group, mode: .Goes, known: r.groups[group].branches.len() }
+    let entry = Entry { order: [] }
+    if r.run.call is .Some(call) {
+        let key = r.groups[group].step.key.clone()
+        if call.path.find_index({ p => p.key == key }) is .Some(i) {
+            opened.mode = .Looks
+            entry.order = r.groups[group].with_needs(call.path[i].branch)
+        } else if r.groups[group].decision.is_none() {
+            // The run took another path than the main run.
+            r.wait(.Stopped)?
+        }
+    }
+    if !(opened.mode is .Looks) {
+        let verdict: Option<Verdict> = if r.groups[group].decision is .Some(d) { .Some(d.verdict.clone()) } else { .None }
+        // The branches of these two have to run once before the step can raise something.
+        let is_raised = if verdict is .Some(v) { v is .Failed || v is .Cancelled { .. } } else { false }
+        if verdict is .Some(v) && (!is_raised || r.groups[group].is_complete) {
+            opened.mode = .Ended
+            entry.order = r.groups[group].final_order()
+            entry.raises = r.raises(group, v)
+            opened.raises = !(entry.raises is .Nothing)
+            r.consume_keys(group)
+        } else {
+            entry.order = r.groups[group].with_news()
+        }
+    }
+    if r.groups[group].is_built {
+        if opened.mode is .Ended {
+            // A node that raises ends the function that declares the nodes, so those that
+            // didn't return are left out.
+            let decided = r.groups[group].decided_on()
+            entry.order = entry.order.filter { i => decided is .Some(d) && d == i || r.groups[group].branches[i].status is .New || r.groups[group].branches[i].status is .Returned }
+        }
+        for i in entry.order { let _ = opened.chosen.insert(i) }
+    }
+    r.run.opened.push(move opened)
+    entry
+}
+
+/// The keys of branches that an ended step doesn't enter again are used up.
+fn Replay.consume_keys(mut r: Replay, group: u64) {
+    if r.run.call.is_some() || r.groups[group].decided_on().is_none() {
+        return
+    }
+    let is_race = r.groups[group].combinator is .Race
+    for key in r.groups[group].keys.items() {
+        let _ = r.unconsumed.remove(key)
+        if is_race { let _ = r.run.requested.insert(key.clone()) }
+    }
+}
+
+fn Replay.raises(r: Replay, group: u64, verdict: Verdict) -> Raises {
+    match verdict {
+        .Cancelled { error } => .Cancelled(cancelled_error(error)),
+        .Failed => .Lost(AllBranchesFailed.of(r.groups[group].step.key, r.groups[group].errors())),
+        _ => .Nothing,
+    }
+}
+
+/// What the branches raised.
+fn Group.errors(g: Group) -> Vec<Thrown> {
+    let out: Vec<Thrown> = []
+    for i in 0..g.branches.len() {
+        let error = Thrown.new("Error", "A failure that no step has recorded")
+        if g.branches[i].end.error is .Some(text) {
+            error = Thrown.decode(text) ?? error
+        }
+        out.push(error)
+    }
+    out
+}
+
+/// Whether the run enters the branch. If it does, `leave_branch` has to follow.
+fn Replay.enter_branch(mut r: Replay, branch: u64) -> bool {
+    let last = r.run.opened.len() - 1
+    let group = r.run.opened[last].group
+    let is_main = r.run.call.is_none()
+    if is_main {
+        r.groups[group].branches[branch].has_news = false
+    }
+    if !(r.run.opened[last].mode is .Looks) && !r.groups[group].can_start(branch) {
+        return false
+    }
+    if !r.groups[group].branches[branch].after.all({ i => r.run.opened[last].returned.contains(i) }) {
+        // The next run enters them as well.
+        if is_main {
+            r.groups[group].branches[branch].has_news = true
+        }
+        return false
+    }
+    r.run.opened[last].branch = .Some(branch)
+    r.run.opened[last].entered += 1
+    let top = r.run.top()
+    let name = "${r.run.frames[top].name}${r.groups[group].step.key}#$branch/"
+    let trail = Trail { depth: r.run.frames[top].trail.depth, passed: r.run.frames[top].trail.passed }
+    for i in r.groups[group].branches[branch].after {
+        trail.passed = std.num.max(trail.passed, r.groups[group].branches[i].end.passed)
+    }
+    r.run.frames.push(Frame { name, trail })
+    true
+}
+
+/// Declares the next node of a graph that is built, and enters it if the run needs it.
+fn Replay.add_node(mut r: Replay, after: Vec<u64>) -> bool {
+    let last = r.run.opened.len() - 1
+    let group = r.run.opened[last].group
+    let node = r.run.opened[last].nodes
+    r.run.opened[last].nodes += 1
+    if node >= r.groups[group].branches.len() {
+        if r.run.call.is_some() {
+            return false
+        }
+        r.groups[group].branches.push(Branch { after: after.clone() })
+    }
+    let is_new = node >= r.run.opened[last].known && r.run.call.is_none()
+    (is_new || r.run.opened[last].chosen.contains(node)) && r.enter_branch(node)
+}
+
+fn Replay.leave_branch(mut r: Replay, has_raised: bool) {
+    let frame = r.run.frames.pop() ?? return
+    let last = r.run.opened.len() - 1
+    let branch = r.run.opened[last].branch ?? return
+    r.run.opened[last].branch = .None
+    if has_raised {
+        r.run.opened[last].was_cut = true
+    } else {
+        let _ = r.run.opened[last].returned.insert(branch)
+    }
+    if r.run.call.is_some() {
+        return
+    }
+    let group = r.run.opened[last].group
+    let held: Vec<str> = []
+    let status: Standing = if has_raised { .Raised } else { .Returned }
+    if frame.waits is .Some(why) {
+        status = .Waits(why)
+        if frame.at is .Some(key) { held.push(key.clone()) }
+        held.append_cloned(frame.held_inside)
+    }
+    r.groups[group].branches[branch].is_broken = frame.is_broken
+    r.groups[group].branches[branch].status = status
+    r.groups[group].branches[branch].looks = frame.looks
+    r.groups[group].branches[branch].held = held
+    r.groups[group].branches[branch].end = frame.trail.clone()
+}
+
+/// What follows when a run has left the branches of a step.
+enum Closing {
+    /// The workflow goes on after the step.
+    Goes
+    Stops
+    /// The decision has to be recorded first.
+    Decides { step: OpenStep, decision: Decision }
+}
+
+fn Replay.close_branches(mut r: Replay, now: u64, has_raised: bool) -> Closing {
+    let opened = r.run.opened.pop() ?? return .Stops
+    // `Stopped` only says that the state has the reason.
+    let closing = try { r.close(now, opened, has_raised)? } catch { Stopped {} => .Stops }
+    if has_raised && !(closing is .Goes) { r.run.is_early = true }
+    closing
+}
+
+fn Replay.close(mut r: Replay, now: u64, opened: Opened, has_raised: bool) -> Closing fails { Stopped } {
+    let group = opened.group
+    if r.ended.is_some() {
+        fail Stopped {}
+    }
+    if r.run.call.is_some() {
+        if opened.mode is .Looks { r.wait(.Stopped)? }
+        return .Goes
+    }
+    r.take_in(group)
+    let key = r.groups[group].step.key.clone()
+    if r.groups[group].is_built && has_raised && !opened.was_cut && !opened.asked && !opened.raises {
+        r.end(plain_error("The function that declares the nodes of graph \"$key\" failed. Only a node can fail."))?
+    }
+    if opened.mode is .Ended {
+        return r.close_ended(now, opened)?
+    }
+    let is_cut = r.groups[group].is_built && opened.was_cut
+    if !is_cut {
+        r.groups[group].is_declared = true
+    }
+    if is_cut || r.groups[group].news().any({ is_new => is_new }) {
+        r.repeat()?
+    }
+    if r.groups[group].decision is .Some(d) {
+        return r.close_raising(now, group, d.verdict.clone())?
+    }
+    if r.is_closed() {
+        r.wait(.Stopped)?
+    }
+    let waits = r.groups[group].why_waiting()
+    let reached: Option<Verdict> = if r.chosen.lookup(key) is .Some(v) { .Some(v) } else { r.groups[group].verdict() }
+    // A failure doesn't wait for a branch that looks again, because it can't be undone.
+    let is_replaying = !(reached is .Some(.Rejected { .. })) && r.groups[group].branches.any({ b => b.looks && b.status is .Waits(.Call) })
+    if !(waits is .Some(.Parked)) && !is_replaying && reached is .Some(verdict) {
+        // Nothing may start to wait for something after the decision removed the waiters.
+        if r.flying.any({ c => c.is_in(key) && !c.is_local() }) {
+            // What these calls return comes too late.
+            r.chosen.insert(key.clone(), verdict.clone())
+            r.drop_wanted(key)
+            r.wait(.Call)?
+        }
+        let decision = Decision { verdict: verdict.clone() }
+        if verdict.index() is .Some(index) {
+            decision.keys = r.groups[group].keys_outside(index)
+            decision.held = r.groups[group].held_outside(index)
+        }
+        return .Decides { step: r.groups[group].step.clone(), decision }
+    }
+    r.wait(waits ?? .Stopped)?
+    .Stops
+}
+
+/// Whether the workflow goes on in this run after the decision was recorded.
+fn Replay.decided(mut r: Replay, decision: Decision, key: str, has_all: bool) fails { Stopped } {
+    let group = r.group_at.lookup(key) ?? 0
+    r.groups[group].decide(decision, r.groups[group].step.attempt)
+    if has_all && (decision.verdict is .Fulfilled || decision.verdict is .Settled) {
+        r.leave_group(group)
+        return
+    }
+    r.drop_wanted(key)
+    r.repeat()?
+}
+
+/// Lets the workflow, or the branch around the step, go on.
+fn Replay.leave_group(mut r: Replay, group: u64) {
+    let key = r.groups[group].step.key.clone()
+    let error: Option<str> = if r.groups[group].decision is .Some(d) {
+        match d.verdict {
+            .Rejected { index } => r.groups[group].branches[index].end.error.clone(),
+            .Failed => .Some(AllBranchesFailed.of(key, r.groups[group].errors()).to_thrown().encode()),
+            .Cancelled { error } => .Some(error.clone()),
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+    let response: Response = if error is .Some(text) { .Error { error: text.clone(), wake_at: .None } } else { .Result(UNDEFINED) }
+    r.passed(key, response)
+    let top = r.run.top()
+    r.run.frames[top].held_inside = []
+    if r.groups[group].decision is .Some(d) && d.verdict is .Rejected { index } {
+        r.run.frames[top].is_broken = r.groups[group].branches[index].is_broken
+    }
+}
+
+/// Adds what the branches went through to the branch around the step.
+fn Replay.take_in(mut r: Replay, group: u64) {
+    let top = r.run.top()
+    let depth = r.run.frames[top].trail.depth
+    for i in 0..r.groups[group].branches.len() {
+        depth = std.num.max(depth, r.groups[group].branches[i].end.depth)
+        r.run.frames[top].trail.passed = std.num.max(r.run.frames[top].trail.passed, r.groups[group].branches[i].end.passed)
+        if r.groups[group].branches[i].end.is_cancelled { r.mark_cancelled() }
+        if top > 0 {
+            for reached in r.groups[group].branches[i].end.reached { r.run.frames[top].trail.reached.push(reached.clone()) }
+            r.run.frames[top].held_inside.append_cloned(r.groups[group].branches[i].held)
+        }
+        r.run.frames[top].looks = r.run.frames[top].looks || r.groups[group].branches[i].looks
+    }
+    r.run.frames[top].trail.depth = depth
+}
+
+fn Replay.close_ended(mut r: Replay, now: u64, opened: Opened) -> Closing fails { Stopped } {
+    let group = opened.group
+    let key = r.groups[group].step.key.clone()
+    let verdict: Verdict = if r.groups[group].decision is .Some(d) { d.verdict.clone() } else { .Fulfilled }
+    if !r.groups[group].fits(verdict) {
+        // The next run leaves out the node that raised. Or a step in a branch has asked to run
+        // the workflow again.
+        if (r.groups[group].is_built && opened.was_cut) || r.has_news {
+            r.repeat()?
+        }
+        r.unreachable(now, key)?
+    }
+    // The steps that were running when the decision was made are recorded before the
+    // workflow goes on.
+    if r.flying.any({ c => c.is_in(key) }) {
+        r.wait(.Call)?
+    }
+    r.leave_group(group)
+    .Goes
+}
+
+/// For a decision that the step raises. The branches have to end first.
+fn Replay.close_raising(mut r: Replay, now: u64, group: u64, verdict: Verdict) -> Closing fails { Stopped } {
+    if !r.groups[group].fits(verdict) {
+        let key = r.groups[group].step.key.clone()
+        r.unreachable(now, key)?
+    }
+    if r.groups[group].why_waiting() is .Some(why) {
+        r.wait(why)?
+    }
+    r.groups[group].is_complete = true
+    r.repeat()?
+    .Stops
+}
+
+fn Call.is_before(c: Call, other: Call) -> bool {
+    c.passed < other.passed || (c.passed == other.passed && c.path.len() < other.path.len())
+}
+
+/// Adds a call in the order in which they are made.
+fn Replay.add_wanted(mut r: Replay, move call: Call) {
+    let place = r.wanted.len()
+    while place > 0 && call.is_before(r.wanted[place - 1]) { place -= 1 }
+    let _ = try r.wanted.insert(place, move call)
+}
+
+/// Forgets the steps in `key` that haven't started.
+fn Replay.drop_wanted(mut r: Replay, key: str) {
+    r.wanted = r.wanted.filter { c => !c.is_in(key) }
+}
+
+/// Whether a decision or the end of the delivery came before the call.
+fn Replay.is_abandoned(r: Replay, call: Call) -> bool {
+    if r.ended.is_some() {
+        return true
+    }
+    call.path.any { p =>
+        if r.chosen.contains(p.key) { return true }
+        if r.group_at.lookup(p.key) is .Some(group) { r.groups[group].is_closed() } else { false }
+    }
+}
+
+/// Whether every step around the call has room for it. A branch counts once, however many
+/// steps run in it.
+fn Replay.has_room(r: Replay, call: Call) -> bool {
+    call.path.all { p =>
+        let limit = if r.group_at.lookup(p.key) is .Some(group) { r.groups[group].at_once } else { std.u64.MAX }
+        if limit > r.flying.len() {
+            return true
+        }
+        let busy: Set<u64> = Set.new()
+        for c in r.flying {
+            for place in c.path {
+                if place.key == p.key { let _ = busy.insert(place.branch) }
+            }
+        }
+        busy.contains(p.branch) || busy.len() < limit
+    }
+}
+
+/// What the delivery has to do next.
+pub enum Move {
+    /// Run the workflow again.
+    Runs
+    /// Make this call. The delivery goes on in the meantime.
+    Calls(Call)
+    /// Wait until a call returns.
+    Waits
+    /// The delivery is over.
+    Ends
+}
+
+/// `.None` if the branches have to receive the cancellation first.
+fn Replay.next_move(mut r: Replay, at_once: u64) -> Option<Move> {
+    if r.ended.is_some() {
+        return if r.flying.is_empty() { .Some(.Ends) } else { .Some(.Waits) }
+    }
+    if r.has_news {
+        return .Some(.Runs)
+    }
+    r.is_settled = r.parked.is_empty()
+    if !r.parked.is_empty() {
+        return .None
+    }
+    if r.flying.len() < at_once {
+        for i in 0..r.wanted.len() {
+            if r.has_room(r.wanted[i]) {
+                let call = r.wanted[i].clone()
+                let _ = r.wanted.try_remove(i)
+                r.calls += 1
+                call.number = r.calls
+                r.flying.push(call.clone())
+                return .Some(.Calls(call))
+            }
+        }
+    }
+    if r.flying.is_empty() { .Some(.Ends) } else { .Some(.Waits) }
+}
+
+/// Whether this run has the values of all branches of the innermost step.
+fn Replay.has_all(r: Replay) -> bool {
+    let last = r.run.opened.len() - 1
+    r.run.opened[last].entered == r.groups[r.run.opened[last].group].branches.len()
+}
+
+/// The records for a cancellation that the workflow receives at the parked steps.
+fn Replay.cancelled_records(r: Replay, error: str) -> Vec<StepRecord> {
+    let out: Vec<StepRecord> = [step_record(p.step, true, cancelled_response(error)) for p in r.parked]
+    let decision = decision_response(Decision { verdict: .Cancelled(error.clone()) })
+    let seen: Set<str> = Set.new()
+    for p in r.parked {
+        for back in 0..p.path.len() {
+            let key = p.path[p.path.len() - 1 - back].key.clone()
+            let group = r.group_at.lookup(key) ?? continue
+            if r.groups[group].decision.is_none() && seen.insert(key) {
+                out.push(step_record(r.groups[group].step, true, decision))
             }
         }
     }
     out
 }
 
-pub fn Progress.is_flying(p: Progress, position: str) -> bool {
-    p.flying.any { f => f.position == position }
-}
-
-/// How many calls are being made at positions that start with `prefix`.
-pub fn Progress.flying_in(p: Progress, prefix: str) -> u64 {
-    let n: u64 = 0
-    for f in p.flying {
-        if f.position.starts_with(prefix) {
-            n += 1
+/// Takes in that the records for the cancellation are stored.
+fn Replay.received(mut r: Replay, records: Vec<StepRecord>) {
+    r.is_requested = false
+    r.has_received = true
+    for record in records {
+        r.wrote(record)
+        if r.group_at.lookup(record.key) is .Some(group) {
+            if (Response.parse(record.response) ?? .Other("")) is .Decision(d) { r.groups[group].decide(d, record.attempt) }
         }
     }
-    n
-}
-
-/// Whether a wait inside `prefix` is being looked at.
-pub fn Progress.reads_in(p: Progress, prefix: str) -> bool {
-    p.flying.any { f => f.reads && f.position.starts_with(prefix) }
-}
-
-/// A combinator in one run of the workflow.
-pub struct Group {
-    pub step: OpenStep
-    pub combinator: Combinator
-    /// How many branches there are. A graph counts them as they are declared.
-    pub size: u64
-    pub at_once: u64
-    pub decision: Option<Decision> = .None
-    /// The branches in the order in which this run enters them.
-    pub order: Vec<u64> = []
-    pub returned: Vec<u64> = []
-    pub lost: u64 = 0
-    /// The branch whose failure, or `Stopped`, is being raised.
-    pub raised_first: Option<u64> = .None
-    pub wake_at: Option<u64> = .None
-    pub calls: bool = false
-    /// Whether a branch waits for a time, or for something without a time.
-    pub waits: bool = false
-    /// Whether a branch needs the value of a node that has none yet.
-    pub blocked: bool = false
-    /// Whether the execution is cancelled. Each branch then runs to its end, and the
-    /// step is decided after that.
-    pub is_ending: bool = false
-    /// The first branch that failed while `is_ending` was set.
-    pub failed_first: Option<u64> = .None
-    /// Whether the workflow has to run again at once.
-    pub again: bool = false
-    /// The nodes that the next node of a graph depends on.
-    pub depends_on: Vec<u64> = []
-    /// The nodes that this run needs for its call. With `.None` it can need any node.
-    pub wanted: Option<Set<u64>> = .None
-}
-
-/// Whether this run has to enter `branch`. It is checked before `Step.enter_branch`,
-/// because a run for one call leaves out most nodes of a large graph.
-pub fn Group.wants(g: Group, branch: u64) -> bool {
-    if g.wanted is .Some(wanted) { wanted.contains(branch) } else { true }
-}
-
-pub fn Group.prefix(g: Group, branch: u64) -> str {
-    "${g.step.position}.$branch."
-}
-
-/// Takes in why a branch can't go on.
-pub fn Group.note(mut g: Group, why: Wait) {
-    match why {
-        .Until(at) => g.note_wait(at),
-        .Blocked { waits, wake_at } => {
-            g.blocked = true
-            if waits { g.note_wait(wake_at) }
-        },
-        .Call => g.calls = true,
-        .Turn => g.again = true,
-        .Lost => g.lost += 1,
+    for p in std.mem.take(mut r.parked) {
+        // Outside of branches, the workflow just goes on.
+        if !p.path.is_empty() { r.mark_news(p.path) }
     }
 }
 
-priv fn Group.note_wait(mut g: Group, wake_at: Option<u64>) {
-    g.waits = true
-    g.wake_at = earliest(g.wake_at, wake_at)
-}
-
-/// Why the step around the branches can't go on.
-pub fn Group.why_waiting(g: Group) -> Wait {
-    if g.calls {
-        .Call
-    } else if g.blocked {
-        .Blocked { waits: g.waits, wake_at: g.wake_at }
-    } else {
-        .Until(g.wake_at)
+/// Puts the execution to sleep at the steps that wait for their turn.
+fn Replay.postpone(mut r: Replay, call: Call, wake_at: u64) {
+    r.flying = r.flying.filter { c => c.key != call.key }
+    let calls = std.mem.take(mut r.wanted)
+    calls.push(call.clone())
+    for c in calls {
+        r.suspended.insert(c.key.clone(), .Some(wake_at))
+        r.mark_news(c.path)
     }
 }
 
-/// The branch that the step at `position` is in. The step has to be inside the group.
-pub fn Group.branch_at(g: Group, position: str) -> u64 {
-    let start = g.step.position.len() + 1
-    let end = position.find_from(".", start) ?? position.len()
-    std.num.parse_u64(position[start..end]) ?? 0
+/// A step that waits until another delivery.
+@derive(Eq, std.Json)
+pub struct Sleep {
+    pub key: str
+    pub wake_at: Option<u64>
 }
 
-/// The order in which a run enters the branches. The branch that failed comes
-/// first, so that its failure is the one that is raised. A branch of a race
-/// whose delay gave way comes last.
-pub fn Group.arrange(mut g: Group, progress: Progress) {
-    let failed: Option<u64> = if g.decision is .Some(d) && d.how is .Failed { .Some(d.index) } else { .None }
-    let late: Vec<u64> = []
-    g.order = []
-    if failed is .Some(index) {
-        g.order.push(index)
-    }
-    let can_be_late = g.combinator is .Race && !progress.gave_way.is_empty()
-    for i in 0..g.size {
-        if failed == .Some(i) {
-            continue
+/// What the delivery answered for a patch.
+@derive(Eq, std.Json)
+pub struct Patched {
+    pub key: str
+    pub applies: bool
+}
+
+/// A decision that isn't recorded yet, in the form of a record.
+@derive(Eq, std.Json)
+pub struct Choice {
+    pub key: str
+    pub decision: str
+}
+
+/// The nodes of a graph that is built, by what they depend on.
+@derive(Eq, std.Json)
+pub struct Nodes {
+    pub key: str
+    pub after: Vec<Vec<u64>>
+}
+
+/// What the runs of a delivery know from each other, apart from the records. The checker goes
+/// on from it in another run.
+@derive(Eq, std.Json)
+pub struct Progress {
+    /// The steps with a record from this delivery, in the order of the records. When the
+    /// main run is over, it leaves out those whose order can't matter any more.
+    pub written: Vec<str> = []
+    pub suspended: Vec<Sleep> = []
+    pub flying: Vec<Call> = []
+    pub patches: Vec<Patched> = []
+    /// The graphs that calls are being made in.
+    pub graphs: Vec<Nodes> = []
+    pub chosen: Vec<Choice> = []
+    /// Whether the workflow received the cancellation in this delivery.
+    pub has_received: bool = false
+}
+
+fn Replay.progress(r: Replay) -> Progress {
+    let out = Progress { flying: [Call { is_abandoned: r.is_abandoned(c), ..c.clone() } for c in r.flying], has_received: r.has_received }
+    let deciding: Option<Set<str>> = if r.is_settled { .Some(r.deciding_keys()) } else { .None }
+    let written: Vec<(u64, str)> = [(r.written.lookup(key) ?? 0, key.clone()) for key in r.written.keys() if deciding is .None || (deciding is .Some(found) && found.contains(key))]
+    written.sort_by { a, b => a.0.cmp(b.0) }
+    out.written = [key.clone() for (_, key) in written]
+    out.suspended = [Sleep { key: key.clone(), wake_at: r.suspended.lookup(key) ?? .None } for key in r.suspended.keys()]
+    for group in r.groups {
+        if group.decision.is_none() && r.chosen.lookup(group.step.key) is .Some(verdict) {
+            out.chosen.push(Choice { key: group.step.key.clone(), decision: decision_response(Decision { verdict: verdict.clone() }) })
         }
-        if can_be_late {
-            let prefix = g.prefix(i)
-            if progress.gave_way.any({ p => p.starts_with(prefix) }) {
-                late.push(i)
-                continue
+        if group.is_built && r.flying.any({ c => c.is_in(group.step.key) }) {
+            out.graphs.push(Nodes { key: group.step.key.clone(), after: [branch.after.clone() for branch in group.branches] })
+        }
+    }
+    out.patches = [Patched { key: key.clone(), applies: r.patches.lookup(key) ?? false } for key in r.patches.keys()]
+    out
+}
+
+/// The steps whose order can still decide something. That is which branch of a race returned
+/// first, or which of two failures came first.
+fn Replay.deciding_keys(r: Replay) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for group in r.groups {
+        if group.decision.is_some() { continue }
+        for branch in group.branches {
+            for reached in branch.end.reached {
+                if group.combinator is .Race || branch.end.error.is_some() { let _ = out.insert(reached.key.clone()) }
             }
         }
-        g.order.push(i)
     }
-    for i in late {
-        g.order.push(i)
+    out
+}
+
+fn Replay.resume(mut r: Replay, p: Progress) {
+    for key in p.written { r.number(key) }
+    for s in p.suspended { r.suspended.insert(s.key.clone(), s.wake_at) }
+    for choice in p.chosen {
+        if (Response.parse(choice.decision) ?? .Other("")) is .Decision(d) { r.chosen.insert(choice.key.clone(), d.verdict.clone()) }
+    }
+    for graph in p.graphs { r.graphs.insert(graph.key.clone(), graph.after.clone()) }
+    for patch in p.patches {
+        r.patches.insert(patch.key.clone(), patch.applies)
+        let _ = r.unconsumed.remove(patch.key)
+    }
+    r.flying = p.flying.clone()
+    for c in p.flying { r.calls = std.num.max(r.calls, c.number) }
+    if p.has_received {
+        r.has_received = true
+        r.is_requested = false
     }
 }
 
-/// The decision that follows when every branch has been entered, if there is one.
-pub fn Group.verdict(g: Group) -> Option<How> {
-    match g.combinator {
-        .Race => if g.lost == g.size { .Some(.NoneWon) } else { .None },
-        _ => if g.returned.len() == g.size { .Some(.Fulfilled) } else { .None },
-    }
-}
-
-/// Whether the workflow has to run again after the decision, because the branches
-/// didn't run as they do for it. This is so if they all ran to their end, and the
-/// step doesn't return the values of all of them.
-pub fn Group.has_to_repeat(g: Group) -> bool {
-    g.is_ending && g.decision is .Some(d) && !(d.how is .Fulfilled)
-}
-
-/// Whether the step raises the cancellation.
-pub fn Group.is_cancelled(g: Group) -> bool {
-    g.decision is .Some(d) && d.how is .Cancelled
-}
-
-/// How a run enters a branch.
-@derive(Copy, Eq)
-pub enum Entry {
-    /// The branch goes as far as it can.
-    Live
-    /// It replays its records and starts no step, because it was abandoned.
-    Abandoned
-    /// It replays its records, and has no other steps.
-    Finished
-    Skip
-}
-
-/// How to enter a branch of a combinator that is over.
-pub fn Decision.entry(d: Decision, combinator: Combinator, branch: u64) -> Entry {
-    if d.how is .Fulfilled || d.how is .Failed | .Won && d.index == branch {
-        return .Finished
-    }
-    if d.how is .Cancelled {
-        // A node that didn't return can't be entered, because a graph ends at the
-        // first node that raises.
-        return if combinator is .Graph && !d.finished.contains(branch) { .Skip } else { .Finished }
-    }
-    match combinator {
-        .All => .Abandoned,
-        .Race => .Skip,
-        .Graph => if d.finished.contains(branch) { .Finished } else { .Skip },
-    }
+/// Gives the latest record of the step the next number of the delivery.
+fn Replay.number(mut r: Replay, key: str) {
+    r.count += 1
+    r.written.insert(key.clone(), r.count)
 }

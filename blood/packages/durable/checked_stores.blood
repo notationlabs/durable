@@ -121,6 +121,11 @@ pub layer StoreSteps.Checked: StoreSteps needs { Worlds, Outside, Explorer, Heap
         if !write_checked(key, seen, change) {
             return false
         }
+        if change is .Watch {
+            let w = Worlds.world()
+            w.wait(step.record.key, .Store { key: key.clone(), state: seen.state.clone(), instance: seen.instance.clone() })
+            Worlds.set_world(w)
+        }
         let _ = Heap.write_step(step.lease, step.record, step.workflow_version)?
         true
     }

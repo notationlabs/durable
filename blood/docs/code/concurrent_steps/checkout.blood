@@ -1,7 +1,5 @@
 namespace concurrent_steps
 
-const MINUTE: u64 = 60_000
-
 @derive(durable.Store, std.Json)
 @durable.Store(name: "payments")
 pub struct Payment {

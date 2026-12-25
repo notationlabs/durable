@@ -1,0 +1,31 @@
+namespace concurrent_steps
+
+priv layer Customer: durable.Outside needs { durable.Stores } {
+    fn events() -> Vec<str> { ["the customer pays"] }
+    fn happen(_event: str) fails { durable.Infrastructure } {
+        durable.Stores.store<Payment>("example").update { mut state => state.paid_at = .Some(5) }?
+    }
+}
+
+test "an order that isn't paid within half an hour expires" {
+    provide {
+        durable.Checker,
+        durable.CheckedStores,
+        Customer,
+        Orders.Checked,
+        Warehouse.Checked,
+        Fraud.Checked,
+        Courier.Checked,
+    } {
+        durable.check(.{ crashes: 0 }, { => checkout.run("42") }, { path, end =>
+            let is_paid = if path.store<Payment>("example") is .Some(p) { p.paid_at.is_some() } else { false }
+            if end is .Done(.Paid(_)) && !is_paid {
+                .Some("took an unpaid order for a paid one")
+            } else if end is .Done(.Expired { .. }) && (path.now < 30 * MINUTE || Warehouse.release_count(path) != 1) {
+                .Some("expired without giving the stock back")
+            } else {
+                .None
+            }
+        })
+    }
+}

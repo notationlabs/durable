@@ -2,28 +2,25 @@ namespace cloud
 
 // The Blood versions of the workflows in docs/core/step-graphs.md.
 
-/// The CDN isn't ready yet.
-@derive(std.Json, durable.Sample)
-pub struct Building {}
-
 @derive(durable.Activity)
 pub shareable service Cloud {
     @durable.Activity(idempotent)
-    fn create_queue(app: str) -> str fails { durable.Stopped }
+    fn create_queue(app: str) -> str
 
     @durable.Activity(idempotent)
-    fn create_cdn(app: str) -> str fails { durable.Stopped }
-
-    @durable.Activity(idempotent, retry: "Building", attempts: 30, interval: 60000)
-    fn cdn_ready(cdn: str) fails { Building, durable.Stopped }
+    fn create_cdn(app: str) -> str
 
     @durable.Activity(idempotent)
-    fn create_function(app: str, queue: str) -> str fails { durable.Stopped }
+    fn is_cdn_ready(cdn: str) -> bool
 
     @durable.Activity(idempotent)
-    fn create(resource: str) -> str fails { durable.Stopped }
-    fn is_recorded() -> bool { false }
+    fn create_function(app: str, queue: str) -> str
+
+    @durable.Activity(idempotent)
+    fn create(resource: str) -> str
 }
+
+const MINUTE: u64 = 60_000
 
 @derive(Eq, std.Json)
 pub struct Deployed {
@@ -35,16 +32,18 @@ pub struct Deployed {
 @derive(durable.Workflow)
 pub fn deploy(
     app: str,
-) -> Deployed needs { Cloud, durable.Step, durable.Branches } fails { Building, durable.Stopped } {
-    durable.Step.graph() { g =>
-        let queue = g.node { => Cloud.create_queue(app)? }?
-        let cdn = g.node { =>
-            let id = Cloud.create_cdn(app)?
-            Cloud.cdn_ready(id)?
+) -> Deployed needs { Cloud, durable.Step, durable.Branches } fails { durable.RetryableError, durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.graph("deploy") { g =>
+        let queue = g.node("queue") { => durable.Step.run("queue:create") { Cloud.create_queue(app) }? }?
+        let cdn = g.node("cdn") { =>
+            let id = durable.Step.run("cdn:create") { Cloud.create_cdn(app) }?
+            durable.Step.poll("cdn:ready", .{ max_attempts: 30, interval_ms: MINUTE }) { Cloud.is_cdn_ready(id) }?
             id
         }?
-        let function = g.after(queue) { id => Cloud.create_function(app, id)? }?
-        Deployed { cdn: cdn.get()?, function: function.get()? }
+        let function = g.after("fn", queue) { queue =>
+            durable.Step.run("fn:create") { Cloud.create_function(app, queue) }?
+        }?
+        Deployed { cdn: g.get(cdn)?, function: g.get(function)? }
     }?
 }
 
@@ -60,18 +59,9 @@ pub struct Resource {
 @derive(durable.Workflow)
 pub fn deploy_all(
     resources: Vec<Resource>,
-) needs { Cloud, durable.Step, durable.Branches } fails { durable.Stopped } {
-    durable.Step.graph() { g =>
-        let nodes: Map<str, durable.Node<str>> = Map.new()
-        for r in resources {
-            let deps: Vec<durable.Node<str>> = []
-            for id in r.depends_on {
-                if nodes.lookup(id) is .Some(node) {
-                    deps.push(node.clone())
-                }
-            }
-            let node = g.after_all(deps) { _ids => Cloud.create(r.id)? }?
-            nodes.insert(r.id.clone(), move node)
-        }
+) needs { Cloud, durable.Step, durable.Branches } fails { durable.WorkflowCancelled, durable.Stopped } {
+    let jobs: Vec<durable.Job> = [durable.Job { id: r.id.clone(), after: r.depends_on.clone() } for r in resources]
+    let _: Vec<str> = durable.Step.graph_of("deploy", jobs) { job, _inputs =>
+        durable.Step.run("create:${job.id}") { Cloud.create(job.id) }?
     }?
 }

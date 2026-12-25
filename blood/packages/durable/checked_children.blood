@@ -67,7 +67,7 @@ pub layer Children.Checked: Children needs { Explorer, Worlds } {
         outcomes.push(Outcome { name: "it was cancelled", failed: true })
         states.push(.Some(.Ended(outcome_text(.Cancelled { reason: .None, source: .None }))))
         if !has_ended {
-            outcomes.push(Outcome { name: "it still runs", failed: true })
+            outcomes.push(Outcome { name: "it still runs", failed: true, is_pending: true })
             states.push(.None)
         }
         if !join.has_waited {
@@ -85,7 +85,9 @@ pub layer Children.Checked: Children needs { Explorer, Worlds } {
             leaves.push(next)
         }
         let chosen = Explorer.choose(Question { call: "join ${join.target}", idempotent: false, outcomes, leaves: leaves.clone() })
-        Worlds.set_world(leaves[chosen])
+        let after = leaves[chosen].clone()
+        if states[chosen].is_none() { after.wait(join.step_key, .End(join.target.clone())) }
+        Worlds.set_world(after)
         if states[chosen] is .Some(state) { target_of(state)? } else { .Active }
     }
 }

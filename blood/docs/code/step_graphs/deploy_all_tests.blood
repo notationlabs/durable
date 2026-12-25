@@ -1,0 +1,13 @@
+namespace step_graphs
+
+test "the server comes after what it depends on" {
+    provide { durable.Checker } {
+        durable.check(.{ crashes: 0 }, { => deploy_all.run() }, { path, _end =>
+            if deploy_resource.start_count(path) == 3 && deploy_resource.completed_count(path) < 2 {
+                .Some("deployed the server too early")
+            } else {
+                .None
+            }
+        })
+    }
+}

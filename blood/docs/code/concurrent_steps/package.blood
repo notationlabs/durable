@@ -1,5 +1,5 @@
 Package {
     name: "concurrent_steps"
     deps: [Dep { name: "durable", caps: [.Clock] }]
-    unloaded: ["docs/code/concurrent_steps/*"]
+    unloaded: ["docs/code/concurrent_steps/checkout.blood", "docs/code/concurrent_steps/checkout_tests.blood"]
 }

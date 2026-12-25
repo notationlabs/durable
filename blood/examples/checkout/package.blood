@@ -1,5 +1,4 @@
 Package {
     name: "checkout"
     deps: [Dep { name: "durable", caps: [.Clock] }]
-    unloaded: ["examples/checkout/*"]
 }
