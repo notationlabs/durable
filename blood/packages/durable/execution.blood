@@ -10,17 +10,17 @@ namespace durable
 ///
 /// `status` is the status between deliveries, so it is never `Running`. Use
 /// `status_at` for the status that a user sees.
-@derive(Eq, Hash, sql.Row)
+@derive(Eq, Hash)
 pub struct ExecutionState {
     pub execution_id: str
     pub workflow_id: str
-    /// A JSON object with sorted keys, so that equal params have equal text.
+    /// As `encode_value` writes it, so that equal params have equal text.
     pub params: str
+    /// A list of `[name, value]` pairs.
     pub context: str
     pub status: Status
-    /// What a completed execution returned, as in `RunOutcome.Completed`.
-    pub result: Option<str>
-    pub failure: Option<Failure>
+    /// How it ended, as `outcome_text` writes it.
+    pub outcome: Option<str>
     pub admitted_at: u64
     pub updated_at: u64
     /// The earliest of the wakes that no lease covers.
@@ -44,11 +44,9 @@ pub struct ExecutionState {
     /// While it is set, wakes stay pending and don't deliver the execution.
     pub divergence: Option<Divergence>
     pub cancellation: Option<Cancellation>
-    /// The execution that started this one, and the position of the step that did.
-    pub parent_id: Option<str>
-    pub parent_position: Option<str>
-    /// Whether this child goes on when its parent is cancelled.
-    pub detached: bool
+    /// The step that started this execution. It is set when the execution is stored, and
+    /// never changes.
+    pub parent: Option<Parent>
     /// Set on a tombstone. Its `status` stays terminal, so it ignores wakes and
     /// cancellations.
     pub pruned_at: Option<u64>
@@ -85,8 +83,7 @@ pub fn ExecutionState.admitted(execution_id: str, workflow_id: str, params: str,
         params: params.clone(),
         context: context.clone(),
         status: .Admitted,
-        result: .None,
-        failure: .None,
+        outcome: .None,
         admitted_at: now,
         updated_at: now,
         due_at: .Some(now),
@@ -99,22 +96,8 @@ pub fn ExecutionState.admitted(execution_id: str, workflow_id: str, params: str,
         workflow_version: .None,
         divergence: .None,
         cancellation: .None,
-        parent_id: .None,
-        parent_position: .None,
-        detached: false,
+        parent: .None,
         pruned_at: .None,
-    }
-}
-
-/// Makes a new execution a child of `parent`, which started it at `position`. The
-/// child of a cancelled parent is cancelled too, unless it is detached or the
-/// parent has received the cancellation, so that its cleanup can start children.
-pub fn ExecutionState.become_child(mut e: ExecutionState, parent: ExecutionState, position: str, detached: bool, now: u64) {
-    e.parent_id = .Some(parent.execution_id.clone())
-    e.parent_position = .Some(position.clone())
-    e.detached = detached
-    if !detached && parent.cancellation is .Some(c) && c.delivered_at.is_none() {
-        let _ = e.cancel(parent.inherited_request(), now)
     }
 }
 
@@ -167,6 +150,9 @@ pub fn ExecutionState.cancel(mut e: ExecutionState, request: CancelRequest, now:
     // No lease has this token, so a write of the current holder is refused.
     e.lease_token += 1
     e.status = .Cancelled
+    if e.cancellation is .Some(c) {
+        e.outcome = .Some(outcome_text(cancelled_outcome(c)))
+    }
     true
 }
 
@@ -176,6 +162,8 @@ pub fn ExecutionState.deliver_cancellation(mut e: ExecutionState, now: u64) -> b
     let .Some(c) = e.cancellation else { return false }
     if c.delivered_at.is_none() {
         e.cancellation = .Some(Cancellation { delivered_at: .Some(now), ..c.clone() })
+        e.unacknowledged = 0
+        e.expired = 0
         e.updated_at = now
     }
     true
@@ -264,7 +252,7 @@ pub fn ExecutionState.claim(mut e: ExecutionState, now: u64, duration: u64, max_
     if took_over && max_expired is .Some(max) && expired >= max {
         end_delivery(mut e, now)
         e.status = .Failed
-        e.failure = .Some(delivery_limit_reached(expired))
+        e.outcome = .Some(outcome_text(.Failed(delivery_limit_reached(expired))))
         e.due_at = .None
         return .Exhausted { deliveries: expired }
     }
@@ -282,12 +270,9 @@ pub fn ExecutionState.claim(mut e: ExecutionState, now: u64, duration: u64, max_
 
 /// The failure of an execution that reached the delivery limit. No workflow code
 /// runs for it, so a workflow can't handle it.
-pub fn delivery_limit_reached(deliveries: u64) -> Failure {
-    let message = "Execution failed after $deliveries consecutive deliveries ended with an expired lease"
-    Failure {
-        name: "DeliveryLimitError",
-        value: "{\"code\":\"DELIVERY_LIMIT_REACHED\",\"deliveries\":$deliveries,\"message\":${std.json.encode(message)}}",
-    }
+pub fn delivery_limit_reached(deliveries: u64) -> Thrown {
+    let error = Thrown.new("DeliveryLimitError", "Execution failed after $deliveries consecutive deliveries ended with an expired lease")
+    thrown_field(thrown_code(move error, .Some("DELIVERY_LIMIT_REACHED")), "deliveries", deliveries)
 }
 
 priv fn end_delivery(mut e: ExecutionState, now: u64) {
@@ -344,23 +329,47 @@ pub fn ExecutionState.acknowledge(mut e: ExecutionState, lease: Lease, outcome: 
         return
     }
     e.due_at = .None
+    let ended: RunOutcome = match outcome {
+        .Cancelled { .. } => if e.cancellation is .Some(c) {
+            cancelled_outcome(c)
+        } else {
+            .Failed(Thrown.new("Error", "Workflow reported cancelled, but no cancellation was requested"))
+        },
+        _ => outcome.clone(),
+    }
+    e.status = match ended {
+        .Completed { .. } => .Completed,
+        .Cancelled { .. } => .Cancelled,
+        _ => .Failed,
+    }
+    e.outcome = .Some(outcome_text(ended))
+}
+
+priv fn cancelled_outcome(c: Cancellation) -> RunOutcome {
+    .Cancelled { reason: c.reason.clone(), source: c.source.clone() }
+}
+
+/// The stored text of an outcome that ends the execution. It is empty for the others.
+pub fn outcome_text(outcome: RunOutcome) -> str {
     match outcome {
-        .Completed(result) => {
-            e.status = .Completed
-            e.result = .Some(result.clone())
+        .Completed { result } => "{\"result\":$result,\"status\":\"completed\"}",
+        .Failed { error } => "{\"error\":${error.encode()},\"status\":\"failed\"}",
+        .Cancelled { reason, source } => {
+            let text = "{"
+            if reason is .Some(why) { text.push("\"reason\":${std.json.encode(why)},") }
+            if source is .Some(id) { text.push("\"source\":${std.json.encode(id)},") }
+            "$text\"status\":\"cancelled\"}"
         },
-        .Failed(failure) => {
-            e.status = .Failed
-            e.failure = .Some(failure.clone())
-        },
-        _ => {
-            if e.cancellation.is_some() {
-                e.status = .Cancelled
-            } else {
-                e.status = .Failed
-                e.failure = .Some(Failure { name: "Stopped", value: "{}" })
-            }
-        },
+        _ => "",
+    }
+}
+
+pub fn outcome_of(text: str) -> RunOutcome fails { std.json.Bad } {
+    let stored = std.json.Cursor.new(std.bytes.of_str(text))
+    match stored.field("status")?.as_str()? {
+        "completed" => .Completed(raw_text(stored.field("result")?)?),
+        "failed" => .Failed(Thrown.decode(raw_text(stored.field("error")?)?)?),
+        _ => .Cancelled { reason: stored.opt_str("reason")?, source: stored.opt_str("source")? },
     }
 }
 
@@ -378,11 +387,11 @@ pub fn ExecutionState.wake(mut e: ExecutionState, at: u64, now: u64) -> bool {
 /// Notes that the holder of the lease stored a new step record. A step that is
 /// done resets the counts of failed deliveries. A step that isn't done doesn't,
 /// because each delivery that reaches a wait can store one.
-pub fn ExecutionState.stored_step(mut e: ExecutionState, record: StepRecord) {
+pub fn ExecutionState.stored_step(mut e: ExecutionState, done: bool, workflow_version: u64) {
     if e.workflow_version.is_none() {
-        e.workflow_version = .Some(record.workflow_version)
+        e.workflow_version = .Some(workflow_version)
     }
-    if record.done {
+    if done {
         e.unacknowledged = 0
         e.expired = 0
     }

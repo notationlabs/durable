@@ -1,16 +1,21 @@
 namespace durable
 
-// How the arguments and the result of a workflow are stored and sent.
+// How the arguments and the result of a workflow are stored and sent. The code that
+// `durable.Workflow` writes calls these functions.
 
 /// The arguments of the execution don't fit the workflow.
-@derive(Eq, std.Json)
+@derive(Eq, Failure, Sample)
 pub struct InvalidParams {
+    pub message: str
     pub param: str
-    pub reason: str
 }
 
-/// The stored params of an execution that has begun don't fit the workflow any more.
+/// The stored params of an execution that has begun don't fit the workflow any more. Only
+/// Blood has this code, because TypeScript doesn't check the params.
 pub const PARAMS_SCHEMA_CHANGED: str = "PARAMS_SCHEMA_CHANGED"
+
+/// Starts a delivery of a workflow whose code declares `version`.
+pub fn start(delivery: Delivery, version: u64) needs { Step } { Step.start(delivery, version) }
 
 /// Reads an argument of the workflow. If it doesn't fit, an execution that has begun is
 /// parked, because a deploy must have changed the workflow. One without steps fails,
@@ -18,145 +23,134 @@ pub const PARAMS_SCHEMA_CHANGED: str = "PARAMS_SCHEMA_CHANGED"
 pub fn param<T: std.Json>(delivery: Delivery, name: str, is_option: bool) -> T needs { Step } fails { InvalidParams, Stopped } {
     try { find_param<T>(delivery.params, name, is_option)? } catch {
         std.json.Bad { .. } => {
+            let message = unfit_param(name)
             if Step.has_records() {
-                Step.diverge(PARAMS_SCHEMA_CHANGED, unfit_param(name))?
+                Step.diverge(PARAMS_SCHEMA_CHANGED, .None, message)?
             }
-            fail InvalidParams { param: name.clone(), reason: MISSING_OR_OTHER_TYPE }
+            fail InvalidParams { message, param: name.clone() }
         },
     }
 }
-
-/// The delivery that a run of the checker stands for. The first run on a path has the
-/// arguments of the trigger, and later code gets the same ones.
-pub fn trial_delivery(given: str) -> Delivery needs { Explorer } {
-    delivery_of("workflow", Explorer.params(given))
-}
-
-/// Like `param`, for the checker. It parks every execution, so that a deploy that would
-/// fail one without steps is a mistake too.
-pub fn trial_param<T: std.Json>(delivery: Delivery, name: str, is_option: bool) -> T needs { Step } fails { Stopped } {
-    try { find_param<T>(delivery.params, name, is_option)? } catch {
-        std.json.Bad { .. } => {
-            Step.diverge(PARAMS_SCHEMA_CHANGED, unfit_param(name))?
-            fail Stopped.Waiting
-        },
-    }
-}
-
-priv const MISSING_OR_OTHER_TYPE: str = "it is missing, or has another type"
 
 priv fn unfit_param(name: str) -> str {
-    "The stored param `$name` doesn't fit the workflow: $MISSING_OR_OTHER_TYPE"
+    "The stored param `$name` doesn't fit the workflow: it is missing, or has another type"
 }
 
 /// A missing param is `.None` if it is an `Option`, as after a deploy that adds it.
 priv fn find_param<T: std.Json>(params: str, name: str, is_option: bool) -> T fails { std.json.Bad } {
-    let found = try std.json.Cursor.new(std.bytes.of_str(params)).field(name)
+    let found = try std.json.Cursor.new(std.bytes.of_str(plain(params)?)).field(name)
     if is_option && found.is_err() {
         return std.json.decode<T>("null")?
     }
     found?.decode<T>()?
 }
 
-/// `others`, which is a JSON object, with one more field.
-pub fn with_param<T: std.Json>(others: str, name: str, value: T) -> str {
-    let start: view str = others[0..others.len() - 1]
-    let comma = if start.len() > 1 { "," } else { "" }
-    "$start$comma${std.json.encode(name)}:${std.json.encode(value)}}"
+/// The params in the form of a record, from the object that `with_param` makes.
+pub fn params_text(object: str) -> str { canonical(object) ?? UNDEFINED }
+
+/// The params of a workflow without any.
+pub fn no_params() -> str { UNDEFINED }
+
+/// How the function of a workflow ended.
+pub enum Finished {
+    /// The value is in the form of a record.
+    Returned(str)
+    Raised(Thrown)
+    Cancelled
+    Stopped
 }
 
-/// The name and the value in a record.
-priv fn split_record(record: str) -> (str, str) {
-    let colon = record.find(":") ?? return (record.clone(), "")
-    (record[0..colon].clone(), record[colon + 1..record.len()].clone())
-}
+pub fn returned<T: std.Json>(value: T) -> Finished { .Returned(encode_value(value)) }
 
-/// The name of the failure that the workflow raised, apart from `Stopped`.
-pub fn raised_in(record: str) -> Option<str> {
-    let (name, _) = split_record(record)
-    if name == "ok" || name.is_empty() { .None } else { .Some(name) }
-}
+pub fn returned_unit(_value: ()) -> Finished { .Returned(UNDEFINED) }
 
-/// Ends a delivery. `record` is what the workflow returned or raised.
-pub fn conclude(record: str) -> RunOutcome needs { Step } fails { LeaseLost, Infrastructure } {
-    let (name, value) = split_record(record)
-    match Step.finish(raised_in(record)) {
+pub fn raised<F: Failure>(failure: F) -> Finished { .Raised(failure.to_thrown()) }
+
+pub fn received_cancellation() -> Finished { .Cancelled }
+
+pub fn was_stopped() -> Finished { .Stopped }
+
+/// Ends a delivery.
+pub fn conclude(finished: Finished) -> RunOutcome needs { Step } fails { LeaseLost, Infrastructure } {
+    let failure: Option<Thrown> = match finished {
+        .Raised(error) => .Some(error.clone()),
+        .Cancelled => .Some(cancelled_thrown(Step.cancellation())),
+        _ => .None,
+    }
+    let ending = Step.finish(failure)
+    if ending is .Ran && finished is .Returned(value) {
+        ending = Step.store_result(value)
+    }
+    match ending {
         .Waiting(wake_at) => .Suspended(wake_at),
         .Diverged(divergence) => .Diverged(divergence.clone()),
+        .Broken(error) => .Failed(error.clone()),
         .Lost => fail LeaseLost {},
-        .Calling | .Again => fail Infrastructure { message: "a workflow with branches has to list `durable.Branches` in `needs`" },
         .Aborted(message) => fail Infrastructure { message: message.clone() },
-        .Ran => {
-            if record == CANCELLED && Step.cancellation() is .Some(c) {
+        .Ran => match finished {
+            .Returned(value) => .Completed(value.clone()),
+            .Raised(error) => .Failed(error.clone()),
+            .Cancelled => if Step.cancellation() is .Some(c) {
                 .Cancelled { reason: c.reason.clone(), source: c.source.clone() }
-            } else if name.is_empty() {
-                // The workflow raised it itself.
-                .Failed(Failure { name: "Stopped", value: "{}" })
-            } else if name == "ok" {
-                .Completed(value)
             } else {
-                .Failed(Failure { name, value })
-            }
+                .Failed(cancelled_thrown(.None))
+            },
+            .Stopped => .Failed(Thrown.new("Error", RAISED_STOPPED)),
         },
     }
 }
 
-/// No failure has an empty name, so this can't be the record of one.
-priv const CANCELLED: str = ":cancelled"
-
-pub fn stopped_record(why: Stopped) -> str {
-    match why {
-        .Waiting => "",
-        .Cancelled => CANCELLED,
-    }
-}
+priv const RAISED_STOPPED: str = "The workflow raised `durable.Stopped` itself"
 
 /// The outcome for an execution whose workflow the worker doesn't have.
 pub fn unknown_workflow(delivery: Delivery) -> RunOutcome {
-    let message = "No workflow registered for \"${delivery.workflow_id}\""
-    .Failed(Failure { name: "UnknownWorkflow", value: with_param("{}", "message", message) })
+    .Failed(Thrown.new("Error", "No workflow registered for \"${delivery.workflow_id}\""))
 }
 
 /// Why an outcome has no result, apart from the failures of the workflow.
+@derive(Eq)
 pub enum NoResult {
     /// It failed in a way that the workflow doesn't declare, such as `InvalidParams`.
-    Failed(Failure)
+    Failed(Thrown)
     Cancelled { reason: Option<str>, source: Option<str> }
     /// The execution hasn't ended.
     Unfinished
 }
 
-/// Reads the failure as `E`, if it has that name and shape. `<fn>.result` does this
-/// for the failures of a workflow, so use it if the program has the workflow.
-pub fn Failure.decode<E: std.Json>(f: Failure, name: str) -> Option<E> {
-    if f.name != name { return .None }
-    try std.json.decode<E>(f.value)
+/// Whether the outcome is the failure `F`.
+pub fn has_failed_with<F: Failure>(outcome: RunOutcome) -> bool {
+    let .Failed(error) = outcome else { return false }
+    let found: Option<F> = Failure.from_thrown(error)
+    found.is_some()
 }
 
-/// The record of a finished execution.
-pub fn outcome_record(outcome: RunOutcome) -> str fails { NoResult } {
-    match outcome {
-        .Completed(result) => "ok:$result",
-        .Failed(failure) => "${failure.name}:${failure.value}",
-        .Cancelled { reason, source } => fail NoResult.Cancelled { reason: reason.clone(), source: source.clone() },
-        _ => fail NoResult.Unfinished,
+pub fn result_failure<F: Failure>(outcome: RunOutcome) -> F fails { NoResult } {
+    if outcome is .Failed(error) {
+        let found: Option<F> = Failure.from_thrown(error)
+        match move found {
+            .Some(failure) => return move failure,
+            .None => (),
+        }
+    }
+    fail no_result(outcome)
+}
+
+pub fn result_value<T: std.Json>(outcome: RunOutcome) -> T fails { NoResult } {
+    let .Completed(value) = outcome else { fail no_result(outcome) }
+    decode_value<T>(value) ?? fail NoResult.Failed(Thrown.new("Error", "The result of the execution has another type: ${shortened(value)}"))
+}
+
+pub fn result_unit(outcome: RunOutcome) fails { NoResult } {
+    if !(outcome is .Completed { .. }) {
+        fail no_result(outcome)
     }
 }
 
-pub fn result_value<T: std.Json>(record: str) -> T fails { NoResult } {
-    let (name, value) = split_record(record)
-    std.json.decode<T>(value) ?? fail NoResult.Failed(Failure { name, value })
-}
-
-pub fn result_ok<T: std.Json>(record: str) -> T fails { NoResult } {
-    result_unit(record)?
-    result_value<T>(record)?
-}
-
-pub fn result_unit(record: str) fails { NoResult } {
-    if !failed_as(record, "ok") {
-        let (name, value) = split_record(record)
-        fail NoResult.Failed(Failure { name, value })
+priv fn no_result(outcome: RunOutcome) -> NoResult {
+    match outcome {
+        .Failed(error) => .Failed(error.clone()),
+        .Cancelled { reason, source } => .Cancelled { reason: reason.clone(), source: source.clone() },
+        _ => .Unfinished,
     }
 }
 
@@ -166,37 +160,34 @@ pub struct NotCompleted {
     pub message: str
 }
 
-/// Triggers an execution and returns the record of how it ended.
-pub fn completed_record(trigger: Trigger) -> str needs { Executions, std.sys.Clock, std.tasks.Tasks } fails { NotCompleted } {
-    try { outcome_record(trigger_and_wait(trigger)?)? } catch {
+/// Triggers an execution and returns how it ended.
+pub fn completed_outcome(trigger: Trigger) -> RunOutcome needs { Executions, std.sys.Clock, std.tasks.Tasks } fails { NotCompleted } {
+    try { trigger_and_wait(trigger)? } catch {
         TriggerError { message, .. } => fail NotCompleted { message },
         Infrastructure { message } => fail NotCompleted { message },
         ExecutionPruned { .. } => fail NotCompleted { message: "The execution ended, but its result isn't kept" },
         std.tasks.Cancelled {} => fail NotCompleted { message: "The program stopped before the execution ended" },
-        NoResult.Failed(failure) => fail not_completed(failure),
-        NoResult.Cancelled { .. } | NoResult.Unfinished => fail NotCompleted { message: "The execution was cancelled" },
     }
 }
 
-priv fn not_completed(failure: Failure) -> NotCompleted {
-    NotCompleted { message: "The execution failed with ${failure.name}: ${failure.value}" }
-}
-
-pub fn completed_value<T: std.Json>(record: str) -> T fails { NotCompleted } {
-    result_value<T>(record) catch {
-        NoResult.Failed(failure) => fail not_completed(failure),
-        _ => fail NotCompleted { message: "The execution has no result" },
+priv fn not_completed(why: NoResult) -> NotCompleted {
+    NotCompleted {
+        message: match why {
+            .Failed(error) => "The execution failed with $error",
+            .Cancelled { .. } => "The execution was cancelled",
+            .Unfinished => "The execution has no result",
+        },
     }
 }
 
-pub fn completed_ok<T: std.Json>(record: str) -> T fails { NotCompleted } {
-    completed_unit(record)?
-    completed_value<T>(record)?
+pub fn completed_failure<F: Failure>(outcome: RunOutcome) -> F fails { NotCompleted } {
+    result_failure<F>(outcome) catch { e => fail not_completed(e) }
 }
 
-pub fn completed_unit(record: str) fails { NotCompleted } {
-    if !failed_as(record, "ok") {
-        let (name, value) = split_record(record)
-        fail not_completed(Failure { name, value })
-    }
+pub fn completed_value<T: std.Json>(outcome: RunOutcome) -> T fails { NotCompleted } {
+    result_value<T>(outcome) catch { e => fail not_completed(e) }
+}
+
+pub fn completed_unit(outcome: RunOutcome) fails { NotCompleted } {
+    result_unit(outcome) catch { e => fail not_completed(e) }
 }

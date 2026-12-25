@@ -1,0 +1,317 @@
+namespace durable
+
+// What a workflow does over several deliveries. The records are in memory. The probe
+// `interop` compares the same behaviour with the TypeScript runtime.
+
+@derive(Eq, Failure)
+enum MailFailure {
+    @durable.Failure(name: "MailRefused")
+    Refused { address: str }
+    Busy { retry: Retry = Retry { max_attempts: 3, interval_ms: 1_000 } }
+}
+
+/// Refuses the address "bad", and is busy for the first `busy` calls.
+service Mail {
+    fn send(address: str) -> u64 fails { MailFailure }
+    /// The addresses so far.
+    fn sent() -> str
+}
+
+layer Mail.Fake(busy: u64): Mail {
+    let log: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    fn send(address: str) -> u64 fails { MailFailure } {
+        let n = std.sync.Shared.with_mutex(log) { mut l => { l.push(address.clone()); l.len() } }
+        if address == "bad" { fail MailFailure.Refused { address: address.clone() } }
+        if n <= busy { fail MailFailure.Busy {} }
+        n
+    }
+    fn sent() -> str { std.sync.Shared.with_mutex(log) { mut l => std.text.join(l, " ") } }
+}
+
+/// The delivery of the execution at the time `now`.
+fn next(h: std.sync.Shared<std.sync.Mutex<History>>, now: u64, params: str) -> Delivery {
+    std.sync.Shared.with_mutex(h) { mut history => history.now = now }
+    let delivery = delivery_of("workflow", params)
+    delivery.context = "[[\"by\",\"user-7\"]]"
+    delivery
+}
+
+fn cancelled(h: std.sync.Shared<std.sync.Mutex<History>>, now: u64, params: str) -> Delivery {
+    let delivery = next(h, now, params)
+    let delivered_at: Option<u64> = std.sync.Shared.with_mutex(h) { mut history => if history.records.any({ r => r.response.contains("step-cancelled") }) { .Some(now) } else { .None } }
+    delivery.cancellation = .Some(Cancellation { reason: .Some("abandoned"), source: .None, forced: false, requested_at: now, delivered_at })
+    delivery
+}
+
+/// The keys, and the number of the latest attempt of each step that isn't done.
+fn keys(h: std.sync.Shared<std.sync.Mutex<History>>) -> str {
+    std.sync.Shared.with_mutex(h) { mut history =>
+        std.text.join([if r.done { r.key.clone() } else { "${r.key}#${r.attempt}" } for r in history.records], " ")
+    }
+}
+
+fn text(outcome: RunOutcome) -> str {
+    match outcome {
+        .Completed(value) => "completed $value",
+        .Failed(error) => "failed $error",
+        .Suspended(.Some(at)) => "until $at",
+        .Suspended(.None) => "suspended",
+        .Diverged(d) => "${d.code} ${d.step_key ?? "-"}: ${d.message}",
+        .Cancelled { reason, .. } => "cancelled ${reason ?? "-"}",
+    }
+}
+
+@derive(Workflow)
+fn greet(
+    @durable.Workflow(id: "greetCustomer", version: 2, name: "customerId") customer: str,
+) -> u64 needs { Step, Mail } fails { MailFailure, WorkflowCancelled, Stopped } {
+    let n = Step.try_run("send", MailFailure.raise) { try Mail.send(customer) }?
+    Step.delay("pause", 5_000)?
+    Step.run("add") { n + 1 }?
+}
+
+test "a replay returns what the steps recorded" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { History.Store(h.share()), Step.Live, Mail.Fake(0) } {
+        let params = greet.params("ann")
+        assert params == "{\"customerId\":\"ann\"}"
+        assert greet.id() == "greetCustomer"
+        assert text(greet.deliver(next(h, 0, params))?) == "until 5000"
+        assert keys(h) == "send pause"
+        assert text(greet.deliver(next(h, 10, params))?) == "until 5000"
+        assert text(greet.deliver(next(h, 6_000, params))?) == "completed 2"
+        assert keys(h) == "send pause add $$$$workflow-result$$$$"
+        // The outcome is the same if the worker died before it stored it.
+        assert text(greet.deliver(next(h, 7_000, params))?) == "completed 2"
+        assert Mail.sent() == "ann"
+    }
+}
+
+test "a failure with a retry policy runs its step again" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { History.Store(h.share()), Step.Live, Mail.Fake(2) } {
+        assert text(greet.deliver(next(h, 0, greet.params("ann")))?) == "until 1000"
+        assert keys(h) == "send#0"
+        assert text(greet.deliver(next(h, 1_000, greet.params("ann")))?) == "until 2000"
+        assert keys(h) == "send#1"
+        assert text(greet.deliver(next(h, 2_000, greet.params("ann")))?) == "until 7000"
+        assert keys(h) == "send pause"
+    }
+}
+
+test "the last attempt raises the failure, and a replay raises it again" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { History.Store(h.share()), Step.Live, Mail.Fake(9) } {
+        for at in [0u64, 1_000] { let _ = greet.deliver(next(h, at, greet.params("ann")))? }
+        let last = greet.deliver(next(h, 2_000, greet.params("ann")))?
+        assert has_failed_with<MailFailure>(last)
+        assert greet.deliver(next(h, 3_000, greet.params("ann")))? == last
+        assert Mail.sent() == "ann ann ann"
+    }
+}
+
+test "a failure without a policy ends its step at once" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { History.Store(h.share()), Step.Live, Mail.Fake(0) } {
+        let outcome = greet.deliver(next(h, 0, greet.params("bad")))?
+        assert text(outcome) == "failed MailRefused {\"address\":\"bad\"}"
+        let address = try { greet.result(outcome)?; "" } catch { MailFailure.Refused { address } => address.clone(), _ => ? }
+        assert address == "bad"
+    }
+}
+
+/// It turns the refusal into a value, inside the block and outside it.
+@derive(Workflow)
+fn handles(_p: ()) -> str needs { Step, Mail } fails { MailFailure, WorkflowCancelled, Stopped } {
+    let inside = Step.run("inside") { if (try Mail.send("bad")).is_ok() { "sent" } else { "refused" } }?
+    let outside = Step.try_run("outside", MailFailure.raise) { try Mail.send("bad") } catch {
+        MailFailure.Refused { address } => return "$inside, then ${address} was refused",
+        _ => ?,
+    }
+    "$outside"
+}
+
+test "the record is what the block returned, and the workflow can handle a failure" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { History.Store(h.share()), Step.Live, Mail.Fake(0) } {
+        for _ in 0..2 {
+            assert text(handles.deliver(next(h, 0, handles.params(())))?) == "completed \"refused, then bad was refused\""
+        }
+        assert Mail.sent() == "bad bad"
+        let inside = std.sync.Shared.with_mutex(h) { mut history => history.records[0].response.clone() }
+        assert inside == result_response("\"refused\"")
+    }
+}
+
+@derive(Workflow)
+fn polls(_p: ()) needs { Step } fails { RetryableError, WorkflowCancelled, Stopped } {
+    Step.poll("ready", .{ max_attempts: 3, interval_ms: 100 }) { Step.now() >= 150 }?
+}
+
+@derive(Workflow)
+fn polls_forever(_p: ()) needs { Step } fails { RetryableError, WorkflowCancelled, Stopped } {
+    Step.poll("ready", .{ max_attempts: 2, interval_ms: 100 }) { false }?
+}
+
+test "a poll asks again until the answer is yes, or the attempts are used up" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { History.Store(h.share()), Step.Live } {
+        assert text(polls.deliver(next(h, 0, polls.params(())))?) == "until 100"
+        assert text(polls.deliver(next(h, 100, polls.params(())))?) == "until 200"
+        assert text(polls.deliver(next(h, 200, polls.params(())))?).starts_with("completed")
+        std.sync.Shared.with_mutex(h) { mut history => history.records = [] }
+        assert text(polls_forever.deliver(next(h, 0, polls.params(())))?) == "until 100"
+        assert text(polls_forever.deliver(next(h, 100, polls.params(())))?).starts_with("failed RetryableError: Polling reached max retries")
+    }
+}
+
+@derive(Workflow)
+fn polls_mail(address: str) needs { Step, Mail } fails { MailFailure, RetryableError, WorkflowCancelled, Stopped } {
+    Step.try_poll("ready", .{ max_attempts: 2, interval_ms: 100 }, MailFailure.raise) { let n = try Mail.send(address); match move n { .Ok(n) => .Ok(n > 5), .Err(e) => .Err(e) } }?
+}
+
+test "a question that fails ends the poll, or is asked again after its own interval" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { History.Store(h.share()), Step.Live, Mail.Fake(1) } {
+        // Busy, which has its own policy, and then twice the answer no.
+        assert text(polls_mail.deliver(next(h, 0, polls_mail.params("ann")))?) == "until 1000"
+        for _ in 0..2 {
+            assert text(polls_mail.deliver(next(h, 1_000, polls_mail.params("ann")))?).starts_with("failed RetryableError")
+        }
+        std.sync.Shared.with_mutex(h) { mut history => history.records = [] }
+        for _ in 0..2 {
+            assert text(polls_mail.deliver(next(h, 0, polls_mail.params("bad")))?).starts_with("failed MailRefused")
+        }
+        assert Mail.sent() == "ann ann bad"
+    }
+}
+
+/// `edits` says how the code has changed since the steps `a`, `wait` and `b` were recorded.
+@derive(Workflow)
+fn edited(edits: str) -> str needs { Step } fails { RetryableError, WorkflowCancelled, Stopped } {
+    if edits == "patch" && Step.patched("audit")? { Step.run_unit("audit") {}? }
+    if edits == "added" { Step.run_unit("new") {}? }
+    if edits == "empty" { Step.run_unit("") {}? }
+    if edits == "nested" { Step.run_unit("outer") { let _: Option<()> = try Step.delay("inner", 5) }? }
+    if edits == "kind" { Step.delay("a", 5)? } else if edits == "type" { let _ = Step.run<u64>("a") { 5 }? } else { let _ = Step.run<str>("a") { "one" }? }
+    if edits == "twice" { Step.run_unit("a") {}? }
+    Step.delay("wait", if edits == "longer" { 900 } else { 100 })?
+    if edits == "raises" { fail RetryableError { message: "no", retry: Retry { max_attempts: 1, interval_ms: 1 } } }
+    let v = Step.event().workflow_version
+    if edits != "removed" { let _ = Step.run<str>("b") { "two" }? }
+    if edits == "late" && Step.patched("audit")? { Step.run_unit("audit") {}? }
+    "v$v ${Step.event().value<str>("by") ?? "nobody"}"
+}
+
+/// Delivers an execution twice with the old code and then once with the new code.
+fn after_edit(edits: str) -> str fails { LeaseLost, Infrastructure } {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { History.Store(h.share()), Step.Live } {
+        for at in [0u64, 100] { let _ = edited.deliver(next(h, at, edited.params("")))? }
+        // As if the worker had died before the result.
+        std.sync.Shared.with_mutex(h) { mut history => history.records = history.records.filter { r => r.key != RESULT_KEY } }
+        text(edited.deliver(next(h, 200, edited.params(edits)))?)
+    }
+}
+
+test "code that doesn't fit the records parks the execution" {
+    assert after_edit("")? == "completed \"v1 user-7\""
+    assert after_edit("longer")? == "completed \"v1 user-7\""
+    assert after_edit("added")? == "NONDETERMINISTIC_REPLAY new: Step \"new\" would run, but replay did not reach recorded step \"a\""
+    assert after_edit("removed")? == "NONDETERMINISTIC_REPLAY -: Replay did not reach recorded step \"b\""
+    assert after_edit("raises")? == "NONDETERMINISTIC_REPLAY -: Replay did not reach recorded step \"b\", because the workflow threw: RetryableError: no"
+    assert after_edit("kind")? == "NONDETERMINISTIC_REPLAY a: Step \"a\" is recorded as a run step, but replay requested it as a delay step"
+    assert after_edit("type")?.starts_with("STEP_SCHEMA_CHANGED a: ")
+    assert after_edit("twice")?.starts_with("NONDETERMINISTIC_REPLAY")
+}
+
+test "a patch runs new code only where an execution gets to it without records" {
+    assert after_edit("patch")? == "completed \"v1 user-7\""
+    assert after_edit("late")? == "completed \"v1 user-7\""
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { History.Store(h.share()), Step.Live } {
+        let _ = edited.deliver(next(h, 0, edited.params("patch")))?
+        assert keys(h) == "$$$$patch$$$$:audit audit a wait"
+        assert text(edited.deliver(next(h, 100, edited.params("patch")))?).starts_with("completed")
+    }
+}
+
+fn first_run(edits: str) -> str fails { LeaseLost, Infrastructure } {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { History.Store(h.share()), Step.Live } { text(edited.deliver(next(h, 0, edited.params(edits)))?) }
+}
+
+test "a wrong key fails the execution" {
+    assert first_run("twice")? == "failed Error: Step key \"a\" is already used in this execution. Give each step its own key."
+    assert first_run("empty")? == "failed Error: A step requires a non-empty key"
+    assert first_run("nested")? == "failed Error: Step \"inner\" was requested in the block of step \"outer\". Move it out of the block."
+}
+
+test "an execution keeps the version that it began with" {
+    let h = std.sync.Shared.new_mutex<History>(History { workflow_version: .Some(7), ..History.new() })
+    defer std.sync.Shared.release_mutex(move h)
+    provide { History.Store(h.share()), Step.Live } {
+        let _ = edited.deliver(next(h, 0, edited.params("")))?
+        assert text(edited.deliver(next(h, 100, edited.params("")))?) == "completed \"v7 user-7\""
+    }
+}
+
+@derive(Workflow)
+fn cleans_up(_p: ()) needs { Step, Mail } fails { MailFailure, WorkflowCancelled, Stopped } {
+    let _ = Step.try_run("reserve", MailFailure.raise) { try Mail.send("reserve") }?
+    Step.delay("wait", 100)? catch {
+        WorkflowCancelled { reason, source } => {
+            let _ = Step.try_run("undo", MailFailure.raise) { try Mail.send("undo") }?
+            fail WorkflowCancelled { reason, source }
+        },
+        _ => ?,
+    }
+}
+
+test "a cancelled workflow cleans up, and the step that received it is recorded" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { History.Store(h.share()), Step.Live, Mail.Fake(0) } {
+        let _ = cleans_up.deliver(next(h, 0, cleans_up.params(())))?
+        for _ in 0..2 {
+            assert text(cleans_up.deliver(cancelled(h, 50, cleans_up.params(())))?) == "cancelled abandoned"
+        }
+        assert keys(h) == "reserve wait undo"
+        assert Mail.sent() == "reserve undo"
+    }
+}
+
+test "a worker that dies at any write leaves an execution that goes on" {
+    for write in 0..5 {
+        let h = std.sync.Shared.new_mutex<History>(History.dies_at(write))
+        defer std.sync.Shared.release_mutex(move h)
+        provide { History.Store(h.share()), Step.Live, Mail.Fake(0), Router.Empty, greet.Route } {
+            let played = History.play(h, greet.id(), greet.params("ann"))
+            assert played.outcome is .Completed(_)
+            assert keys(h) == "send pause add $$$$workflow-result$$$$"
+        }
+    }
+}
+
+test "a workflow runs over the tables, and its caller gets the result" {
+    provide { TestWorker, durable_sqlite.Memory, Mail.Fake(1), greet.Route } {
+        let id = Executions.trigger(greet.trigger("ann"))?.execution_id
+        for ms in [0u64, 1_000, 5_000] {
+            Clock.Control.advance(ms)
+            assert dispatch_due(.{})? == 1
+        }
+        let e = Executions.poll(id)? ?? fail Infrastructure { message: "gone" }
+        assert greet.result(e.outcome.clone() ?? .Suspended(.None))? == 3
+        assert e.workflow_version == .Some(2)
+    }
+}

@@ -1,0 +1,89 @@
+namespace interop
+
+/// Asks a delivery to stop, so that it runs one step and hands the execution over.
+layer Stops: durable.Shutdown {
+    fn is_requested() -> bool { true }
+    fn give_up() {}
+}
+
+layer At(ms: u64): durable.Clock { fn now() -> u64 { ms } }
+
+/// `interop deliver DB CALLS NOW` makes one delivery of what is due at the time
+/// NOW, with one step in it. `interop claim`
+/// only takes the lease. `interop trigger DB NOW WORKFLOW ID` starts an execution, and
+/// `interop cancel DB NOW ID` cancels one. `interop work DB MS` delivers what is due for some
+/// time, next to a worker of TypeScript, with one step in each delivery.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.Log.Null, log.Stderr(.{}) } {
+        let args = std.os.args()
+        try { if args[0] == "work" { work(args[1], std.num.parse_i64(args[2]) ?? 0)? } else { run(args)? }; 0 } catch {
+            durable.Infrastructure { message } => report(message),
+            durable.TriggerError { message, .. } => report(message),
+            durable.ExecutionPruned { .. } => report("pruned"),
+        }
+    }
+}
+
+fn work(path: str, ms: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { durable.Infrastructure } {
+    provide {
+        durable_sqlite.File(path, .{}),
+        durable.Clock.System,
+        durable.Stored,
+        Stops,
+        durable.Step.Live,
+        durable.Step.HandsOver,
+        durable.Router.Empty,
+        shares.Route,
+    } {
+        for _ in 0..ms / 2 {
+            let _ = durable.dispatch_due(.{ concurrency: 1 })?
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+    }
+}
+
+fn report(message: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln(message); 1 }
+
+fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { durable.Infrastructure, durable.TriggerError, durable.ExecutionPruned } {
+    let time_at: u64 = if args[0] == "deliver" || args[0] == "claim" { 3 } else { 2 }
+    let now = std.num.parse_u64(args[time_at]) ?? fail durable.Infrastructure { message: "NOW has to be a number" }
+    provide { durable_sqlite.File(args[1], .{}), At(now), durable.Stored } {
+        match args[0] {
+            "trigger" => {
+                let trigger = match args[3] {
+                    "placeOrder" => order.trigger("c-1", 2, .None).with_context("trace", "t-1"),
+                    "failsLate" => fails_late.trigger(()),
+                    "exhausts" => exhausts.trigger(()),
+                    "diverges" => diverges.trigger(()),
+                    _ => cancels.trigger(()),
+                }
+                let _ = durable.Executions.trigger(trigger.with_id(args[4]))?
+            },
+            "cancel" => { let _ = durable.Executions.cancel(args[3], .{ reason: .Some("no longer needed") })? },
+            "claim" => { let _ = durable.Leases.claim_due(.{})? },
+            _ => provide {
+                World.File(args[2]),
+                Stops,
+                durable.Step.Live,
+                durable.Step.HandsOver,
+                durable.Router.Empty,
+                order.Route,
+                fails_late.Route,
+                exhausts.Route,
+                cancels.Route,
+                diverges.Route,
+            } {
+                for delivery in durable.Leases.claim_due(.{})?.deliveries {
+                    let outcome = try { durable.Router.deliver(delivery)? } catch {
+                        durable.LeaseLost {} => fail durable.Infrastructure { message: "the lease was lost" },
+                        durable.Infrastructure { message } => fail durable.Infrastructure { message },
+                    }
+                    durable.Leases.acknowledge(delivery.lease, outcome) catch {
+                        durable.LeaseLost {} => fail durable.Infrastructure { message: "the lease was lost" },
+                        durable.Infrastructure { message } => fail durable.Infrastructure { message },
+                    }
+                }
+            },
+        }
+    }
+}

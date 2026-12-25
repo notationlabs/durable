@@ -3,7 +3,8 @@ namespace deploy
 test "a site is published once its build has finished, and purged five minutes later" {
     provide { durable.Checker, Builds.Checked, Hosting.Checked, Cdn.Checked } {
         durable.check(.{}, { => deploy_site.run("docs") }, { path, end =>
-            if Hosting.publish_count(path) > Builds.wait_for_count(path) {
+            let is_built = path.effects.any({ e => e.call.starts_with("Builds.is_finished") && e.outcome.name == "true" })
+            if Hosting.publish_count(path) > 0 && !is_built {
                 .Some("published an unfinished build")
             } else if end is .Done(_) && Cdn.purge_count(path) != 1 {
                 .Some("didn't purge")
@@ -26,12 +27,10 @@ priv struct World {
 priv layer Builds.Fake(world: view std.sync.Shared<std.sync.Mutex<World>>): Builds {
     fn start(site: str) -> str { "build of $site" }
 
-    fn wait_for(_build: str) fails { Building } {
+    fn is_finished(_build: str) -> bool {
         std.sync.Shared.with_mutex(world) { mut w =>
             w.checks += 1
-            if w.checks <= w.building {
-                fail Building {}
-            }
+            w.checks > w.building
         }
     }
 }
@@ -48,12 +47,6 @@ priv layer Cdn.Fake(world: view std.sync.Shared<std.sync.Mutex<World>>): Cdn {
     }
 }
 
-priv layer App: durable.Router needs { durable.Step, Builds, Hosting, Cdn } {
-    fn deliver(delivery: durable.Delivery) -> durable.RunOutcome fails { durable.LeaseLost, durable.Infrastructure } {
-        deploy_site.deliver(delivery)?
-    }
-}
-
 priv fn deploy(building: u64, move start: durable.History) -> (durable.Played, World) {
     let world = std.sync.Shared.new_mutex<World>(World { building })
     let store = std.sync.Shared.new_mutex<durable.History>(move start)
@@ -61,12 +54,10 @@ priv fn deploy(building: u64, move start: durable.History) -> (durable.Played, W
         durable.History.Store(store.share()),
         durable.Step.Live,
         Builds.Fake(world),
-        Builds.Recorded,
         Hosting.Fake(world),
-        Hosting.Recorded,
         Cdn.Fake(world),
-        Cdn.Recorded,
-        App,
+        durable.Router.Empty,
+        deploy_site.Route,
     } {
         durable.History.play(store, "deploy-site", deploy_site.params("docs"))
     }
@@ -85,7 +76,7 @@ test "a poll asks at each interval until the build has finished" {
 
 test "a poll that never succeeds fails after its last attempt" {
     let (played, world) = deploy(99, durable.History.new())
-    assert played.outcome is .Failed(f) && f.name == "Building"
+    assert played.outcome is .Failed(e) && e.name == "RetryableError"
     assert world.checks == 30 && world.done.is_empty()
 }
 
@@ -93,7 +84,7 @@ test "a wait that has begun isn't started again after a crash" {
     // The writes are the start, the poll, the publication and the delay, and
     // then the end of the delay.
     let (played, world) = deploy(0, durable.History.dies_at(4))
-    assert played.outcome is .Completed("") && played.ended_at == 5 * MINUTE
+    assert played.outcome is .Completed(_) && played.ended_at == 5 * MINUTE
     assert played.deliveries == 3
     assert world.done == ["publish build of docs to docs", "purge docs"]
 }

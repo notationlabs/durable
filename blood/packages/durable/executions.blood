@@ -1,8 +1,7 @@
 namespace durable
 
-// What the runtime offers. `Executions` is for an app and its users, and
-// `Leases` is for a dispatcher, as is `Pruning` in retention.blood. `Heap` in contract.blood is for a delivery.
-// stored.blood implements them.
+// What the runtime offers. `Executions` is for an app and its users, and `Leases` is for a
+// dispatcher. `Heap` in contract.blood is for a delivery. stored.blood implements them.
 
 /// Asks for a new execution. `<fn>.trigger` of a workflow makes one with the right ID and
 /// params:
@@ -13,10 +12,12 @@ namespace durable
 @derive(Eq)
 pub struct Trigger {
     pub workflow_id: str
-    /// The arguments, as a JSON object. `<fn>.params` of a workflow makes it.
-    pub params: str = "{}"
-    /// Other data for the workflow, as a JSON object.
-    pub context: str = "{}"
+    /// The arguments, as `encode_value` writes an object. `<fn>.params` of a workflow makes
+    /// it.
+    pub params: str = UNDEFINED
+    /// Other data for the workflow, as a list of `[name, value]` pairs. `with_context` adds
+    /// to it.
+    pub context: str = "[]"
     /// Must be unused, unless the trigger is `idempotent`. An execution without
     /// one gets a random UUID.
     pub execution_id: Option<str> = .None
@@ -110,9 +111,10 @@ pub struct Execution {
 /// What only code with access to the storage sees of an execution.
 @derive(Eq)
 pub struct ExecutionDetails {
-    /// The arguments, as a JSON object.
+    /// The arguments, as `encode_value` writes them.
     pub params: str
-    /// What the trigger attached to the execution, as a JSON object.
+    /// What the trigger attached to the execution, as a list of `[name, value]` pairs.
+    /// `value` reads one.
     pub context: str
     /// Deliveries in a row that ended without an outcome.
     pub unacknowledged_deliveries: u64
@@ -121,10 +123,11 @@ pub struct ExecutionDetails {
     pub expired_deliveries: u64
 }
 
-@derive(Eq)
+@derive(Eq, Hash)
 pub struct Parent {
     pub execution_id: str
-    pub position: str
+    /// The key of the step that started the execution.
+    pub step_key: str
     /// A detached child goes on when its parent is cancelled.
     pub detached: bool
 }
@@ -163,6 +166,22 @@ pub struct ListRequestError {
     pub message: str
 }
 
+/// What is left of an execution that was pruned.
+@derive(Eq)
+pub struct Tombstone {
+    pub execution_id: str
+    pub workflow_id: str
+    /// `Completed`, `Failed` or `Cancelled`.
+    pub terminal_status: Status
+    pub pruned_at: u64
+}
+
+/// The execution has ended, and its outcome isn't kept any more.
+@derive(Eq)
+pub struct ExecutionPruned {
+    pub tombstone: Tombstone
+}
+
 pub shareable service Executions {
     /// Stores a new execution, which is due at once.
     fn trigger(trigger: Trigger) -> TriggerAck fails { TriggerError, Infrastructure }
@@ -175,8 +194,6 @@ pub shareable service Executions {
     /// Lists executions in the order in which they were stored. New executions
     /// don't change the later pages. Pruned executions are left out.
     fn list(request: ListRequest) -> ExecutionPage fails { ListRequestError, Infrastructure }
-    /// Lists the tombstones of pruned executions, in the same order as `list`.
-    fn list_pruned(request: PrunedRequest) -> PrunedPage fails { ListRequestError, Infrastructure }
     /// Makes a parked execution due again. Answers `.Some(false)` if it wasn't
     /// parked, and `.None` if there is no such execution.
     fn clear_divergence(execution_id: str) -> Option<bool> fails { Infrastructure }

@@ -1,0 +1,63 @@
+namespace durable
+
+@derive(std.Json)
+priv struct Order {
+    priv total: f64
+    priv id: u64
+    priv note: Option<str>
+}
+
+test "a value has the text that JavaScript gives it" {
+    assert encode_value(Order { total: 12.0, id: 7, note: .None }) == "{\"id\":7,\"note\":null,\"total\":12}"
+    let numbers: [(f64, str); 10] = [
+        (1.0, "1"), (-0.0, "0"), (100000000000000000000.0, "100000000000000000000"), (1e21, "1e+21"), (1.5e-7, "1.5e-7"),
+        (0.000001, "0.000001"), (0.00012, "0.00012"), (-33.25, "-33.25"), (123456789012345680.0, "123456789012345680"), (1.25e300, "1.25e+300"),
+    ]
+    for (number, text) in numbers {
+        assert encode_value(number) == text
+    }
+}
+
+test "a number that JavaScript can't have is a bigint" {
+    assert encode_value(9_007_199_254_740_991u64) == "9007199254740991"
+    assert encode_value(std.i64.MIN) == "{\"$$type\":\"bigint\",\"value\":\"-9223372036854775808\"}"
+    assert decode_value<u64>(encode_value(std.u64.MAX))? == std.u64.MAX
+    assert decode_value<u64>("{\"$$type\":\"bigint\",\"value\":\"12\"}")? == 12
+}
+
+test "keys are in the order of their UTF-16 code units" {
+    assert canonical("{\"\u{1F600}\":1,\"\u{FF01}\":2,\"b\":{\"z\":[],\"a\":{}},\"B\":3}") == .Some("{\"B\":3,\"b\":{\"a\":{},\"z\":[]},\"\u{1F600}\":1,\"\u{FF01}\":2}")
+}
+
+test "a key of the app isn't read as a tag" {
+    let map: Map<str, str> = Map.new()
+    map.insert("$$type", "undefined")
+    let text = encode_value(map)
+    assert text == "{\"$$type\":\"object\",\"value\":{\"$$type\":\"undefined\"}}"
+    assert decode_value<Map<str, str>>(text)?.lookup("$$type") == .Some("undefined")
+}
+
+test "undefined is read as no value" {
+    assert decode_value<Option<u64>>(UNDEFINED)?.is_none()
+    assert decode_value<Order>("{\"id\":1,\"note\":{\"$$type\":\"undefined\"},\"total\":2}")?.note.is_none()
+    assert (try decode_value<u64>("{\"$$type\":\"unknown\"}")).is_err()
+}
+
+test "JavaScript values that JSON doesn't have keep their type" {
+    assert encode_value(Date { ms: 1_700_000_000_123 }) == "{\"$$type\":\"date\",\"value\":\"2023-11-14T22:13:20.123Z\"}"
+    for ms in [0i64, 951_782_400_000, -1, 253_402_300_800_000, -62_198_755_200_000] {
+        assert decode_value<Date>(encode_value(Date { ms }))? == Date { ms }
+    }
+    assert encode_value(Date { ms: 253_402_300_800_000 }).contains("+010000-01-01T00:00:00.000Z")
+    assert (try decode_value<Date>("{\"$$type\":\"date\",\"value\":\"2023-02-30T00:00:00.000Z\"}")).is_err()
+
+    let big = "{\"$$type\":\"bigint\",\"value\":\"7\"}"
+    assert encode_value(BigInt { value: 7 }) == big && decode_value<BigInt>(big)?.value == 7
+
+    let ages = Entries<str, u64> { entries: [("b", 1), ("a", 2)] }
+    assert encode_value(ages) == "{\"$$type\":\"map\",\"entries\":[[\"b\",1],[\"a\",2]]}"
+    assert decode_value<Entries<str, u64>>(encode_value(ages))? == ages
+    let tags = Values<str> { values: ["x"] }
+    assert encode_value(tags) == "{\"$$type\":\"set\",\"values\":[\"x\"]}"
+    assert decode_value<Values<str>>(encode_value(tags))? == tags
+}

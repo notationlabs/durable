@@ -8,9 +8,8 @@ namespace durable
 /// branches uses the layer from several threads, so each operation provides `Over`.
 /// The other layer uses the functions in schema.blood to change an execution in
 /// the same transaction as its own tables.
-pub layer Stored: Executions, Leases, Heap, Children, Pruning needs { durable_db.Connection, Clock, std.sys.Random } fails { Infrastructure } {
-    // Pruning can delete stores, also if the app has none.
-    let _ready: bool = prepare_store_tables()?
+pub layer Stored: Executions, Leases, Heap needs { durable_db.Connection, Clock, std.sys.Random } fails { Infrastructure } {
+    let _ready: bool = prepare_tables()?
 
     fn trigger(trigger: Trigger) -> TriggerAck fails { TriggerError, Infrastructure } {
         provide { durable_db.Over } { store_trigger(trigger)? }
@@ -23,9 +22,6 @@ pub layer Stored: Executions, Leases, Heap, Children, Pruning needs { durable_db
     }
     fn list(request: ListRequest) -> ExecutionPage fails { ListRequestError, Infrastructure } {
         provide { durable_db.Over } { read_page(request)? }
-    }
-    fn list_pruned(request: PrunedRequest) -> PrunedPage fails { ListRequestError, Infrastructure } {
-        provide { durable_db.Over } { read_pruned_page(request)? }
     }
     fn clear_divergence(execution_id: str) -> Option<bool> fails { Infrastructure } {
         provide { durable_db.Over } { store_cleared(execution_id)? }
@@ -47,62 +43,21 @@ pub layer Stored: Executions, Leases, Heap, Children, Pruning needs { durable_db
         provide { durable_db.Over } { store_outcome(lease, outcome)? }
     }
 
-    fn read_steps(execution_id: str) -> Vec<StepRecord> fails { Infrastructure } {
+    fn read_steps(execution_id: str) -> Recorded fails { Infrastructure } {
         provide { durable_db.Over } { read_latest_steps(execution_id)? }
     }
-    fn write_step(lease: Lease, record: StepRecord) -> StepRecord fails { LeaseLost, Infrastructure } {
-        provide { durable_db.Over } { store_step(lease, record)? }
+    fn write_step(lease: Lease, record: StepRecord, workflow_version: u64) -> StepRecord fails { LeaseLost, Infrastructure } {
+        provide { durable_db.Over } { store_step(lease, record, workflow_version)? }
     }
-
-    fn start_child(lease: Lease, position: str, child: ChildRequest) -> str fails { StartMismatch, LeaseLost, Infrastructure } {
-        provide { durable_db.Over } { store_child(lease, position, child)? }
-    }
-    fn look(lease: Lease, position: str, join: JoinRequest) -> JoinTarget fails { LeaseLost, Infrastructure } {
-        provide { durable_db.Over } { look_at_target(lease, position, join)? }
-    }
-
-    fn prune(retain: Retention, limit: u64) -> PruneResult fails { Infrastructure } {
-        provide { durable_db.Over } { prune_stored(retain, limit)? }
+    fn write_cancellation(lease: Lease, records: Vec<StepRecord>, workflow_version: u64) -> Vec<StepRecord> fails { LeaseLost, Infrastructure } {
+        provide { durable_db.Over } { store_received(lease, records, workflow_version)? }
     }
 }
 
-/// The JSON object in `text` with its keys sorted, at each level, its numbers in their
-/// plain form, and without spaces. `.None` if it isn't an object.
-priv fn canonical_object(text: str) -> Option<str> {
-    let value = (try std.json.Value.parse(text)).ok() ?? return .None
-    if value.is_object() { canonical_json(text) } else { .None }
-}
-
-/// Like `canonical_object`, for any JSON. Equal values have equal text.
-priv fn canonical_json(text: str) -> Option<str> {
-    let value = (try std.json.Value.parse(text)).ok() ?? return .None
-    .Some(sorted(value).encode())
-}
-
-priv fn sorted(value: std.json.Value) -> std.json.Value {
-    match value {
-        .List { items } => {
-            let out: Vec<std.json.Value> = []
-            for i in 0..items.len() {
-                out.push(sorted(items.get(i)))
-            }
-            std.json.Value.List { items: out.items.clone() }
-        },
-        .Object { keys, values } => {
-            let order: Vec<(str, u64)> = []
-            for i in 0..keys.len() {
-                order.push((keys.get(i).clone(), i))
-            }
-            order.sort_by { a, b => a.0.cmp(b.0) }
-            let out = std.json.object()
-            for (key, i) in order {
-                out.push(key, sorted(values.get(i)))
-            }
-            std.json.ObjectBuilder.finish(move out)
-        },
-        .Number(number) => .Number(std.json.Number { text: plain_number(number.text) }),
-        _ => value.clone(),
-    }
+/// The canonical form of `text`, if it starts with `first`.
+priv fn canonical_as(text: str, first: str) -> Option<str> {
+    let out = canonical_record(text) ?? return .None
+    if out.starts_with(first) { .Some(out) } else { .None }
 }
 
 priv fn store_trigger(trigger: Trigger) -> TriggerAck needs { sql.Db, Clock, std.sys.Random } fails { TriggerError, Infrastructure } {
@@ -115,8 +70,8 @@ priv fn store_trigger(trigger: Trigger) -> TriggerAck needs { sql.Db, Clock, std
     if trigger.idempotent && trigger.execution_id.is_none() {
         fail TriggerError { code: .IdempotentTriggerRequiresId, message: "An idempotent trigger requires an execution_id" }
     }
-    let params = canonical_object(trigger.params) ?? return fail TriggerError { code: .InvalidExecutionEvent, message: "params must be a JSON object" }
-    let context = canonical_object(trigger.context) ?? return fail TriggerError { code: .InvalidExecutionEvent, message: "context must be a JSON object" }
+    let params = canonical_as(trigger.params, "{") ?? return fail TriggerError { code: .InvalidExecutionEvent, message: "params must be an object as `encode_value` writes it" }
+    let context = canonical_as(trigger.context, "[") ?? return fail TriggerError { code: .InvalidExecutionEvent, message: "context must be a list of [name, value] pairs" }
     let id = match trigger.execution_id {
         .Some(id) => id.clone(),
         .None => random_id()?,
@@ -150,21 +105,7 @@ priv fn random_id() -> str needs { std.sys.Random } fails { Infrastructure } {
 }
 
 priv fn seen_at(e: ExecutionState, now: u64) -> Execution {
-    let outcome: Option<RunOutcome> = match e.status {
-        .Completed => .Some(.Completed(e.result.clone() ?? "")),
-        .Failed => .Some(.Failed(e.failure.clone() ?? Failure { name: "Unknown", value: "null" })),
-        .Cancelled => .Some(if e.cancellation is .Some(c) {
-            RunOutcome.Cancelled { reason: c.reason.clone(), source: c.source.clone() }
-        } else {
-            RunOutcome.Cancelled { reason: .None, source: .None }
-        }),
-        _ => .None,
-    }
-    let parent: Option<Parent> = if e.parent_id is .Some(id) {
-        .Some(Parent { execution_id: id.clone(), position: e.parent_position.clone() ?? "", detached: e.detached })
-    } else {
-        .None
-    }
+    let outcome: Option<RunOutcome> = if e.outcome is .Some(text) { try outcome_of(text) } else { .None }
     Execution {
         execution_id: e.execution_id.clone(),
         workflow_id: e.workflow_id.clone(),
@@ -174,7 +115,7 @@ priv fn seen_at(e: ExecutionState, now: u64) -> Execution {
         updated_at: e.updated_at,
         workflow_version: e.workflow_version,
         divergence: e.divergence.clone(),
-        parent,
+        parent: e.parent.clone(),
         cancellation: e.cancellation.clone(),
         details: .Some(ExecutionDetails {
             params: e.params.clone(),
@@ -185,21 +126,25 @@ priv fn seen_at(e: ExecutionState, now: u64) -> Execution {
     }
 }
 
+priv fn tombstone_of(e: ExecutionState) -> Option<Tombstone> {
+    let at = e.pruned_at ?? return .None
+    .Some(Tombstone {
+        execution_id: e.execution_id.clone(),
+        workflow_id: e.workflow_id.clone(),
+        terminal_status: e.status,
+        pruned_at: at,
+    })
+}
+
 priv fn read_execution(execution_id: str) -> Option<Execution> needs { sql.Db, Clock } fails { ExecutionPruned, Infrastructure } {
     let found = try {
-        sql"SELECT ${state_columns()} FROM executions WHERE execution_id = $execution_id".query_opt<ExecutionState>()?
+        sql.tx { tx => load_execution(tx, execution_id)? }?
     } catch { e => fail storage_failed(e) }
     let .Some(e) = found else { return .None }
     if tombstone_of(e) is .Some(tombstone) {
         fail ExecutionPruned { tombstone: tombstone.clone() }
     }
     .Some(seen_at(e, Clock.now()))
-}
-
-@derive(sql.Row)
-priv struct SequenceRow {
-    execution_id: str
-    sequence: u64
 }
 
 priv const MAX_LIST_LIMIT: u64 = 1_000
@@ -222,7 +167,7 @@ priv fn page_bounds(limit: u64, cursor: Option<str>) -> (u64, u64) fails { ListR
 priv fn read_page(request: ListRequest) -> ExecutionPage needs { sql.Db, Clock } fails { ListRequestError, Infrastructure } {
     let (limit, before) = page_bounds(request.limit, request.cursor)?
     let now = Clock.now()
-    let filters: Vec<sql.Query> = [sql"sequence < $before", sql"pruned_at IS NULL"]
+    let filters: Vec<sql.Query> = [sql"rowid < $before", sql"pruned_at IS NULL"]
     if request.workflow_id is .Some(id) {
         filters.push(sql"workflow_id = $id")
     }
@@ -234,24 +179,19 @@ priv fn read_page(request: ListRequest) -> ExecutionPage needs { sql.Db, Clock }
         })
     }
     if request.diverged is .Some(diverged) {
-        filters.push(if diverged { sql"divergence IS NOT NULL" } else { sql"divergence IS NULL" })
+        filters.push(if diverged { sql"divergence_code IS NOT NULL" } else { sql"divergence_code IS NULL" })
     }
     let matching = sql.where_all(filters.view_of())
-    // One more than the limit shows whether there is another page. The executions
-    // and their sequence numbers come from one snapshot.
-    let fetched = limit + 1
-    let (states, sequences) = try {
-        sql.tx { tx =>
-            let states = tx.query_as<ExecutionState>(sql"SELECT ${state_columns()} FROM executions $matching ORDER BY sequence DESC LIMIT $fetched")?
-            let sequences = tx.query_as<SequenceRow>(sql"SELECT execution_id, sequence FROM executions $matching ORDER BY sequence DESC LIMIT $fetched")?
-            (move states, move sequences)
-        }?
+    // One more than the limit shows whether there is another page.
+    let rows = try {
+        sql"SELECT ${row_columns()} FROM executions $matching ORDER BY rowid DESC LIMIT ${limit + 1}".query_as<ExecutionRow>()?
     } catch { e => fail storage_failed(e) }
     let executions: Vec<Execution> = []
-    for i in 0..std.num.min(limit, states.len()) {
-        executions.push(seen_at(states[i], now))
+    for i in 0..std.num.min(limit, rows.len()) {
+        let state = row_state(rows[i]) catch { e => fail storage_failed(e) }
+        executions.push(seen_at(state, now))
     }
-    let cursor: Option<str> = if sequences.len() > limit { .Some("${sequences[limit - 1].sequence}") } else { .None }
+    let cursor: Option<str> = if rows.len() > limit { .Some("${rows[limit - 1].sequence}") } else { .None }
     ExecutionPage { executions, cursor }
 }
 
@@ -399,40 +339,63 @@ priv fn store_outcome(lease: Lease, outcome: RunOutcome) needs { sql.Db, Clock }
     }
 }
 
-priv fn is_pruned(execution_id: str) -> bool needs { sql.Db } fails { Infrastructure } {
+priv fn read_latest_steps(execution_id: str) -> Recorded needs { sql.Db } fails { Infrastructure } {
+    let (found, rows) = try {
+        sql.tx { tx =>
+            let found = load_execution(tx, execution_id)?
+            let rows = tx.query_as<StepRow>(sql"SELECT step_key, step_kind, step_attempt, step_done, step_response FROM step_responses WHERE execution_id = $execution_id ORDER BY step_key, step_attempt")?
+            (move found, move rows)
+        }?
+    } catch { e => fail storage_failed(e) }
+    let recorded = Recorded {}
+    if found is .Some(e) {
+        // A late delivery would take an empty history for a new execution, and repeat
+        // calls that were recorded.
+        if e.pruned_at.is_some() {
+            fail Infrastructure { message: "execution \"$execution_id\" was pruned" }
+        }
+        recorded.workflow_version = e.workflow_version
+    }
+    for i in 0..rows.len() {
+        // The next row is a later attempt at the same step.
+        let is_latest = i + 1 == rows.len() || rows[i + 1].step_key != rows[i].step_key
+        if is_latest {
+            recorded.steps.push(row_record(rows[i]))
+        }
+    }
+    recorded
+}
+
+priv fn store_step(lease: Lease, record: StepRecord, workflow_version: u64) -> StepRecord needs { sql.Db } fails { LeaseLost, Infrastructure } {
     try {
-        sql"SELECT count(*) FROM executions WHERE execution_id = $execution_id AND pruned_at IS NOT NULL".scalar<i64>()? > 0
-    } catch { e => fail storage_failed(e) }
+        sql.tx_write { tx => write_step(tx, lease, record, workflow_version)? }?
+    } catch {
+        LeaseLost {} => fail LeaseLost {},
+        e => fail storage_failed(e),
+    }
 }
 
-priv fn read_latest_steps(execution_id: str) -> Vec<StepRecord> needs { sql.Db } fails { Infrastructure } {
-    let rows = try {
-        sql"SELECT s.position, kind, request, s.attempt, done, result, wake_at, workflow_version, cancelled FROM steps AS s JOIN (SELECT position, max(attempt) AS attempt, min(sequence) AS began FROM steps WHERE execution_id = $execution_id GROUP BY position) AS latest ON s.position = latest.position AND s.attempt = latest.attempt WHERE s.execution_id = $execution_id ORDER BY latest.began".query_as<StepRow>()?
-    } catch { e => fail storage_failed(e) }
-    // A late delivery would take an empty history for a new execution, and repeat calls
-    // that were recorded.
-    if rows.is_empty() && is_pruned(execution_id)? {
-        fail Infrastructure { message: "execution \"$execution_id\" was pruned" }
-    }
-    let latest: Vec<StepRecord> = []
-    for row in move rows {
-        latest.push(row_record(move row))
-    }
-    latest
-}
-
-priv fn store_step(lease: Lease, record: StepRecord) -> StepRecord needs { sql.Db, Clock } fails { LeaseLost, Infrastructure } {
+priv fn store_received(lease: Lease, records: Vec<StepRecord>, workflow_version: u64) -> Vec<StepRecord> needs { sql.Db, Clock } fails { LeaseLost, Infrastructure } {
     try {
         sql.tx_write { tx =>
-            let stored = write_step(tx, lease, record)?
-            if record.cancelled && stored == record {
-                let e = load_held(tx, lease)?
-                if !e.deliver_cancellation(Clock.now()) {
-                    fail Infrastructure { message: "nobody has cancelled execution \"${lease.execution_id}\"" }
-                }
-                save_execution(tx, e)?
+            let _ = load_held(tx, lease)?
+            let stored: Vec<StepRecord> = []
+            let conflicts = false
+            for record in records {
+                let earlier = stored_attempt(tx, lease.execution_id, record)? ?? record.clone()
+                conflicts = conflicts || earlier.response != record.response || !earlier.done
+                stored.push(earlier)
             }
-            stored
+            if conflicts {
+                return move stored
+            }
+            for record in records { let _ = write_step(tx, lease, record, workflow_version)? }
+            let e = load_held(tx, lease)?
+            if !e.deliver_cancellation(Clock.now()) {
+                fail Infrastructure { message: "nobody has cancelled execution \"${lease.execution_id}\"" }
+            }
+            save_execution(tx, e)?
+            move stored
         }?
     } catch {
         LeaseLost {} => fail LeaseLost {},

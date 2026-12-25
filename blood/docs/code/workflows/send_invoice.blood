@@ -7,11 +7,11 @@ pub struct Sent {
 
 @derive(durable.Workflow)
 pub fn send_invoice(
-    invoice_id: str,
+    @durable.Workflow(name: "invoiceId") invoice_id: str,
     email: str,
-) -> Sent needs { Invoices, Mailer, durable.Log } fails { durable.Stopped } {
-    let pdf = Invoices.render_pdf(invoice_id)?
-    Mailer.send(email, pdf)?
+) -> Sent needs { durable.Step, Invoices, Mailer, durable.Log } fails { durable.WorkflowCancelled, durable.Stopped } {
+    let pdf = durable.Step.run("render-pdf") { Invoices.render_pdf(invoice_id) }?
+    durable.Step.run_unit("send-email") { Mailer.send(email, pdf) }?
 
     durable.Log.info("Sent invoice $invoice_id")
     Sent { sent_to: email.clone() }

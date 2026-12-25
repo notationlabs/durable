@@ -1,13 +1,13 @@
 namespace durable
 
-/// How a delivery of a workflow ended. `Failed` has the name of the failure.
+/// How a delivery of a workflow ended, for the rules of the checker.
 @derive(Eq)
 pub enum End<R> {
     Done(R)
-    Failed(str)
+    Failed(Thrown)
     /// The delivery ended, and the workflow goes on in a later one.
     Stopped
-    /// The workflow raised `Stopped.Cancelled`.
+    /// The workflow let `WorkflowCancelled` through.
     Cancelled
 }
 
@@ -15,42 +15,68 @@ pub enum End<R> {
 /// execution has ended too.
 pub fn End.is_over<R>(end: End<R>) -> bool { !(end is .Stopped) }
 
-pub fn end_done<R>(move value: R) -> End<R> { .Done(move value) }
-
-pub fn end_failed<R>(name: str) -> End<R> { .Failed(name.clone()) }
-
-pub fn end_stopped<R>(why: Stopped) -> End<R> {
-    match why {
-        .Waiting => .Stopped,
-        .Cancelled => .Cancelled,
-    }
+/// Whether the workflow raised the failure `F`.
+pub fn End.failed_with<R, F: Failure>(end: End<R>) -> Option<F> from {} {
+    let .Failed(error) = end else { return .None }
+    Failure.from_thrown(error)
 }
 
-/// Marks a function as a workflow, and writes these functions:
+pub fn end_done<R>(move value: R) -> End<R> { .Done(move value) }
+
+pub fn end_failed<R, F: Failure>(failure: F) -> End<R> { .Failed(failure.to_thrown()) }
+
+pub fn end_stopped<R>() -> End<R> { .Stopped }
+
+pub fn end_cancelled<R>() -> End<R> { .Cancelled }
+
+/// Marks a function as a workflow. Its body runs again from the start in each delivery, and
+/// the steps in it return what they have recorded:
 ///
-/// - `<fn>.run` takes the same arguments, and returns how one delivery ended. It
-///   is for the checker.
-/// - `<fn>.deliver` makes a delivery for a worker.
+/// ```blood
+/// @derive(durable.Workflow)
+/// pub fn onboarding(email: str) -> str needs { durable.Step, Crm } fails { CrmFailure, durable.WorkflowCancelled, durable.Stopped } {
+///     let id = durable.Step.try_run("create-contact", CrmFailure.raise) { try Crm.create(email) }?
+///     durable.Step.delay("settle-in", 86_400_000)?
+///     durable.Step.try_run_unit("welcome", CrmFailure.raise) { try Crm.welcome(id) }?
+///     id
+/// }
+/// ```
+///
+/// It writes these functions:
+///
 /// - `<fn>.Route` is a layer that adds the workflow to a worker.
-/// - `<fn>.id` is the ID of the workflow, which is the name of the function with
-///   hyphens. See `Router.Renamed` before you rename a function that has executions.
 /// - `<fn>.trigger` turns the arguments into a `Trigger`.
 /// - `<fn>.trigger_and_wait` starts an execution, waits for it, and returns or raises
 ///   what the workflow does. Everything else that can go wrong is a `NotCompleted`.
+/// - `<fn>.id` is the ID of the workflow.
 /// - `<fn>.params` turns the arguments into the `params` of a trigger.
 /// - `<fn>.result` turns the outcome of an execution into what the workflow
 ///   returned, or raises its failure.
+/// - `<fn>.deliver` makes a delivery for a worker.
+/// - `<fn>.run` takes the same arguments, and returns how one delivery ended. It
+///   is for the checker.
+///
+/// Each failure of the workflow needs [[durable.Failure]].
+///
+/// The ID is the name of the function with hyphens. Blood has no attributes on functions, so
+/// another ID and the version of the workflow go on its first parameter, or on a parameter
+/// `_: ()` if it has none. `name` on a parameter sets its name in the stored params:
+///
+/// ```blood
+/// @derive(durable.Workflow)
+/// pub fn sync_contact(
+///     @durable.Workflow(id: "syncContact", version: 2, name: "customerId") customer: str,
+/// ) needs { durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } { .. }
+/// ```
 ///
 /// It refuses a function that needs a host service, such as the clock or the
 /// network, because a replay would get a different answer from it. For the same
-/// reason it refuses services such as `durable.Stores` and `durable.Clock`, which are for
-/// code outside a workflow. A service of the app has to be an activity. Otherwise the
-/// compiler says that it has no `is_recorded`.
-///
-/// If the workflow needs `durable.Branches`, `<fn>.deliver` also needs
-/// `std.tasks.Tasks`, and the services of the workflow have to be `shareable`.
+/// reason it refuses the services of Durable that are for code outside a workflow. The
+/// services of the app belong in the block of a step. The compiler can't see where they are
+/// called, but `durable.check` reports a call outside a block.
 @deriver(
     derive_workflow,
+    attrs: WorkflowAttrs,
     outputs: [
         "fn {T}.run",
         "fn {T}.deliver",
@@ -59,7 +85,6 @@ pub fn end_stopped<R>(why: Stopped) -> End<R> {
         "fn {T}.id",
         "fn {T}.trigger",
         "fn {T}.trigger_and_wait",
-        "layer {T}.Turns",
         "layer {T}.Route",
     ],
     uses: [
@@ -67,6 +92,7 @@ pub fn end_stopped<R>(why: Stopped) -> End<R> {
         end_done,
         end_failed,
         end_stopped,
+        end_cancelled,
         Step,
         Delivery,
         RunOutcome,
@@ -76,22 +102,21 @@ pub fn end_stopped<R>(why: Stopped) -> End<R> {
         trial_delivery,
         Explorer,
         Stopped,
+        WorkflowCancelled,
         InvalidParams,
         with_param,
-        ok_record,
-        unit_record,
-        failed_record,
-        stopped_record,
+        params_text,
+        no_params,
+        returned,
+        returned_unit,
+        raised,
+        received_cancellation,
+        was_stopped,
         conclude,
-        failed_as,
-        outcome_record,
+        has_failed_with,
+        result_failure,
         result_value,
-        result_ok,
         result_unit,
-        Branches,
-        Turns,
-        no_turns,
-        drive,
         std.tasks.Tasks,
         std.sys.Clock,
         std.Vec,
@@ -99,29 +124,87 @@ pub fn end_stopped<R>(why: Stopped) -> End<R> {
         Router,
         is_for,
         and_workflow,
-        and_unrecorded,
-        require_recorded,
         Trigger,
         trigger_of,
         Executions,
-        completed_record,
+        completed_outcome,
+        completed_failure,
         completed_value,
-        completed_ok,
         completed_unit,
     ],
 )
 pub trait Workflow {}
 
-/// The services of Durable that a workflow can use. A replay gets the same answers from
-/// them.
-priv const STEP_SERVICES: [str; 5] = ["durable.Step", "durable.StoreSteps", "durable.Children", "durable.Branches", "durable.Log"]
-/// Those that it can't use, although they are in the scope of a worker.
-priv const OUTSIDE_SERVICES: [str; 4] = ["durable.Clock", "durable.Executions", "durable.Heap", "durable.Leases"]
+pub struct WorkflowAttrs {
+    pub id: str = ""
+    pub version: i64 = 1
+    /// The name of the parameter in the stored params.
+    pub name: str = ""
+}
 
-pub fn start(delivery: Delivery) needs { Step } { Step.start(delivery) }
+/// The services of Durable that a workflow can't use, because their calls aren't recorded.
+priv const OUTSIDE_SERVICES: [str; 5] = ["durable.Clock", "durable.Executions", "durable.Heap", "durable.Leases", "durable.Stores"]
 
 pub fn derive_workflow(s: std.meta.Schema) -> std.meta.DerivePlan {
     try { workflow_items(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+/// What the attributes and the signature say.
+priv struct Shape {
+    id: str
+    version: u64
+    /// The parameters that are stored, which leaves out those of the type `()`.
+    params: Vec<Param>
+}
+
+priv struct Param {
+    /// The place in the signature.
+    index: u64
+    stored_as: str
+    ty: std.meta.Ty
+}
+
+priv fn shape_of(s: std.meta.Schema, name: str, sig: std.meta.FnSig) -> Shape fails { std.meta.Refused } {
+    let shape = Shape { id: name.replace("_", "-"), version: 1, params: [] }
+    let names: Set<str> = Set.new()
+    for i in 0..sig.params.len() {
+        let p = sig.params[i]
+        let id = std.meta.attr_str(p.attrs, "id", "")?
+        let version = std.meta.attr_int(p.attrs, "version", 1)?
+        if i > 0 && (std.meta.has_attr(p.attrs, "id")? || std.meta.has_attr(p.attrs, "version")?) {
+            fail std.meta.Refused { field: p.name.clone(), reason: "`id` and `version` belong to the first parameter" }
+        }
+        if version < 0 {
+            fail std.meta.Refused { field: p.name.clone(), reason: "`version` can't be negative" }
+        }
+        if i == 0 {
+            shape.version = version.to_u64()
+            if !id.is_empty() { shape.id = id }
+        }
+        if std.meta.ty_node(s, p.ty) is .Unit {
+            continue
+        }
+        let stored_as = std.meta.attr_str(p.attrs, "name", p.name)?
+        if !names.insert(stored_as.clone()) {
+            fail std.meta.Refused { field: p.name.clone(), reason: "two parameters are stored as `$stored_as`" }
+        }
+        shape.params.push(Param { index: i, stored_as, ty: p.ty })
+    }
+    shape
+}
+
+priv fn check_needs(s: std.meta.Schema, sig: std.meta.FnSig) fails { std.meta.Refused } {
+    for need in sig.needs {
+        let path = std.meta.def_info(s, need).path.clone()
+        if path.starts_with("std.") {
+            fail std.meta.Refused { field: "", reason: "a workflow can't use `$path`, because a replay would get a different answer" }
+        }
+        for i in 0..OUTSIDE_SERVICES.len() {
+            if path == OUTSIDE_SERVICES[i] {
+                fail std.meta.Refused { field: "", reason: "a workflow can't use `$path`, because its calls aren't recorded" }
+            }
+        }
+    }
 }
 
 priv fn workflow_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
@@ -130,293 +213,197 @@ priv fn workflow_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         .Fn { sig, .. } => sig,
         _ => fail std.meta.Refused { field: "", reason: "this derive goes on a function" },
     }
+    check_needs(s, sig)?
+    let shape = shape_of(s, info.name, sig)?
     let b = std.meta.builder(s)
-    let needs: Vec<std.meta.Ty> = []
-    let has_step = false
-    let has_branches = false
-    let activities: Vec<std.meta.Def> = []
-    for need in sig.needs {
-        let path = std.meta.def_info(s, need).path.clone()
-        if path.starts_with("std.") {
-            fail std.meta.Refused { field: "", reason: "a workflow can't use `$path`, because a replay would get a different answer" }
-        }
-        if path == "durable.Stores" {
-            fail std.meta.Refused { field: "", reason: "a workflow can't use `durable.Stores`, because its calls aren't recorded. Use `durable.Step.store`, which needs `durable.StoreSteps`" }
-        }
-        for i in 0..OUTSIDE_SERVICES.len() {
-            if path == OUTSIDE_SERVICES[i] {
-                fail std.meta.Refused { field: "", reason: "a workflow can't use `$path`, because its calls aren't recorded" }
-            }
-        }
-        if !is_step_service(path) {
-            activities.push(need)
-        }
-        has_step = has_step || path == "durable.Step"
-        has_branches = has_branches || path == "durable.Branches"
-        needs.push(std.meta.named_ty(mut b, need))
+    let step = std.meta.declared_use(s, "durable.Step")?
+    let needs: Vec<std.meta.Ty> = [std.meta.named_ty(mut b, need) for need in sig.needs]
+    if !sig.needs.any({ need => std.meta.def_info(s, need).path == "durable.Step" }) {
+        needs.push(std.meta.named_ty(mut b, step))
     }
-    let deliver_needs = needs.clone()
-    if !has_step {
-        deliver_needs.push(std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.Step")?))
-    }
-    let declared = recorded_failures(s, info.name, sig.fails)?
-    let raised = sig.fails.clone()
-    let stops = [f for f in sig.fails if std.meta.def_info(s, f).path == "durable.Stopped"]
-    if !sig.params.is_empty() {
-        // Params that don't fit the workflow raise it.
-        raised.push(std.meta.declared_use(s, "durable.InvalidParams")?)
-    }
-    // The params raise it too, and so does a service that isn't recorded.
-    if stops.is_empty() && !(sig.params.is_empty() && activities.is_empty()) {
-        stops.push(std.meta.declared_use(s, "durable.Stopped")?)
-    }
-    raised = recorded_failures(s, info.name, raised)?
+    let failures = own_failures(s, sig.fails)
     let ret = sig.return_type
     let is_unit = std.meta.ty_node(s, ret) is .Unit
     let str_ty = std.meta.push_ty(mut b, .Str)
+    let delivery_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.Delivery")?)
+    let outcome_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.RunOutcome")?)
+    let version = std.meta.u64_lit(mut b, shape.version)
 
     // run. It takes the arguments from the stored params, as a delivery does, so that
     // `durable.upgrade` finds new code that they don't fit.
-    let run_needs = deliver_needs.clone()
-    run_needs.push(std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.Explorer")?))
     let trial = std.meta.local(mut b, "trial")
-    let args = decoded_args(s, mut b, sig, "durable.trial_param", trial)?
+    let run = std.meta.push_expr(mut b, .Call {
+        callee: std.meta.declared_use(s, "durable.end_done")?,
+        type_args: [ret],
+        has_member: false,
+        member: "",
+        args: [std.meta.CallArg { convention: .Move, value: work_call(s, mut b, sig, shape, "durable.trial_param", trial)? }],
+    })
+    let ends: Vec<std.meta.MatchArm> = []
+    for f in failures {
+        let ty = std.meta.named_ty(mut b, f)
+        for (pat, value) in failure_patterns(s, mut b, f)? {
+            ends.push(std.meta.arm(mut b, pat, generic_call(s, mut b, "durable.end_failed", [ret, ty], [value])?))
+        }
+    }
+    let ending = Endings { cancelled: generic_call(s, mut b, "durable.end_cancelled", [ret], [])?, stopped: generic_call(s, mut b, "durable.end_stopped", [ret], [])? }
+    add_endings(s, mut b, mut ends, sig, shape, ending)?
+    run = caught(mut b, run, ends)
+    let object = params_object(s, mut b, shape)?
+    run = std.meta.let_expr(mut b, "trial", delivery_ty, generic_call(s, mut b, "durable.trial_delivery", [], [object, version])?, run)
+    let run_needs = needs.clone()
+    run_needs.push(std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.Explorer")?))
+    let end_ty = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "durable.End")?, args: [ret] })
+
+    // deliver
+    let delivery = std.meta.param(mut b, 0)
+    let worked = work_call(s, mut b, sig, shape, "durable.param", delivery)?
+    let finished = if is_unit {
+        generic_call(s, mut b, "durable.returned_unit", [], [worked])?
+    } else {
+        generic_call(s, mut b, "durable.returned", [ret], [worked])?
+    }
+    let raised = failures.clone()
+    let invalid = std.meta.declared_use(s, "durable.InvalidParams")?
+    if !shape.params.is_empty() && !failures.any({ f => std.meta.def_info(s, f).path == "durable.InvalidParams" }) {
+        raised.push(invalid)
+    }
+    let arms: Vec<std.meta.MatchArm> = []
+    for f in raised {
+        let ty = std.meta.named_ty(mut b, f)
+        for (pat, value) in failure_patterns(s, mut b, f)? {
+            arms.push(std.meta.arm(mut b, pat, generic_call(s, mut b, "durable.raised", [ty], [value])?))
+        }
+    }
+    let left = Endings { cancelled: generic_call(s, mut b, "durable.received_cancellation", [], [])?, stopped: generic_call(s, mut b, "durable.was_stopped", [], [])? }
+    add_endings(s, mut b, mut arms, sig, shape, left)?
+    finished = caught(mut b, finished, arms)
+    let started = generic_call(s, mut b, "durable.start", [], [delivery, version])?
+    let concluded = propagate(mut b, generic_call(s, mut b, "durable.conclude", [], [finished])?)
+    let deliver = std.meta.block_tail(mut b, [started], concluded)
+
+    // result
+    let given = std.meta.param(mut b, 0)
+    let result = ended_value(s, mut b, failures, ret, Reader { failure: "durable.result_failure", value: "durable.result_value", unit: "durable.result_unit" }, given)?
+
+    // id, trigger and trigger_and_wait
+    let id = std.meta.str_lit(mut b, shape.id)
+    let trigger = generic_call(s, mut b, "durable.trigger_of", [], [id, object])?
+    let ended = std.meta.local(mut b, "ended")
+    let completed = ended_value(s, mut b, failures, ret, Reader { failure: "durable.completed_failure", value: "durable.completed_value", unit: "durable.completed_unit" }, ended)?
+    let awaited = propagate(mut b, generic_call(s, mut b, "durable.completed_outcome", [], [trigger])?)
+    completed = std.meta.let_expr(mut b, "ended", outcome_ty, awaited, completed)
+    let wait_needs: Vec<std.meta.Ty> = []
+    for path in ["durable.Executions", "std.sys.Clock", "std.tasks.Tasks"] {
+        wait_needs.push(std.meta.named_ty(mut b, std.meta.declared_use(s, path)?))
+    }
+
     let taken: Vec<std.meta.ParamSig> = []
     for p in sig.params {
         let param = p.clone()
         param.attrs = []
         taken.push(move param)
     }
-    let made = std.meta.fn_call(mut b, s.target, args)
-    if !sig.fails.is_empty() {
-        made = propagate(mut b, made)
-    }
-    made = after_checks(s, mut b, activities, made)?
-    let run = std.meta.push_expr(mut b, .Call {
-        callee: std.meta.declared_use(s, "durable.end_done")?,
-        type_args: [ret],
-        has_member: false,
-        member: "",
-        args: [std.meta.CallArg { convention: .Move, value: made }],
-    })
-    let ends: Vec<std.meta.MatchArm> = []
-    for f in declared {
-        let name = std.meta.str_lit(mut b, std.meta.def_info(s, f).name)
-        for (pat, _) in failure_patterns(s, mut b, f)? {
-            ends.push(std.meta.arm(mut b, pat, generic_call(s, mut b, "durable.end_failed", [ret], [name])?))
-        }
-    }
-    for f in stops {
-        for (pat, why) in failure_patterns(s, mut b, f)? {
-            ends.push(std.meta.arm(mut b, pat, generic_call(s, mut b, "durable.end_stopped", [ret], [why])?))
-        }
-    }
-    if !ends.is_empty() {
-        run = std.meta.push_expr(mut b, .Try { body: run, arms: ends, pass_on: false })
-    }
-    let delivery_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.Delivery")?)
-    let given = params_object(s, mut b, sig)?
-    run = std.meta.let_expr(mut b, "trial", delivery_ty, generic_call(s, mut b, "durable.trial_delivery", [], [given])?, run)
-    let end_ty = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "durable.End")?, args: [ret] })
-
-    // deliver
-    let delivery = std.meta.param(mut b, 0)
-    let worked = std.meta.fn_call(mut b, s.target, decoded_args(s, mut b, sig, "durable.param", delivery)?)
-    if !sig.fails.is_empty() {
-        worked = propagate(mut b, worked)
-    }
-    worked = after_checks(s, mut b, activities, worked)?
-    let record = if is_unit {
-        generic_call(s, mut b, "durable.unit_record", [], [worked])?
-    } else {
-        generic_call(s, mut b, "durable.ok_record", [ret], [worked])?
-    }
-    let records: Vec<std.meta.MatchArm> = []
-    for f in raised {
-        let name = std.meta.str_lit(mut b, std.meta.def_info(s, f).name)
-        let failure_ty = std.meta.named_ty(mut b, f)
-        for (pat, value) in failure_patterns(s, mut b, f)? {
-            records.push(std.meta.arm(mut b, pat, generic_call(s, mut b, "durable.failed_record", [failure_ty], [name, value])?))
-        }
-    }
-    for f in stops {
-        for (pat, why) in failure_patterns(s, mut b, f)? {
-            records.push(std.meta.arm(mut b, pat, generic_call(s, mut b, "durable.stopped_record", [], [why])?))
-        }
-    }
-    if !records.is_empty() {
-        record = std.meta.push_expr(mut b, .Try { body: record, arms: records, pass_on: false })
-    }
-    // A workflow with branches runs on several threads, so its run is a layer. A
-    // derive has to write each output that it declares, so other workflows get a
-    // layer that isn't used.
-    let turns = std.meta.declared_use(s, "durable.Turns")?
-    let run_body = if has_branches { record } else { generic_call(s, mut b, "durable.no_turns", [], [delivery])? }
-    let layer_needs: Vec<std.meta.Ty> = if has_branches { needs.clone() } else { [] }
-    let first_items: Vec<std.meta.Item> = [
-        .Layer {
-            name: "${info.name}.Turns",
-            params: [],
-            needs: layer_needs,
-            ops: [std.meta.ImplFn { name: "run", overflow: .Default, body: run_body }],
-            target: .Some(turns),
-        },
-    ]
-    let deliver = if has_branches {
-        deliver_needs.push(std.meta.named_ty(mut b, std.meta.declared_use(s, "std.tasks.Tasks")?))
-        let layer = std.meta.push_expr(mut b, .Def { target: std.meta.emitted_def(0) })
-        let driven = std.meta.push_expr(mut b, .ProvideItems {
-            items: [std.meta.ProvideItem.Wiring { item: std.meta.read_arg(layer) }],
-            body: generic_call(s, mut b, "durable.drive", [], [delivery])?,
-        })
-        propagate(mut b, generic_call(s, mut b, "durable.conclude", [], [driven])?)
-    } else {
-        let started = generic_call(s, mut b, "durable.start", [], [delivery])?
-        let concluded = propagate(mut b, generic_call(s, mut b, "durable.conclude", [], [record])?)
-        std.meta.block_tail(mut b, [started], concluded)
-    }
-    let outcome_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.RunOutcome")?)
-
-    // params
-    let object = params_object(s, mut b, sig)?
     let borrowed: Vec<std.meta.ParamSig> = [read_param(p.name, p.ty) for p in sig.params]
-
-    // result
-    let outcome = std.meta.param(mut b, 0)
-    let result = ended_value(s, mut b, declared, ret, Reader { value: "durable.result_value", ok: "durable.result_ok", unit: "durable.result_unit" })?
-    let read = propagate(mut b, generic_call(s, mut b, "durable.outcome_record", [], [outcome])?)
-    result = std.meta.let_expr(mut b, "ended", str_ty, read, result)
-
-    // id, trigger and trigger_and_wait
-    let id = std.meta.str_lit(mut b, workflow_id_of(info.name))
-    let trigger = generic_call(s, mut b, "durable.trigger_of", [], [id, object])?
-    let completed = ended_value(s, mut b, declared, ret, Reader { value: "durable.completed_value", ok: "durable.completed_ok", unit: "durable.completed_unit" })?
-    let triggered = propagate(mut b, generic_call(s, mut b, "durable.completed_record", [], [trigger])?)
-    completed = std.meta.let_expr(mut b, "ended", str_ty, triggered, completed)
-    let wait_needs: Vec<std.meta.Ty> = []
-    for path in ["durable.Executions", "std.sys.Clock", "std.tasks.Tasks"] {
-        wait_needs.push(std.meta.named_ty(mut b, std.meta.declared_use(s, path)?))
-    }
-
-    let items = first_items.clone()
-    for item in [
-        std.meta.Item.Fn {
-            name: "${info.name}.run",
-            params: taken,
-            return_type: end_ty,
-            needs: run_needs,
-            overflow: .Default,
-            body: run,
-        },
-        .Fn {
-            name: "${info.name}.deliver",
-            params: [read_param("delivery", delivery_ty)],
-            return_type: outcome_ty,
-            needs: deliver_needs.clone(),
-            overflow: .Default,
-            body: deliver,
-        },
-        .Fn {
-            name: "${info.name}.params",
-            params: borrowed.clone(),
-            return_type: str_ty,
-            needs: [],
-            overflow: .Default,
-            body: object,
-        },
-        .Fn {
-            name: "${info.name}.result",
-            params: [read_param("outcome", outcome_ty)],
-            return_type: ret,
-            needs: [],
-            overflow: .Default,
-            body: result,
-        },
-        .Fn {
-            name: "${info.name}.id",
-            params: [],
-            return_type: str_ty,
-            needs: [],
-            overflow: .Default,
-            body: generic_call(s, mut b, "durable.own", [], [id])?,
-        },
-        .Fn {
-            name: "${info.name}.trigger",
-            params: borrowed.clone(),
-            return_type: std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.Trigger")?),
-            needs: [],
-            overflow: .Default,
-            body: trigger,
-        },
-        .Fn {
-            name: "${info.name}.trigger_and_wait",
-            params: borrowed.clone(),
-            return_type: ret,
-            needs: wait_needs,
-            overflow: .Default,
-            body: completed,
-        },
-        route(s, mut b, info.name, activities, deliver_needs)?,
-    ] {
-        items.push(item.clone())
-    }
-    std.meta.items(b, items)
+    let trigger_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.Trigger")?)
+    let owned_id = generic_call(s, mut b, "durable.own", [], [id])?
+    let route = route(s, mut b, info.name, id, needs)?
+    std.meta.items(b, [
+        // `route` calls it by its place in this list.
+        function("${info.name}.deliver", [read_param("delivery", delivery_ty)], outcome_ty, needs, deliver),
+        function("${info.name}.run", taken, end_ty, run_needs, run),
+        function("${info.name}.params", borrowed, str_ty, [], object),
+        function("${info.name}.result", [read_param("outcome", outcome_ty)], ret, [], result),
+        function("${info.name}.id", [], str_ty, [], owned_id),
+        function("${info.name}.trigger", borrowed, trigger_ty, [], trigger),
+        function("${info.name}.trigger_and_wait", borrowed, ret, wait_needs, completed),
+        route,
+    ])
 }
 
-priv fn is_step_service(path: str) -> bool {
-    for i in 0..STEP_SERVICES.len() {
-        if path == STEP_SERVICES[i] { return true }
-    }
-    false
+/// Where `workflow_items` puts the function `<fn>.deliver`.
+priv const DELIVER_ITEM: u64 = 0
+
+priv fn function(name: str, params: Vec<std.meta.ParamSig>, ret: std.meta.Ty, needs: Vec<std.meta.Ty>, body: std.meta.Expr) -> std.meta.Item {
+    .Fn { name: name.clone(), params: params.clone(), return_type: ret, needs: needs.clone(), overflow: .Default, body }
 }
 
-/// `work`, after a check that the calls of each service are recorded. A derive only sees
-/// the name of a service in `needs`, so it can't provide the layer `Recorded` itself.
-priv fn after_checks(
+/// The call of the workflow with the arguments that `reader` reads from the params of
+/// `delivery`.
+priv fn work_call(
     s: std.meta.Schema,
     mut b: std.meta.Builder,
-    activities: Vec<std.meta.Def>,
-    work: std.meta.Expr,
+    sig: std.meta.FnSig,
+    shape: Shape,
+    reader: str,
+    delivery: std.meta.Expr,
 ) -> std.meta.Expr fails { std.meta.Refused } {
-    if activities.is_empty() {
-        return work
+    let args: Vec<std.meta.CallArg> = [std.meta.CallArg { convention: p.convention, value: std.meta.unit(mut b) } for p in sig.params]
+    for p in shape.params {
+        let name = std.meta.str_lit(mut b, p.stored_as)
+        let is_option = std.meta.bool_lit(mut b, is_option(s, p.ty))
+        args[p.index].value = propagate(mut b, generic_call(s, mut b, reader, [p.ty], [delivery, name, is_option])?)
     }
-    let checks: Vec<std.meta.Expr> = []
-    for service in activities {
-        let path = std.meta.str_lit(mut b, std.meta.def_info(s, service).path)
-        let is_recorded = op_call(mut b, service, IS_RECORDED, [])
-        checks.push(propagate(mut b, generic_call(s, mut b, "durable.require_recorded", [], [path, is_recorded])?))
-    }
-    std.meta.block_tail(mut b, checks, work)
+    let call = std.meta.fn_call(mut b, s.target, args)
+    if sig.fails.is_empty() { call } else { propagate(mut b, call) }
 }
 
-/// The functions that read a record, which differ in the failure that they raise.
+/// What the two endings of Durable itself turn into.
+priv struct Endings {
+    cancelled: std.meta.Expr
+    stopped: std.meta.Expr
+}
+
+priv fn add_endings(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    mut arms: Vec<std.meta.MatchArm>,
+    sig: std.meta.FnSig,
+    shape: Shape,
+    endings: Endings,
+) fails { std.meta.Refused } {
+    let cancelled = std.meta.declared_use(s, "durable.WorkflowCancelled")?
+    if sig.fails.any({ f => std.meta.def_info(s, f).path == "durable.WorkflowCancelled" }) {
+        let pat = std.meta.push_pat(mut b, .Struct { ty: cancelled, fields: [] })
+        arms.push(std.meta.arm(mut b, pat, endings.cancelled))
+    }
+    // Reading the params raises it too.
+    if !shape.params.is_empty() || sig.fails.any({ f => std.meta.def_info(s, f).path == "durable.Stopped" }) {
+        let stopped = std.meta.declared_use(s, "durable.Stopped")?
+        let pat = std.meta.push_pat(mut b, .Struct { ty: stopped, fields: [] })
+        arms.push(std.meta.arm(mut b, pat, endings.stopped))
+    }
+}
+
+priv fn caught(mut b: std.meta.Builder, body: std.meta.Expr, arms: Vec<std.meta.MatchArm>) -> std.meta.Expr {
+    if arms.is_empty() { body } else { std.meta.push_expr(mut b, .Try { body, arms: arms.clone(), pass_on: false }) }
+}
+
+/// The functions that read an outcome, which differ in the failure that they raise.
 priv struct Reader {
+    failure: str
     value: str
-    ok: str
     unit: str
 }
 
-/// What the workflow returned, from the record in the local `ended`. It raises the
-/// failure of the workflow if there is one.
+/// What the workflow returned. It raises the failure of the workflow if there is one.
 priv fn ended_value(
     s: std.meta.Schema,
     mut b: std.meta.Builder,
-    declared: Vec<std.meta.Def>,
+    failures: Vec<std.meta.Def>,
     ret: std.meta.Ty,
     reader: Reader,
+    outcome: std.meta.Expr,
 ) -> std.meta.Expr fails { std.meta.Refused } {
-    let ended = std.meta.local(mut b, "ended")
     let result = if std.meta.ty_node(s, ret) is .Unit {
-        propagate(mut b, generic_call(s, mut b, reader.unit, [], [ended])?)
+        propagate(mut b, generic_call(s, mut b, reader.unit, [], [outcome])?)
     } else {
-        propagate(mut b, generic_call(s, mut b, reader.ok, [ret], [ended])?)
+        propagate(mut b, generic_call(s, mut b, reader.value, [ret], [outcome])?)
     }
-    for f in declared {
-        let name = std.meta.str_lit(mut b, std.meta.def_info(s, f).name)
-        let is_it = generic_call(s, mut b, "durable.failed_as", [], [ended, name])?
-        let failure_ty = std.meta.named_ty(mut b, f)
-        let value = propagate(mut b, generic_call(s, mut b, reader.value, [failure_ty], [ended])?)
+    for f in failures {
+        let ty = std.meta.named_ty(mut b, f)
+        let is_it = generic_call(s, mut b, "durable.has_failed_with", [ty], [outcome])?
+        let value = propagate(mut b, generic_call(s, mut b, reader.failure, [ty], [outcome])?)
         let raises: Vec<std.meta.MatchArm> = []
         for (pat, again) in failure_patterns(s, mut b, f)? {
             raises.push(std.meta.arm(mut b, pat, std.meta.push_expr(mut b, .Fail { value: again })))
@@ -427,20 +414,16 @@ priv fn ended_value(
     result
 }
 
-/// Where `workflow_items` puts the function `<fn>.deliver`.
-priv const DELIVER_ITEM: u64 = 2
-
 /// The layer `<fn>.Route`, which delivers the workflow and leaves the others to the
 /// `Router` below it.
 priv fn route(
     s: std.meta.Schema,
     mut b: std.meta.Builder,
     workflow: str,
-    activities: Vec<std.meta.Def>,
+    id: std.meta.Expr,
     deliver_needs: Vec<std.meta.Ty>,
 ) -> std.meta.Item fails { std.meta.Refused } {
     let router = std.meta.declared_use(s, "durable.Router")?
-    let id = std.meta.str_lit(mut b, workflow_id_of(workflow))
     let delivery = std.meta.param(mut b, 0)
     let is_own = generic_call(s, mut b, "durable.is_for", [], [delivery, id])?
     let own = std.meta.fn_call(mut b, std.meta.emitted_def(DELIVER_ITEM), [std.meta.read_arg(delivery)])
@@ -450,12 +433,6 @@ priv fn route(
     let delivered = std.meta.if_expr(mut b, is_own, own, other)
     let others = op_call(mut b, router, "workflow_ids", [])
     let ids = generic_call(s, mut b, "durable.and_workflow", [], [others, id])?
-    let unrecorded = op_call(mut b, router, "unrecorded", [])
-    for service in activities {
-        let path = std.meta.str_lit(mut b, std.meta.def_info(s, service).path)
-        let is_recorded = op_call(mut b, service, IS_RECORDED, [])
-        unrecorded = generic_call(s, mut b, "durable.and_unrecorded", [], [unrecorded, path, is_recorded])?
-    }
     let needs = deliver_needs.clone()
     needs.push(std.meta.named_ty(mut b, router))
     .Layer {
@@ -465,39 +442,23 @@ priv fn route(
         ops: [
             std.meta.ImplFn { name: "deliver", overflow: .Default, body: delivered },
             std.meta.ImplFn { name: "workflow_ids", overflow: .Default, body: ids },
-            std.meta.ImplFn { name: "unrecorded", overflow: .Default, body: unrecorded },
         ],
         target: .Some(router),
     }
 }
 
-/// The params of the function as a JSON object, from the params of the generated one.
-priv fn params_object(s: std.meta.Schema, mut b: std.meta.Builder, sig: std.meta.FnSig) -> std.meta.Expr fails { std.meta.Refused } {
+/// The text of the stored params, from the params of the generated function.
+priv fn params_object(s: std.meta.Schema, mut b: std.meta.Builder, shape: Shape) -> std.meta.Expr fails { std.meta.Refused } {
+    if shape.params.is_empty() {
+        return generic_call(s, mut b, "durable.no_params", [], [])?
+    }
     let object = std.meta.str_lit(mut b, "{}")
-    for i in 0..sig.params.len() {
-        let name = std.meta.str_lit(mut b, sig.params[i].name)
-        let value = std.meta.param(mut b, i.to_u32())
-        object = generic_call(s, mut b, "durable.with_param", [sig.params[i].ty], [object, name, value])?
+    for p in shape.params {
+        let name = std.meta.str_lit(mut b, p.stored_as)
+        let value = std.meta.param(mut b, p.index.to_u32())
+        object = generic_call(s, mut b, "durable.with_param", [p.ty], [object, name, value])?
     }
-    object
-}
-
-/// The arguments of the function, which `reader` reads from the params of `delivery`.
-priv fn decoded_args(
-    s: std.meta.Schema,
-    mut b: std.meta.Builder,
-    sig: std.meta.FnSig,
-    reader: str,
-    delivery: std.meta.Expr,
-) -> Vec<std.meta.CallArg> fails { std.meta.Refused } {
-    let out: Vec<std.meta.CallArg> = []
-    for p in sig.params {
-        let name = std.meta.str_lit(mut b, p.name)
-        let is_option = std.meta.bool_lit(mut b, is_option(s, p.ty))
-        let value = propagate(mut b, generic_call(s, mut b, reader, [p.ty], [delivery, name, is_option])?)
-        out.push(std.meta.CallArg { convention: p.convention, value })
-    }
-    out
+    generic_call(s, mut b, "durable.params_text", [], [object])?
 }
 
 priv fn is_option(s: std.meta.Schema, ty: std.meta.Ty) -> bool {

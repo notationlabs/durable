@@ -3,7 +3,7 @@ namespace contact
 test "support hears about every invalid contact" {
     provide { durable.Checker, Crm.Checked, Mailer.Checked } {
         durable.check(.{}, { => sync_contact.run("customer-42") }, { path, end =>
-            if end is .Done(.Invalid) && Mailer.send_invalid_contact_count(path) == 0 {
+            if end is .Done(done) && done.status == .Invalid && Mailer.send_invalid_contact_count(path) == 0 {
                 .Some("support wasn't told")
             } else {
                 .None
@@ -15,21 +15,21 @@ test "support hears about every invalid contact" {
 test "the checker tries every attempt" {
     let report = provide { durable.Checker, Crm.Checked, Mailer.Checked } {
         durable.explore(.{ crashes: 0 }, { => sync_contact.run("customer-42") }, { _path, end =>
-            if end is .Failed("Unavailable") { .Some("gave up") } else { .None }
+            if end.failed_with<Contact, CrmFailure>() is .Some(.Unavailable { .. }) { .Some("gave up") } else { .None }
         })
     }
     let text = report.text()
     assert text == """
         gave up
-          Crm.upsert_contact "customer-42" -> Unavailable:{}
+          Crm.upsert_contact "customer-42" -> RetryableError: example {"maxAttempts":5,"retryInterval":60000}
           60000 ms pass
-          Crm.upsert_contact "customer-42" -> Unavailable:{}
+          Crm.upsert_contact "customer-42" -> RetryableError: example {"maxAttempts":5,"retryInterval":60000}
           60000 ms pass
-          Crm.upsert_contact "customer-42" -> Unavailable:{}
+          Crm.upsert_contact "customer-42" -> RetryableError: example {"maxAttempts":5,"retryInterval":60000}
           60000 ms pass
-          Crm.upsert_contact "customer-42" -> Unavailable:{}
+          Crm.upsert_contact "customer-42" -> RetryableError: example {"maxAttempts":5,"retryInterval":60000}
           60000 ms pass
-          Crm.upsert_contact "customer-42" -> Unavailable:{}
+          Crm.upsert_contact "customer-42" -> RetryableError: example {"maxAttempts":5,"retryInterval":60000}
         """
 }
 
@@ -42,14 +42,14 @@ priv struct World {
 }
 
 priv layer Crm.Fake(world: view std.sync.Shared<std.sync.Mutex<World>>): Crm {
-    fn upsert_contact(_customer: str) fails { InvalidContact, Unavailable } {
+    fn upsert_contact(_customer: str) fails { CrmFailure } {
         std.sync.Shared.with_mutex(world) { mut w =>
             w.upserts += 1
             if w.upserts <= w.down_for {
-                fail Unavailable {}
+                fail CrmFailure.Unavailable {}
             }
             if !w.valid {
-                fail InvalidContact { field: "email" }
+                fail CrmFailure.InvalidContact { field: "email" }
             }
         }
     }
@@ -61,15 +61,6 @@ priv layer Mailer.Fake(world: view std.sync.Shared<std.sync.Mutex<World>>): Mail
     }
 }
 
-priv layer App: durable.Router needs { durable.Step, Crm, Mailer } {
-    fn deliver(delivery: durable.Delivery) -> durable.RunOutcome fails { durable.LeaseLost, durable.Infrastructure } {
-        match delivery.workflow_id {
-            "sync-contact" => sync_contact.deliver(delivery)?,
-            _ => durable.unknown_workflow(delivery),
-        }
-    }
-}
-
 priv fn sync(move start: World, move history: durable.History) -> (durable.Played, World) {
     let world = std.sync.Shared.new_mutex<World>(move start)
     let store = std.sync.Shared.new_mutex<durable.History>(move history)
@@ -77,10 +68,9 @@ priv fn sync(move start: World, move history: durable.History) -> (durable.Playe
         durable.History.Store(store.share()),
         durable.Step.Live,
         Crm.Fake(world),
-        Crm.Recorded,
         Mailer.Fake(world),
-        Mailer.Recorded,
-        App,
+        durable.Router.Empty,
+        sync_contact.Route,
     } {
         durable.History.play(store, "sync-contact", sync_contact.params("customer-42"))
     }
@@ -92,15 +82,16 @@ priv fn sync(move start: World, move history: durable.History) -> (durable.Playe
 
 test "the CRM is asked again a minute later" {
     let (played, world) = sync(World { down_for: 2 }, durable.History.new())
-    assert sync_contact.result(played.outcome)? is .Synced
+    assert sync_contact.result(played.outcome)?.status == .Synced
     assert world.upserts == 3 && played.deliveries == 3 && played.ended_at == 120_000
 }
 
 test "the caller hears that the CRM stayed unavailable for five attempts" {
     let (played, world) = sync(World { down_for: 9 }, durable.History.new())
     assert world.upserts == 5 && played.ended_at == 240_000
-    let answer = try { sync_contact.result(played.outcome)? is .Synced } catch {
-        Unavailable {} => false,
+    let answer = try { sync_contact.result(played.outcome)?; true } catch {
+        CrmFailure.Unavailable { .. } => false,
+        CrmFailure.InvalidContact { .. } => true,
         durable.NoResult.Failed(_) | durable.NoResult.Cancelled { .. } | durable.NoResult.Unfinished => true,
     }
     assert !answer
@@ -108,7 +99,7 @@ test "the caller hears that the CRM stayed unavailable for five attempts" {
 
 test "another failure ends the retries" {
     let (played, world) = sync(World { down_for: 1, valid: false }, durable.History.new())
-    assert sync_contact.result(played.outcome)? is .Invalid
+    assert sync_contact.result(played.outcome)?.status == .Invalid
     assert world.upserts == 2
     assert world.mails == ["customer-42: email"]
 }

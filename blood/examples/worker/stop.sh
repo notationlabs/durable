@@ -10,7 +10,7 @@ db=$dir/orders.db
 "$ship" "$db" order-1 2>"$dir/first" & pid=$!
 for _ in $(seq 200); do grep -q '^packing box 2' "$dir/first" && break; sleep 0.05; done
 kill -TERM $pid; wait $pid; stopped=$?
-recorded=$(sqlite3 "$db" "SELECT count(*) FROM steps WHERE kind = 'call' AND done = 1")
+recorded=$(sqlite3 "$db" "SELECT count(*) FROM step_responses WHERE step_kind = 'run' AND step_done = 1")
 begun=$(grep -c '^packing' "$dir/first")
 left=$(sqlite3 "$db" "SELECT status FROM executions")
 "$ship" "$db" order-1 2>"$dir/second"; ended=$?

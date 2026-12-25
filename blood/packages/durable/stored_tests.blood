@@ -24,11 +24,15 @@ priv fn status_of(id: str) -> str needs { Executions } fails { ExecutionPruned, 
     if Executions.poll(id)? is .Some(e) { e.status.as_str() } else { "missing" }
 }
 
-priv fn step(position: str, attempt: u64, done: bool, result: str) -> StepRecord {
-    StepRecord { position: position.clone(), kind: "call", request: "Shop.buy", attempt, done, result: result.clone(), wake_at: .None }
+priv fn step(key: str, attempt: u64, done: bool, response: str) -> StepRecord {
+    StepRecord { key: key.clone(), kind: .Some("run"), attempt, done, response: response.clone() }
 }
 
-priv fn code_of(t: Trigger) -> str needs { Executions } fails { Infrastructure } {
+priv fn write(lease: Lease, record: StepRecord) -> StepRecord needs { Heap } fails { LeaseLost, Infrastructure } {
+    Heap.write_step(lease, record, 3)?
+}
+
+priv fn refusal_code(t: Trigger) -> str needs { Executions } fails { Infrastructure } {
     try { Executions.trigger(t)?.existing } catch {
         TriggerError { code, .. } => return code.as_str(),
         Infrastructure { message } => fail Infrastructure { message },
@@ -39,11 +43,11 @@ priv fn code_of(t: Trigger) -> str needs { Executions } fails { Infrastructure }
 test "a trigger stores an execution that is due" {
     provide { durable_sqlite.Memory, durable_db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
         Clock.Control.advance(5_000)
-        let ack = Executions.trigger(Trigger { workflow_id: "order", params: "{ \"b\": 1, \"a\": [2, {\"d\":1,\"c\":2}] }", context: "{\"user\":\"u1\"}", execution_id: .Some("x") })?
+        let ack = Executions.trigger(Trigger { workflow_id: "order", params: "{ \"b\": 1, \"a\": [2, {\"d\":1,\"c\":2}] }", context: "[[\"user\",\"u1\"]]", execution_id: .Some("x") })?
         assert ack == TriggerAck { execution_id: "x", existing: false }
         let e = Executions.poll("x")? ?? fail Infrastructure { message: "no execution" }
         assert e.status == .Admitted
-        assert e.details is .Some(d) && d.context == "{\"user\":\"u1\"}" && d.text("user") == .Some("u1")
+        assert e.details is .Some(d) && d.context == "[[\"user\",\"u1\"]]" && d.value<str>("user") == .Some("u1")
             && d.params == "{\"a\":[2,{\"c\":2,\"d\":1}],\"b\":1}"
         assert e.admitted_at == 5_000
         assert e.outcome.is_none()
@@ -67,24 +71,24 @@ test "an execution without an ID gets a UUID" {
 
 test "a trigger that is refused stores nothing" {
     provide { durable_sqlite.Memory, durable_db.Over, std.sys.Clock.Fixed, Clock.System, std.sys.Random.Fixed, Stored } {
-        assert code_of(Trigger { workflow_id: "" })? == "INVALID_EXECUTION_EVENT"
-        assert code_of(Trigger { execution_id: .Some(""), ..order("x") })? == "INVALID_EXECUTION_EVENT"
-        assert code_of(Trigger { params: "[1]", ..order("x") })? == "INVALID_EXECUTION_EVENT"
-        assert code_of(Trigger { context: "{", ..order("x") })? == "INVALID_EXECUTION_EVENT"
-        assert code_of(Trigger { workflow_id: "order", idempotent: true })? == "IDEMPOTENT_TRIGGER_REQUIRES_ID"
+        assert refusal_code(Trigger { workflow_id: "" })? == "INVALID_EXECUTION_EVENT"
+        assert refusal_code(Trigger { execution_id: .Some(""), ..order("x") })? == "INVALID_EXECUTION_EVENT"
+        assert refusal_code(Trigger { params: "[1]", ..order("x") })? == "INVALID_EXECUTION_EVENT"
+        assert refusal_code(Trigger { context: "{", ..order("x") })? == "INVALID_EXECUTION_EVENT"
+        assert refusal_code(Trigger { workflow_id: "order", idempotent: true })? == "IDEMPOTENT_TRIGGER_REQUIRES_ID"
         assert Executions.list(.{})?.executions.is_empty()
     }
 }
 
 test "an ID is used once, and an idempotent trigger finds its execution" {
     provide { durable_sqlite.Memory, durable_db.Over, std.sys.Clock.Fixed, Clock.System, std.sys.Random.Fixed, Stored } {
-        assert code_of(order("x"))? == "accepted"
-        assert code_of(order("x"))? == "EXECUTION_ID_CONFLICT"
+        assert refusal_code(order("x"))? == "accepted"
+        assert refusal_code(order("x"))? == "EXECUTION_ID_CONFLICT"
 
-        let again = Trigger { idempotent: true, params: "{ \"sku\" : \"a\" }", context: "{\"other\":1}", ..order("x") }
+        let again = Trigger { idempotent: true, params: "{ \"sku\" : \"a\" }", context: "[[\"other\",1]]", ..order("x") }
         assert Executions.trigger(again)? == TriggerAck { execution_id: "x", existing: true }
-        assert code_of(Trigger { idempotent: true, params: "{\"sku\":\"b\"}", ..order("x") })? == "EXECUTION_REQUEST_MISMATCH"
-        assert code_of(Trigger { idempotent: true, workflow_id: "refund", ..order("x") })? == "EXECUTION_REQUEST_MISMATCH"
+        assert refusal_code(Trigger { idempotent: true, params: "{\"sku\":\"b\"}", ..order("x") })? == "EXECUTION_REQUEST_MISMATCH"
+        assert refusal_code(Trigger { idempotent: true, workflow_id: "refund", ..order("x") })? == "EXECUTION_REQUEST_MISMATCH"
 
         // It doesn't matter that the execution has ended.
         Leases.acknowledge(claim_only()?, .Completed("1"))?
@@ -102,7 +106,7 @@ test "outcomes are stored once" {
         let leases = claim(10)?
         assert status_of("done")? == "running"
         Clock.Control.advance(10)
-        let failure = Failure { name: "Declined", value: "{\"reason\":\"funds\"}" }
+        let failure = Thrown.new("Declined", "no funds")
         Leases.acknowledge(leases[0], .Completed("{\"n\":1}"))?
         Leases.acknowledge(leases[1], .Failed(failure.clone()))?
 
@@ -111,7 +115,7 @@ test "outcomes are stored once" {
         assert done.outcome == .Some(.Completed("{\"n\":1}"))
         assert done.updated_at == 10
         let failed = Executions.poll("failed")? ?? fail Infrastructure { message: "gone" }
-        assert failed.outcome == .Some(.Failed(failure.clone()))
+        assert failed.outcome is .Some(.Failed(error)) && error.name == "Declined" && error.message == "no funds"
 
         let late = try { Leases.acknowledge(leases[0], .Failed(failure))?; "stored" } catch { LeaseLost {} => "lost", _ => ? }
         assert late == "lost"
@@ -155,23 +159,23 @@ test "an expired lease can be taken over, and its holder can't write any more" {
     provide { durable_sqlite.Memory, durable_db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
         let _ = Executions.trigger(order("x"))?
         let first = claim_only()?
-        let _ = Heap.write_step(first, step("1", 1, true, "a"))?
+        let _ = write(first, step("1", 1, true, "a"))?
         Clock.Control.advance(1_000)
         assert status_of("x")? == "admitted"
         // The lease is still current, because nobody claimed the execution since.
-        let _ = Heap.write_step(first, step("2", 1, true, "b"))?
+        let _ = write(first, step("2", 1, true, "b"))?
         assert claim(10)?.is_empty()
         Clock.Control.advance(1_000)
         let second = claim_only()?
         assert second.token == 2
 
         let refused: u64 = 0
-        try { let _ = Heap.write_step(first, step("3", 1, true, "stale"))? } catch { LeaseLost {} => refused += 1, _ => ? }
+        try { let _ = write(first, step("3", 1, true, "stale"))? } catch { LeaseLost {} => refused += 1, _ => ? }
         try { let _ = Leases.renew(first, 1_000)? } catch { LeaseLost {} => refused += 1, _ => ? }
         try { Leases.release(first)? } catch { LeaseLost {} => refused += 1, _ => ? }
         try { Leases.acknowledge(first, .Completed("0"))? } catch { LeaseLost {} => refused += 1, _ => ? }
         assert refused == 4
-        assert [r.result.clone() for r in Heap.read_steps("x")?] == ["a", "b"]
+        assert [r.response.clone() for r in Heap.read_steps("x")?.steps] == ["a", "b"]
         Leases.acknowledge(second, .Completed("1"))?
     }
 }
@@ -200,9 +204,9 @@ test "each failed delivery doubles the delay, and progress resets it" {
         }
         let lease = claim_only()?
         assert Executions.poll("x")? is .Some(e) && e.details is .Some(d) && d.unacknowledged_deliveries == 3
-        let _ = Heap.write_step(lease, step("1", 1, false, ""))?
+        let _ = write(lease, step("1", 1, false, ""))?
         assert Executions.poll("x")? is .Some(e) && e.details is .Some(d) && d.unacknowledged_deliveries == 3
-        let _ = Heap.write_step(lease, step("1", 2, true, ""))?
+        let _ = write(lease, step("1", 2, true, ""))?
         Leases.release(lease)?
         Clock.Control.advance(1_000)
         assert claim(10)?.len() == 1
@@ -223,7 +227,7 @@ test "an execution fails when its deliveries reach the limit" {
         let request = ClaimRequest { lease_ms: 1_000, max_expired_deliveries: .Some(2), filter: ClaimFilter { execution_ids: .Some(["x"]) } }
         // Someone waits for the end of the execution, as a join does.
         let joiner = Leases.claim_due(ClaimRequest { lease_ms: 1_000, filter: ClaimFilter { execution_ids: .Some(["waits"]) } })?.deliveries[0].lease.clone()
-        sql.tx_write { tx => add_waiter(tx, ended_topic("x"), "waits", "1")? }?
+        let _ = sql.tx_write { tx => tx.exec(sql"INSERT INTO join_waiters (target_execution_id, execution_id, step_key) VALUES ('x', 'waits', 'join')")? }?
         Leases.acknowledge(joiner, .Suspended(.None))?
 
         let first = Leases.claim_due(request)?.deliveries[0].lease.clone()
@@ -258,59 +262,95 @@ test "a step record is never replaced, and the latest attempt is read" {
     provide { durable_sqlite.Memory, durable_db.Over, std.sys.Clock.Fixed, Clock.System, std.sys.Random.Fixed, Stored } {
         let _ = Executions.trigger(order("x"))?
         let lease = claim_only()?
-        let timed = StepRecord { wake_at: .Some(9), workflow_version: 3, ..step("1", 1, false, "wait") }
-        assert Heap.write_step(lease, timed)? == timed
-        let _ = Heap.write_step(lease, step("2", 1, true, "two"))?
-        assert Heap.write_step(lease, step("2", 1, true, "other"))?.result == "two"
-        let _ = Heap.write_step(lease, step("1", 2, true, "one"))?
-        assert Heap.read_steps("x")? == [step("1", 2, true, "one"), step("2", 1, true, "two")]
-        assert Heap.read_steps("y")?.is_empty()
-        // A later attempt doesn't change the order in which the steps began.
-        let _ = Heap.write_step(lease, step("3", 1, false, "wait"))?
-        let _ = Heap.write_step(lease, step("4", 1, true, "four"))?
-        let _ = Heap.write_step(lease, step("3", 2, false, "wait"))?
-        let _ = Heap.write_step(lease, step("3", 3, true, "three"))?
-        assert [r.result.clone() for r in Heap.read_steps("x")?] == ["one", "two", "three", "four"]
+        assert write(lease, step("b", 0, false, "wait"))? == step("b", 0, false, "wait")
+        let _ = write(lease, step("a", 0, true, "two"))?
+        assert write(lease, step("a", 0, true, "other"))?.response == "two"
+        let _ = write(lease, step("b", 1, true, "one"))?
+        let recorded = Heap.read_steps("x")?
+        assert recorded.steps == [step("a", 0, true, "two"), step("b", 1, true, "one")]
+        assert recorded.workflow_version == .Some(3)
+        assert Heap.read_steps("y")?.steps.is_empty()
+        // The first write decides the version.
+        let _ = Heap.write_step(lease, step("c", 0, true, "three"), 4)?
         assert (Executions.poll("x")? ?? fail Infrastructure { message: "gone" }).workflow_version == .Some(3)
     }
 }
 
-test "a topic wakes who waits for it, until the step is done" {
+priv fn waiters() -> str needs { sql.Db } fails { sql.Error } {
+    let joins = sql"SELECT count(*) FROM join_waiters".scalar<i64>()?
+    let effects = sql"SELECT count(*) FROM effect_waiters".scalar<i64>()?
+    let stores = sql"SELECT count(*) FROM store_waiters".scalar<i64>()?
+    "$joins $effects $stores"
+}
+
+test "a step that is done, and an execution that has ended, leave no waiters" {
     provide { durable_sqlite.Memory, durable_db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
         let _ = Executions.trigger(order("x"))?
         let lease = claim_only()?
-        sql.tx_write { tx =>
-            let _ = write_step(tx, lease, step("1", 1, false, ""))?
-            add_waiter(tx, "store:cart", "x", "1")?
-        }?
-        // The wake comes before the delivery is acknowledged.
-        sql.tx_write { tx => wake_waiters(tx, "store:cart", 0)? }?
-        Leases.acknowledge(lease, .Suspended(.None))?
-        let again = claim_only()?
-        let _ = Heap.write_step(again, step("1", 2, true, ""))?
-        sql.tx_write { tx => wake_waiters(tx, "store:cart", 0)? }?
-        Leases.acknowledge(again, .Suspended(.None))?
-        assert claim(10)?.is_empty()
+        for key in ["a", "b"] {
+            sql.tx_write { tx =>
+                let _ = tx.exec(sql"INSERT INTO join_waiters (target_execution_id, execution_id, step_key) VALUES ('t', 'x', $key)")?
+                let _ = tx.exec(sql"INSERT INTO effect_waiters (effect_id, execution_id, step_key) VALUES ('e', 'x', $key)")?
+                let _ = tx.exec(sql"INSERT INTO store_waiters (workflow_id, execution_id, step_key, store_name, store_id, since_version, read_paths) VALUES ('order', 'x', $key, 'cart', '1', 0, '[]')")?
+            }?
+        }
+        let _ = write(lease, step("a", 0, false, ""))?
+        assert waiters()? == "2 2 2"
+        let _ = write(lease, step("a", 1, true, ""))?
+        assert waiters()? == "1 1 1"
+        Leases.acknowledge(lease, .Completed("1"))?
+        assert waiters()? == "0 0 0"
     }
 }
 
-test "a step with branches ends the waits of its branches, and later ones too" {
+test "a file from the first version of the TypeScript runtime gets the missing columns" {
+    provide { durable_sqlite.Memory, durable_db.Over, Clock.Manual, std.sys.Random.Fixed } {
+        durable_db.Connection.exec_script(TABLES)?
+        let _ = sql"INSERT INTO executions (execution_id, workflow_id, params, context, status, admitted_at, updated_at, due_at, next_claim_at) VALUES ('old', 'order', '{}', '[]', 'suspended', 1, 1, 0, 0)".exec()?
+        let _ = sql"INSERT INTO step_responses (execution_id, step_key, step_attempt, step_done, step_response) VALUES ('old', 'a', 0, 1, 'one')".exec()?
+        provide { Stored } {
+            assert status_of("old")? == "suspended"
+            assert Heap.read_steps("old")?.steps[0].kind.is_none()
+            let _ = write(claim_only()?, step("b", 0, true, "two"))?
+        }
+        // The columns are there now.
+        provide { Stored } { assert Heap.read_steps("old")?.steps.len() == 2 }
+    }
+}
+
+test "a cancellation is stored with the step that received it" {
     provide { durable_sqlite.Memory, durable_db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
         let _ = Executions.trigger(order("x"))?
+        let _ = Executions.cancel("x", .{ reason: .Some("changed my mind") })?
         let lease = claim_only()?
-        sql.tx_write { tx =>
-            for position in ["1.0.0", "1.1.2.0.0", "10.0.0"] {
-                add_waiter(tx, "store:$position", "x", position)?
-            }
-            let _ = write_step(tx, lease, step("1", 0, true, "decided"))?
-        }?
-        assert sql.scalar<str>("SELECT group_concat(position) FROM waiters", [])? == "10.0.0"
-        // A call on another thread ends after the decision, and wants to wait.
-        sql.tx_write { tx =>
-            add_waiter(tx, "effect:e", "x", "1.0.0")?
-            let _ = write_step(tx, lease, step("1.0.0", 0, false, ""))?
-        }?
-        assert sql.scalar<str>("SELECT group_concat(position) FROM waiters", [])? == "10.0.0"
+        let _ = write(lease, step("a", 0, true, "done"))?
+        // Another delivery recorded the step, so nothing is received here.
+        assert Heap.write_cancellation(lease, [step("a", 0, true, "cancelled")], 1)?[0].response == "done"
+        assert Executions.poll("x")? is .Some(e) && e.cancellation is .Some(c) && c.delivered_at.is_none()
+        let _ = Heap.write_cancellation(lease, [step("b", 0, true, "cancelled")], 1)?
+        assert Executions.poll("x")? is .Some(e) && e.cancellation is .Some(c) && c.delivered_at.is_some()
+        Leases.acknowledge(lease, .Cancelled { reason: .None, source: .None })?
+        assert Executions.poll("x")? is .Some(e) && e.outcome == .Some(.Cancelled { reason: .Some("changed my mind"), source: .None })
+    }
+}
+
+test "a forced cancellation ends an execution and the children that aren't detached" {
+    provide { durable_sqlite.Memory, durable_db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
+        let _ = Executions.trigger(order("x"))?
+        for (id, detached) in [("child", false), ("detached", true)] {
+            let e = ExecutionState.admitted(id, "order", UNDEFINED, "[]", 0)
+            e.parent = .Some(Parent { execution_id: "x", step_key: "start-$id", detached })
+            let _ = sql.tx_write { tx => insert_execution(tx, e)? }?
+        }
+        let _ = Executions.cancel("x", .{ force: true })?
+        assert status_of("x")? == "cancelled"
+        assert status_of("detached")? == "admitted"
+        let child = Executions.poll("child")? ?? fail Infrastructure { message: "gone" }
+        assert child.outcome == .Some(.Cancelled { reason: .None, source: .Some("x") })
+        assert child.parent == .Some(Parent { execution_id: "x", step_key: "start-child", detached: false })
+        // Its first reason stays, and it isn't cancelled again.
+        let _ = Executions.cancel("x", .{ reason: .Some("late") })?
+        assert Executions.poll("x")? is .Some(e) && e.cancellation is .Some(c) && c.reason.is_none()
     }
 }
 
@@ -320,7 +360,7 @@ test "a diverged execution is parked until its divergence is cleared" {
         let _ = Executions.trigger(order("x"))?
         assert Executions.clear_divergence("x")? == .Some(false)
         assert Executions.clear_divergence("y")? == .None
-        let divergence = Divergence { code: "NONDETERMINISTIC_REPLAY", position: .Some("1"), message: "changed", detected_at: 7 }
+        let divergence = Divergence { code: "NONDETERMINISTIC_REPLAY", step_key: .Some("1"), message: "changed", detected_at: 7 }
         Leases.acknowledge(claim_only()?, .Diverged(divergence.clone()))?
         assert (Executions.poll("x")? ?? fail Infrastructure { message: "gone" }).divergence == .Some(divergence)
         assert Executions.list(ListRequest { diverged: .Some(true) })?.executions.len() == 1
@@ -369,8 +409,5 @@ test "a list has the newest execution first, in pages that don't move" {
 
 test "a value in the context replaces the earlier one with its name" {
     let t = order("x").with_context("user", "a").with_context<u64>("tries", 1).with_context("user", "b")
-    assert t.context == "{\"tries\":1,\"user\":\"b\"}"
-    t.set_context("tries", "2")
-    assert t.context == "{\"user\":\"b\",\"tries\":\"2\"}"
-    assert Trigger { workflow_id: "order", context: "" }.with_context("user", "a").context == "{\"user\":\"a\"}"
+    assert t.context == "[[\"tries\",1],[\"user\",\"b\"]]"
 }

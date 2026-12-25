@@ -1,32 +1,35 @@
 # Parity with TypeScript
 
+Only the parts under "What is rebuilt" in [PLAN.md](PLAN.md#what-is-rebuilt) work now, which includes the section on steps. The other sections describe the design before the steps had keys.
+
 ## Steps
 
 | TypeScript | Blood | Status |
 |---|---|---|
-| `step.run` | `@derive(durable.Activity)` on a service | Works |
-| `RetryableError` | `@durable.Activity(retry: "Unavailable", attempts: 5, interval: 60000)` on the operation | Works. All of the retried failures of an operation have the same policy |
-| `step.poll` | A retry for a failure such as `Building` | Works. See `examples/deploy` |
-| `step.delay` | `durable.Step.delay(ms)?` | Works |
+| `step.run(key, fn)` | `durable.Step.run(key) { .. }?`, `try_run` for a block that can fail, and `run_unit` for one that returns nothing | Works |
+| `RetryableError` | A field of the type `durable.Retry` in the failure, or `durable.RetryableError` | Works. Each failure has its own policy |
+| `step.poll` | `durable.Step.poll(key, .{ max_attempts: 30, interval_ms: 10_000 }) { .. }?` | Works. See `examples/deploy` |
+| `step.delay` | `durable.Step.delay(key, ms)?` | Works |
 | `step.patched(id)` | `durable.Step.patched(id)?` | Works |
-| `workflow({ version: 3 }, ..)` | `durable.Step.version(3)?` before the first step | Works. It returns the version that the execution started with |
+| `workflow({ version: 3 }, ..)` | `@durable.Workflow(version: 3)` on the first parameter | Works. `Step.event().workflow_version` is the version that the execution started with |
 | `event.executionId`, `workflowId`, `workflowVersion` | `durable.Step.event()` | Works |
-| `event.context` | `durable.Step.event().text(name)` | Works for text. Other values are in `context`, as JSON |
+| `event.context` | `durable.Step.event().value<T>(name)` | Works |
 | `event.params` | The arguments of the function | Works |
 | `logger` | The service `durable.Log` | Works |
-| `createWorkflowRouter` | The layer `sync_contact.Route` of each workflow, on `durable.Router.Empty` | Works. The ID is the name of the function, and the author can't choose another one. `durable.Router.Renamed` delivers executions with an old ID |
-| No equivalent | A worker without the layer `Recorded` of a service doesn't start | Works |
-| No equivalent | A workflow that uses a service that isn't an activity doesn't compile | Works |
+| `createWorkflowRouter` | The layer `sync_contact.Route` of each workflow, on `durable.Router.Empty` | Works. The ID is the name of the function, or `@durable.Workflow(id: "..")` on the first parameter |
+| No equivalent | A workflow that needs a service of the host, such as the clock, doesn't compile | Works |
+| No equivalent | `durable.check` reports a call outside the block of a step | Works |
 | Stored params after a deploy | A new param of the type `Option` is `.None`. Other params that don't fit park an execution that has begun, with the code `PARAMS_SCHEMA_CHANGED` | Works |
 | Typed params and ID of a trigger | `sync_contact.trigger(..)`, with `.once(id)`, `.with_id(id)` and `.with_context(name, value)` | Works |
 | The result or error that a caller receives | `sync_contact.result(outcome)?` | Works |
-| Custom errors with `registerErrorClass` | `fails`, and `@derive(std.Json)` | Works, with nothing to register |
+| Custom errors with `registerErrorClass` | `fails`, and `@derive(durable.Failure)` | Works, with nothing to register. `@durable.Failure(name: "..")` sets the recorded name |
 | Durable values | Types with `std.Json` | Works. A type without it doesn't compile |
 | `{ schema }`, `STEP_SCHEMA_INVALID` | The type of the result | Not needed |
 | `STEP_SCHEMA_CHANGED` | A recorded value that no longer fits its type, or a recorded failure that is no longer in `fails` | Works |
 | `NONDETERMINISTIC_REPLAY` | The same | Works. `clearDivergence` belongs to the runtime |
 | `PATCH_IN_COMBINATOR` | The same code, but it parks the execution | Works |
-| Step keys, keyless steps, `requireStepKeys` | Positions | Not needed |
+| Step keys | The same keys | Works. An empty or repeated key fails the execution. There are no steps without a key |
+| The SQLite file | The same tables and records | Works in both directions for the steps in this table. See `probes/interop` |
 | `handOverAfter` of the Cloudflare runtime | None | Missing. A delivery runs until the workflow waits or ends |
 
 ## Concurrency

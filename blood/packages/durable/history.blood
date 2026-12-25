@@ -3,7 +3,9 @@ namespace durable
 /// The steps of one execution and its clock, in memory. For tests that deliver
 /// a workflow through the layers that a worker uses.
 pub struct History {
+    /// The latest attempt of each step.
     pub records: Vec<StepRecord> = []
+    pub workflow_version: Option<u64> = .None
     pub now: u64 = 0
     /// How many writes have been tried.
     pub writes: u64 = 0
@@ -20,14 +22,17 @@ pub fn History.dies_at(write: u64) -> History {
 }
 
 /// Stores an attempt, unless the same or a later one is stored.
-pub fn History.write(mut h: History, record: StepRecord) -> StepRecord fails { Infrastructure } {
+pub fn History.write(mut h: History, record: StepRecord, workflow_version: u64) -> StepRecord fails { Infrastructure } {
     let write = h.writes
     h.writes += 1
     if h.die_at_write is .Some(n) && n == write {
         fail Infrastructure { message: "the worker died" }
     }
+    if h.workflow_version.is_none() {
+        h.workflow_version = .Some(workflow_version)
+    }
     for i in 0..h.records.len() {
-        if h.records[i].position == record.position {
+        if h.records[i].key == record.key {
             if h.records[i].attempt >= record.attempt {
                 return h.records[i].clone()
             }
@@ -40,12 +45,16 @@ pub fn History.write(mut h: History, record: StepRecord) -> StepRecord fails { I
 }
 
 pub layer History.Store(move history: std.sync.Shared<std.sync.Mutex<History>>): Heap, Clock {
-    fn read_steps(_execution_id: str) -> Vec<StepRecord> {
-        std.sync.Shared.with_mutex(history) { mut h => h.records.clone() }
+    fn read_steps(_execution_id: str) -> Recorded {
+        std.sync.Shared.with_mutex(history) { mut h => Recorded { steps: h.records.clone(), workflow_version: h.workflow_version } }
     }
 
-    fn write_step(_lease: Lease, record: StepRecord) -> StepRecord fails { LeaseLost, Infrastructure } {
-        std.sync.Shared.with_mutex(history) { mut h => h.write(record)? }
+    fn write_step(_lease: Lease, record: StepRecord, workflow_version: u64) -> StepRecord fails { LeaseLost, Infrastructure } {
+        std.sync.Shared.with_mutex(history) { mut h => h.write(record, workflow_version)? }
+    }
+
+    fn write_cancellation(_lease: Lease, records: Vec<StepRecord>, workflow_version: u64) -> Vec<StepRecord> fails { LeaseLost, Infrastructure } {
+        std.sync.Shared.with_mutex(history) { mut h => [h.write(record, workflow_version)? for record in records] }
     }
 
     fn now() -> u64 {

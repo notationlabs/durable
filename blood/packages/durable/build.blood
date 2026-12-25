@@ -19,14 +19,6 @@ pub fn generic_call(
     })
 }
 
-/// The operation that says whether the calls of a service are recorded.
-pub const IS_RECORDED: str = "is_recorded"
-
-/// The ID of a workflow, from the name of its function.
-pub fn workflow_id_of(name: str) -> str {
-    name.replace("_", "-")
-}
-
 /// `service.op(args)`.
 pub fn op_call(
     mut b: std.meta.Builder,
@@ -48,62 +40,27 @@ pub fn propagate(mut b: std.meta.Builder, value: std.meta.Expr) -> std.meta.Expr
     std.meta.push_expr(mut b, .Propagate { value })
 }
 
-/// The failures in `fails` that a record can have, which are all but
-/// `durable.Stopped`. Every derive lists failures with this function.
+/// The failures in `fails` that an outcome can have, which are all but those of Durable
+/// itself.
 ///
-/// They are sorted by path. The compiler gives them in an order that depends on what
-/// else is in the workspace, and the checker tries them in the order of this list.
-///
-/// A record has only the short name of a failure, so it refuses two failures with the
-/// same one. `owner` is the function or operation to name in the message.
-pub fn recorded_failures(
-    s: std.meta.Schema,
-    owner: str,
-    fails: Vec<std.meta.Def>,
-) -> Vec<std.meta.Def> fails { std.meta.Refused } {
-    let paths: Map<str, str> = Map.new()
-    let out: Vec<std.meta.Def> = []
-    for f in fails {
-        let failure = std.meta.def_info(s, f)
-        if paths.lookup(failure.name) is .Some(other) {
-            if other == failure.path {
-                continue
-            }
-            let (first, second) = if other < failure.path { (other.clone(), failure.path.clone()) } else { (failure.path.clone(), other.clone()) }
-            fail std.meta.Refused { field: owner.clone(), reason: "it can raise both `$first` and `$second`, and a record has only the name `${failure.name}`. Rename one of them" }
-        }
-        paths.insert(failure.name.clone(), failure.path.clone())
-        if failure.path != "durable.Stopped" {
-            out.push(f)
-        }
-    }
-    out.sort_by { x, y => std.meta.def_info(s, x).path.cmp(std.meta.def_info(s, y).path) }
+/// They are sorted by path, because the compiler gives them in an order that depends on
+/// what else is in the workspace. `durable.Thrown` stands for every error, so it comes
+/// first, and the code that is built around it asks for the others before it.
+pub fn own_failures(s: std.meta.Schema, fails: Vec<std.meta.Def>) -> Vec<std.meta.Def> {
+    let out = [f for f in fails if !is_ending(std.meta.def_info(s, f).path)]
+    out.sort_by { x, y => failure_order(s, x).cmp(failure_order(s, y)) }
     out
+}
+
+pub fn is_ending(path: str) -> bool { path == "durable.Stopped" || path == "durable.WorkflowCancelled" }
+
+priv fn failure_order(s: std.meta.Schema, f: std.meta.Def) -> str {
+    let path = std.meta.def_info(s, f).path.clone()
+    if path == "durable.Thrown" { "" } else { path }
 }
 
 pub fn read_param(name: str, ty: std.meta.Ty) -> std.meta.ParamSig {
     std.meta.ParamSig { name: name.clone(), ty, convention: .Read, attrs: [], refined: .None }
-}
-
-/// `match value { .Some(found) => found, .None => otherwise }`.
-pub fn some_or(
-    s: std.meta.Schema,
-    mut b: std.meta.Builder,
-    value: std.meta.Expr,
-    otherwise: std.meta.Expr,
-) -> std.meta.Expr fails { std.meta.Refused } {
-    let option = std.meta.declared_use(s, "std.Option")?
-    let bound = std.meta.bind_pat(mut b, "found")
-    let some = std.meta.push_pat(mut b, .Variant {
-        ty: option,
-        variant: "Some",
-        fields: [std.meta.PatField { name: "value", pat: bound }],
-    })
-    let none = std.meta.push_pat(mut b, .Variant { ty: option, variant: "None", fields: [] })
-    let found = std.meta.local(mut b, "found")
-    let owned = generic_call(s, mut b, "durable.own", [], [found])?
-    let arms: Vec<std.meta.MatchArm> = [std.meta.arm(mut b, some, owned), std.meta.arm(mut b, none, otherwise)]
-    std.meta.match_expr(mut b, value, arms)
 }
 
 pub fn own(text: str) -> str { text.clone() }
@@ -147,4 +104,23 @@ priv fn take_apart(
         inits.push(std.meta.FieldInit { name: f.name.clone(), value: std.meta.local(mut b, bound) })
     }
     (pats, inits)
+}
+
+/// A value of the variant `v`.
+priv fn make_variant(
+    mut b: std.meta.Builder,
+    ty: std.meta.Def,
+    v: std.meta.Variant,
+    inits: Vec<std.meta.FieldInit>,
+) -> std.meta.Expr {
+    if v.positional {
+        return std.meta.push_expr(mut b, .Call {
+            callee: ty,
+            type_args: [],
+            has_member: true,
+            member: v.name.clone(),
+            args: [std.meta.CallArg { convention: .Move, value: f.value } for f in inits],
+        })
+    }
+    std.meta.push_expr(mut b, .EnumInit { ty, type_args: [], variant: v.name.clone(), fields: inits.clone() })
 }

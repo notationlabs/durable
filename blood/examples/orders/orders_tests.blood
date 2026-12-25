@@ -6,7 +6,7 @@ priv fn money_rule(path: durable.Path, end: durable.End<str>) -> Option<str> {
     if charges > 1 {
         return .Some("charged twice")
     }
-    if end is .Failed("Cancelled") && Payments.refund_count(path) != charges {
+    if end.failed_with<str, Refunded>() is .Some(_) && Payments.refund_count(path) != charges {
         return .Some("kept the money")
     }
     .None
@@ -21,10 +21,10 @@ test "every order keeps the money rules" {
 @derive(durable.Workflow)
 priv fn forgets_refund(
     order: str,
-) -> str needs { Payments, Courier } fails { Declined, Cancelled, durable.Stopped } {
-    Payments.charge(order, 1200)?
-    Courier.book(order) catch {
-        Lost {} => fail Cancelled {},
+) -> str needs { durable.Step, Payments, Courier } fails { Declined, Refunded, durable.WorkflowCancelled, durable.Stopped } {
+    let _ = durable.Step.try_run("charge", Declined.raise) { try Payments.charge(order, 1200) }?
+    durable.Step.try_run("book-courier", Lost.raise) { try Courier.book(order) } catch {
+        Lost {} => fail Refunded {},
         _ => ?,
     }
 }
@@ -37,7 +37,7 @@ test "the checker finds a missing refund" {
     assert text == """
         kept the money
           Payments.charge "42" 1200 -> "example"
-          Courier.book "42" -> Lost:{}
+          Courier.book "42" -> Lost
         """
 }
 
@@ -63,12 +63,6 @@ priv layer Courier.Loses: Courier {
     fn book(_order: str) -> str fails { Lost } { fail Lost {} }
 }
 
-priv layer OnlyOrders: durable.Router needs { durable.Step, Payments, Courier } {
-    fn deliver(delivery: durable.Delivery) -> durable.RunOutcome fails { durable.LeaseLost, durable.Infrastructure } {
-        place_order.deliver(delivery)?
-    }
-}
-
 /// Delivers an order until it ends, and returns the deliveries, charges and refunds.
 priv fn deliver(move start: durable.History) -> (u64, u64, u64) {
     let world = std.sync.Shared.new_mutex<World>(World {})
@@ -77,17 +71,16 @@ priv fn deliver(move start: durable.History) -> (u64, u64, u64) {
         durable.History.Store(history.share()),
         durable.Step.Live,
         Payments.Fake(world),
-        Payments.Recorded,
         Courier.Loses,
-        Courier.Recorded,
-        OnlyOrders,
+        durable.Router.Empty,
+        place_order.Route,
     } {
         durable.History.play(history, "place-order", place_order.params("42"))
     }
     let (charges, refunds) = std.sync.Shared.with_mutex(world) { mut w => (w.charges, w.refunds) }
     std.sync.Shared.release_mutex(move world)
     std.sync.Shared.release_mutex(move history)
-    assert played.outcome is .Failed(f) && f.name == "Cancelled"
+    assert played.outcome is .Failed(e) && e.name == "Refunded"
     (played.deliveries, charges, refunds)
 }
 
