@@ -57,9 +57,15 @@ priv fn RuntimeStore.read<T: Store + std.Json>(s: RuntimeStore<T>, to_change: bo
         return found.clone()
     }
     let initial: T = Store.initial(s.key.id)
-    let first = StoredState { state: encode_value(initial), instance: Stores.new_instance()?, version: 0, is_missing: true }
+    let first = StoredState { state: state_text(s.key, initial)?, instance: Stores.new_instance()?, version: 0, is_missing: true }
     if to_change { first } else { Stores.create(s.key, first)? }
 }
+
+priv fn state_text<T: std.Json>(key: StoreKey, state: T) -> str fails { Infrastructure } {
+    durable_text(state) ?? fail Infrastructure { message: value_error("", state_label(key)).message }
+}
+
+priv fn state_label(key: StoreKey) -> str { "Store state for ${std.json.encode(key.name)}" }
 
 priv fn state_of<T: std.Json>(key: StoreKey, found: StoredState) -> T fails { Infrastructure } {
     decode_value<T>(found.state) ?? fail Infrastructure {
@@ -81,7 +87,7 @@ pub fn RuntimeStore.update<T: Store + std.Json, R>(
         let seen = s.read(true)?
         let state = state_of<T>(s.key, seen)?
         let out = change(mut state)?
-        if Stores.write(s.key, seen, .Replace(encode_value(state)))? {
+        if Stores.write(s.key, seen, .Replace(state_text(s.key, state)?))? {
             return move out
         }
     }
@@ -100,7 +106,7 @@ pub fn RuntimeStore.update_from<T: Store + std.Json, R>(
         }
         let state = state_of<T>(s.key, seen)?
         let out = change(mut state)?
-        if Stores.write(s.key, seen, .Replace(encode_value(state)))? {
+        if Stores.write(s.key, seen, .Replace(state_text(s.key, state)?))? {
             return move out
         }
     }

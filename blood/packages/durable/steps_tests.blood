@@ -315,3 +315,44 @@ test "a workflow runs over the tables, and its caller gets the result" {
         assert e.workflow_version == .Some(2)
     }
 }
+
+@derive(Eq, std.Json, Store)
+struct Rate {
+    value: f64 = 1.0
+}
+
+/// Returns, records or stores a number that JSON doesn't have.
+@derive(Workflow)
+fn divide(place: str) -> f64 needs { Step, StoreSteps } fails { WorkflowCancelled, Stopped } {
+    let zero: f64 = 0.0
+    let rates = Step.own_store<Rate>()
+    let kept = rates.get("rate")?.state.value
+    if place == "step" { let _ = Step.run("divide") { zero / zero }? }
+    if place == "state" { let _ = rates.update("change") { mut r => r.value = 1.0 / zero }? }
+    if place == "selection" { let _ = rates.select("pick") { _ => zero / zero }? }
+    if place == "claim" { let _ = rates.take<Rate, f64>("claim") { mut r => { r.value = 1.0 / zero; .Some(1.0) } }? }
+    if place == "nothing" { kept } else { zero / zero }
+}
+
+test "a value that JSON can't store fails the execution, and leaves its store unchanged" {
+    provide { TestWorker, durable_sqlite.Memory, divide.Route } {
+        for (place, key, what) in [
+            ("step", "divide", "Step \"divide\" result"),
+            ("state", "change", "Store state for \"durable.Rate\""),
+            ("selection", "pick", "Step \"pick\" result"),
+            ("claim", "claim", "Store state for \"durable.Rate\""),
+            ("result", RESULT_KEY, "Workflow result"),
+        ] {
+            let id = Executions.trigger(divide.trigger(place))?.execution_id
+            assert dispatch_due(.{})? == 1
+            let e = Executions.poll(id)? ?? fail Infrastructure { message: "gone" }
+            let .Some(.Failed(error)) = e.outcome else { fail Infrastructure { message: "$place ended with another outcome" } }
+            assert error.message == "$what is not a durable value: it can't be read back as its type"
+            assert error.encode() == value_error(key, what).encode()
+            assert Stores.store<Rate>(id).get()?.version == 0
+        }
+        let changed = try Stores.store<Rate>("shared").update { mut r => r.value = r.value / 0.0 }
+        assert changed.is_err()
+        assert Stores.store<Rate>("shared").get()?.state == Rate {}
+    }
+}

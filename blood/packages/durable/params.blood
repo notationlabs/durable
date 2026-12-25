@@ -60,7 +60,9 @@ pub enum Finished {
     Stopped
 }
 
-pub fn returned<T: std.Json>(value: T) -> Finished { .Returned(encode_value(value)) }
+pub fn returned<T: std.Json>(value: T) -> Finished {
+    if durable_text(value) is .Some(text) { .Returned(text.clone()) } else { .Raised(value_error(RESULT_KEY, "Workflow result")) }
+}
 
 pub fn returned_unit(_value: ()) -> Finished { .Returned(UNDEFINED) }
 
