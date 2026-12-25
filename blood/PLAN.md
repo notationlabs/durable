@@ -113,7 +113,7 @@ An area is done when:
 - A step that needs only the lease, because it writes before its record as in TypeScript, uses `Step.prepare(..)?.lease`. `start_target` in `children.blood` is an example.
 - `write_step` removes the waiters of the step when it is done. TypeScript has a table for each kind of wait, and `schema.blood` creates all of them.
 
-The checker needs nothing for a step that depends only on its own record. A step that looks at something outside needs a layer for the checker. The layer asks `ask_call(call, idempotent, outcomes)`, which returns the number of the outcome. The state of such a layer goes into `World` in `world.blood`, so that the checker can go back to it. The layer reads it with `Worlds.world()` and changes it with `Worlds.set_world(..)`. If the state depends on the answer, `Question.leaves` has the state after each outcome. `checked_children.blood` is an example.
+The checker needs nothing for a step that depends only on its own record. A step that looks at something outside needs a layer for the checker. The layer asks `ask_call(call, idempotent, outcomes)`, which returns the number of the outcome. The state of such a layer goes into `World` in `world.blood`, so that the checker can go back to it. The layer reads it with `Worlds.world()` and changes it with `Worlds.set_world(..)`. When a step begins to wait, its layer calls `World.wait(key, waits_for)`, so that the checker knows when another branch ends the wait. If the state depends on the answer, `Question.leaves` has the state after each outcome. `checked_children.blood` is an example.
 
 ### Steps in branches
 
@@ -137,6 +137,8 @@ The checker uses no threads. A point can be in the middle of a delivery. It has 
 
 - After a decision, a call of a losing branch can have been made or not, and the checker tries both. This is how it finds a race that pays twice.
 - After each record in a branch, it also lets the worker stop there. A worker that stops or dies can be gone until a delay in another branch is over, and the checker tries that too.
+- A step in one branch can end a wait in another one, for example with an update of the store or when it settles the same effect. The checker then makes the next delivery at once.
+- The attempts of a wait aren't part of a point. A worker could otherwise stop after each of them forever.
 - A layer of the checker needs no code for branches. `ask_call` works in them. State outside the steps belongs to the point, as for other steps, and changes when a call returns.
 
 These are the points for `all_of` with one call in each branch. The times are from a release build on a busy computer:
@@ -150,6 +152,8 @@ These are the points for `all_of` with one call in each branch. The times are fr
 | 5 | 272 | 1,632 | 4,962 | 22,418 | 28,243 (0.5 s) |
 
 A test of a workflow with a list should use two or three items.
+
+Stores, effects and children in branches need more points, because each of them has more outcomes than a call. `fulfil` in `examples/fulfilment` has a race between a store and a delay, and then an `all` of a child and an effect with three attempts. FULFIL_POINTS
 
 These defaults of `CheckOptions` limit the proof:
 
@@ -170,15 +174,15 @@ These parts are on the keys, tables and records of the TypeScript runtime:
 - `step.all`, `step.race` and `step.dag`, with their decisions, limits, nesting and cancellation, and the checker for them
 - stores, effects and children in branches
 
-Branches, graphs, retention, HTTP and the conformance package aren't. Their files are still in `packages/durable`, but the `unloaded` list in `package.blood` leaves them out of the build. To port a file, take it off that list. The packages, examples and docs code that depend on them have `unloaded: ["<folder>/*"]`, and stay members of the workspace so that `package.lock` remains valid. The paths in `unloaded` start at the root of the workspace.
+Retention, HTTP and the conformance package aren't. Their files are still there, but the `unloaded` list in a `package.blood` leaves them out of the build. To port a file, take it off that list. The paths in `unloaded` start at the root of the workspace.
 
 These parts are still switched off:
 
-- in `packages/durable`: `branch`, `branches`, `drive`, `pruned`, `retention`, and the tests of branches and retention
+- in `packages/durable`: `pruned`, `retention` and `retention_tests`
 - the packages `http` and `conformance`
-- the examples `checkout`, `cloud`, `fulfilment` and `server`
-- the docs code `concurrent_steps`, `step_graphs`, `http_server`, `http_sdk` and `retention`
-- the probes `branches`, `http`, `speed` and `sqlite`
+- the example `server`
+- the docs code `http_server`, `http_sdk` and `retention`
+- the probe `http`
 
 The pages in `docs` still describe the old API, and `docs/check.ts` and the examples in `docs/refused` fail.
 
@@ -274,7 +278,10 @@ These rules differ from TypeScript. An execution can still change language at ea
 - A scene of `state.ts` says what happens before each delivery. A store can change from outside, an effect can be settled, an execution can be cancelled before or during a delivery, a target can be pruned, and a worker can die before or after its write.
 - A child in `state.ts` has an ID and a param that aren't those of its function in Blood. Give the workflows of new kinds of steps such names too.
 - `branches.blood` there has the workflows with branches. They cover `all`, `race` and `dag`, limits, retries and polls in branches, failures, `settle`, nesting, losing branches, repeated keys, a patch in a branch, dead workers, a cancellation at each point with cleanup over several deliveries, and ten changes of the code at four points each.
-- Then a worker of each language runs on the same file at the same time, once with a chain and once with branches.
+- `state_branches.ts` and `state_branches.blood` have stores, effects and children in `all`, `race` and `dag`. The scenes cover waits that win, lose and are over together with a delay, a branch that wakes another one, a failure next to waits, two branches that wait for the same child or the same payment, waits in nested branches with cleanup in each of them, a cancellation before each delivery, and dead workers.
+- **Most of these scenes run whole deliveries, and change the language between them.** With one step in each delivery, an execution with several waits in branches never ends. See [Where the areas meet](#where-the-areas-meet).
+- Blood makes one call at a time in these scenes, because the order of calls that overlap decides how often a wait looks again.
+- Then a worker of each language runs on the same file at the same time, with a chain, with branches, and with a store, a child and a race in branches. In these runs, calls overlap.
 - Each delivery stops after one step, so two languages have to choose the same step first. In TypeScript, that depends on the number of promises around a step. A branch in a test workflow is therefore always a generator.
 - It found that `WorkflowCancelledError` stores `reason` and `source` also when they are `undefined`.
 - Add a workflow there for each kind of step that you port. The file `interop.ts` says how to run it.
@@ -308,17 +315,14 @@ These rules differ from TypeScript. An execution can still change language at ea
 - A `type` alias without a rule, and a function that takes two `mut` borrows of the same builder in nested calls, are refused. Bind the inner call with `let`.
 - `$name` in a text is replaced by the value, and `$$` is a dollar sign. A key such as the one of the result has to be written with four.
 - A `Result` with a unit value that nobody uses compiles without a warning.
+- Blood 0.0.22 refuses to build an `all2` in the `catch` of a function whose `try` has nested branches (`UseUninit`), although `blood check` accepts it. A function of its own for the cleanup works. See `undo_nested` in `probes/interop/state_branches.blood`.
 - `bsqlite` reads the whole table for an `UPDATE` or `DELETE`, unless its condition is the rowid or the primary key of a `WITHOUT ROWID` table.
 
-Other differences from TypeScript, the last ones from the old engine:
+Other differences from TypeScript:
 
 - A deploy can add a param of the type `Option`, which is then `.None` in the executions that are in progress. If the stored params don't fit in another way, an execution that has begun is parked with the code `PARAMS_SCHEMA_CHANGED`. One without steps fails with `InvalidParams`, because it was triggered with the wrong params. `durable.upgrade` reports both. It gives the params of the old workflow to the new one, and not the arguments in the closure.
 - A new duration for a delay doesn't affect a wait that has begun. This is the same as in TypeScript.
-- A race raises `AllBranchesFailed` without the failures of the branches, because generic code can't read them. A branch can catch its own failure and return it. The compiler also asks the workflow to handle the failures of the branches, although a race never ends with one.
-- `all` has no `settle` mode. A branch that catches its failure and returns an `Option` or an enum does the same, with types.
 - Durable runs a workflow with branches again after each result, and not only once per delivery. Code outside steps, such as a log line, runs more often than in TypeScript.
-- A variable that is set in a branch of a race, or in a node of a graph that didn't return, isn't set after the step. In `all` it is, up to the step where the branch stopped, as in TypeScript.
-- When calls wait for a place under `at_once`, earlier branches go first. In TypeScript the call that has waited longest goes first.
 
 ### Effects
 
@@ -365,7 +369,6 @@ What the checker does with effects:
 How another area changes an execution together with its own tables:
 
 - Functions in `schema.blood` that take a `sql.Tx` run in the caller's transaction. Open it with `sql.tx_write`, and call them next to your own statements. Call `write_step` or `load_held` first, because they check the lease.
-- In the old engine, `add_waiter(tx, topic, execution_id, position)` registers a wait, and `wake_waiters(tx, topic, now)` wakes everything that waits for the topic. Choose a topic such as `store:<id>`. The topic `ended_topic(id)` is woken when an execution ends. TypeScript has a table for each kind of waiter instead.
 - Register the wait in the same transaction that looks at what it waits for. The lease model shows that a wake is lost otherwise.
 - `prepare_tables_from` creates the tables of an area.
 
@@ -512,15 +515,15 @@ A cancellation in branches follows the TypeScript docs:
 
 ### Where the areas meet
 
-Only the points about `path` and the last one are about the new engine. The others are about branches in the old one.
-
-- An effect notes in the delivery that it has begun. A workflow with branches runs several times in a delivery, and a later run would otherwise take the effect for one that a dead worker had begun, and look it up.
 - An effect isn't a wait that wins against an elapsed delay. A race between an effect and a delay ends when the delay does, and the operation can still happen.
-- An answer to an effect can come after its race is decided. The wait that the call then records is removed in the same write, so it wakes nothing.
+- **An attempt of an effect isn't made early in a branch.** Another branch can make the execution due before `retry_in_ms` is over. The effect then keeps its time and records nothing. Outside branches, an execution that is due early lost its worker, and the effect tries again at once. TypeScript does both.
+- **An update of a store can wake a wait in a sibling branch.** The execution is then due again at once. In the same delivery, the sibling can also look at the store after the update, and then it needs no other delivery. Both orders are right, so the number of `store-wait` records differs between runs, in both languages.
+- **A decision removes the waiters of the branches that lost.** A payment, a message or a child that ends later doesn't wake the execution. A child that a losing branch started goes on, and a message that a losing `take` has taken is gone.
 - A deadline and a wait in two branches look at the store one after the other. Something that happens between the two looks is missed, as in TypeScript. A wait that is over when the delivery starts wins.
-- **Calls can return at any moment while the workflow is replayed.** Three mistakes in the old engine came from this. In stress runs, healthy executions were parked in up to 23% of the runs of a graph. The checker can't find such mistakes, because it makes one run at a time. In the new engine, only the main run decides, and it looks at a call only between two of its runs. `branches_tests.blood`, `examples/cloud` and `examples/checkout` have stress tests with calls of random length, failed writes, limits and shutdowns. `probes/branches` runs thousands of executions like that with `stress`.
+- **Calls can return at any moment while the workflow is replayed.** Three mistakes in the first version came from this. In stress runs, healthy executions were parked in up to 23% of the runs of a graph. The checker can't find such mistakes, because it makes one run at a time. Now only the main run decides, and it looks at a call only between two of its runs. `branches_tests.blood`, `examples/cloud` and `examples/checkout` have stress tests with calls of random length, failed writes, limits and shutdowns. `probes/branches` runs thousands of executions like that with `stress`.
 - **A run for one call can stop early for a good reason.** Another branch lost the lease or couldn't write, or a decision came first. It counts as a divergence only if the delivery goes on and the run didn't find its call.
 - A wait that ends after the year 292 million is stored with the last time that fits into a signed integer. An overflow would otherwise end the worker, or fail every write of the wait.
+- **An execution with two waits in branches can be handed over forever.** This happens if the time to hand over has passed whenever a delivery begins, for example with a deadline that is too short. A delivery runs at least one step before it stops, and a look at a store or a child counts as that step. The first wait looks again in each delivery, and the second one is never reached. TypeScript does the same with `deadline`, and we keep it. A worker that stops once isn't affected.
 - `path.records` has the records from before the last delivery, and `path.world` has the state after it.
 - A cancellation counts as one more way to go on, so the checker visits more points than before. `examples/expense` has 6 points without cancellations. With them it has 12, because the execution can be cancelled at the start and after each of the 5 records.
 
