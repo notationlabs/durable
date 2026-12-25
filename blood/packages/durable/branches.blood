@@ -288,8 +288,11 @@ pub struct GraphOptions {
 
 /// The nodes of a graph, as they are declared.
 pub struct Graph {
-    priv key: str
     priv ids: Set<str> = Set.new()
+    /// How many nodes are declared so far.
+    priv size: u64 = 0
+    priv enters: Vec<bool>
+    priv is_checked: bool
 }
 
 /// A node of a graph, with what it returned. `Graph.get` reads it.
@@ -317,15 +320,13 @@ pub struct Node<T> {
 /// also those that `build` doesn't use. If a node fails, the others start no more steps, and
 /// the step raises the failure. A replay then enters no node that was declared after the one
 /// that failed, so use nothing that such a node changed.
-///
-/// [[durable.Step.graph_of]] is faster for a graph with hundreds of nodes.
 pub fn Step.graph<R>(
     key: str,
     options: GraphOptions = GraphOptions {},
     build: (mut Graph) -> R from {} fails E,
 ) -> R needs { Step, Branches } fails { E, WorkflowCancelled, Stopped } {
     let entry = Step.open_branches(Request { key: key.clone(), combinator: .Graph, at_once: options.at_once, is_built: true })?
-    let graph = Graph { key: key.clone() }
+    let graph = Graph { enters: entry.enters.clone(), is_checked: entry.is_checked }
     let out = {
         errdefer close_raised()
         if entry.raises is .Cancelled(why) {
@@ -345,6 +346,7 @@ pub fn Graph.node<T>(
     id: str,
     run: () -> T from {} fails E,
 ) -> Node<T> needs { Step } fails { E, Stopped } {
+    if g.skips() { return g.skipped() }
     g.add(id, []) { => .Some(run()?) }?
 }
 
@@ -355,6 +357,7 @@ pub fn Graph.after<D, T>(
     dep: Node<D>,
     run: D -> T from {} fails E,
 ) -> Node<T> needs { Step } fails { E, Stopped } {
+    if g.skips() { return g.skipped() }
     g.add(id, [dep.index]) { =>
         if dep.value is .Some(x) { .Some(run(x)?) } else { .None }
     }?
@@ -368,6 +371,7 @@ pub fn Graph.after2<D, F, T>(
     second: Node<F>,
     run: (D, F) -> T from {} fails E,
 ) -> Node<T> needs { Step } fails { E, Stopped } {
+    if g.skips() { return g.skipped() }
     g.add(id, [first.index, second.index]) { =>
         if first.value is .Some(x) && second.value is .Some(y) { .Some(run(x, y)?) } else { .None }
     }?
@@ -382,6 +386,7 @@ pub fn Graph.after3<D, F, G, T>(
     third: Node<G>,
     run: (D, F, G) -> T from {} fails E,
 ) -> Node<T> needs { Step } fails { E, Stopped } {
+    if g.skips() { return g.skipped() }
     g.add(id, [first.index, second.index, third.index]) { =>
         if first.value is .Some(x) && second.value is .Some(y) && third.value is .Some(z) { .Some(run(x, y, z)?) } else { .None }
     }?
@@ -395,6 +400,7 @@ pub fn Graph.after_all<D: std.Clone, T>(
     deps: Vec<Node<D>>,
     run: Vec<D> -> T from {} fails E,
 ) -> Node<T> needs { Step } fails { E, Stopped } {
+    if g.skips() { return g.skipped() }
     g.add(id, [dep.index for dep in deps]) { =>
         let values: Vec<D> = []
         for dep in deps {
@@ -420,16 +426,28 @@ priv fn Graph.add<T>(
     after: Vec<u64>,
     run: () -> Option<T> from {} fails E,
 ) -> Node<T> needs { Step } fails { E, Stopped } {
-    let index = g.ids.len()
-    check_id(mut g.ids, id)?
+    let index = g.size
+    g.size += 1
+    if !g.is_checked { check_id(mut g.ids, id)? }
     let node: Node<T> = Node { value: .None, index }
-    if Step.add_node(after) {
+    if Step.add_node(index, after) {
         errdefer Step.leave_branch(true)
         node.value = run()?
         Step.leave_branch(false)
     }
     move node
 }
+
+/// Goes past the next node if the run has no use for it. The declarations run again whenever
+/// something in the graph has returned, so with many nodes this has to cost next to nothing.
+priv fn Graph.skips(mut g: Graph) -> bool {
+    let is_skipped = g.is_checked && g.size < g.enters.len() && !g.enters[g.size]
+    if is_skipped { g.size += 1 }
+    is_skipped
+}
+
+/// The node that `skips` went past.
+priv fn Graph.skipped<T>(g: Graph) -> Node<T> { Node { value: .None, index: g.size - 1 } }
 
 priv fn check_id(mut ids: Set<str>, id: str) needs { Step } fails { Stopped } {
     if id.is_empty() {

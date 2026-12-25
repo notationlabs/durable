@@ -195,6 +195,9 @@ priv fn wait_for(tally: std.sync.Mutex<Tally>, count: u64) -> str needs { std.ta
             return "stopped"
         }
     }
+    // An execution is counted before its outcome is recorded, and the end of this function
+    // cancels the tasks that record it.
+    let _ = try std.tasks.sleep(std.time.millis(100))
     ""
 }
 
@@ -384,6 +387,8 @@ priv fn measure_all(dir: str, a: Args) needs { std.tasks.Tasks, std.sys.Fs, std.
         for nodes in [a.nodes, a.nodes * 4] {
             let m = run("$dir/graph-$nodes.db", "graph", graph.params(nodes, 40), 1, 1)?
             say("graph: $nodes nodes in chains of ${nodes / 40}", per_s(nodes, m.run_ms), "nodes/s")
+            let wide = run("$dir/wide-$nodes.db", "graph", graph.params(nodes, nodes / 5), 1, 1)?
+            say("graph: $nodes nodes in chains of 5", per_s(nodes, wide.run_ms), "nodes/s")
         }
     }
 }
