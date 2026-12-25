@@ -86,10 +86,10 @@ export function branchWorkflows({ call, Desk, payment, told, Overdrawn }: Tools)
     /** A branch fails while the others wait, and the workflow cleans up. */
     failsBeside: workflow(async function* (step: any, event: any): Steps {
       const desk = step.store(Desk, { id: "7" });
+      yield* desk.update("open", (draft: any) => void draft.inbox.push("open"));
       try {
         yield* step.all("parts", [
           branch(async function* () {
-            yield* desk.update("open", (draft: any) => void draft.inbox.push("open"));
             yield* step.delay("pause", 300);
             yield* desk.update("refuse", () => {
               throw new Overdrawn(7);
@@ -117,7 +117,7 @@ export function branchWorkflows({ call, Desk, payment, told, Overdrawn }: Tools)
               branch(() =>
                 step.all("deep", [
                   branch(() => undone(step, "work", () => told(step.call("work", work("waits"))))),
-                  branch(() => undone(step, "long", () => step.delay("long", 1_500))),
+                  branch(() => undone(step, "long", () => branch(() => step.delay("long", 1_500)))),
                 ])
               ),
             ])
@@ -130,7 +130,7 @@ export function branchWorkflows({ call, Desk, payment, told, Overdrawn }: Tools)
         if (err instanceof WorkflowCancelledError) {
           yield* step.all("undo", [
             branch(() => desk.update("undo-desk", (draft: any) => void draft.inbox.push("undone"))),
-            branch(() => step.start("undo-work", work("ok"), { detached: true })),
+            branch(() => step.start("undo-child", work("ok"), { detached: true })),
           ]);
         }
         throw err;
@@ -146,8 +146,8 @@ export function branchWorkflows({ call, Desk, payment, told, Overdrawn }: Tools)
           step.race("ways", [
             branch(() => desk.when("approved", (state: any) => state.approved)),
             branch(() => told(step.join("done", executionId))),
-            branch(() => payment(step, "pay", "7", event.params.script)),
             branch(() => step.delay("ten", event.params.patience)),
+            branch(() => payment(step, "pay", "7", event.params.script)),
           ])
         );
       });
@@ -171,17 +171,20 @@ export function branchWorkflows({ call, Desk, payment, told, Overdrawn }: Tools)
     /** Workers of both languages run it at the same time. */
     sharesState: workflow(async function* (step: any): Steps {
       const desk = step.store(Desk);
-      const [, item, child, first] = yield* step.all("all", [
+      const who = yield* step.run("who-1", () => "t");
+      const [second, item, child, first] = yield* step.all("all", [
         branch(async function* () {
           yield* step.delay("pause", 15);
           yield* desk.update("push", (draft: any) => void draft.inbox.push("x"));
+          return yield* step.run("who-2", () => "t");
         }),
         branch(() => desk.take("take", (state: any) => state.inbox[0], (draft: any) => void draft.inbox.shift())),
         branch(() => told(step.call("work", work("ok")))),
         branch(() => step.race("race", [branch(() => step.delay("short", 10)), branch(() => desk.when("never", (state: any) => state.approved))])),
       ]);
       const { state, version } = yield* desk.get("last");
-      return `${item} ${child} ${first.index} ${state.inbox.length} ${version}`;
+      const last = yield* step.run("who-3", () => "t");
+      return `${who}${second}${last} ${item} ${child} ${first.index} ${state.inbox.length} ${version}`;
     }),
   };
 }
@@ -244,14 +247,14 @@ export function branchScenes(START: number): any[] {
           : [
               {
                 name: `a worker dies in delivery ${n} of a race with a ${kind}`,
-                starts: one("lastWaits", { kind, script: "nuo" }),
+                starts: one("lastWaits", { kind, script: "uuno" }),
                 before: { [n]: [{ dies: true }] },
                 ends: "completed",
               },
             ]),
         {
           name: `a cancellation before delivery ${n} of a race with a ${kind}`,
-          starts: one("lastWaits", { kind, script: "uuo" }),
+          starts: one("lastWaits", { kind, script: "uus" }),
           before: { [n]: [{ cancel: "x" }] },
           ends: "cancelled",
         },
@@ -280,39 +283,39 @@ export function branchScenes(START: number): any[] {
       ends: "closed",
     }),
     ...[START + 400, START + 9_000].flatMap((deadline) =>
-      ["o", "uuo"].flatMap((script) =>
+      ["o", "uus"].flatMap((script) =>
         whole({ name: `nested waits until ${deadline - START} with a payment ${script}`, starts: one("nested", { deadline, script }), ends: "completed" })
       )
     ),
     whole({
       name: "a nested wait that a store ends",
-      starts: one("nested", { deadline: START + 9_000, script: "uuo" }),
+      starts: one("nested", { deadline: START + 9_000, script: "uus" }),
       before: { 1: [approve] },
       ends: "0 ann ch-7",
     }),
     ...[0, 1, 2, 3, 4, 5, 6].flatMap((n) =>
       whole({
         name: `a cancellation before delivery ${n} of nested waits`,
-        starts: one("nested", { deadline: START + 4_000, script: "uuuuo" }),
+        starts: one("nested", { deadline: START + 4_000, script: "uuuus" }),
         before: { [n]: [{ cancel: "x" }] },
         ends: "cancelled",
       })
     ),
     whole({
       name: "a cancellation when a nested wait is over",
-      starts: one("nested", { deadline: START + 9_000, script: "uuuuo" }),
+      starts: one("nested", { deadline: START + 9_000, script: "uuuus" }),
       before: { 1: [approve, { cancel: "x" }] },
       ends: "cancelled",
     }),
     whole({
       name: "a cancellation when all nested waits are over",
-      starts: one("nested", { deadline: START + 9_000, script: "uuuuo" }),
+      starts: one("nested", { deadline: START + 9_000, script: "uuuus" }),
       before: { 2: [approve, { settles: "7", paid: "7" }, passes(5_000), { cancel: "x" }] },
       ends: "cancelled",
     }),
     whole({ name: "a graph in which a child ends first", starts: one("news", { script: "uuuuuu", patience: 3_000 }), ends: "1 waits 951" }),
-    whole({ name: "a graph in which a delay ends first", starts: one("news", { script: "uuuuuu", patience: 200 }), ends: "3 undefined" }),
-    whole({ name: "a graph in which a payment ends first", starts: one("news", { script: "o", patience: 200 }), ends: "2 ch-7" }),
+    whole({ name: "a graph in which a delay ends first", starts: one("news", { script: "uuuuuu", patience: 200 }), ends: "2 undefined" }),
+    whole({ name: "a graph in which a payment ends first", starts: one("news", { script: "o", patience: 200 }), ends: "3 ch-7" }),
     whole({
       name: "a graph in which a store ends first",
       starts: one("news", { script: "uuuuuu", patience: 3_000 }),

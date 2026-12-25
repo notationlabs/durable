@@ -11,6 +11,8 @@ namespace interop.state
 //     store DB NOW WHAT ID ARG    changes a store from outside
 //     begin DB NOW ORDER AMOUNT   records a payment that isn't made
 //     settle DB NOW ORDER PAID    settles a payment
+//     work DB MS                  delivers what is due for some time, next to a worker of
+//                                 TypeScript, with several calls at the same time
 
 /// Asks a delivery to stop after its first step.
 layer StopsIf(asks: bool): durable.Shutdown {
@@ -20,7 +22,8 @@ layer StopsIf(asks: bool): durable.Shutdown {
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, log.Stderr(.{}) } {
-        try { run(std.os.args())?; 0 } catch {
+        let args = std.os.args()
+        try { if args[0] == "work" { work_for(args[1], std.num.parse_u64(args[2]) ?? 0)? } else { run(args)? }; 0 } catch {
             durable.Infrastructure { message } => interop.report(message),
             durable.TriggerError { message, .. } => interop.report(message),
             durable.ExecutionPruned { .. } => interop.report("pruned"),
@@ -60,6 +63,26 @@ fn run(args: Vec<str>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.s
     }
 }
 
+fn work_for(path: str, ms: u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { durable.Infrastructure } {
+    provide {
+        durable_sqlite.File(path, .{}),
+        durable.Clock.System,
+        durable.Stored,
+        durable.StoreSteps.Stored,
+        durable.Children.Stored,
+        durable.Step.Live,
+        durable.Branches.Live,
+        durable.Router.Empty,
+        shares_state.Route,
+        work.Route,
+    } {
+        for _ in 0..ms / 2 {
+            let _ = durable.dispatch_due(.{ concurrency: 2 })?
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+    }
+}
+
 fn deliver(calls: str, is_whole: bool, claimed: durable.Claimed) needs { std.tasks.Tasks, durable_db.Connection, durable.Clock, durable.Leases, durable.Heap, durable.EffectSteps, durable.Children, std.sys.Fs, std.sys.Random } fails { durable.Infrastructure } {
     provide {
         interop.World.File(calls),
@@ -82,7 +105,9 @@ fn deliver(calls: str, is_whole: bool, claimed: durable.Claimed) needs { std.tas
         family.Route,
         joins.Route,
         cleans.Route,
-        durable.Branches.Live,
+        // The rows depend on which branch is first at a store, and TypeScript also starts the
+        // calls in their order. "Two workers at once" has calls that overlap.
+        durable.Branches.Limited(1),
         first_of.Route,
         last_waits.Route,
         together.Route,
