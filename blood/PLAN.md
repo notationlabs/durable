@@ -446,31 +446,31 @@ let dispatcher = durable.Dispatcher.new(.{
 
 ### Speed
 
-`probes/speed` measures the runtime on a file, with calls that do nothing. `probes/speed/compare.ts` measures the TypeScript version in the same way, in one Bun process. The table has the median and the range of four runs on a shared Mac, with a load average between 16 and 69. For 3,200 nodes the load rose to about 110 or more in the last round. "Old" means that the file already has 5,000 finished executions. One run of the long workflow in TypeScript had no second delivery, so that row has three.
+`probes/speed` measures the runtime on a file, with calls that do nothing. `probes/speed/compare.ts` measures the TypeScript version in the same way, in one Bun process. The table has the median and the range of four runs on a shared Mac, in turns, with a load average between 5 and 12. "Old" means that the file already has 5,000 finished executions.
 
-| Scenario | Before | Now | TypeScript |
-| :--- | :--- | :--- | :--- |
-| Steps per second, one after another, new file | 571 (454–813) | 555 (177–1,369) | 2,184 (1,378–4,009) |
-| Steps per second in a workflow of 2,000 | 747 (650–945) | 946 (842–1,346) | 5,156 (3,025–6,830) |
-| Replay of 2,000 steps | 12 ms | 11 ms | 57 ms |
-| Executions of one step per second, 10 at a time, new file | 236 (191–244) | 292 (175–333) | 756 (635–1,016) |
-| The same, old file | 167 (155–187) | 306 (230–366) | 639 (167–1,299) |
-| The same with 4 connections, old file | 14 (11–18) | 148 (132–162) | |
-| Store updates per second, old file | 79 (72–98) | 866 (764–1,093) | 1,658 (109–2,299) |
-| Effects per second, old file | 135 (129–188) | 341 (193–501) | 1,665 (64–2,464) |
-| Nodes per second in a graph of 800 | 336 (299–351) | 595 (538–1,242) | 3,200 (1,630–6,532) |
-| Nodes per second in a graph of 3,200 | 105 (101–108) | 206 (83–274) | 1,583 (226–2,537) |
+| Scenario | Blood | TypeScript |
+| :--- | :--- | :--- |
+| Steps per second, one after another, new file | 1,307 (804–2,715) | 8,504 (8,278–8,855) |
+| Steps per second in a workflow of 2,000 | 3,052 (1,580–3,175) | 12,080 (11,144–12,116) |
+| Replay of 2,000 steps | 3 ms | 19 ms |
+| Executions of one step per second, 10 at a time, new file | 625 (176–657) | 2,073 (1,654–2,095) |
+| The same, old file | 641 (630–654) | 2,095 (1,879–2,148) |
+| The same with 4 connections, old file | 330 (310–452) | |
+| Store updates per second, old file | 2,213 (2,085–2,309) | 3,760 (3,379–4,019) |
+| Effects per second, old file | 1,065 (964–1,134) | 4,019 (3,567–4,062) |
+| Nodes per second in a graph of 800 | 1,335 (1,291–1,591) | 11,370 (10,705–11,655) |
+| Nodes per second in a graph of 3,200 | 309 (296–319) | 11,711 (11,054–11,822) |
 
-- **Only large differences mean something.** The time of one commit varied between 0.6 and 5 ms. With one worker on a new file, the clock shows no difference between before and now. The program executes between 3% and 45% fewer instructions there.
-- **The two versions don't flush a commit in the same way on macOS.** Both have `synchronous = FULL`. SQLite calls `fsync`, which took 0.3 to 0.7 ms here, and `bsqlite` uses `F_BARRIERFSYNC`, which took about 1.1 ms. In one run with `F_FULLFSYNC`, which took 5 to 7 ms on its own, TypeScript made 463 steps per second in the chain and 667 in the long workflow. We haven't measured on Linux.
-- **The commits limit the speed now.** An execution with one step has a commit for its claim, one for the step and one for its end, and a file has one writer at a time. Several steps or claims in one commit would help most.
+- **The two versions don't flush a commit in the same way on macOS.** Both have `synchronous = FULL`. SQLite calls `fsync`, and `bsqlite` uses `F_BARRIERFSYNC`. One row in a transaction took less than 0.1 ms with SQLite, and between 0.2 and 0.7 ms with `bsqlite`. A large part of the difference in the table comes from this. We haven't measured on Linux.
+- **`Step.graph` slows down with the number of nodes, and TypeScript doesn't.** It runs the function that declares the nodes again for each node that begins to wait. Use `graph_of` for hundreds of nodes.
+- **The commits limit the speed of steps.** An execution with one step has a commit for its claim, one for the step and one for its end, and a file has one writer at a time. Several steps or claims in one commit would help most.
 - **Tasks of one process should share one `durable_sqlite.File`.** Provide it once, outside `durable.work`. In ten comparisons with 4 workers, a shared connection ran about 970 executions per second and separate ones about 590. With a connection each, they wait for each other in `bsqlite`, which sleeps between 0.5 and 10 ms before it tries again.
-- **`bsqlite` checked the whole file after each commit of another connection.** With several connections, each write therefore took longer as the file grew. `durable_sqlite` now lets `open_rw` check the file once, and then uses `open_rw_trusted`, which doesn't check it again. Damage that happens to the file while a program runs is found later than before, or not at all. `synchronous` and the journal are the same. `probes/sqlite/stress.sh` and `examples/worker/kill.sh` found no lost write.
+- **`bsqlite` checked the whole file after each commit of another connection.** With several connections, each write therefore took longer as the file grew. `durable_sqlite` now lets `open_rw` check the file once, and then uses `open_rw_trusted`, which doesn't check it again. Damage that happens to the file while a program runs is found later than before, or not at all. `synchronous` and the journal are the same. `probes/sqlite/stress.sh` and `examples/worker/kill.sh` found no lost write. `stress.sh` ran again with the new tables, with 8 rounds and 13 killed workers.
 - **An `UPDATE` or `DELETE` finds its rows with a `SELECT` first**, because `bsqlite` uses an index only for a `SELECT`. In a table of 20,000 rows, deleting by an indexed column took 53 ms, and by rowid less than 0.1 ms.
 - `bsqlite` doesn't use an index that has a `WHERE`. It also sorts every match for `ORDER BY a, b LIMIT n`, even if an index on `a` gives the same order.
 - **A write that waits for another process blocks the reads of its program too**, because it keeps the shared connection for up to `busy_ms`. In a test, a read waited 1.3 s behind it. We keep the shared connection, because it is faster, and the transactions of Durable are short.
 - `durable_sqlite` keeps 64 prepared statements for a connection. `bsqlite` prepares them again when the tables change.
-- **A call in a graph replays only the nodes that it depends on**, and the main run enters only the branches with news. `probes/branches` measures this on steps in memory with calls that do nothing, in a release build on a busy computer. For 3,200 branches, `all_of` takes 0.2 s, `graph_of` 1.2 s, and a replay of the finished graph 4 ms. `graph` takes 0.6 s for 800 nodes, and four times as long for twice as many. The rows for graphs in the table are from the old engine.
+- **A call in a graph replays only the nodes that it depends on**, and the main run enters only the branches with news. `probes/branches` measures this on steps in memory with calls that do nothing, in a release build. For 3,200 branches, `all_of` takes 0.2 s and `graph_of` 1.0 s. `graph` takes 0.7 s for 800 nodes, and four times as long for twice as many.
 
 ### Cancellation
 
