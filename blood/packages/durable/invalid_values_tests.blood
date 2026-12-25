@@ -240,6 +240,6 @@ test "a workflow that raises the cancellation itself is cancelled only if somebo
         let _ = Executions.cancel("asked", .{ reason: .Some("abandoned") })?
         let _ = dispatch_due(.{})?
         assert outcome_now("asked")? == "cancelled abandoned"
-        assert outcome_now("not")?.starts_with("failed WorkflowCancelledError")
+        assert outcome_now("not")?.contains("Execution was cancelled: own")
     }
 }

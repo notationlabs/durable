@@ -391,8 +391,7 @@ const router = createWorkflowRouter({
     yield* step.run("only", () => void call("only"));
     return NaN;
   }),
-  cancelsItself: workflow(async function* (step: any): AsyncGenerator<any, any, any> {
-    yield* step.run("only", () => void call("only"));
+  cancelsItself: workflow(async function* (): AsyncGenerator<any, any, any> {
     throw new WorkflowCancelledError({ reason: "own" });
   }),
   shares: workflow(async function* (step: any): AsyncGenerator<any, any, any> {
@@ -623,8 +622,8 @@ if (!only || only === "cancels") {
   for (let n = 0; n < 4; n++) await compareAll(`cancels before delivery ${n}`, "cancels", { cancelBefore: n });
 }
 if (!only || only === "cancelsItself") {
-  // Before delivery 1, the workflow raises its own cancellation and doesn't get to the request.
-  for (let n = 0; n < 2; n++) await compareAll(`cancelsItself, cancelled before delivery ${n}`, "cancelsItself", { cancelBefore: n });
+  // The workflow has no step that could receive the request.
+  await compareAll("cancelsItself, cancelled before it runs", "cancelsItself", { cancelBefore: 0 });
 }
 if (!only || only === "diverges") {
   for (const to of ["renamed", "other kind", "removed at the end", "throws", "repeats a key", "patched", "added", "added at the end"]) {

@@ -56,7 +56,7 @@ pub enum Finished {
     /// The value is in the form of a record.
     Returned(str)
     Raised(Thrown)
-    Cancelled
+    Cancelled(WorkflowCancelled)
     Stopped
 }
 
@@ -66,7 +66,7 @@ pub fn returned_unit(_value: ()) -> Finished { .Returned(UNDEFINED) }
 
 pub fn raised<F: Failure>(failure: F) -> Finished { .Raised(failure.to_thrown()) }
 
-pub fn received_cancellation() -> Finished { .Cancelled }
+pub fn received_cancellation(cancellation: WorkflowCancelled) -> Finished { .Cancelled(cancellation.clone()) }
 
 pub fn was_stopped() -> Finished { .Stopped }
 
@@ -76,7 +76,7 @@ pub fn conclude(finished: Finished) -> RunOutcome needs { Step } fails { LeaseLo
     // TypeScript, the execution is then cancelled if somebody has asked for that.
     let failure: Option<Thrown> = match finished {
         .Raised(error) => .Some(error.clone()),
-        .Cancelled => .Some(cancelled_thrown(Step.requested_cancellation())),
+        .Cancelled(raised) => .Some(cancelled_error_of(raised.reason, raised.source)),
         _ => .None,
     }
     let ending = Step.finish(failure)
@@ -92,10 +92,10 @@ pub fn conclude(finished: Finished) -> RunOutcome needs { Step } fails { LeaseLo
         .Ran => match finished {
             .Returned(value) => if invalid_result(value) is .Some(error) { .Failed(error.clone()) } else { .Completed(value.clone()) },
             .Raised(error) => .Failed(error.clone()),
-            .Cancelled => if Step.requested_cancellation() is .Some(c) {
+            .Cancelled(raised) => if Step.requested_cancellation() is .Some(c) {
                 .Cancelled { reason: c.reason.clone(), source: c.source.clone() }
             } else {
-                .Failed(cancelled_thrown(.None))
+                .Failed(cancelled_error_of(raised.reason, raised.source))
             },
             .Stopped => .Failed(Thrown.new("Error", RAISED_STOPPED)),
         },

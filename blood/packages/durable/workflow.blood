@@ -27,7 +27,7 @@ pub fn end_failed<R, F: Failure>(failure: F) -> End<R> { .Failed(failure.to_thro
 
 pub fn end_stopped<R>() -> End<R> { .Stopped }
 
-pub fn end_cancelled<R>() -> End<R> { .Cancelled }
+pub fn end_cancelled<R>(_cancellation: WorkflowCancelled) -> End<R> { .Cancelled }
 
 /// Marks a function as a workflow. Its body runs again from the start in each delivery, and
 /// the steps in it return what they have recorded:
@@ -265,7 +265,7 @@ priv fn workflow_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
             ends.push(std.meta.arm(mut b, pat, generic_call(s, mut b, "durable.end_failed", [ret, ty], [value])?))
         }
     }
-    let ending = Endings { cancelled: generic_call(s, mut b, "durable.end_cancelled", [ret], [])?, stopped: generic_call(s, mut b, "durable.end_stopped", [ret], [])? }
+    let ending = Endings { cancelled: "durable.end_cancelled", stopped: "durable.end_stopped", types: [ret] }
     add_endings(s, mut b, mut ends, sig, shape, ending)?
     run = caught(mut b, run, ends)
     let object = params_object(s, mut b, shape)?
@@ -294,7 +294,7 @@ priv fn workflow_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
             arms.push(std.meta.arm(mut b, pat, generic_call(s, mut b, "durable.raised", [ty], [value])?))
         }
     }
-    let left = Endings { cancelled: generic_call(s, mut b, "durable.received_cancellation", [], [])?, stopped: generic_call(s, mut b, "durable.was_stopped", [], [])? }
+    let left = Endings { cancelled: "durable.received_cancellation", stopped: "durable.was_stopped", types: [] }
     add_endings(s, mut b, mut arms, sig, shape, left)?
     finished = caught(mut b, finished, arms)
     let started = generic_call(s, mut b, "durable.start", [], [delivery, version])?
@@ -405,10 +405,12 @@ priv fn work_call(
     if sig.fails.is_empty() { call } else { propagate(mut b, call) }
 }
 
-/// What the two endings of Durable itself turn into.
+/// The functions for the two endings of Durable itself.
 priv struct Endings {
-    cancelled: std.meta.Expr
-    stopped: std.meta.Expr
+    /// It gets the `WorkflowCancelled`.
+    cancelled: str
+    stopped: str
+    types: Vec<std.meta.Ty>
 }
 
 priv fn add_endings(
@@ -421,14 +423,15 @@ priv fn add_endings(
 ) fails { std.meta.Refused } {
     let cancelled = std.meta.declared_use(s, "durable.WorkflowCancelled")?
     if sig.fails.any({ f => std.meta.def_info(s, f).path == "durable.WorkflowCancelled" }) {
-        let pat = std.meta.push_pat(mut b, .Struct { ty: cancelled, fields: [] })
-        arms.push(std.meta.arm(mut b, pat, endings.cancelled))
+        for (pat, value) in failure_patterns(s, mut b, cancelled)? {
+            arms.push(std.meta.arm(mut b, pat, generic_call(s, mut b, endings.cancelled, endings.types, [value])?))
+        }
     }
     // Reading the params raises it too.
     if !shape.params.is_empty() || sig.fails.any({ f => std.meta.def_info(s, f).path == "durable.Stopped" }) {
         let stopped = std.meta.declared_use(s, "durable.Stopped")?
         let pat = std.meta.push_pat(mut b, .Struct { ty: stopped, fields: [] })
-        arms.push(std.meta.arm(mut b, pat, endings.stopped))
+        arms.push(std.meta.arm(mut b, pat, generic_call(s, mut b, endings.stopped, endings.types, [])?))
     }
 }
 

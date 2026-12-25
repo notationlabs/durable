@@ -150,9 +150,9 @@ JSON has no text for some values, although their type has `std.Json`:
 
 A step with such a result records the failure `durable.InvalidValue` instead, and does not run again. Its `code` is `INVALID_STEP_VALUE`, and its `message` says which part of the value is wrong. The failure ends the execution, unless the workflow handles it with `try_run`:
 
-```blood
-let mean = durable.Step.try_run("mean", durable.InvalidValue.raise) { .Ok(total / count) } catch {
-    durable.InvalidValue { message, .. } => return .NoMean(message),
+```blood [rate_product.blood]
+let rating = durable.Step.try_run("average", durable.InvalidValue.raise) { .Ok(stars / reviews) } catch {
+    durable.InvalidValue { .. } => return "No reviews yet",
     _ => ?,
 }
 ```

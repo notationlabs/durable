@@ -126,6 +126,7 @@ fn deliver(calls: str, is_whole: bool, claimed: durable.Claimed) needs { std.tas
         durable.Step.HandsOver,
         durable.Router.Empty,
         tour.Route,
+        unrecordable.Route,
         approval.Route,
         timed.Route,
         takes.Route,
