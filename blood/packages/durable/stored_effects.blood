@@ -144,7 +144,7 @@ priv fn begin_effect(request: StoredRequest) -> EffectBegun needs { sql.Db } fai
     } catch { e => fail storage_failed(e) }
 }
 
-@derive(sql.Row)
+@derive(Copy, sql.Row)
 priv struct LeaseCheckRow {
     lease_token: u64
     lease_expires_at: Option<StoredMs>

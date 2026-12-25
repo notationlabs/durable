@@ -535,7 +535,7 @@ pub fn save_renewed_at(tx: sql.Tx, rowid: u64, e: ExecutionState) needs { sql.Db
     let _ = tx.exec(sql"UPDATE executions SET lease_expires_at = ${e.lease_expires_at}, next_claim_at = ${e.next_claim_at()} WHERE rowid = $rowid")?
 }
 
-@derive(sql.Row)
+@derive(Copy, sql.Row)
 pub struct LeaseStepRow {
     pub row: u64
     pub lease_token: u64
