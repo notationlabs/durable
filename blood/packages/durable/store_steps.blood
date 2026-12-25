@@ -1,37 +1,49 @@
 namespace durable
 
-// Stores in a workflow. Each operation is a step, so a replay gets the recorded
-// result and doesn't look at the store.
+// Stores in a workflow. Each operation is a step, so a replay gets the recorded result and
+// doesn't look at the store. The kinds, the results and the order of the checks are those
+// of `createWorkflowStore` in packages/sdk/src/internal/step-runner.ts.
 //
-// An operation reads the store, runs the closure on a copy, and then stores the
-// change and the step record in one write. The write is refused if the store has
-// changed since it was read, and the operation then starts again. So an operation
-// takes effect once, and a change can't fall between a look at the store and the
-// registration of the wait.
+// An operation reads the store, runs the closure on a copy, and then stores the change and
+// the step record in one write. The write is refused if the store has changed since it was
+// read, and the operation then starts again. So an operation takes effect once, and a
+// change can't fall between a look at the store and the registration of the wait.
+//
+// TypeScript makes two writes, and leaves a receipt with the first one: the result of the
+// step, in `store_applied_steps`. If its worker dies between them, the next delivery takes
+// the result from the receipt. So an operation here looks for a receipt before it changes
+// anything, and leaves one too, so that the tables are the same.
 
 /// The stores as a step uses them. A workflow that calls `Step.store` lists it in
 /// `needs`.
 pub shareable service StoreSteps {
     /// `.None` if there is no such store yet.
-    fn read(key: StoreKey) -> Option<StoredState> fails { Stopped, Infrastructure }
-    /// Makes the store with this state, and answers with it. If another caller was
-    /// first, it answers with the state of that one.
-    fn create(key: StoreKey, state: str) -> StoredState fails { Stopped, Infrastructure }
-    /// Changes the store and stores the attempt, in one write. Answers `false` and
-    /// does neither if the store isn't as it was in `seen`. If that is a
-    /// `StoredState.missing`, the write makes the store first. An attempt that is stored
-    /// already doesn't change the store again.
-    fn write(attempt: Attempt, key: StoreKey, seen: StoredState, change: StoreChange) -> bool fails { Stopped, LeaseLost, Infrastructure }
+    fn read(key: StoreKey) -> Option<StoredState> fails { Infrastructure }
+    /// An ID for a store that is about to be made.
+    fn new_instance() -> str fails { Infrastructure }
+    /// Makes the store as `first` says, and answers with it. If another caller was
+    /// first, it answers with the store of that one.
+    fn create(key: StoreKey, first: StoredState) -> StoredState fails { Infrastructure }
+    /// The result of a step that has changed the store, but has no record.
+    fn receipt(key: StoreKey, execution_id: str, step_key: str) -> Option<str> fails { Infrastructure }
+    /// Changes the store and stores the record of the step, in one write. Answers `false`
+    /// and does neither if the store isn't as it was in `seen`. If that is missing, the
+    /// write makes the store first. An attempt that is stored already doesn't change the
+    /// store again.
+    fn write(step: StepWrite, workflow_id: str, key: StoreKey, seen: StoredState, change: StoreChange, receipt: Option<str>) -> bool fails { LeaseLost, Infrastructure }
 }
 
 /// The state of a store no longer fits its type.
 pub const STORE_SCHEMA_CHANGED: str = "STORE_SCHEMA_CHANGED"
 
-/// A store as a workflow uses it.
+/// A store as a workflow uses it. Each operation is a step with a key.
 ///
 /// The closures that it takes can run more than once, when something else changes the
 /// store at the same time. Only the last run counts. They should use nothing but
 /// their argument and the values of the workflow.
+///
+/// An operation whose name starts with `try_` takes a closure that can fail, like
+/// [[durable.Step.try_run]]. The store then stays as it was, and the failure is recorded.
 pub struct WorkflowStore<T> {
     priv key: StoreKey
 }
@@ -40,7 +52,7 @@ pub struct WorkflowStore<T> {
 ///
 /// ```blood
 /// let approval = durable.Step.store<Approval>(expense)
-/// approval.when { a => a.approved }?
+/// approval.when("approved") { a => a.approved }?
 /// ```
 pub fn Step.store<T: Store>(id: str) -> WorkflowStore<T> {
     WorkflowStore { key: store_key<T>(id) }
@@ -51,37 +63,93 @@ pub fn Step.own_store<T: Store>() -> WorkflowStore<T> needs { Step } {
     WorkflowStore { key: store_key<T>(Step.event().execution_id) }
 }
 
-priv fn begin_store(key: StoreKey, op: str) -> Begun needs { Step } fails { Stopped } {
-    Step.begin("store", "$op ${key.name} ${std.json.encode(key.id)}")?
+/// When a wait gives up.
+@derive(Copy, Eq, std.Show)
+pub enum Deadline {
+    /// A number of milliseconds from the first delivery that waits.
+    After(u64)
+    /// Milliseconds since the epoch.
+    At(u64)
+}
+
+/// The deadline at the time `now`. It is at most the largest time that TypeScript can read.
+pub fn Deadline.time(d: Deadline, now: u64) -> u64 {
+    match d {
+        .At(at) => std.num.min(at, MAX_SAFE),
+        .After(ms) => if ms >= MAX_SAFE || now + ms > MAX_SAFE { MAX_SAFE } else { now + ms },
+    }
+}
+
+/// The failure of something that can't fail, such as an effect that never declines. Nothing
+/// can make one, and no record has it.
+@derive(Eq)
+pub struct NoFailure {
+    priv sealed: ()
+}
+
+impl Sample for NoFailure {
+    fn sample(_i: u64) -> Option<Self> { .None }
+}
+
+impl Failure for NoFailure {
+    fn to_thrown(_e: NoFailure) -> Thrown { Thrown.new("Error", "") }
+    fn from_thrown(_thrown: Thrown) -> Option<NoFailure> { .None }
+    fn retry(_e: NoFailure) -> Option<Retry> { .None }
+}
+
+priv fn never_failed<T>(move result: Result<T, NoFailure>) -> T fails { Stopped } {
+    match move result {
+        .Ok(value) => move value,
+        .Err(_) => fail Stopped {},
+    }
+}
+
+priv fn raise_failure<T, F: Failure>(
+    key: str,
+    raise: (move F) -> () fails E,
+    move result: Result<T, F>,
+) -> T needs { Step } fails { Stopped, E } {
+    let failure: F = match move result {
+        .Ok(value) => return move value,
+        .Err(failure) => move failure,
+    }
+    raise(move failure)?
+    never_raised<T>(key)?
+}
+
+/// Ends the delivery without an outcome if the storage failed.
+priv fn expect_storage<T>(move result: Result<T, Infrastructure>) -> T needs { Step } fails { Stopped } {
+    match move result {
+        .Ok(value) => move value,
+        .Err(e) => {
+            Step.wrote(.Some(.Aborted(e.message.clone())))?
+            fail Stopped {}
+        },
+    }
 }
 
 /// Reads a store, and makes it if there is none. If the caller is about to change it,
 /// the write of the change makes it instead.
 priv fn read_or_create<T: Store + std.Json>(key: StoreKey, to_change: bool = false) -> StoredState needs { StoreSteps, Step } fails { Stopped } {
-    try {
-        if StoreSteps.read(key)? is .Some(found) {
-            return found.clone()
-        }
-        let first: T = Store.initial(key.id)
-        if to_change {
-            return StoredState.missing(std.json.encode(first))
-        }
-        StoreSteps.create(key, std.json.encode(first))?
-    } catch {
-        Infrastructure { message } => {
-            Step.abort(message)?
-            fail Stopped.Waiting
-        },
-        Stopped.Waiting => fail Stopped.Waiting,
-        Stopped.Cancelled => fail Stopped.Cancelled,
+    let found = expect_storage(try StoreSteps.read(key))?
+    if found is .Some(stored) {
+        return stored.clone()
     }
+    let initial: T = Store.initial(key.id)
+    let instance = expect_storage(try StoreSteps.new_instance())?
+    let first = StoredState { state: encode_value(initial), instance, version: 0, is_missing: true }
+    if to_change { first } else { expect_storage(try StoreSteps.create(key, first))? }
 }
 
-priv fn fit_state<T: std.Json>(key: StoreKey, found: StoredState) -> T needs { Step } fails { Stopped } {
-    try { std.json.decode<T>(found.state)? } catch {
+priv fn read_receipt(key: StoreKey, step: OpenStep) -> Option<str> needs { StoreSteps, Step } fails { Stopped } {
+    expect_storage(try StoreSteps.receipt(key, Step.event().execution_id, step.key))?
+}
+
+priv fn fit_state<T: std.Json>(key: StoreKey, step: OpenStep, state: str) -> T needs { Step } fails { Stopped } {
+    try { decode_value<T>(state)? } catch {
         std.json.Bad { .. } => {
-            Step.diverge(STORE_SCHEMA_CHANGED, "The state of store ${key.name} ${std.json.encode(key.id)} doesn't fit its type any more")?
-            fail Stopped.Waiting
+            Step.diverge(STORE_SCHEMA_CHANGED, .Some(step.key.clone()), "The state of store ${key.name} ${std.json.encode(key.id)} doesn't fit its type any more: ${shortened(state)}")?
+            fail Stopped {}
         },
     }
 }
@@ -90,255 +158,439 @@ priv fn fit_state<T: std.Json>(key: StoreKey, found: StoredState) -> T needs { S
 priv fn write_with_step(
     step: OpenStep,
     done: bool,
-    result: str,
-    wake_at: Option<u64>,
+    response: str,
     key: StoreKey,
     seen: StoredState,
     change: StoreChange,
+    receipt: Option<str> = .None,
 ) -> bool needs { StoreSteps, Step } fails { Stopped } {
-    let attempt = Step.attempt(step, done, result, wake_at)?
-    let written = try { StoreSteps.write(attempt, key, seen, change)? } catch {
-        LeaseLost {} => {
-            Step.lose()?
-            false
-        },
-        Infrastructure { message } => {
-            Step.abort(message)?
-            false
-        },
-        Stopped.Waiting => fail Stopped.Waiting,
-        Stopped.Cancelled => fail Stopped.Cancelled,
+    let write = Step.prepare(step, done, response)?
+    let problem: Option<Ending> = try {
+        if !StoreSteps.write(write, Step.event().workflow_id, key, seen, change, receipt)? {
+            return false
+        }
+        .None
+    } catch {
+        LeaseLost {} => .Some(.Lost),
+        Infrastructure { message } => .Some(.Aborted(message)),
     }
-    if written {
-        Step.stored(attempt)
-    }
-    written
+    Step.wrote(problem)?
+    true
 }
 
-/// The state now. A later call in the workflow can see a newer one.
-pub fn WorkflowStore.get<T: Store + std.Json>(s: WorkflowStore<T>) -> Snapshot<T> needs { StoreSteps, Step } fails { Stopped } {
-    let record = match begin_store(s.key, "get")? {
-        .Settled(record) => record.clone(),
+/// What the record of a step says, whose closure can fail with `F`.
+priv fn recorded_text<F: Failure>(key: str, response: Response) -> Result<str, F> needs { Step } fails { Stopped } {
+    if response is .Error { error, .. } {
+        return .Err(recorded_failure<F>(key, error)?)
+    }
+    recorded_ok(key, response)?
+    .Ok(if response is .Result(value) { value.clone() } else { "" })
+}
+
+/// Records the failure of a closure. TypeScript doesn't retry these steps either.
+priv fn settle_refusal<F: Failure>(step: OpenStep, failure: F) -> F needs { Step } fails { Stopped } {
+    let error = failure.to_thrown().encode()
+    Step.settle(step, error_response(error, .None, .None))?
+    recorded_failure<F>(step.key, error)?
+}
+
+/// The field `name` of a recorded result.
+priv fn part<T: std.Json>(key: str, result: str, name: str) -> T needs { Step } fails { Stopped } {
+    try { decode_value<T>(raw_text(std.json.Cursor.new(std.bytes.of_str(result)).field(name)?)?)? } catch {
+        std.json.Bad { .. } => unfit<T>(key, "`$name` in ${shortened(result)} doesn't fit its type")?,
+    }
+}
+
+/// The state now. A later step can see a newer one.
+pub fn WorkflowStore.get<T: Store + std.Json>(s: WorkflowStore<T>, key: str) -> Snapshot<T> needs { StoreSteps, Step } fails { WorkflowCancelled, Stopped } {
+    let result = match Step.begin("store.get", key)? {
+        .Recorded(response) => never_failed(recorded_text<NoFailure>(key, response)?)?,
         .Open(step) => {
-            let record = ok_record<StoredState>(read_or_create<T>(s.key)?)
-            Step.settle(step, record)?
-            record
+            let found = read_or_create<T>(s.key)?
+            let _: T = fit_state<T>(s.key, step, found.state)?
+            let result = "{\"instanceId\":${std.json.encode(found.instance)},\"state\":${found.state},\"version\":${found.version}}"
+            Step.settle(step, result_response(result))?
+            result
         },
     }
-    let found = revive_ok<StoredState>(record)?
-    Snapshot { state: fit_state<T>(s.key, found)?, version: found.version, instance: found.instance.clone() }
+    Snapshot {
+        state: part<T>(key, result, "state")?,
+        version: part<u64>(key, result, "version")?,
+        instance: part<str>(key, result, "instanceId")?,
+    }
 }
 
 /// What `pick` returns for the state now. Only that is recorded, so prefer it to
 /// `get` for a large store.
 pub fn WorkflowStore.select<T: Store + std.Json, R: std.Json>(
     s: WorkflowStore<T>,
+    key: str,
     pick: T -> R,
-) -> R needs { StoreSteps, Step } fails { Stopped } {
-    let record = match begin_store(s.key, "select")? {
-        .Settled(record) => record.clone(),
+) -> R needs { StoreSteps, Step } fails { WorkflowCancelled, Stopped } {
+    never_failed(s.select_result<T, R, NoFailure>(key, { state => .Ok(pick(state)) })?)?
+}
+
+/// Like `select`, for a closure that can fail.
+pub fn WorkflowStore.try_select<T: Store + std.Json, R: std.Json, F: Failure>(
+    s: WorkflowStore<T>,
+    key: str,
+    raise: (move F) -> () fails E,
+    pick: T -> Result<R, F>,
+) -> R needs { StoreSteps, Step } fails { WorkflowCancelled, Stopped, E } {
+    raise_failure(key, raise, s.select_result<T, R, F>(key, { state => pick(state) })?)?
+}
+
+priv fn WorkflowStore.select_result<T: Store + std.Json, R: std.Json, F: Failure>(
+    s: WorkflowStore<T>,
+    key: str,
+    pick: T -> Result<R, F>,
+) -> Result<R, F> needs { StoreSteps, Step } fails { WorkflowCancelled, Stopped } {
+    match Step.begin("store.select", key)? {
+        .Recorded(response) => match move recorded_text<F>(key, response)? {
+            .Ok(text) => .Ok(recorded_value<R>(key, .Result(text))?),
+            .Err(failure) => .Err(move failure),
+        },
         .Open(step) => {
-            let state = fit_state<T>(s.key, read_or_create<T>(s.key)?)?
-            let record = ok_record<R>(pick(state))
-            Step.settle(step, record)?
-            record
+            let state = fit_state<T>(s.key, step, read_or_create<T>(s.key)?.state)?
+            match move pick(state) {
+                .Ok(value) => .Ok(settle_value(step, value)?),
+                .Err(failure) => .Err(settle_refusal(step, failure)?),
+            }
         },
     }
-    revive_ok<R>(record)?
 }
 
 /// Changes the state.
+///
+/// ```blood
+/// conversation.update("append") { mut c => c.messages.push(text) }?
+/// ```
 pub fn WorkflowStore.update<T: Store + std.Json>(
     s: WorkflowStore<T>,
+    key: str,
     change: (mut T) -> (),
-) needs { StoreSteps, Step } fails { Stopped } {
-    let _ = s.update_returning { mut state =>
-        change(mut state)
-        true
-    }?
+) needs { StoreSteps, Step } fails { WorkflowCancelled, Stopped } {
+    let _ = s.update_and_get(key, { mut state => change(mut state) })?
 }
 
-/// Changes the state, and returns what `change` returned.
-pub fn WorkflowStore.update_returning<T: Store + std.Json, R: std.Json>(
+/// Changes the state, and returns the new one.
+pub fn WorkflowStore.update_and_get<T: Store + std.Json>(
     s: WorkflowStore<T>,
-    change: (mut T) -> R,
-) -> R needs { StoreSteps, Step } fails { Stopped } {
-    let step = match begin_store(s.key, "update")? {
-        .Settled(record) => return revive_ok<R>(record)?,
-        .Open(step) => step.clone(),
-    }
-    loop {
-        let seen = read_or_create<T>(s.key, true)?
-        let state = fit_state<T>(s.key, seen)?
-        let record = ok_record<R>(change(mut state))
-        if write_with_step(step, true, record, .None, s.key, seen, .Replace(std.json.encode(state)))? {
-            return revive_ok<R>(record)?
-        }
-    }
+    key: str,
+    change: (mut T) -> (),
+) -> Updated<T> needs { StoreSteps, Step } fails { WorkflowCancelled, Stopped } {
+    never_failed(s.update_result<T, NoFailure>(key, { mut state =>
+        change(mut state)
+        .Ok(())
+    })?)?
 }
 
-/// Changes the state only if nothing has changed it since `snapshot`.
+/// Like `update_and_get`, for a closure that can fail.
+///
+/// ```blood
+/// let after = account.try_update("withdraw", Overdrawn.raise) { mut a => try a.withdraw(pence) }?
+/// ```
+pub fn WorkflowStore.try_update<T: Store + std.Json, F: Failure>(
+    s: WorkflowStore<T>,
+    key: str,
+    raise: (move F) -> () fails E,
+    change: (mut T) -> Result<(), F>,
+) -> Updated<T> needs { StoreSteps, Step } fails { WorkflowCancelled, Stopped, E } {
+    raise_failure(key, raise, s.update_result<T, F>(key, { mut state => change(mut state) })?)?
+}
+
+priv fn WorkflowStore.update_result<T: Store + std.Json, F: Failure>(
+    s: WorkflowStore<T>,
+    key: str,
+    change: (mut T) -> Result<(), F>,
+) -> Result<Updated<T>, F> needs { StoreSteps, Step } fails { WorkflowCancelled, Stopped } {
+    let result = match Step.begin("store.update", key)? {
+        .Recorded(response) => match move recorded_text<F>(key, response)? {
+            .Ok(text) => move text,
+            .Err(failure) => return .Err(move failure),
+        },
+        .Open(step) => loop {
+            if read_receipt(s.key, step)? is .Some(result) {
+                Step.settle(step, result_response(result))?
+                break result.clone()
+            }
+            let seen = read_or_create<T>(s.key, true)?
+            let state = fit_state<T>(s.key, step, seen.state)?
+            match move change(mut state) {
+                .Ok(_) => (),
+                .Err(failure) => return .Err(settle_refusal(step, failure)?),
+            }
+            let next = encode_value(state)
+            let result = "{\"previousVersion\":${seen.version},\"state\":$next,\"version\":${seen.version + 1}}"
+            if write_with_step(step, true, result_response(result), s.key, seen, .Replace(next), .Some(result.clone()))? {
+                break result
+            }
+        },
+    }
+    .Ok(Updated {
+        state: part<T>(key, result, "state")?,
+        previous_version: part<u64>(key, result, "previousVersion")?,
+        version: part<u64>(key, result, "version")?,
+    })
+}
+
+/// Changes the state only if nothing has changed it since `snapshot`. Returns a snapshot
+/// of the new state, for a next change.
 pub fn WorkflowStore.update_from<T: Store + std.Json>(
     s: WorkflowStore<T>,
+    key: str,
     snapshot: Snapshot<T>,
     change: (mut T) -> (),
-) needs { StoreSteps, Step } fails { Stopped, StoreChanged } {
-    let step = match begin_store(s.key, "update_from")? {
-        .Settled(record) => return revive_unchanged(record)?,
-        .Open(step) => step.clone(),
-    }
-    loop {
-        let seen = read_or_create<T>(s.key)?
-        if changed_since(snapshot, seen) is .Some(conflict) {
-            return settle_changed(step, conflict)?
-        }
-        let state = fit_state<T>(s.key, seen)?
+) -> Snapshot<T> needs { StoreSteps, Step } fails { WorkflowCancelled, Stopped, StoreChanged } {
+    never_failed(s.update_from_result<T, NoFailure>(key, snapshot, { mut state =>
         change(mut state)
-        if write_with_step(step, true, "ok:", .None, s.key, seen, .Replace(std.json.encode(state)))? {
-            return
-        }
+        .Ok(())
+    })?)?
+}
+
+/// Like `update_from`, for a closure that can fail.
+pub fn WorkflowStore.try_update_from<T: Store + std.Json, F: Failure>(
+    s: WorkflowStore<T>,
+    key: str,
+    snapshot: Snapshot<T>,
+    raise: (move F) -> () fails E,
+    change: (mut T) -> Result<(), F>,
+) -> Snapshot<T> needs { StoreSteps, Step } fails { WorkflowCancelled, Stopped, StoreChanged, E } {
+    raise_failure(key, raise, s.update_from_result<T, F>(key, snapshot, { mut state => change(mut state) })?)?
+}
+
+priv fn WorkflowStore.update_from_result<T: Store + std.Json, F: Failure>(
+    s: WorkflowStore<T>,
+    key: str,
+    snapshot: Snapshot<T>,
+    change: (mut T) -> Result<(), F>,
+) -> Result<Snapshot<T>, F> needs { StoreSteps, Step } fails { WorkflowCancelled, Stopped, StoreChanged } {
+    let result = match Step.begin("store.updateFrom", key)? {
+        .Recorded(response) => match move recorded_text<F>(key, response)? {
+            .Ok(text) => move text,
+            .Err(failure) => return .Err(move failure),
+        },
+        .Open(step) => loop {
+            if read_receipt(s.key, step)? is .Some(result) {
+                Step.settle(step, result_response(result))?
+                break result.clone()
+            }
+            let seen = read_or_create<T>(s.key)?
+            if changed_since(snapshot, seen) is .Some(conflict) {
+                let result = conflict_result(conflict, "", ",\"updated\":false")
+                Step.settle(step, result_response(result))?
+                break result
+            }
+            let state = fit_state<T>(s.key, step, seen.state)?
+            match move change(mut state) {
+                .Ok(_) => (),
+                .Err(failure) => return .Err(settle_refusal(step, failure)?),
+            }
+            let next = encode_value(state)
+            let result = "{\"previousVersion\":${seen.version},\"state\":$next,\"updated\":true,\"version\":${seen.version + 1}}"
+            if write_with_step(step, true, result_response(result), s.key, seen, .Replace(next), .Some(result.clone()))? {
+                break result
+            }
+        },
     }
+    if !part<bool>(key, result, "updated")? {
+        fail recorded_conflict(key, result)?
+    }
+    .Ok(Snapshot {
+        state: part<T>(key, result, "state")?,
+        version: part<u64>(key, result, "version")?,
+        instance: snapshot.instance.clone(),
+    })
 }
 
 /// Deletes the store only if nothing has changed it since `snapshot`. The next
 /// operation on it makes a new one.
 pub fn WorkflowStore.delete_from<T: Store + std.Json>(
     s: WorkflowStore<T>,
+    key: str,
     snapshot: Snapshot<T>,
-) needs { StoreSteps, Step } fails { Stopped, StoreChanged } {
-    let step = match begin_store(s.key, "delete_from")? {
-        .Settled(record) => return revive_unchanged(record)?,
-        .Open(step) => step.clone(),
+) needs { StoreSteps, Step } fails { WorkflowCancelled, Stopped, StoreChanged } {
+    let result = match Step.begin("store.deleteFrom", key)? {
+        .Recorded(response) => never_failed(recorded_text<NoFailure>(key, response)?)?,
+        .Open(step) => loop {
+            if read_receipt(s.key, step)? is .Some(result) {
+                Step.settle(step, result_response(result))?
+                break result.clone()
+            }
+            let seen = read_or_create<T>(s.key)?
+            if changed_since(snapshot, seen) is .Some(conflict) {
+                let result = conflict_result(conflict, ",\"deleted\":false", ",\"reason\":\"conflict\"")
+                Step.settle(step, result_response(result))?
+                break result
+            }
+            let result = "{\"deleted\":true}"
+            if write_with_step(step, true, result_response(result), s.key, seen, .Delete, .Some(result.clone()))? {
+                break result
+            }
+        },
     }
-    loop {
-        let seen = read_or_create<T>(s.key)?
-        if changed_since(snapshot, seen) is .Some(conflict) {
-            return settle_changed(step, conflict)?
-        }
-        if write_with_step(step, true, "ok:", .None, s.key, seen, .Delete)? {
-            return
-        }
+    if !part<bool>(key, result, "deleted")? {
+        fail recorded_conflict(key, result)?
     }
 }
 
-priv fn settle_changed(step: OpenStep, conflict: StoreChanged) needs { Step } fails { Stopped, StoreChanged } {
-    Step.settle(step, failed_record("StoreChanged", conflict))?
-    fail conflict.clone()
+/// `middle` and `last` are the fields that sort between those of the conflict, and after
+/// them.
+priv fn conflict_result(c: StoreChanged, middle: str, last: str) -> str {
+    "{\"actualInstanceId\":${std.json.encode(c.actual_instance)},\"actualVersion\":${c.actual_version}$middle,\"expectedInstanceId\":${std.json.encode(c.expected_instance)},\"expectedVersion\":${c.expected_version}$last}"
 }
 
-priv fn revive_unchanged(record: str) needs { Step } fails { Stopped, StoreChanged } {
-    if failed_as(record, "StoreChanged") {
-        fail revive<StoreChanged>(record)?
+priv fn recorded_conflict(key: str, result: str) -> StoreChanged needs { Step } fails { Stopped } {
+    StoreChanged {
+        expected_instance: part<str>(key, result, "expectedInstanceId")?,
+        actual_instance: part<str>(key, result, "actualInstanceId")?,
+        expected_version: part<u64>(key, result, "expectedVersion")?,
+        actual_version: part<u64>(key, result, "actualVersion")?,
     }
-    expect_ok(record)?
 }
 
 /// Waits until `matches` is true for the state. No worker runs during the wait, and
 /// each change of the store wakes the workflow to look again.
 pub fn WorkflowStore.when<T: Store + std.Json>(
     s: WorkflowStore<T>,
+    key: str,
     matches: T -> bool,
-) needs { StoreSteps, Step } fails { Stopped } {
-    let _ = s.when_some { state => if matches(state) { Option<bool>.Some(true) } else { .None } }?
+) needs { StoreSteps, Step } fails { WorkflowCancelled, Stopped } {
+    let _ = s.when_some(key, { state => if matches(state) { Option<bool>.Some(true) } else { .None } })?
 }
 
 /// Like `when`, but returns `false` if `deadline` passes first.
 ///
-/// The first delivery that waits decides when the deadline is, so `.After(ms)` counts
-/// from then, and a new `ms` in the code doesn't change a wait that has begun. If the
-/// state matches when the workflow looks, the answer is `true`, even after the
-/// deadline.
+/// The first delivery that waits decides when the deadline is, so a new `deadline` in the
+/// code doesn't change a wait that has begun. If the state matches when the workflow looks,
+/// the answer is `true`, even after the deadline.
 pub fn WorkflowStore.when_by<T: Store + std.Json>(
     s: WorkflowStore<T>,
-    deadline: Wake,
+    key: str,
+    deadline: Deadline,
     matches: T -> bool,
-) -> bool needs { StoreSteps, Step } fails { Stopped } {
-    s.wait_for(deadline, { state => if matches(state) { Option<bool>.Some(true) } else { .None } })?.is_some()
+) -> bool needs { StoreSteps, Step } fails { WorkflowCancelled, Stopped } {
+    s.when_some_by(key, deadline, { state => if matches(state) { Option<bool>.Some(true) } else { .None } })?.is_some()
 }
 
 /// Waits until `pick` finds something in the state, and returns it.
 pub fn WorkflowStore.when_some<T: Store + std.Json, R: std.Json>(
     s: WorkflowStore<T>,
+    key: str,
     pick: T -> Option<R>,
-) -> R needs { StoreSteps, Step } fails { Stopped } {
-    match move s.wait_for(.Never, { state => pick(state) })? {
-        .Some(found) => move found,
-        .None => {
-            // The deadline was in the code when the wait was recorded.
-            Step.diverge(STEP_SCHEMA_CHANGED, "The recorded wait passed its deadline, and it has no deadline in the code any more")?
-            fail Stopped.Waiting
-        },
-    }
+) -> R needs { StoreSteps, Step } fails { WorkflowCancelled, Stopped } {
+    never_failed(s.when_result<T, R, NoFailure>(key, { state => .Ok(pick(state)) })?)?
+}
+
+/// Like `when_some`, for a closure that can fail.
+pub fn WorkflowStore.try_when_some<T: Store + std.Json, R: std.Json, F: Failure>(
+    s: WorkflowStore<T>,
+    key: str,
+    raise: (move F) -> () fails E,
+    pick: T -> Result<Option<R>, F>,
+) -> R needs { StoreSteps, Step } fails { WorkflowCancelled, Stopped, E } {
+    raise_failure(key, raise, s.when_result<T, R, F>(key, { state => pick(state) })?)?
 }
 
 /// Like `when_some`, but returns `.None` if `deadline` passes first. See `when_by`.
 pub fn WorkflowStore.when_some_by<T: Store + std.Json, R: std.Json>(
     s: WorkflowStore<T>,
-    deadline: Wake,
+    key: str,
+    deadline: Deadline,
     pick: T -> Option<R>,
-) -> Option<R> needs { StoreSteps, Step } fails { Stopped } {
-    s.wait_for(deadline, { state => pick(state) })?
+) -> Option<R> needs { StoreSteps, Step } fails { WorkflowCancelled, Stopped } {
+    never_failed(s.timed_when_result<T, R, NoFailure>(key, deadline, { state => .Ok(pick(state)) })?)?
 }
 
-priv const TIMED_OUT: str = "timed-out"
-
-/// The value in the record of a wait, or `.None` if the deadline passed.
-priv fn revive_wait<R: std.Json>(record: str) -> Option<R> needs { Step } fails { Stopped } {
-    if failed_as(record, TIMED_OUT) { .None } else { .Some(revive_ok<R>(record)?) }
-}
-
-priv fn WorkflowStore.wait_for<T: Store + std.Json, R: std.Json>(
+/// Like `when_some_by`, for a closure that can fail.
+pub fn WorkflowStore.try_when_some_by<T: Store + std.Json, R: std.Json, F: Failure>(
     s: WorkflowStore<T>,
-    deadline: Wake,
-    pick: T -> Option<R>,
-) -> Option<R> needs { StoreSteps, Step } fails { Stopped } {
-    let step = match begin_store(s.key, "when")? {
-        .Settled(record) => return revive_wait<R>(record)?,
+    key: str,
+    deadline: Deadline,
+    raise: (move F) -> () fails E,
+    pick: T -> Result<Option<R>, F>,
+) -> Option<R> needs { StoreSteps, Step } fails { WorkflowCancelled, Stopped, E } {
+    raise_failure(key, raise, s.timed_when_result<T, R, F>(key, deadline, { state => pick(state) })?)?
+}
+
+priv fn WorkflowStore.when_result<T: Store + std.Json, R: std.Json, F: Failure>(
+    s: WorkflowStore<T>,
+    key: str,
+    pick: T -> Result<Option<R>, F>,
+) -> Result<R, F> needs { StoreSteps, Step } fails { WorkflowCancelled, Stopped } {
+    let step = match Step.begin("store.when", key)? {
+        .Recorded(response) => match move recorded_text<F>(key, response)? {
+            .Ok(text) => return .Ok(recorded_value<R>(key, .Result(text))?),
+            .Err(failure) => return .Err(move failure),
+        },
         .Open(step) => step.clone(),
     }
     loop {
         let seen = read_or_create<T>(s.key)?
-        let state = fit_state<T>(s.key, seen)?
-        if move pick(state) is .Some(found) {
-            let record = ok_record<R>(found)
-            Step.settle(step, record)?
-            return revive_wait<R>(record)?
+        match move pick(fit_state<T>(s.key, step, seen.state)?) {
+            .Ok(.Some(value)) => return .Ok(settle_value(step, value)?),
+            .Ok(.None) => (),
+            .Err(failure) => return .Err(settle_refusal(step, failure)?),
         }
-        if !keep_waiting(step, deadline, s.key, seen)? {
+        watch(step, .None, s.key, seen)?
+    }
+}
+
+priv const TIMED_OUT: str = "{\"status\":\"timed-out\"}"
+
+priv fn WorkflowStore.timed_when_result<T: Store + std.Json, R: std.Json, F: Failure>(
+    s: WorkflowStore<T>,
+    key: str,
+    deadline: Deadline,
+    pick: T -> Result<Option<R>, F>,
+) -> Result<Option<R>, F> needs { StoreSteps, Step } fails { WorkflowCancelled, Stopped } {
+    let step = match Step.begin("store.when", key)? {
+        .Recorded(response) => match move recorded_text<F>(key, response)? {
+            .Ok(text) => return .Ok(recorded_match<R>(key, text)?),
+            .Err(failure) => return .Err(move failure),
+        },
+        .Open(step) => step.clone(),
+    }
+    let ends_at = recorded_deadline(step) ?? deadline.time(Step.now())
+    loop {
+        let seen = read_or_create<T>(s.key)?
+        match move pick(fit_state<T>(s.key, step, seen.state)?) {
+            .Ok(.Some(value)) => {
+                let result = "{\"status\":\"matched\",\"value\":${encode_value(value)}}"
+                Step.settle(step, result_response(result))?
+                return .Ok(recorded_match<R>(key, result)?)
+            },
+            .Ok(.None) => (),
+            .Err(failure) => return .Err(settle_refusal(step, failure)?),
+        }
+        if Step.now() < ends_at {
+            watch(step, .Some(ends_at), s.key, seen)?
             continue
         }
-        Step.give_way(step)?
-        // The deadline has passed. A change since `seen` counts, however late it is.
-        if write_with_step(step, true, "$TIMED_OUT:", .None, s.key, seen, .Keep)? {
-            return .None
+        // A change since `seen` counts, however late it is.
+        if write_with_step(step, true, result_response(TIMED_OUT), s.key, seen, .Keep)? {
+            return .Ok(.None)
         }
     }
 }
 
-/// Waits for a change of the store, which ends the delivery. Answers `true` if the
-/// deadline has passed, and `false` if the store has changed since `seen`.
-priv fn keep_waiting(
-    step: OpenStep,
-    deadline: Wake,
-    key: StoreKey,
-    seen: StoredState,
-) -> bool needs { StoreSteps, Step } fails { Stopped } {
-    // The attempt that recorded the wait has registered it too. If the wait had no
-    // deadline then and the code has one now, the wait is recorded again.
-    if step.state.is_some() && (step.wake_at.is_some() || deadline is .Never) {
-        if step.wake_at.is_some() && step.is_due() {
-            return true
-        }
-        Step.suspend(step.wake_at)?
-    }
-    let wake_at = deadline.time(step.reached_at)
-    if wake_at is .Some(at) && at <= step.reached_at {
-        return true
-    }
-    if write_with_step(step, false, "", wake_at, key, seen, .Watch)? {
+/// The deadline of the wait that the latest attempt recorded.
+priv fn recorded_deadline(step: OpenStep) -> Option<u64> {
+    if step.unfinished is .Some(.Wait(at)) { at } else { .None }
+}
+
+/// The value in the record of a wait with a deadline, or `.None` if the deadline passed.
+priv fn recorded_match<R: std.Json>(key: str, result: str) -> Option<R> needs { Step } fails { Stopped } {
+    if part<str>(key, result, "status")? == "timed-out" { .None } else { .Some(part<R>(key, result, "value")?) }
+}
+
+/// Waits for a change of the store, which ends the delivery. It returns only if the store
+/// has changed since `seen`. Each delivery that waits again records an attempt, as in
+/// TypeScript.
+priv fn watch(step: OpenStep, wake_at: Option<u64>, key: StoreKey, seen: StoredState) needs { StoreSteps, Step } fails { Stopped } {
+    if write_with_step(step, false, store_wait_response(wake_at), key, seen, .Watch)? {
         Step.suspend(wake_at)?
     }
-    false
 }
 
 /// Waits until `claim` returns something, and keeps the change that it made to the
@@ -347,26 +599,73 @@ priv fn keep_waiting(
 /// Each item goes to one caller, however many wait for it:
 ///
 /// ```blood
-/// let job = queue.take { mut q => q.jobs.pop() ?? .None }?
+/// let job = queue.take("next-job") { mut q => q.jobs.pop() ?? .None }?
 /// ```
 pub fn WorkflowStore.take<T: Store + std.Json, R: std.Json>(
     s: WorkflowStore<T>,
+    key: str,
     claim: (mut T) -> Option<R>,
-) -> R needs { StoreSteps, Step } fails { Stopped } {
-    let step = match begin_store(s.key, "take")? {
-        .Settled(record) => return revive_ok<R>(record)?,
+) -> R needs { StoreSteps, Step } fails { WorkflowCancelled, Stopped } {
+    never_failed(s.take_result<T, R, NoFailure>(key, { mut state => .Ok(claim(mut state)) })?)?
+}
+
+/// Like `take`, for a closure that can fail.
+pub fn WorkflowStore.try_take<T: Store + std.Json, R: std.Json, F: Failure>(
+    s: WorkflowStore<T>,
+    key: str,
+    raise: (move F) -> () fails E,
+    claim: (mut T) -> Result<Option<R>, F>,
+) -> R needs { StoreSteps, Step } fails { WorkflowCancelled, Stopped, E } {
+    raise_failure(key, raise, s.take_result<T, R, F>(key, { mut state => claim(mut state) })?)?
+}
+
+priv fn WorkflowStore.take_result<T: Store + std.Json, R: std.Json, F: Failure>(
+    s: WorkflowStore<T>,
+    key: str,
+    claim: (mut T) -> Result<Option<R>, F>,
+) -> Result<R, F> needs { StoreSteps, Step } fails { WorkflowCancelled, Stopped } {
+    let step = match Step.begin("store.take", key)? {
+        .Recorded(response) => match move recorded_text<F>(key, response)? {
+            .Ok(text) => return .Ok(recorded_value<R>(key, .Result(text))?),
+            .Err(failure) => return .Err(move failure),
+        },
         .Open(step) => step.clone(),
     }
     loop {
-        let seen = read_or_create<T>(s.key)?
-        let state = fit_state<T>(s.key, seen)?
-        if move claim(mut state) is .Some(claimed) {
-            let record = ok_record<R>(claimed)
-            if write_with_step(step, true, record, .None, s.key, seen, .Replace(std.json.encode(state)))? {
-                return revive_ok<R>(record)?
+        if read_receipt(s.key, step)? is .Some(receipt) {
+            let selected = selected_in(step.key, receipt)?
+            Step.settle(step, result_response(selected))?
+            return .Ok(recorded_value<R>(key, .Result(selected))?)
+        }
+        let seen = read_or_create<T>(s.key, true)?
+        let state = fit_state<T>(s.key, step, seen.state)?
+        let claimed: Option<R> = match move claim(mut state) {
+            .Ok(claimed) => move claimed,
+            .Err(failure) => return .Err(settle_refusal(step, failure)?),
+        }
+        if claimed is .Some(value) {
+            let selected = encode_value(value)
+            let receipt = "{\"instanceId\":${std.json.encode(seen.instance)},\"matched\":true,\"selected\":$selected,\"version\":${seen.version + 1}}"
+            if write_with_step(step, true, result_response(selected), s.key, seen, .Replace(encode_value(state)), .Some(receipt))? {
+                return .Ok(recorded_value<R>(key, .Result(selected))?)
             }
             continue
         }
-        let _ = keep_waiting(step, .Never, s.key, seen)?
+        // A wait needs a store that exists.
+        if seen.is_missing {
+            let made = expect_storage(try StoreSteps.create(s.key, seen))?
+            if !made.is_same(seen) {
+                continue
+            }
+            seen = move made
+        }
+        watch(step, .None, s.key, seen)?
+    }
+}
+
+/// What the receipt of a `take` says that it returned.
+priv fn selected_in(key: str, receipt: str) -> str needs { Step } fails { Stopped } {
+    try { raw_text(std.json.Cursor.new(std.bytes.of_str(receipt)).field("selected")?)? } catch {
+        std.json.Bad { .. } => unfit<str>(key, "${shortened(receipt)} has no `selected`")?,
     }
 }

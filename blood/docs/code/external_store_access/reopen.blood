@@ -4,9 +4,9 @@ pub struct AlreadyOpen {}
 
 pub fn reopen(conversation_id: str) needs { durable.Stores } fails { AlreadyOpen, durable.Infrastructure } {
     durable.Stores.store<stores.Conversation>(conversation_id).update { mut state =>
-        if state.is_open {
+        if state.status == .Open {
             fail AlreadyOpen {}
         }
-        state.is_open = true
+        state.status = .Open
     }?
 }

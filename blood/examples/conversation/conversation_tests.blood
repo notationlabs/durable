@@ -54,13 +54,15 @@ test "a message that is sent twice is answered once" {
 @derive(durable.Workflow)
 priv fn closes_at_once(
     id: str,
-) needs { Replies, durable.Step, durable.StoreSteps } fails { durable.Stopped } {
+) needs { Replies, durable.Step, durable.StoreSteps } fails { durable.WorkflowCancelled, durable.Stopped } {
     let conversation = durable.Step.store<Conversation>(id)
-    while conversation.when_by(.After(30 * MINUTE), { c => !c.inbox.is_empty() })? {
-        let message = conversation.take { mut c => c.next_message() }?
-        Replies.send(id, message.text)?
+    let turn: u64 = 0
+    while conversation.when_by("wait:$turn", .After(30 * MINUTE), { c => !c.inbox.is_empty() })? {
+        let message = conversation.take("take:$turn") { mut c => c.next_message() }?
+        durable.Step.run_unit("reply:$turn") { Replies.send(id, message.text) }?
+        turn += 1
     }
-    conversation.update { mut c => c.is_open = false }?
+    conversation.update("close") { mut c => c.is_open = false }?
 }
 
 test "the checker finds a message that arrives as the conversation closes" {

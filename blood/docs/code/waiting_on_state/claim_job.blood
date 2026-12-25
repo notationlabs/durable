@@ -3,6 +3,7 @@ namespace waiting_on_state
 @derive(Eq, std.Json)
 pub struct Job {
     pub id: str
+    @std.Json(rename: "claimedBy")
     pub claimed_by: Option<str> = .None
 }
 
@@ -14,11 +15,11 @@ pub struct Queue {
 
 /// Returns the ID of a job that no other execution has.
 @derive(durable.Workflow)
-pub fn claim_job(queue_id: str) -> str needs { durable.Step, durable.StoreSteps } fails { durable.Stopped } {
+pub fn claim_job(@durable.Workflow(name: "queueId") queue_id: str) -> str needs { durable.Step, durable.StoreSteps } fails { durable.WorkflowCancelled, durable.Stopped } {
     let queue = durable.Step.store<Queue>(queue_id)
     let me = durable.Step.event().execution_id
 
-    let job = queue.take { mut state =>
+    let job = queue.take("claim-next") { mut state =>
         for job in mut state.jobs {
             if job.claimed_by.is_none() {
                 job.claimed_by = .Some(me.clone())

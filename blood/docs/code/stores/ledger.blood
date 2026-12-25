@@ -4,25 +4,24 @@ namespace stores
 @durable.Store(name: "ledger")
 pub struct Ledger {
     pub totals: Map<str, i64> = Map.new()
-    pub seen: Vec<str> = []
+    @std.Json(rename: "seenIds")
+    pub seen_ids: Vec<str> = []
 }
 
 /// Returns the new total of the item.
 @derive(durable.Workflow)
 pub fn record_entry(
-    entry_id: str,
+    @durable.Workflow(name: "entryId") entry_id: str,
     item: str,
-    pence: i64,
-) -> i64 needs { durable.Step, durable.StoreSteps } fails { durable.Stopped } {
+    cents: i64,
+) -> i64 needs { durable.Step, durable.StoreSteps } fails { durable.WorkflowCancelled, durable.Stopped } {
     let ledger = durable.Step.store<Ledger>("main")
 
-    ledger.update_returning { mut state =>
-        let total = state.totals.lookup(item) ?? 0
-        if !state.seen.contains(entry_id) {
-            state.seen.push(entry_id.clone())
-            total += pence
-            state.totals.insert(item.clone(), total)
+    let after = ledger.update_and_get("apply-entry") { mut state =>
+        if !state.seen_ids.contains(entry_id) {
+            state.seen_ids.push(entry_id.clone())
+            state.totals.insert(item.clone(), (state.totals.lookup(item) ?? 0) + cents)
         }
-        total
     }?
+    after.state.totals.lookup(item) ?? 0
 }

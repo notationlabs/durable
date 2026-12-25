@@ -1,0 +1,90 @@
+namespace interop.state
+
+// `interop.state.main` is what state.ts runs for each thing that Blood does:
+//
+//     deliver DB CALLS NOW ID     makes one delivery with one step in it
+//     claim DB CALLS NOW ID       takes the lease and dies
+//     start DB CALLS NOW ID KEY WORKFLOW HOW   starts a child for a step, and dies
+//     late DB CALLS NOW ID like deliver, and the execution is cancelled after the claim
+//     trigger DB NOW WORKFLOW ID PARAMS
+//     cancel DB NOW ID FORCE
+//     store DB NOW WHAT ID ARG    changes a store from outside
+//     begin DB NOW ORDER AMOUNT   records a payment that isn't made
+//     settle DB NOW ORDER PAID    settles a payment
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.Log.Null, log.Stderr(.{}) } {
+        try { run(std.os.args())?; 0 } catch {
+            durable.Infrastructure { message } => interop.report(message),
+            durable.TriggerError { message, .. } => interop.report(message),
+            durable.ExecutionPruned { .. } => interop.report("pruned"),
+        }
+    }
+}
+
+fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { durable.Infrastructure, durable.TriggerError, durable.ExecutionPruned } {
+    let is_delivery = args[0] == "deliver" || args[0] == "claim" || args[0] == "start" || args[0] == "late"
+    let now = std.num.parse_u64(args[if is_delivery { 3 } else { 2 }]) ?? fail durable.Infrastructure { message: "NOW has to be a number" }
+    provide { durable_sqlite.File(args[1], .{}), interop.At(now), durable.Stored, durable.Stores.Stored, durable.EffectSteps.Stored, durable.Children.Stored } {
+        match args[0] {
+            "trigger" => {
+                let _ = durable.Executions.trigger(durable.Trigger { workflow_id: args[3].clone(), execution_id: .Some(args[4].clone()), params: args[5].clone() })?
+            },
+            "cancel" => { let _ = durable.Executions.cancel(args[3], .{ reason: .Some("stop"), force: args[4] == "true" })? },
+            "store" => change_store(args[3], args[4], args[5])?,
+            "begin" => begin_payment(args[3], std.num.parse_u64(args[4]) ?? 0)?,
+            "settle" => settle_payment(args[3], args[4])?,
+            _ => {
+                let filter = durable.ClaimFilter { execution_ids: .Some([args[4].clone()]) }
+                let claimed = durable.Leases.claim_due(.{ filter })?
+                match args[0] {
+                    "deliver" => deliver(args[2], claimed)?,
+                    "late" => {
+                        let _ = durable.Executions.cancel(args[4], .{ reason: .Some("stop") })?
+                        deliver(args[2], claimed)?
+                    },
+                    "start" => {
+                        let child = durable.ChildRequest { workflow_id: args[6].clone(), params: work.params(args[7]) }
+                        let _ = durable.Children.start(claimed.deliveries[0].lease, args[5], child) catch { _ => fail durable.Infrastructure { message: "no child" } }
+                    },
+                    _ => (),
+                }
+            },
+        }
+    }
+}
+
+fn deliver(calls: str, claimed: durable.Claimed) needs { durable_db.Connection, durable.Clock, durable.Leases, durable.Heap, durable.EffectSteps, durable.Children, std.sys.Fs, std.sys.Random } fails { durable.Infrastructure } {
+    provide {
+        interop.World.File(calls),
+        interop.Stops,
+        durable.StoreSteps.Stored,
+        durable.Step.Live,
+        durable.Step.HandsOver,
+        durable.Router.Empty,
+        tour.Route,
+        approval.Route,
+        timed.Route,
+        takes.Route,
+        cancelled.Route,
+        pay.Route,
+        work.Route,
+        quiet.Route,
+        parent.Route,
+        middle.Route,
+        top.Route,
+        family.Route,
+        joins.Route,
+        cleans.Route,
+    } {
+        for delivery in claimed.deliveries {
+            try {
+                let outcome = durable.Router.deliver(delivery)?
+                durable.Leases.acknowledge(delivery.lease, outcome)?
+            } catch {
+                durable.LeaseLost {} => fail durable.Infrastructure { message: "the lease was lost" },
+                durable.Infrastructure { message } => fail durable.Infrastructure { message },
+            }
+        }
+    }
+}

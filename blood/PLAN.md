@@ -108,10 +108,12 @@ An area is done when:
 
 - `Step.begin` raises the cancellation, checks the key and compares the kind, so a kind of step needs no code for them.
 - If a record doesn't fit the code, call `Step.diverge(code, key, message)?`, which parks the execution. `unfit` in `steps.blood` does this for a value.
-- A step that writes to tables of its own in the same transaction as its record isn't possible yet. The parts are there: `write_step` in `schema.blood` runs in the transaction of the caller, and `before_write` and `after_write` in `step.blood` are what has to happen around it. Stores, effects and children need them as operations of `Step`.
+- A step that writes to tables of its own needs a service of its own, such as `StoreSteps`, with one layer for SQLite and another for the checker. Add the SQLite layer to `durable.Worker` and `durable.TestWorker`.
+- To write to those tables in the same transaction as the record, call `Step.prepare(step, done, response)?`, which returns a `StepWrite` with the lease and the record. The service calls `write_step(tx, ..)` with it in its own transaction. Then call `Step.wrote(problem)?`, where `problem` is `.None` if the record is stored. `write_with_step` in `store_steps.blood` is an example.
+- A step that needs only the lease, because it writes before its record as in TypeScript, uses `Step.prepare(..)?.lease`. `start_target` in `children.blood` is an example.
 - `write_step` removes the waiters of the step when it is done. TypeScript has a table for each kind of wait, and `schema.blood` creates all of them.
 
-The checker needs nothing for a step that depends only on its own record. A step that looks at something outside needs a layer for the checker. The layer asks `ask_call(call, idempotent, outcomes)`, which returns the number of the outcome. The state of such a layer, for example of a store, has to go into `Point` in `check.blood`, so that the checker can go back to it.
+The checker needs nothing for a step that depends only on its own record. A step that looks at something outside needs a layer for the checker. The layer asks `ask_call(call, idempotent, outcomes)`, which returns the number of the outcome. The state of such a layer goes into `World` in `world.blood`, so that the checker can go back to it. The layer reads it with `Worlds.world()` and changes it with `Worlds.set_world(..)`. If the state depends on the answer, `Question.leaves` has the state after each outcome. `checked_children.blood` is an example.
 
 ### Steps in branches
 
@@ -173,8 +175,17 @@ These parts are on the keys, tables and records of the TypeScript runtime:
 - the dispatcher, triggers, leases, outcomes, listing, and the hand-over after `SIGTERM`
 - the checker for these steps
 - the delivery of a cancellation outside branches, and `Executions.cancel` with its effect on children
+- stores, external effects and child workflows, with their layers for the checker, and the access to stores and effects from outside a workflow
 
-Stores, effects, children, branches, graphs and retention aren't. Their files are still in `packages/durable`, but the `unloaded` list in `package.blood` leaves them out of the build. To port a file, take it off that list. The packages, examples and docs code that depend on them have `unloaded: ["<folder>/*"]`, and stay members of the workspace so that `package.lock` remains valid. The paths in `unloaded` start at the root of the workspace.
+Branches, graphs, retention, HTTP and the conformance package aren't. Their files are still in `packages/durable`, but the `unloaded` list in `package.blood` leaves them out of the build. To port a file, take it off that list. The packages, examples and docs code that depend on them have `unloaded: ["<folder>/*"]`, and stay members of the workspace so that `package.lock` remains valid. The paths in `unloaded` start at the root of the workspace.
+
+These parts are still switched off:
+
+- in `packages/durable`: `branch`, `branches`, `drive`, `pruned`, `retention`, and the tests of branches and retention
+- the packages `http` and `conformance`
+- the examples `checkout`, `cloud`, `fulfilment` and `server`
+- the docs code `concurrent_steps`, `step_graphs`, `http_server`, `http_sdk` and `retention`
+- the probes `branches`, `http`, `speed` and `sqlite`
 
 The pages in `docs` still describe the old API, and `docs/check.ts` and the examples in `docs/refused` fail.
 
@@ -220,6 +231,9 @@ pub fn onboarding(
 `probes/interop` has the same workflows in both languages and works with the real packages of the TypeScript runtime. Each delivery runs one step and hands the execution over. The test compares TypeScript alone with Blood alone, with both in turns, and with a switch after each delivery, in both directions. It compares the row of the execution, the step records byte for byte, and the calls that were made. The only differences that it ignores are `lease_duration` and the `stack` of an error.
 
 - The workflows cover values of each kind, retries, polls, delays, a handled error, a patch, a cancellation at each point, a worker that dies with its lease, and eight ways in which new code doesn't fit.
+- `state.ts` and `state.blood` do the same for stores, effects and children. They also compare the rows of `stores`, `store_applied_steps`, `store_waiters`, `effects`, `effect_conflicts`, `effect_waiters`, `start_requests` and `join_waiters`. New IDs of executions and stores are random, so the test replaces them by their order.
+- A scene of `state.ts` says what happens before each delivery. A store can change from outside, an effect can be settled, an execution can be cancelled before or during a delivery, a target can be pruned, and a worker can die before or after its write.
+- A child in `state.ts` has an ID and a param that aren't those of its function in Blood. Give the workflows of new kinds of steps such names too.
 - Then a worker of each language runs on the same file at the same time.
 - It found that `WorkflowCancelledError` stores `reason` and `source` also when they are `undefined`.
 - Add a workflow there for each kind of step that you port. The file `interop.ts` says how to run it.
@@ -267,24 +281,36 @@ Other differences from TypeScript, the last ones from the old engine:
 
 ### Effects
 
-An effect is an operation with `effect:` in its `@durable.Activity`. The doc comment of `durable.Activity` explains all of the attributes.
+```blood
+let request = durable.EffectRequest {
+    effect_id: "acme:charge:order-$order",
+    operation: "charge-v1",
+    input: Charge { amount: pence },
+    retry_in_ms: 60_000,
+    max_attempts: .Some(5),
+}
+let charge = durable.Step.try_effect("charge", request, Declined.raise,
+    { id => Payments.find_charge(id) },
+    { id => Payments.charge(id, order, pence) },
+)?
+```
 
-- The generated layer does the whole decision flow, so the workflow can't tell an effect from another call, apart from its failures.
-- Blood requires a derive to write each of its outputs for every operation. So `Payments.refund_id` also exists when `refund` isn't an effect. It takes and returns nothing.
-- The checker keeps what happened in the other system apart from what Durable knows. A payment whose answer was lost still counts in `Payments.charge_count(path)`.
-- The checker believes two claims of the author. `idempotent` on the operation says that the provider recognises the effect ID. `strict` on the lookup says that it sees each accepted payment at once. Without `strict`, the lookup can answer `NotMade` after a payment was made.
+- **The two calls answer with an enum.** The lookup returns `durable.Found`, and the operation returns `durable.Performed`. A closure can't say which failures it has, so a `Result` couldn't tell a refused payment from an unknown outcome.
+- `Performed.Failed` is what `failsOn` decides in TypeScript. `Unknown` is any other error there, and the runtime tries again after `retry_in_ms`.
+- `effect` is for an operation that has no permanent failure. `effect_unit` and `try_effect_unit` are for an operation without a result.
+- `durable.EffectError` is the `WorkflowEffectError` of TypeScript, with the same codes.
+- The effect is stored in transactions of its own, before and after the record of the step, as in TypeScript.
+- A worker checks its lease before each of the two calls. This makes a late payment less likely, and doesn't rule it out. The idempotency key prevents the second payment.
+- `durable.Effects.read(id)` is for operators, and returns the request, the outcome and the conflicts.
+
+What the checker does with effects:
+
+- It keeps what happened in the other system apart from what Durable knows. A payment whose answer was lost still counts in `Payments.charge_count(path)`.
+- It believes two claims of the author. `idempotent` on the operation says that the provider recognises the effect ID. `strict` on the lookup says that it sees each accepted payment at once. Without `strict`, the lookup can answer `NotFound` after a payment was made.
 - `idempotent` is needed even with a `strict` lookup. A worker can lose its lease between the lookup and the payment, and pay after another worker has paid. `CheckOptions.overtakes: false` leaves this out.
-- The checker doesn't test the other guarantees in the docs, which are that a result never changes and that a failure in `fails_on` is permanent. It takes them as given.
-- The checker has one execution. It doesn't try another one that uses the same effect ID.
-- Without `attempts`, the checker lets an effect end one attempt without an answer, because more of them lead to the same state. If something else can happen in the meantime, such as a deadline in another branch, raise `CheckOptions.unknowns`.
-- `explore` skips a point that it reached before in another way. A rule must depend on the state in `Path` and not on its `story`.
-
-These differences from TypeScript come from the service:
-
-- All of the arguments are the `input`, so a changed note or label is a `RequestMismatch` too.
-- The effect ID is part of the request of the step. If a deploy changes the ID, an execution that has reached the step diverges. In TypeScript an unfinished step would pay again under the new ID.
-- A worker that lost its lease can still call the lookup or make the payment. TypeScript checks for a lost lease before each of these calls. This makes a late payment less likely, and doesn't rule it out. In both languages the idempotency key prevents the second payment.
-- A failure that isn't in `fails_on`, such as a timeout, never reaches the workflow. If it is in the `fails` of the operation, the workflow has to handle it anyway. Let the real layer raise `durable.OutcomeUnknown` instead.
+- It takes the other guarantees in the docs as given, which are that a result never changes and that a `Failed` is permanent.
+- It has one execution, and doesn't try another one that uses the same effect ID.
+- Without `max_attempts` it tries at most two unknown outcomes for an effect, because more of them lead to the same state.
 
 ### Runtime
 
@@ -407,7 +433,7 @@ let dispatcher = durable.Dispatcher.new(.{
 A workflow sees a cancellation as the failure `durable.WorkflowCancelled`, which has the reason and the source. It can catch it, clean up, and raise it again:
 
 ```blood
-Payments.received(booking) catch {
+hold_until_paid(booking) catch {
     durable.WorkflowCancelled { reason, source } => {
         durable.Step.run_unit("release") { Venue.release(booking) }?
         fail durable.WorkflowCancelled { reason, source }
@@ -418,7 +444,7 @@ Payments.received(booking) catch {
 
 - We also considered a function that takes the work and the cleanup as closures. A closure can't be kept, and a workflow couldn't use the same cleanup for a business failure.
 - **A cancellation goes past the handlers of other failures.** `_ => ?` passes it on without a word, and the compiler can't help. The checker cancels at every point by default, so a rule finds this if it also looks at `End.Cancelled`. `end.is_over()` is true for every way to end.
-- **It can also arrive in the cleanup after another failure.** If the release after `NotPaid` is the next step, that step is cancelled and the seats are kept. The same is true in TypeScript. The cancellation has to be caught around everything, as in `examples/seats`.
+- **It can also arrive in the cleanup after another failure.** If the release after a payment that failed is the next step, that step is cancelled and the seats are kept. The same is true in TypeScript. The cancellation has to be caught around everything, as in `examples/seats`.
 - **The cancelled step may have made its call.** If the worker died before the record, the workflow gets `WorkflowCancelled` and no result. The cleanup then has to work without the result. The checker tries this too.
 - The step that receives the cancellation gets a record of the type `step-cancelled`, in the same transaction that sets `delivered_at`. Replay raises it there again, so the cleanup steps are ordinary steps.
 - `Step.cancellation()` returns the reason and the source, and is `.None` until the workflow has received the cancellation.
@@ -427,7 +453,14 @@ Payments.received(booking) catch {
 - `cancel` answers with the execution, or `.None` if there is no such execution. TypeScript also says `requested`, which is the same as a status that isn't terminal.
 - A diverged execution keeps the request, and receives it after the divergence is cleared. A forced cancellation ends it at once. This is the same as in TypeScript.
 
-A cancellation in branches follows the TypeScript docs:
+How a cancellation reaches children:
+
+- `Executions.cancel` cancels all children that aren't detached, and their children, in the same transaction. Their `source` is the execution where it began.
+- A child that is started while its parent has a cancellation that the parent hasn't received is cancelled at once. This happens if the request arrives between the claim and the start.
+- A child that the cleanup starts, after the parent received the cancellation, runs as usual.
+- **A worker whose execution was cancelled by force starts no child.** A start checks the lease. TypeScript doesn't, so there a delivery in progress can still start a child after the end of its parent, and a detached one then runs. We keep the check. The result is the same as if the worker had died before the start, so TypeScript can go on from it. `state.ts` doesn't compare this case, and `stored_children_tests.blood` tests it.
+
+A cancellation in branches follows the TypeScript docs. These points are about the old engine:
 
 - Each branch that isn't finished receives the cancellation at its own next step. When all of them have ended, the combinator raises `WorkflowCancelled`, whatever the branches returned or raised. A combinator that was decided before replays as usual, and the step after it receives the cancellation.
 - **The first branch also marks the outermost combinator**, with an attempt that has `cancelled` and isn't `done`. `delivered_at` is set only once, so after a crash the mark is what tells the next delivery to cancel the other branches.
@@ -437,6 +470,8 @@ A cancellation in branches follows the TypeScript docs:
 - A cancellation ends the wait for the outcome of an effect, and not the operation. The cleanup has to work without knowing the outcome, as `Insurer.revoke` does in `examples/fulfilment`.
 
 ### Where the areas meet
+
+Only the points about `path` and the last one are about the new engine. The others are about branches in the old one.
 
 - An effect notes in the delivery that it has begun. A workflow with branches runs several times in a delivery, and a later run would otherwise take the effect for one that a dead worker had begun, and look it up.
 - An effect isn't a wait that wins against an elapsed delay. A race between an effect and a delay ends when the delay does, and the operation can still happen.
@@ -451,41 +486,63 @@ A cancellation in branches follows the TypeScript docs:
 
 ### Children
 
-- **A child has typed functions.** `@derive(durable.Workflow, durable.Child)` writes `ship_order.call(..)`, `.start(..)`, `.join(id)` and others. The parent gets the result and the failures of the child with their own types. Every other problem is a `durable.JoinError`.
-- The ID of a child is the name of its function with hyphens, `ship_order.id()`. The compiler doesn't check that the worker has `ship_order.Route`. The child fails with `UnknownWorkflow` if it doesn't.
+```blood
+@derive(durable.Workflow, durable.Child)
+pub fn ship_order(@durable.Workflow(id: "shipOrder", name: "orderId") order: str) -> str needs { .. } fails { Lost, .. } { .. }
+
+let tracking = ship_order.call("ship", ship_order.child(order))?
+let id = audit.start("audit", audit.child(order).as_detached())?
+let late = ship_order.join_by("shipped", .After(DAY), shipment)?   // .None after a day
+```
+
+- **A child has typed functions.** The parent gets the result and the failures of the child with their own types. Every other problem is a `durable.ChildError`, which is the `WorkflowStartError` and the `WorkflowJoinError` of TypeScript with the same codes.
+- **`<fn>.child(..)` comes from `durable.Workflow`, and the others from `durable.Child`.** An attribute such as `id` or `name` can only be read by the derive that it belongs to. `durable.Child` once made the request itself, and started a child with the wrong ID and the wrong names of params if the workflow had these attributes.
+- The compiler accepts the request of another workflow in `ship_order.call(..)`. The result then parks the parent if it doesn't fit the type.
 - `durable.Child` is separate from `durable.Workflow`, because the results and failures of a child need `durable.Sample` for the checker of its parent.
-- A join of an execution of another workflow raises `JoinError.NotFound`, because its result could have another type. TypeScript returns the result.
-- `call` is a start and a join, and so it has two step records. TypeScript has one.
-- A deadline is a number of milliseconds from the first delivery that waits, as for `Step.delay`, because a workflow can't read the clock. `call_within` and `join_within` return `.None` when it has passed.
-- Adding a deadline to a join that waits, or removing one, is safe. A join that has already ended at its deadline diverges if the deadline is removed.
-- A changed start request parks the execution, with the code `NONDETERMINISTIC_REPLAY` if the start was recorded, and `START_REQUEST_MISMATCH` if it wasn't. TypeScript raises an error in the workflow in the second case.
-- A start checks the lease, so a worker that lost the execution can't start a child. TypeScript doesn't check this.
-- There is no `call` with `detached`. Use `start_detached` and `join`.
-- A `linear` handle for a child was an idea in SCOPE.md. We don't have one, because a parent can leave a child that isn't detached without a join, as in `holdSeats` in the docs.
-- The checker prunes a target only before the step has stored its wait, because a wait keeps the target. If the worker dies between the look and that, the checker still tries it, and the runtime wouldn't prune the target. The workflow sees the same as when the target was pruned at the start.
+- `Step.start_child`, `Step.call_child<T>` and `Step.join<T>` are for a workflow that isn't written in Blood. They take a `ChildRequest` with the ID and the params, and raise each failure of the child as a `ChildError` with a `cause`.
+- The compiler doesn't check that the worker has `ship_order.Route`. The child fails if it doesn't, as in TypeScript.
+- A `call` has one step record, as in TypeScript. If the worker dies after the start, the next delivery finds the child in `start_requests`.
+- A join doesn't check the workflow of its target. TypeScript doesn't either. A result that doesn't fit parks the execution with `STEP_SCHEMA_CHANGED`.
+- A child that declares `durable.ChildError` itself isn't typed in this part. Its parent gets a `ChildError` with the code `Failed`, and the error of the child as the `cause`.
+- The checker prunes a target only before the step has stored its wait, because a wait keeps the target.
+- `<fn>.completed_count(path)` counts the results of children that the same path started. A join of an ID from elsewhere isn't counted, because the checker doesn't know its workflow.
 - `std.sys.Random.Fixed` gives the same bytes to each call, so two executions without an ID get the same one. A test that starts children needs `durable.Random.Sequence`.
+- New IDs of executions and stores are UUIDs of version 4. TypeScript makes version 7. Neither of them reads an ID.
 
 ### Stores
 
+```blood
+let conversation = durable.Step.store<Conversation>(id)
+conversation.update("append") { mut c => c.inbox.push(message.clone()) }?
+let has_message = conversation.when_by("wait", .After(30 * MINUTE)) { c => !c.inbox.is_empty() }?
+let message = conversation.take("take") { mut c => c.next_message() }?
+```
+
 The files are `store.blood` (the type), `store_steps.blood` (in a workflow), `stores.blood` (outside one), `stored_stores.blood` (SQLite) and `checked_stores.blood` (the checker).
 
-- **An operation reads, runs the closure, and writes if nothing has changed.** The write changes the store, wakes the waiters and stores the step record in one transaction. So a claim, a wait or a timeout is never recorded for a state that has changed. `store_model_tests.blood` shows that each of these checks is needed, including the one for the instance.
-- **A timeout is checked in the same way.** An item that is in the store when the timeout is recorded is seen. TypeScript doesn't check this, so there an update between the selector and the timeout record isn't seen.
-- **The checker needs to know what can change a store.** An app says so with a layer for `durable.Outside`, which calls the functions that it has outside the workflow. The checker tries each event before each operation on a store, during a wait, with its deadline and never. It runs an event as a whole, so it doesn't find a mistake in an event that reads and then writes.
-- **The checker finds the mistake in the last example of `waiting-on-state.md`.** A message that arrives between the timeout and the update that closes the conversation stays unread. `examples/conversation` has this mistake as a test, and a version without it. We should correct the TypeScript page.
+To share a store with TypeScript, the name in `@durable.Store(name: "..")` has to be the one in `defineStore`, and the fields need the same names, for example with `@std.Json(rename: "paidAt")`.
+
+- **An operation reads, runs the closure, and writes if the store hasn't changed.** The write changes the store, wakes the waiters, and stores the receipt and the step record in one transaction. TypeScript stores the record in a transaction of its own. If a TypeScript worker died between the two, Blood finds the receipt and doesn't repeat the change.
+- `store_model_tests.blood` shows that each of the checks in a write is needed, including the one for the instance.
+- **A timeout is recorded only if the store hasn't changed since the look.** TypeScript doesn't check this, so there an update between the selector and the record of the timeout isn't seen.
+- **A waiter waits for each change of its store.** Blood has no proxies that see which fields a selector reads. So it writes the path of the whole state as its read path. An unrelated change can wake a workflow that TypeScript wouldn't wake, and it then records one more attempt that isn't done.
+- When Blood changes a store, it compares the values at the read paths of each waiter from TypeScript, and wakes only those that TypeScript would wake.
+- **The checker needs to know what can change a store.** An app says so with a layer for `durable.Outside`, which calls the functions that it has outside the workflow. The checker tries each event before each operation on a store, during a wait, with its deadline and never. It runs an event as a whole, so it doesn't find a mistake in an event that reads and then writes. `durable.Outside.Quiet` is for a workflow whose stores nobody else changes.
+- **The checker finds a mistake in the last example of `docs/core/waiting-on-state.md`.** A message that arrives between the timeout and the update that closes the conversation stays unread. `examples/conversation` has this mistake as a test, and a version without it. We should correct the TypeScript page.
 
 These differences from TypeScript come from the language:
 
-- A workflow has no clock, so a deadline is `.After(ms)`, counted from the first delivery that waits. `.At(time)` is for a time in the arguments.
+- A deadline is `.After(ms)`, counted from the first delivery that waits, or `.At(time)`. The record has the time, as in TypeScript.
 - `when` has two forms, because a condition and a value have different types. `take` has one closure, because it can change the state and return the item.
-- A workflow's `update` returns nothing, and `update_returning` returns what the closure does. `()` has no `std.Json`, and a package can't add it, so one function can't do both.
-- The type is the schema, so `StoreValidationError` has no equivalent. An updater that finds a problem leaves the state alone and returns a value that says so. Outside a workflow it can also raise a failure. In a workflow it can't, because the failure of a closure can't be recorded.
-- A state that no longer fits its type parks the workflow with the code `STORE_SCHEMA_CHANGED`. Outside a workflow it is an `Infrastructure` failure.
+- `update` returns nothing, and `update_and_get` returns the state and the versions, as `update` does in TypeScript.
+- An operation whose closure can fail has a form with `try_`, for the same reason as `try_run`. The failure is recorded and isn't retried, as in TypeScript.
+- A conflict in `update_from` or `delete_from` is the failure `durable.StoreChanged`. TypeScript returns it. The record is the same.
+- The type is the schema, so `StoreValidationError` has no equivalent. A state that doesn't fit its type parks the workflow with the code `STORE_SCHEMA_CHANGED`, which only Blood has. Outside a workflow it is an `Infrastructure` failure.
 - A struct field that is new needs a default, and the states that are stored already then get it.
-- The derive uses the path of the type as the name of the store. Renaming the type starts new stores, unless the attribute gives a name.
+- Without a name, the derive uses the path of the type. Renaming the type then starts new stores.
 - A workflow lists `durable.StoreSteps` in `needs`, and other code lists `durable.Stores`. The derive for workflows refuses `durable.Stores`, because its calls aren't recorded.
-- An `update` of a missing store makes it in the same write, so an update that fails makes none. Other operations of a workflow make it in a write of its own. If the worker dies between the two writes, the store stays in its first state, as after a read.
-- A change that leaves the state equal doesn't wake anything, but counts as a version.
+- A change that leaves the state equal doesn't wake a waiter, but counts as a version.
+- A deadline later than the largest safe integer of JavaScript is stored as that integer.
 
 ### HTTP
 

@@ -1,360 +1,462 @@
 namespace durable
 
-// Starting another execution from a workflow, and waiting for one to end. These
-// are two kinds of step, `start` and `join`. `child.blood` writes a typed function
-// around them for each workflow.
+// Starting another execution from a workflow, and waiting for one to end. The kinds of
+// steps are `start`, `join` and `call`, as in packages/sdk/src/internal/step-runner.ts.
+// child.blood writes typed functions around them for each workflow.
 
-/// An execution that a step starts.
-@derive(Eq)
+/// An execution that a step starts. `<fn>.child` of a workflow in Blood makes one.
+@derive(Eq, std.Json)
 pub struct ChildRequest {
     pub workflow_id: str
-    /// The arguments, as a JSON object.
-    pub params: str
+    /// The arguments, as [[durable.encode_value]] writes an object. `<fn>.params` of a
+    /// workflow in Blood returns this text.
+    pub params: str = UNDEFINED
     /// A detached child goes on when its parent is cancelled.
     pub detached: bool = false
 }
 
-/// An execution that a step waits for.
+/// What `<fn>.child` calls.
+pub fn child_request(workflow_id: str, params: str) -> ChildRequest {
+    ChildRequest { workflow_id: workflow_id.clone(), params: params.clone() }
+}
+
+/// The same child, but one that goes on when its parent is cancelled.
+pub fn ChildRequest.as_detached(child: ChildRequest) -> ChildRequest {
+    ChildRequest { detached: true, ..child.clone() }
+}
+
+@derive(Copy, Eq, Sample)
+pub enum ChildErrorCode {
+    /// The step has started a child before, with another workflow, other params or another
+    /// `detached`. It happens after a deploy, if the step wasn't recorded yet.
+    StartMismatch
+    /// The request can't be started, for example because the workflow ID is empty.
+    InvalidStart
+    /// The execution waited for itself.
+    JoinedItself
+    /// The other execution failed. Its error is the `cause`.
+    Failed
+    Cancelled
+    NotFound
+    /// The other execution had ended, and its retention period was over before the step
+    /// looked at it.
+    Pruned
+}
+
+pub fn ChildErrorCode.as_str(code: ChildErrorCode) -> str {
+    match code {
+        .StartMismatch => "START_REQUEST_MISMATCH",
+        .InvalidStart => "INVALID_START_PARAMETERS",
+        .JoinedItself => "JOIN_SELF",
+        .Failed => "JOINED_EXECUTION_FAILED",
+        .Cancelled => "JOINED_EXECUTION_CANCELLED",
+        .NotFound => "JOIN_TARGET_NOT_FOUND",
+        .Pruned => "JOIN_TARGET_PRUNED",
+    }
+}
+
+pub fn ChildErrorCode.parse(text: str) -> Option<ChildErrorCode> {
+    let all: [ChildErrorCode; 7] = [.StartMismatch, .InvalidStart, .JoinedItself, .Failed, .Cancelled, .NotFound, .Pruned]
+    for code in all {
+        if code.as_str() == text { return .Some(code) }
+    }
+    .None
+}
+
+/// A child couldn't be started, or an execution that a step waited for has no result. It is
+/// the `WorkflowStartError` and the `WorkflowJoinError` of TypeScript.
 @derive(Eq)
+pub struct ChildError {
+    pub code: ChildErrorCode
+    pub message: str
+    /// The execution that the step waited for. It is empty if none was started.
+    pub execution_id: str = ""
+    /// Why the other execution was cancelled.
+    pub reason: Option<str> = .None
+    /// The execution where that cancellation began, if it was another one.
+    pub source: Option<str> = .None
+    pub cause: Option<Thrown> = .None
+}
+
+priv const START_ERROR: str = "WorkflowStartError"
+priv const JOIN_ERROR: str = "WorkflowJoinError"
+
+impl Failure for ChildError {
+    fn to_thrown(e: ChildError) -> Thrown {
+        if e.code is .StartMismatch || e.code is .InvalidStart {
+            return thrown_code(Thrown.new(START_ERROR, e.message), .Some(e.code.as_str()))
+        }
+        let thrown = thrown_field(thrown_code(Thrown.new(JOIN_ERROR, e.message), .Some(e.code.as_str())), "executionId", e.execution_id)
+        // The class in TypeScript has these fields even if nobody gave a reason.
+        let fields = "{\"executionId\":${std.json.encode(e.execution_id)},\"reason\":${text_or_undefined(e.reason)},\"source\":${text_or_undefined(e.source)}}"
+        let cause = if e.cause is .Some(cause) { "\"cause\":${cause.encode()}," } else { "" }
+        thrown.record = .Some("{\"$$type\":\"error\",$cause\"code\":\"${e.code.as_str()}\",\"fields\":$fields,\"message\":${std.json.encode(e.message)},\"name\":\"$JOIN_ERROR\"}")
+        move thrown
+    }
+
+    fn from_thrown(thrown: Thrown) -> Option<ChildError> {
+        if thrown.name != START_ERROR && thrown.name != JOIN_ERROR { return .None }
+        .Some(ChildError {
+            code: ChildErrorCode.parse(code_or_empty(thrown)) ?? return .None,
+            message: thrown.message.clone(),
+            execution_id: thrown.field<str>("executionId") ?? "",
+            reason: thrown.field<Option<str>>("reason") ?? .None,
+            source: thrown.field<Option<str>>("source") ?? .None,
+            cause: thrown.cause(),
+        })
+    }
+
+    fn retry(_e: ChildError) -> Option<Retry> { .None }
+}
+
+/// One example for each code.
+impl Sample for ChildError {
+    fn sample(i: u64) -> Option<Self> {
+        let code: Option<ChildErrorCode> = Sample.sample(i)
+        .Some(ChildError { code: code ?? return .None, message: "example" })
+    }
+}
+
+/// A way in which an execution can end, for the checker.
+@derive(Eq, std.Json)
+pub struct PossibleEnd {
+    /// For the story of a path.
+    pub name: str
+    /// The text of the outcome.
+    pub outcome: str
+}
+
+/// An execution that a step waits for.
 pub struct JoinRequest {
+    pub target: str
+    /// The execution and the step that wait.
     pub execution_id: str
-    /// The workflow that the caller takes it for.
-    pub workflow_id: str
-    /// The results that the checker tries. Other layers don't look at it.
-    pub possible: Vec<Outcome> = []
-    /// Whether the step has waited already. Its target isn't pruned from then on.
-    pub has_waited: bool = false
+    pub step_key: str
+    /// How the target can end. Only the checker looks at it.
+    pub possible: Vec<PossibleEnd>
+    /// Whether the step has waited already.
+    pub has_waited: bool
+}
+
+pub enum Started {
+    /// The ID of the child, also if an earlier delivery started it.
+    Child(str)
+    /// The step has started another child, of this workflow.
+    Mismatch(str)
 }
 
 pub enum JoinTarget {
     Ended(RunOutcome)
     /// It hasn't ended, and its end wakes the execution that waits.
     Active
-    /// It has ended, and its outcome isn't kept any more.
     Pruned
-    /// There is no such execution, or it is of another workflow.
     Missing
 }
 
-/// The step has started a child already, with another workflow, other params or
-/// another `detached`.
-@derive(Eq)
-pub struct StartMismatch {
-    pub execution_id: str
-}
-
-/// The other executions that a workflow starts and waits for. The generated
-/// functions of a child use it, so a workflow that calls them lists it in `needs`.
+/// The other executions as a step uses them. A workflow that starts children or waits for
+/// executions lists it in `needs`.
 pub shareable service Children {
-    /// Starts a child for the step at `position`, with the context of its parent. A
-    /// repeated request answers with the child that the step started before.
-    fn start_child(lease: Lease, position: str, child: ChildRequest) -> str fails { Stopped, StartMismatch, LeaseLost, Infrastructure }
-    /// Looks whether an execution has ended. If it hasn't, its end wakes the holder
-    /// of the lease, until the step at `position` is done.
-    fn look(lease: Lease, position: str, join: JoinRequest) -> JoinTarget fails { Stopped, LeaseLost, Infrastructure }
+    /// Starts a child with the context of its parent. A repeated request of the same step
+    /// answers with the child that it started before.
+    fn start(lease: Lease, step_key: str, child: ChildRequest) -> Started fails { LeaseLost, Infrastructure }
+    /// Looks whether an execution has ended. If it hasn't, its end wakes the one that waits,
+    /// until the step has a result.
+    fn look(join: JoinRequest) -> JoinTarget fails { Infrastructure }
 }
 
-/// Why a joined execution has no result, apart from the failures that its workflow
-/// declares. Those are raised as they are.
-@derive(Eq, std.Json)
-pub enum JoinError {
-    /// It failed in a way that its workflow doesn't declare, such as
-    /// `DeliveryLimitError`, or because it couldn't join a child of its own.
-    Failed { execution_id: str, failure: Failure }
-    /// `source` is the execution where the cancellation began, if that was another
-    /// one.
-    Cancelled { execution_id: str, reason: Option<str>, source: Option<str> }
-    /// There is no execution of the workflow with this ID.
-    NotFound { execution_id: str }
-    /// It had ended, and its retention period was over before this step looked at it.
-    Pruned { execution_id: str }
-    /// The execution tried to wait for itself.
-    Itself { execution_id: str }
-}
-
-/// The step asked for another child in an earlier delivery, which ended before the
-/// step was recorded.
-pub const START_REQUEST_MISMATCH: str = "START_REQUEST_MISMATCH"
-
-/// How a join ended, as it is stored.
-@derive(Eq, std.Json)
-priv enum Joined {
-    /// The record of the result or the failure.
-    Ended { record: str }
-    Cancelled { reason: Option<str>, source: Option<str> }
-    NotFound
-    Pruned
-    Itself
+/// How a step that waits for an execution ended.
+@derive(Eq)
+pub enum Joined {
+    /// The result, as `encode_value` writes it.
+    Completed(str)
     TimedOut
+    Failed(ChildError)
 }
 
-/// Starts a child, and returns its execution ID.
-pub fn start_child(workflow_id: str, params: str, detached: bool) -> str needs { Step, Children } fails { Stopped } {
-    let how = if detached { " detached" } else { "" }
-    let step = match Step.begin("start", "$workflow_id $params$how")? {
-        .Settled(id) => return id.clone(),
+/// Starts an execution of another workflow, and returns its ID without waiting for it.
+///
+/// Use it for a workflow that isn't written in Blood, or whose ID is known only when the code
+/// runs.
+///
+/// ```blood
+/// let id = durable.Step.start_child("audit", .{ workflow_id: "auditOrder", params: durable.encode_value(order) })?
+/// ```
+pub fn Step.start_child(key: str, child: ChildRequest) -> str needs { Children, Step } fails { ChildError, WorkflowCancelled, Stopped } {
+    start_execution(key, child)?
+}
+
+pub fn start_execution(key: str, child: ChildRequest) -> str needs { Children, Step } fails { ChildError, WorkflowCancelled, Stopped } {
+    let step = match Step.begin("start", key)? {
+        .Recorded(.Error { error, .. }) => fail recorded_failure<ChildError>(key, error)?,
+        .Recorded(response) => return part<str>(key, never_failed(recorded_text<NoFailure>(key, response)?)?, "executionId")?,
         .Open(step) => step.clone(),
     }
-    let child = ChildRequest { workflow_id: workflow_id.clone(), params: params.clone(), detached }
-    let id = try { Children.start_child(Step.lease(), step.position, child)? } catch {
-        StartMismatch { execution_id } => {
-            let message = "Step ${step.position} already started execution \"$execution_id\" with another workflow, params or detached option"
-            Step.diverge(START_REQUEST_MISMATCH, message)?
-            ""
+    match start_target(step, child)? {
+        .Ok(id) => {
+            Step.settle(step, result_response("{\"executionId\":${std.json.encode(id)}}"))?
+            id.clone()
         },
-        LeaseLost {} => {
-            Step.lose()?
-            ""
-        },
-        Infrastructure { message } => {
-            Step.abort(message)?
-            ""
-        },
-        Stopped.Waiting => fail Stopped.Waiting,
-        Stopped.Cancelled => fail Stopped.Cancelled,
-    }
-    Step.settle(step, id)?
-    id
-}
-
-/// Waits until an execution has ended, and returns the record of its result or its
-/// failure.
-pub fn join_child(
-    workflow_id: str,
-    execution_id: str,
-    possible: Vec<Outcome>,
-) -> str needs { Step, Children } fails { JoinError, Stopped } {
-    let request = JoinRequest { execution_id: execution_id.clone(), workflow_id: workflow_id.clone(), possible: possible.clone() }
-    let record = record_of(join_step(request, .None)?, execution_id)?
-    if timed_out(record) {
-        Step.diverge(STEP_SCHEMA_CHANGED, "The recorded wait for \"$execution_id\" ended at a deadline, and the code has none any more")?
-    }
-    record
-}
-
-/// Like `join_child`, but it returns an empty text once `ms` milliseconds have
-/// passed. The first delivery that waits decides when that is.
-pub fn join_child_within(
-    workflow_id: str,
-    execution_id: str,
-    ms: u64,
-    possible: Vec<Outcome>,
-) -> str needs { Step, Children } fails { JoinError, Stopped } {
-    let request = JoinRequest { execution_id: execution_id.clone(), workflow_id: workflow_id.clone(), possible: possible.clone() }
-    record_of(join_step(request, .Some(ms))?, execution_id)?
-}
-
-priv fn join_step(join: JoinRequest, within: Option<u64>) -> Joined needs { Step, Children } fails { Stopped } {
-    let step = match Step.begin("join", join.execution_id)? {
-        .Settled(result) => return joined_from(result)?,
-        .Open(step) => step.clone(),
-    }
-    let ended: Option<Joined> = if join.execution_id == Step.event().execution_id { .Some(.Itself) } else { look_once(step, join)? }
-    if ended is .Some(joined) {
-        Step.settle(step, std.json.encode(joined))?
-        return joined.clone()
-    }
-    // The target is looked at before the clock, so an execution that has ended wins
-    // even if the deadline has passed.
-    if within is .Some(ms) {
-        if step.wake_at.is_none() && ms > 0 {
-            Step.hold(step, "", .After(ms))?
-        }
-        if !step.is_due() {
-            Step.suspend(step.wake_at)?
-        }
-        Step.give_way(step)?
-        Step.settle(step, std.json.encode(Joined.TimedOut))?
-        return .TimedOut
-    }
-    if step.state.is_none() {
-        Step.hold(step, "", .Never)?
-    }
-    Step.suspend(.None)?
-    .TimedOut
-}
-
-/// `.None` if the target hasn't ended.
-priv fn look_once(step: OpenStep, join: JoinRequest) -> Option<Joined> needs { Step, Children } fails { Stopped } {
-    let request = JoinRequest { has_waited: step.state.is_some(), ..join.clone() }
-    let target = try { Children.look(Step.lease(), step.position, request)? } catch {
-        LeaseLost {} => {
-            Step.lose()?
-            JoinTarget.Active
-        },
-        Infrastructure { message } => {
-            Step.abort(message)?
-            JoinTarget.Active
-        },
-        Stopped.Waiting => fail Stopped.Waiting,
-        Stopped.Cancelled => fail Stopped.Cancelled,
-    }
-    match target {
-        .Active => .None,
-        .Missing => .Some(.NotFound),
-        .Pruned => .Some(.Pruned),
-        .Ended(outcome) => match outcome {
-            .Cancelled { reason, source } => .Some(.Cancelled { reason: reason.clone(), source: source.clone() }),
-            _ => .Some(.Ended(outcome_record(outcome) ?? "")),
-        },
+        .Err(error) => fail settle_refusal(step, error)?,
     }
 }
 
-priv fn joined_from(result: str) -> Joined needs { Step } fails { Stopped } {
-    try { std.json.decode<Joined>(result)? } catch {
-        std.json.Bad { .. } => {
-            Step.diverge(STEP_SCHEMA_CHANGED, "The recorded join `$result` can't be read")?
-            fail Stopped.Waiting
-        },
+/// Waits for an execution to end, and returns its result. Anybody can have started it.
+pub fn Step.join<T: Sample + std.Json>(key: str, execution_id: str) -> T needs { Children, Step } fails { ChildError, WorkflowCancelled, Stopped } {
+    joined_value<T>(key, join_execution(key, execution_id, possible_results<T>())?)?
+}
+
+/// Like [[durable.Step.join]], but returns `.None` if `deadline` passes first. The first
+/// delivery that waits decides when that is.
+pub fn Step.join_by<T: Sample + std.Json>(key: str, deadline: Deadline, execution_id: str) -> Option<T> needs { Children, Step } fails { ChildError, WorkflowCancelled, Stopped } {
+    let joined = join_execution_by(key, deadline, execution_id, possible_results<T>())?
+    if has_timed_out(joined) { .None } else { .Some(joined_value<T>(key, joined)?) }
+}
+
+/// [[durable.Step.start_child]] and [[durable.Step.join]] in one step.
+pub fn Step.call_child<T: Sample + std.Json>(key: str, child: ChildRequest) -> T needs { Children, Step } fails { ChildError, WorkflowCancelled, Stopped } {
+    joined_value<T>(key, call_child(key, child, possible_results<T>())?)?
+}
+
+/// Like [[durable.Step.call_child]], but returns `.None` if `deadline` passes first. The child
+/// goes on.
+pub fn Step.call_child_by<T: Sample + std.Json>(key: str, deadline: Deadline, child: ChildRequest) -> Option<T> needs { Children, Step } fails { ChildError, WorkflowCancelled, Stopped } {
+    let joined = call_child_by(key, deadline, child, possible_results<T>())?
+    if has_timed_out(joined) { .None } else { .Some(joined_value<T>(key, joined)?) }
+}
+
+// What the derive calls. `possible` is for the checker.
+
+pub fn join_execution(key: str, target: str, possible: Vec<PossibleEnd>) -> Joined needs { Children, Step } fails { WorkflowCancelled, Stopped } {
+    join_step(key, "join", .Execution(target.clone()), .None, possible)?
+}
+
+pub fn join_execution_by(key: str, deadline: Deadline, target: str, possible: Vec<PossibleEnd>) -> Joined needs { Children, Step } fails { WorkflowCancelled, Stopped } {
+    join_step(key, "join", .Execution(target.clone()), .Some(deadline), possible)?
+}
+
+pub fn call_child(key: str, child: ChildRequest, possible: Vec<PossibleEnd>) -> Joined needs { Children, Step } fails { WorkflowCancelled, Stopped } {
+    join_step(key, "call", .Start(child.clone()), .None, possible)?
+}
+
+pub fn call_child_by(key: str, deadline: Deadline, child: ChildRequest, possible: Vec<PossibleEnd>) -> Joined needs { Children, Step } fails { WorkflowCancelled, Stopped } {
+    join_step(key, "call", .Start(child.clone()), .Some(deadline), possible)?
+}
+
+pub fn possible_results<T: Sample + std.Json>() -> Vec<PossibleEnd> {
+    let out: Vec<PossibleEnd> = []
+    for i in 0..sample_count<T>() {
+        let value = sample_at<T>(i, 1)
+        out.push(PossibleEnd { name: std.json.encode(value), outcome: outcome_text(.Completed(encode_value(value))) })
+    }
+    out
+}
+
+pub fn possible_unit() -> Vec<PossibleEnd> { [PossibleEnd { name: "ok", outcome: outcome_text(.Completed(UNDEFINED)) }] }
+
+/// `others`, and each sample of the failure `F`.
+pub fn possible_failures<F: Sample + Failure>(others: Vec<PossibleEnd>) -> Vec<PossibleEnd> {
+    let out = others.clone()
+    for i in 0..sample_count<F>() {
+        let failure = sample_at<F>(i, 1).to_thrown()
+        out.push(PossibleEnd { name: "$failure", outcome: outcome_text(.Failed(failure)) })
+    }
+    out
+}
+
+pub fn has_timed_out(joined: Joined) -> bool { joined is .TimedOut }
+
+/// Whether the other execution failed with `F`.
+pub fn child_failed_with<F: Failure>(joined: Joined) -> bool {
+    let found: Option<F> = joined.failure()
+    found.is_some()
+}
+
+/// The failure of the other execution. Ask `child_failed_with` first.
+pub fn child_failure<F: Failure>(key: str, joined: Joined) -> F needs { Step } fails { Stopped } {
+    let found: Option<F> = joined.failure()
+    match move found {
+        .Some(failure) => move failure,
+        .None => unfit<F>(key, "the other execution has no such failure")?,
     }
 }
 
-priv fn record_of(joined: Joined, execution_id: str) -> str fails { JoinError } {
-    let id = execution_id.clone()
+pub fn joined_value<T: std.Json>(key: str, joined: Joined) -> T needs { Step } fails { ChildError, Stopped } {
+    joined_unit(key, joined)?
+    recorded_value<T>(key, .Result(if joined is .Completed(text) { text.clone() } else { "" }))?
+}
+
+pub fn joined_unit(key: str, joined: Joined) needs { Step } fails { ChildError, Stopped } {
     match joined {
-        .Ended(record) => record.clone(),
-        .TimedOut => "",
-        .Cancelled { reason, source } => fail JoinError.Cancelled { execution_id: id, reason: reason.clone(), source: source.clone() },
-        .NotFound => fail JoinError.NotFound { execution_id: id },
-        .Pruned => fail JoinError.Pruned { execution_id: id },
-        .Itself => fail JoinError.Itself { execution_id: id },
+        .Completed(_) => (),
+        .Failed(error) => fail error.clone(),
+        .TimedOut => unfit(key, "the wait ended at a deadline, and the code has none")?,
     }
 }
 
-pub fn timed_out(record: str) -> bool { record.is_empty() }
-
-/// The value that a child returned, after its declared failures are ruled out.
-pub fn joined_ok<T: std.Json>(execution_id: str, record: str) -> T needs { Step } fails { JoinError, Stopped } {
-    joined_unit(execution_id, record)?
-    revive<T>(record)?
+priv fn Joined.failure<F: Failure>(joined: Joined) -> Option<F> from {} {
+    let .Failed(ChildError { cause: .Some(cause), .. }) = joined else { return .None }
+    Failure.from_thrown(cause)
 }
 
-pub fn joined_unit(execution_id: str, record: str) fails { JoinError } {
-    if !failed_as(record, "ok") {
-        let (name, value) = split_record(record)
-        fail JoinError.Failed { execution_id: execution_id.clone(), failure: Failure { name, value } }
-    }
-}
-
-// Storage.
-
-priv fn store_child(
-    lease: Lease,
-    position: str,
-    child: ChildRequest,
-) -> str needs { sql.Db, Clock, std.sys.Random } fails { StartMismatch, LeaseLost, Infrastructure } {
-    let params = canonical_object(child.params) ?? return fail Infrastructure { message: "the params of a child must be a JSON object" }
+/// The ID of the child, or why there is none.
+priv fn start_target(step: OpenStep, child: ChildRequest) -> Result<str, ChildError> needs { Children, Step } fails { Stopped } {
     if child.workflow_id.is_empty() {
-        fail Infrastructure { message: "the workflow ID of a child must not be empty" }
+        return .Err(ChildError { code: .InvalidStart, message: "workflowId must be a non-empty string" })
     }
+    let lease = Step.prepare(step, false, "")?.lease
+    let (started, problem): (Option<Started>, Option<Ending>) = try { (.Some(Children.start(lease, step.key, child)?), .None) } catch {
+        LeaseLost {} => (.None, .Some(.Lost)),
+        Infrastructure { message } => (.None, .Some(.Aborted(message))),
+    }
+    match started {
+        .Some(.Child(id)) => .Ok(id.clone()),
+        .Some(.Mismatch(workflow_id)) => .Err(ChildError {
+            code: .StartMismatch,
+            message: "Step \"${step.key}\" of execution \"${lease.execution_id}\" already started workflow \"$workflow_id\" with different parameters, workflow ID or detached option",
+        }),
+        .None => {
+            Step.wrote(problem)?
+            fail Stopped {}
+        },
+    }
+}
+
+priv enum Target {
+    /// Started by the step, in each delivery until the step has a result.
+    Start(ChildRequest)
+    Execution(str)
+}
+
+priv fn join_step(key: str, kind: str, target: Target, deadline: Option<Deadline>, possible: Vec<PossibleEnd>) -> Joined needs { Children, Step } fails { WorkflowCancelled, Stopped } {
+    let step = match Step.begin(kind, key)? {
+        .Recorded(.Error { error, .. }) => return .Failed(recorded_failure<ChildError>(key, error)?),
+        .Recorded(response) => return joined_from(key, never_failed(recorded_text<NoFailure>(key, response)?)?, deadline.is_some())?,
+        .Open(step) => step.clone(),
+    }
+    let ends_at: Option<u64> = if deadline is .Some(d) { .Some(recorded_deadline(step) ?? d.time(Step.now())) } else { .None }
+    let own_id = Step.event().execution_id
+    let id = match target {
+        .Start(child) => match start_target(step, child)? {
+            .Ok(id) => id.clone(),
+            .Err(error) => return .Failed(settle_refusal(step, error)?),
+        },
+        .Execution(id) => id.clone(),
+    }
+    if id == own_id {
+        return .Failed(settle_refusal(step, join_error(.JoinedItself, id, "Execution \"$id\" cannot join itself"))?)
+    }
+    let request = JoinRequest { target: id.clone(), execution_id: own_id, step_key: key.clone(), possible: possible.clone(), has_waited: step.unfinished.is_some() }
+    let error = match expect_storage(try Children.look(request))? {
+        .Ended(.Completed(value)) => {
+            let result = if ends_at.is_some() { "{\"result\":$value,\"status\":\"completed\"}" } else { value.clone() }
+            Step.settle(step, result_response(result))?
+            return .Completed(value.clone())
+        },
+        .Ended(.Failed(cause)) => ChildError {
+            cause: .Some(cause.clone()),
+            ..join_error(.Failed, id, "Joined execution \"$id\" failed: ${cause.message}")
+        },
+        .Ended(.Cancelled { reason, source }) => {
+            let why = if reason is .Some(text) { ": $text" } else { "" }
+            ChildError {
+                reason: reason.clone(),
+                source: source.clone(),
+                ..join_error(.Cancelled, id, "Joined execution \"$id\" was cancelled$why")
+            }
+        },
+        .Pruned => join_error(.Pruned, id, "Execution \"$id\" was pruned, so its outcome is no longer kept"),
+        .Missing => join_error(.NotFound, id, "No execution has ID \"$id\""),
+        .Ended(_) | .Active => {
+            // The target comes before the clock, so its end counts even after the deadline.
+            if ends_at is .Some(at) && Step.now() >= at {
+                Step.settle(step, result_response(TIMED_OUT))?
+                return .TimedOut
+            }
+            Step.hold(step, join_wait_response(ends_at), ends_at)?
+            fail Stopped {}
+        },
+    }
+    .Failed(settle_refusal(step, error)?)
+}
+
+priv fn join_error(code: ChildErrorCode, execution_id: str, message: str) -> ChildError {
+    ChildError { code, message: message.clone(), execution_id: execution_id.clone() }
+}
+
+priv fn joined_from(key: str, result: str, has_deadline: bool) -> Joined needs { Step } fails { Stopped } {
+    if !has_deadline { return .Completed(result.clone()) }
+    if part<str>(key, result, "status")? == "timed-out" { return .TimedOut }
+    try { .Completed(raw_text(std.json.Cursor.new(std.bytes.of_str(result)).field("result")?)?) } catch {
+        std.json.Bad { .. } => unfit<Joined>(key, "${shortened(result)} has no `result`")?,
+    }
+}
+
+// Storage. The tables are those of packages/sqlite-runtime/src/sqlite-execution.ts and
+// sqlite-join.ts.
+
+pub layer Children.Stored: Children needs { durable_db.Connection, Clock, std.sys.Random } fails { Infrastructure } {
+    let _ready: bool = prepare_tables()?
+
+    fn start(lease: Lease, step_key: str, child: ChildRequest) -> Started fails { LeaseLost, Infrastructure } {
+        provide { durable_db.Over } { store_child(lease, step_key, child)? }
+    }
+    fn look(join: JoinRequest) -> JoinTarget fails { Infrastructure } {
+        provide { durable_db.Over } { look_at_target(join)? }
+    }
+}
+
+@derive(sql.Row)
+priv struct StartRequestRow {
+    workflow_id: str
+    params: Option<str>
+    detached: bool
+    execution_id: str
+}
+
+priv fn store_child(lease: Lease, step_key: str, child: ChildRequest) -> Started needs { sql.Db, Clock, std.sys.Random } fails { LeaseLost, Infrastructure } {
+    let given = canonical_as(child.params, "{") ?? return fail Infrastructure { message: "the params of a child must be an object as `encode_value` writes it" }
+    // TypeScript tells params that are left out from an empty object.
+    let params: Option<str> = if given == UNDEFINED { .None } else { .Some(given.clone()) }
     let id = random_id()?
     try {
         sql.tx_write { tx =>
             let parent = load_held(tx, lease)?
-            let found = tx.query_opt<ExecutionState>(sql"SELECT ${state_columns()} FROM executions WHERE parent_id = ${lease.execution_id} AND parent_position = $position")?
+            let found = tx.query_opt<StartRequestRow>(sql"SELECT workflow_id, params, detached, execution_id FROM start_requests WHERE caller_execution_id = ${lease.execution_id} AND step_key = $step_key")?
             if found is .Some(earlier) {
-                if earlier.workflow_id != child.workflow_id || earlier.params != params || earlier.detached != child.detached {
-                    fail StartMismatch { execution_id: earlier.execution_id.clone() }
-                }
-                earlier.execution_id.clone()
-            } else {
-                let now = Clock.now()
-                let e = ExecutionState.admitted(id, child.workflow_id, params, parent.context, now)
-                e.become_child(parent, position, child.detached, now)
-                if !insert_execution(tx, e)? {
-                    fail Infrastructure { message: "execution \"$id\" already exists" }
-                }
-                add_waiter(tx, started_topic(id), lease.execution_id, position)?
-                id.clone()
+                let is_same = earlier.workflow_id == child.workflow_id && earlier.params == params && earlier.detached == child.detached
+                return if is_same { .Child(earlier.execution_id.clone()) } else { .Mismatch(earlier.workflow_id.clone()) }
             }
+            let now = Clock.now()
+            let e = ExecutionState.admitted(id, child.workflow_id, given, parent.context, now)
+            e.parent = .Some(Parent { execution_id: lease.execution_id.clone(), step_key: step_key.clone(), detached: child.detached })
+            // The parent hasn't received its cancellation yet, and that went to its children
+            // before this one was there.
+            if !child.detached && parent.cancellation is .Some(c) && c.delivered_at.is_none() {
+                let _ = e.cancel(parent.inherited_request(), now)
+            }
+            if !insert_execution(tx, e)? {
+                fail Infrastructure { message: "execution \"$id\" already exists" }
+            }
+            let _ = tx.exec(sql"INSERT INTO start_requests (caller_execution_id, step_key, workflow_id, params, detached, execution_id) VALUES (${lease.execution_id}, $step_key, ${child.workflow_id}, $params, ${child.detached}, $id)")?
+            .Child(id.clone())
         }?
     } catch {
-        StartMismatch { execution_id } => fail StartMismatch { execution_id },
         LeaseLost {} => fail LeaseLost {},
         Infrastructure { message } => fail Infrastructure { message },
         e => fail storage_failed(e),
     }
 }
 
-priv fn look_at_target(
-    lease: Lease,
-    position: str,
-    join: JoinRequest,
-) -> JoinTarget needs { sql.Db, Clock } fails { LeaseLost, Infrastructure } {
+priv fn look_at_target(join: JoinRequest) -> JoinTarget needs { sql.Db } fails { Infrastructure } {
     try {
         sql.tx_write { tx =>
-            let _ = load_held(tx, lease)?
-            // The caller reads the result with the types of `workflow_id`.
-            if load_execution(tx, join.execution_id)? is .Some(target) && target.workflow_id == join.workflow_id {
-                if target.pruned_at.is_some() {
-                    JoinTarget.Pruned
-                } else if seen_at(target, Clock.now()).outcome is .Some(outcome) {
-                    JoinTarget.Ended(outcome.clone())
-                } else {
-                    add_waiter(tx, ended_topic(join.execution_id), lease.execution_id, position)?
-                    JoinTarget.Active
-                }
-            } else {
-                JoinTarget.Missing
+            let target = load_execution(tx, join.target)? ?? return .Missing
+            if target.pruned_at.is_some() { return .Pruned }
+            if target.outcome is .Some(text) {
+                return .Ended(outcome_of(text) ?? fail sql.Error.Decode)
             }
+            let _ = tx.exec(sql"INSERT INTO join_waiters (target_execution_id, execution_id, step_key) VALUES (${join.target}, ${join.execution_id}, ${join.step_key}) ON CONFLICT (target_execution_id, execution_id, step_key) DO NOTHING")?
+            .Active
         }?
-    } catch {
-        LeaseLost {} => fail LeaseLost {},
-        e => fail storage_failed(e),
-    }
-}
-
-// The checker.
-
-priv const RUNS: str = ":running"
-priv const WAS_CANCELLED: str = ":cancelled"
-priv const MISSING: str = ":missing"
-priv const PRUNED: str = ":pruned"
-
-/// Children whose results the checker chooses. A child can return each sample of its
-/// result, fail in each way that it declares, fail in another way, be cancelled, be
-/// pruned, or still be running.
-pub layer Children.Checked: Children needs { Step, Explorer } {
-    fn start_child(_lease: Lease, position: str, child: ChildRequest) -> str fails { Stopped } {
-        let _ = ask(Question {
-            call: "start ${child.workflow_id} ${child.params}",
-            takes_effect: true,
-            idempotent: true,
-            outcomes: unit_outcomes(),
-        })?
-        "${child.workflow_id} $position"
-    }
-
-    fn look(_lease: Lease, _position: str, join: JoinRequest) -> JoinTarget fails { Stopped } {
-        let started_here = join.execution_id.starts_with("${join.workflow_id} ")
-        let outcomes = join.possible.clone()
-        outcomes.push(Outcome { name: "it reaches the delivery limit", record: "DeliveryLimitError:{}" })
-        outcomes.push(Outcome { name: "it was cancelled", record: WAS_CANCELLED })
-        outcomes.push(Outcome { name: "it still runs", record: RUNS, is_final: false })
-        if !join.has_waited {
-            outcomes.push(Outcome { name: "it was pruned", record: PRUNED })
-        }
-        if !started_here {
-            outcomes.push(Outcome { name: "there is no such execution", record: MISSING })
-        }
-        // The end of the other execution is an effect, because it happens whether or
-        // not the worker lives to record it.
-        let record = ask(Question {
-            call: if started_here { "join ${join.execution_id}" } else { "join ${join.workflow_id} ${join.execution_id}" },
-            takes_effect: true,
-            idempotent: true,
-            looks: true,
-            outcomes,
-        })?
-        match record {
-            r if r == RUNS => .Active,
-            r if r == MISSING => .Missing,
-            r if r == PRUNED => .Pruned,
-            r if r == WAS_CANCELLED => .Ended(.Cancelled { reason: .None, source: .None }),
-            _ => {
-                let (name, value) = split_record(record)
-                .Ended(if name == "ok" { .Completed(value) } else { .Failed(Failure { name, value }) })
-            },
-        }
-    }
+    } catch { e => fail storage_failed(e) }
 }
