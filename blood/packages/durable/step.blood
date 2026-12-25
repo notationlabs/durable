@@ -56,6 +56,13 @@ pub enum Begun {
     Open(OpenStep)
 }
 
+/// The record of a step, for a write that also changes other tables.
+pub struct StepWrite {
+    pub lease: Lease
+    pub record: StepRecord
+    pub workflow_version: u64
+}
+
 /// What a workflow can know about its execution.
 @derive(Eq)
 pub struct Event {
@@ -88,6 +95,11 @@ pub shareable service Step {
     /// Records an attempt that isn't done, and ends the delivery until `wake_at` or until
     /// something else wakes the execution.
     fn hold(step: OpenStep, response: str, wake_at: Option<u64>) fails { Stopped }
+    /// The record of an attempt, for a kind of step that stores it in one transaction with
+    /// changes of its own. Tell the engine with `wrote` how that went.
+    fn prepare(step: OpenStep, done: bool, response: str) -> StepWrite fails { Stopped }
+    /// The record is stored, or `problem` ends the delivery.
+    fn wrote(problem: Option<Ending>) fails { Stopped }
     /// Ends the delivery without a record.
     fn suspend(wake_at: Option<u64>) fails { Stopped }
     /// Parks the execution, because the code doesn't fit its records.
@@ -315,6 +327,19 @@ pub layer Step.Live: Step needs { Heap, Clock } {
     fn hold(step: OpenStep, response: str, wake_at: Option<u64>) fails { Stopped } {
         write_attempt(state, step, false, response)?
         std.sync.Shared.with_mutex(state) { mut r => r.end(.Waiting(wake_at))? }
+    }
+
+    fn prepare(step: OpenStep, done: bool, response: str) -> StepWrite fails { Stopped } {
+        let record = StepRecord { key: step.key.clone(), kind: .Some(step.kind.clone()), attempt: step.attempt, done, response: response.clone() }
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.assert_running()?
+            StepWrite { lease: r.delivery.lease.clone(), record: record.clone(), workflow_version: r.version }
+        }
+    }
+
+    fn wrote(problem: Option<Ending>) fails { Stopped } {
+        std.sync.Shared.with_mutex(state) { mut r => r.open = .None }
+        after_write(state, problem)?
     }
 
     fn suspend(wake_at: Option<u64>) fails { Stopped } {

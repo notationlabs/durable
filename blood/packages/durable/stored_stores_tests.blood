@@ -13,49 +13,46 @@ priv fn Queue.pop(mut q: Queue) -> Option<str> {
 }
 
 @derive(Workflow)
-priv fn takes_item(queue: str) -> str needs { Step, StoreSteps } fails { Stopped } {
-    Step.store<Queue>(queue).take { mut q => q.pop() }?
+priv fn takes_item(queue: str) -> str needs { Step, StoreSteps } fails { WorkflowCancelled, Stopped } {
+    Step.store<Queue>(queue).take("take") { mut q => q.pop() }?
 }
 
 @derive(Workflow)
-priv fn sees_item(queue: str, wait: u64) -> Option<str> needs { Step, StoreSteps } fails { Stopped } {
-    Step.store<Queue>(queue).when_some_by(.After(wait)) { q => q.items.get_cloned(0) }?
+priv fn sees_item(queue: str, wait: u64) -> Option<str> needs { Step, StoreSteps } fails { WorkflowCancelled, Stopped } {
+    Step.store<Queue>(queue).when_some_by("see", .After(wait)) { q => q.items.get_cloned(0) }?
 }
 
 @derive(Workflow)
-priv fn waits_for_close(queue: str) needs { Step, StoreSteps } fails { Stopped } {
-    Step.store<Queue>(queue).when { q => !q.is_open }?
+priv fn waits_for_close(queue: str) needs { Step, StoreSteps } fails { WorkflowCancelled, Stopped } {
+    Step.store<Queue>(queue).when("closed") { q => !q.is_open }?
 }
 
 /// Uses each operation that doesn't wait, with a wait in the middle, so that the
 /// second delivery replays the steps before it.
 @derive(Workflow)
-priv fn uses_all() -> str needs { Step, StoreSteps } fails { StoreChanged, Stopped } {
+priv fn uses_all(_p: ()) -> str needs { Step, StoreSteps } fails { StoreChanged, WorkflowCancelled, Stopped } {
     let queue = Step.own_store<Queue>()
-    let first = queue.get()?
-    queue.update { mut q => q.items.push("a") }?
+    let first = queue.get("first")?
+    queue.update("a") { mut q => q.items.push("a") }?
     let old = try {
-        queue.update_from(first) { mut q => q.items.push("lost") }?
+        let _ = queue.update_from("lost", first) { mut q => q.items.push("lost") }?
         "no conflict"
     } catch {
         StoreChanged { expected_version, actual_version, .. } => "$expected_version not $actual_version",
         _ => ?,
     }
-    let second = queue.get()?
-    queue.update_from(second, { mut q => q.items.push("b") })?
-    let n = queue.update_returning { mut q =>
-        q.items.push("c")
-        q.items.len()
-    }?
-    Step.delay(100)?
-    let items = queue.select { q => std.text.join(q.items, "") }?
+    let second = queue.update_from("b", queue.get("second")?, { mut q => q.items.push("b") })?
+    let after = queue.update_and_get("c") { mut q => q.items.push("c") }?
+    let n = after.state.items.len()
+    Step.delay("pause", 100)?
+    let items = queue.select("items") { q => std.text.join(q.items, "") }?
     let kept = try {
-        queue.delete_from(second)?
+        queue.delete_from("keep", second)?
         "deleted"
     } catch { StoreChanged { .. } => "kept", _ => ? }
-    let last = queue.get()?
-    queue.delete_from(last)?
-    let again = queue.get()?
+    let last = queue.get("last")?
+    queue.delete_from("delete", last)?
+    let again = queue.get("again")?
     "$old, $n, $items, $kept, ${last.version}, ${again.version} ${again.state.items.len()} ${again.instance != last.instance}"
 }
 
@@ -129,7 +126,7 @@ test "an update wakes the workflow that waits for it" {
 
         Stores.store<Queue>("q").update { mut q => q.is_open = false }?
         assert dispatch_due(.{})? == 1
-        assert answer_of("x")? == ""
+        assert answer_of("x")? == UNDEFINED
         put_item("q", "b")?
         assert dispatch_due(.{})? == 0
     }
@@ -143,7 +140,7 @@ test "several changes before a delivery wake a workflow once" {
         put_item("q", "b")?
         Stores.store<Queue>("q").update { mut q => q.is_open = false }?
         assert dispatch_due(.{})? == 1
-        assert answer_of("x")? == ""
+        assert answer_of("x")? == UNDEFINED
     }
 }
 
@@ -212,7 +209,7 @@ test "deleting a store wakes the workflows that wait for it" {
         assert Stores.list<Queue>()? == ["q"]
         Stores.store<Queue>("q").update { mut q => q.is_open = false }?
         assert dispatch_due(.{})? == 1
-        assert answer_of("x")? == ""
+        assert answer_of("x")? == UNDEFINED
     }
 }
 
@@ -264,35 +261,44 @@ test "code outside a workflow reads and changes stores" {
     }
 }
 
+priv fn taken(lease: Lease) -> StepWrite {
+    let record = StepRecord { key: "take", kind: .Some("store.take"), attempt: 0, done: true, response: result_response("1") }
+    StepWrite { lease: lease.clone(), record, workflow_version: 1 }
+}
+
 test "a worker that lost its lease can't change a store" {
     provide { StoreWorker } {
         start_workflow("x", "takes", takes_item.params("q"))?
         put_item("q", "a")?
         let key = store_key<Queue>("q")
         let seen = Stores.read(key)? ?? fail Infrastructure { message: "no store" }
-        let record = StepRecord { position: "0", kind: "store", request: "", attempt: 0, done: true, result: "ok:", wake_at: .None }
         let stale = Leases.claim_due(ClaimRequest { lease_ms: 10 })?.deliveries[0].lease.clone()
         Clock.Control.advance(100_000)
         let current = Leases.claim_due(ClaimRequest { lease_ms: 10 })?.deliveries[0].lease.clone()
 
         let refused = try {
-            StoreSteps.write(Attempt { lease: stale, record: record.clone() }, key, seen, .Replace("{}"))?
+            StoreSteps.write(taken(stale), "takes", key, seen, .Replace("{}"), .Some("1"))?
             false
         } catch { LeaseLost {} => true, _ => ? }
         assert refused
         assert Stores.store<Queue>("q").get()?.state.items == ["a"]
 
-        // A change of the store in the meantime refuses the step record too.
+        // A change of the store in the meantime refuses the step record and the receipt too.
         put_item("q", "b")?
-        assert !StoreSteps.write(Attempt { lease: current, record }, key, seen, .Replace("{}"))?
-        assert Heap.read_steps("x")?.is_empty()
+        assert !StoreSteps.write(taken(current), "takes", key, seen, .Replace("{}"), .Some("1"))?
+        assert Heap.read_steps("x")?.steps.is_empty()
+        assert StoreSteps.receipt(key, "x", "take")?.is_none()
+        // An attempt that is stored already doesn't change the store again.
+        let now = Stores.read(key)? ?? fail Infrastructure { message: "no store" }
+        for _ in 0..2 { assert StoreSteps.write(taken(current), "takes", key, now, .Replace("{}"), .Some("1"))? }
+        assert Stores.read(key)? is .Some(after) && after.version == now.version + 1
     }
 }
 
 test "a state that doesn't fit its type any more parks the workflow" {
     provide { StoreWorker } {
         let key = store_key<Queue>("q")
-        let _ = Stores.create(key, "{\"items\":7}")?
+        let _ = Stores.create(key, StoredState { state: "{\"items\":7}", instance: "i", version: 0 })?
         start_workflow("x", "takes", takes_item.params("q"))?
         assert dispatch_due(.{})? == 1
         let e = Executions.poll("x")? ?? fail Infrastructure { message: "gone" }
@@ -346,11 +352,11 @@ test "no item is lost between workers and a writer on their own threads" {
 }
 
 @derive(Workflow)
-priv fn waits_very_long(ms: u64, for_item: bool) needs { Step, StoreSteps } fails { Stopped } {
+priv fn waits_very_long(ms: u64, for_item: bool) needs { Step, StoreSteps } fails { WorkflowCancelled, Stopped } {
     if for_item {
-        let _ = Step.store<Queue>("q").when_by(.After(ms)) { q => !q.is_open }?
+        let _ = Step.store<Queue>("q").when_by("wait", .After(ms)) { q => !q.is_open }?
     } else {
-        Step.delay(ms)?
+        Step.delay("wait", ms)?
     }
 }
 
@@ -369,17 +375,12 @@ test "a wait can be longer than the time that a database can store" {
     }
 }
 
-test "a wait in an abandoned branch isn't registered" {
-    provide { StoreWorker } {
-        start_workflow("x", "unknown", "{}")?
-        let claimed = Leases.claim_due(ClaimRequest { limit: 1, lease_ms: 1_000 })?
-        let lease = claimed.deliveries[0].lease.clone()
-        let _ = Heap.write_step(lease, StepRecord { position: "0", kind: "race", request: "", attempt: 0, done: true, result: "", wake_at: .None })?
-        let record = StepRecord { position: "0.1.0", kind: "store", request: "", attempt: 0, done: false, result: "", wake_at: .None }
-        let key = store_key<Queue>("q")
-        let seen = StoreSteps.create(key, std.json.encode(Queue {}))?
-        assert StoreSteps.write(Attempt { lease, record }, key, seen, .Watch)?
-        let waiters = provide { durable_db.Over } { sql.scalar<i64>("SELECT count(*) FROM waiters", [])? }
-        assert waiters == 0
+test "a waiter of TypeScript wakes only if what it read is different" {
+    let before = "{\"by\":{\"$$type\":\"undefined\"},\"inbox\":[1],\"o\":{\"$$type\":\"object\",\"value\":{\"$$type\":1,\"a\":1}},\"s\":{\"a\":1,\"b\":2}}"
+    let after = "{\"by\":\"ann\",\"inbox\":[1,2],\"o\":{\"$$type\":\"object\",\"value\":{\"$$type\":1,\"a\":2}},\"s\":{\"a\":1,\"b\":3}}"
+    for paths in ["[[]]", "[[\"by\"]]", "[[\"inbox\",\"length\"]]", "[[\"inbox\",1]]", "[[\"o\",\"a\"]]", "[[\"s\"]]", "[[\"x\"],[\"s\",\"b\"]]", "?"] {
+        assert has_changed(paths, before, after)
+        assert !has_changed(paths, before, before) || paths == "?"
     }
+    for paths in ["[]", "[[\"x\"]]", "[[\"inbox\",0]]", "[[\"s\",\"a\"]]", "[[\"inbox\",5]]"] { assert !has_changed(paths, before, after) }
 }

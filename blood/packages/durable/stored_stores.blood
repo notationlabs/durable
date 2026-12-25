@@ -1,29 +1,19 @@
 namespace durable
 
-// Stores in SQLite, in the same database as the executions.
+// Stores in SQLite, in the same database as the executions. The tables are those of
+// packages/sqlite-runtime/src/sqlite-store.ts.
 
-priv const STORE_TABLES: str = """
-    CREATE TABLE IF NOT EXISTS stores (
-        name TEXT NOT NULL,
-        id TEXT NOT NULL,
-        instance TEXT NOT NULL,
-        version INTEGER NOT NULL,
-        state TEXT NOT NULL,
-        PRIMARY KEY (name, id)
-    );
-    CREATE INDEX IF NOT EXISTS stores_id ON stores(id);
-    """
-
-/// Keeps stores next to the executions of `Stored`, and creates the tables that are
-/// missing.
+/// Keeps stores next to the executions of `Stored`, for the code around the workflows.
 pub layer Stores.Stored: Stores needs { durable_db.Connection, Clock, std.sys.Random } fails { Infrastructure } {
-    let _ready: bool = prepare_store_tables()?
+    // A change of a store wakes executions, so it needs their tables too.
+    let _ready: bool = prepare_tables()?
 
     fn read(key: StoreKey) -> Option<StoredState> fails { Infrastructure } {
         provide { durable_db.Over } { read_store(key)? }
     }
-    fn create(key: StoreKey, state: str) -> StoredState fails { Infrastructure } {
-        provide { durable_db.Over } { create_store(key, state)? }
+    fn new_instance() -> str fails { Infrastructure } { random_id()? }
+    fn create(key: StoreKey, first: StoredState) -> StoredState fails { Infrastructure } {
+        provide { durable_db.Over } { create_store(key, first)? }
     }
     fn write(key: StoreKey, seen: StoredState, change: StoreChange) -> bool fails { Infrastructure } {
         provide { durable_db.Over } { write_store(key, seen, change)? }
@@ -38,167 +28,260 @@ pub layer Stores.Stored: Stores needs { durable_db.Connection, Clock, std.sys.Ra
 
 /// The same stores, for the steps of a workflow.
 pub layer StoreSteps.Stored: StoreSteps needs { durable_db.Connection, Clock, std.sys.Random } fails { Infrastructure } {
-    let _ready: bool = prepare_store_tables()?
+    let _ready: bool = prepare_tables()?
 
     fn read(key: StoreKey) -> Option<StoredState> fails { Infrastructure } {
         provide { durable_db.Over } { read_store(key)? }
     }
-    fn create(key: StoreKey, state: str) -> StoredState fails { Infrastructure } {
-        provide { durable_db.Over } { create_store(key, state)? }
+    fn new_instance() -> str fails { Infrastructure } { random_id()? }
+    fn create(key: StoreKey, first: StoredState) -> StoredState fails { Infrastructure } {
+        provide { durable_db.Over } { create_store(key, first)? }
     }
-    fn write(attempt: Attempt, key: StoreKey, seen: StoredState, change: StoreChange) -> bool fails { LeaseLost, Infrastructure } {
-        provide { durable_db.Over } { write_store_step(attempt, key, seen, change)? }
+    fn receipt(key: StoreKey, execution_id: str, step_key: str) -> Option<str> fails { Infrastructure } {
+        provide { durable_db.Over } {
+            try { receipt_query(key, execution_id, step_key).query_opt<ReceiptRow>()? } catch { e => fail storage_failed(e) }
+        }.map { move row => row.result.clone() }
+    }
+    fn write(step: StepWrite, workflow_id: str, key: StoreKey, seen: StoredState, change: StoreChange, receipt: Option<str>) -> bool fails { LeaseLost, Infrastructure } {
+        provide { durable_db.Over } { write_store_step(step, workflow_id, key, seen, change, receipt)? }
     }
 }
-
-priv fn prepare_store_tables() -> bool needs { durable_db.Connection } fails { Infrastructure } {
-    // A change of a store wakes executions, so it needs their tables too.
-    prepare_tables_with(STORE_TABLES)?
-}
-
-/// The topic that each change of the store wakes.
-pub fn store_topic(key: StoreKey) -> str { "store:${std.json.encode(key.name)}/${key.id}" }
 
 @derive(sql.Row)
 priv struct StoreRow {
     /// The rowid.
     row: u64
     state: str
-    instance: str
+    instance_id: str
     version: u64
 }
 
-priv fn store_query(key: StoreKey) -> sql.Query {
-    sql"SELECT rowid AS row, state, instance, version FROM stores WHERE name = ${key.name} AND id = ${key.id}"
+@derive(sql.Row)
+priv struct ReceiptRow {
+    result: str
 }
 
-priv fn stored_state(row: Option<StoreRow>) -> Option<StoredState> {
-    if row is .Some(r) {
-        .Some(StoredState { state: r.state.clone(), instance: r.instance.clone(), version: r.version })
-    } else {
-        .None
-    }
+priv fn store_query(key: StoreKey) -> sql.Query {
+    sql"SELECT rowid AS row, state, instance_id, version FROM stores WHERE store_name = ${key.name} AND store_id = ${key.id}"
+}
+
+priv fn receipt_query(key: StoreKey, execution_id: str, step_key: str) -> sql.Query {
+    sql"SELECT result FROM store_applied_steps WHERE store_name = ${key.name} AND store_id = ${key.id} AND execution_id = $execution_id AND step_key = $step_key"
+}
+
+priv fn stored_state(r: StoreRow) -> StoredState {
+    StoredState { state: r.state.clone(), instance: r.instance_id.clone(), version: r.version }
 }
 
 priv fn read_store(key: StoreKey) -> Option<StoredState> needs { sql.Db } fails { Infrastructure } {
     let row = try { store_query(key).query_opt<StoreRow>()? } catch { e => fail storage_failed(e) }
-    stored_state(row)
+    if row is .Some(r) { .Some(stored_state(r)) } else { .None }
 }
 
-priv fn create_store(key: StoreKey, state: str) -> StoredState needs { sql.Db, std.sys.Random } fails { Infrastructure } {
-    let instance = random_id()?
+priv fn create_store(key: StoreKey, first: StoredState) -> StoredState needs { sql.Db } fails { Infrastructure } {
     try {
         sql.tx_write { tx =>
-            let _ = insert_store(tx, key, instance, state)?
-            let row = tx.query_one<StoreRow>(store_query(key))?
-            StoredState { state: row.state.clone(), instance: row.instance.clone(), version: row.version }
+            let _ = insert_store(tx, key, first)?
+            stored_state(tx.query_one<StoreRow>(store_query(key))?)
         }?
     } catch { e => fail storage_failed(e) }
 }
 
 /// Answers `false` if there is a store already, and does nothing then.
-priv fn insert_store(tx: sql.Tx, key: StoreKey, instance: str, state: str) -> bool needs { sql.Db } fails { sql.Error } {
-    tx.exec(sql"INSERT INTO stores (name, id, instance, version, state) VALUES (${key.name}, ${key.id}, $instance, 0, $state) ON CONFLICT (name, id) DO NOTHING")? == 1
+priv fn insert_store(tx: sql.Tx, key: StoreKey, first: StoredState) -> bool needs { sql.Db } fails { sql.Error } {
+    if tx.query_opt<StoreRow>(store_query(key))?.is_some() {
+        return false
+    }
+    let _ = tx.exec(sql"INSERT INTO stores (instance_id, store_name, store_id, version, state) VALUES (${first.instance}, ${key.name}, ${key.id}, ${first.version}, ${first.state})")?
+    true
 }
 
 /// Changes the store if it is as it was in `seen`, and wakes what waits for it. It
-/// answers `false` otherwise. `instance` is for a store that is missing.
-priv fn change_store(
-    tx: sql.Tx,
-    key: StoreKey,
-    seen: StoredState,
-    change: StoreChange,
-    instance: str,
-    now: u64,
-) -> bool needs { sql.Db } fails { sql.Error } {
-    if seen.is_missing() {
-        if !insert_store(tx, key, instance, seen.state)? {
-            return false
-        }
+/// answers `false` otherwise.
+priv fn change_store(tx: sql.Tx, key: StoreKey, seen: StoredState, change: StoreChange, now: u64) -> bool needs { sql.Db } fails { sql.Error } {
+    if seen.is_missing && !insert_store(tx, key, seen)? {
+        return false
     }
-    let stored = tx.query_opt<StoreRow>(store_query(key))? ?? return false
-    let row = stored.row
-    let found = stored_state(.Some(move stored)) ?? return false
-    if !seen.is_missing() && !found.is_same(seen) {
+    let found = tx.query_opt<StoreRow>(store_query(key))? ?? return false
+    if !stored_state(found).is_same(seen) {
         return false
     }
     match change {
         .Keep | .Watch => (),
         .Replace(state) => {
-            let _ = tx.exec(sql"UPDATE stores SET state = $state, version = version + 1 WHERE rowid = $row")?
-            // A condition that depends on the state alone still has the same answer.
-            if state != found.state {
-                wake_waiters(tx, store_topic(key), now)?
-            }
+            let _ = tx.exec(sql"UPDATE stores SET state = $state, version = version + 1 WHERE rowid = ${found.row}")?
+            wake_store_waiters(tx, key, found, state, now)?
         },
-        .Delete => {
-            let _ = tx.exec(sql"DELETE FROM stores WHERE rowid = $row")?
-            wake_waiters(tx, store_topic(key), now)?
-        },
+        .Delete => delete_store(tx, key, found, now)?,
     }
     true
 }
 
-priv fn write_store(key: StoreKey, seen: StoredState, change: StoreChange) -> bool needs { sql.Db, Clock, std.sys.Random } fails { Infrastructure } {
-    let instance = random_id()?
-    try { sql.tx_write { tx => change_store(tx, key, seen, change, instance, Clock.now())? }? } catch { e => fail storage_failed(e) }
+@derive(sql.Row)
+priv struct StoreWatcherRow {
+    execution_id: str
+    step_key: str
+    since_version: u64
+    read_paths: str
+}
+
+priv fn store_watchers(tx: sql.Tx, key: StoreKey) -> Vec<StoreWatcherRow> needs { sql.Db } fails { sql.Error } {
+    tx.query_as<StoreWatcherRow>(sql"SELECT execution_id, step_key, since_version, read_paths FROM store_waiters WHERE store_name = ${key.name} AND store_id = ${key.id}")?
+}
+
+/// Wakes the executions that wait for something that is different in `state`. Their waiters
+/// stay until the step is recorded.
+priv fn wake_store_waiters(tx: sql.Tx, key: StoreKey, before: StoreRow, state: str, now: u64) needs { sql.Db } fails { sql.Error } {
+    if state == before.state {
+        return
+    }
+    for w in store_watchers(tx, key)? {
+        if w.since_version <= before.version && has_changed(w.read_paths, before.state, state) {
+            let _ = wake_execution(tx, w.execution_id, now, now)?
+        }
+    }
+}
+
+/// The step that waits looks at the whole state. A path has the keys from the root to a
+/// value, so the empty one is the root.
+priv const WHOLE_STATE: str = "[[]]"
+
+/// Whether one of the paths has another value in `after`. TypeScript notes which paths a
+/// selector reads. If the paths can't be read, the waiter has to look.
+priv fn has_changed(paths: str, before: str, after: str) -> bool {
+    if paths == WHOLE_STATE {
+        return before != after
+    }
+    let old = std.json.Value.parse(before) ?? return true
+    let new = std.json.Value.parse(after) ?? return true
+    let .List { items } = std.json.Value.parse(paths) ?? return true else { return true }
+    for i in 0..items.len() {
+        if differs_at(old, new, items.get(i), 0) {
+            return true
+        }
+    }
+    false
+}
+
+/// Compares what `path` leads to from its key number `depth` on. If it leads into something
+/// that has no such parts in a store, such as the `length` of a list, that whole value counts.
+priv fn differs_at(old: std.json.Value, new: std.json.Value, path: std.json.Value, depth: u64) -> bool {
+    if depth < path.len() {
+        let key = path.at_view(depth) ?? return true
+        if key.as_str() is .Some(name) {
+            let a = fields_of(old)
+            let b = fields_of(new)
+            if a.is_object() && b.is_object() && a.get_view("$$type").is_none() && b.get_view("$$type").is_none() {
+                let missing = std.json.Value.Null
+                if a.get_view(name).is_none() && b.get_view(name).is_none() { return false }
+                if a.get_view(name).is_none() || b.get_view(name).is_none() { return true }
+                return differs_at(a.get(name) ?? missing, b.get(name) ?? missing, path, depth + 1)
+            }
+        } else if key.as_u64() is .Some(index) && old.is_array() && new.is_array() {
+            if index >= old.len() && index >= new.len() { return false }
+            if index >= old.len() || index >= new.len() { return true }
+            return differs_at(old.at(index) ?? .Null, new.at(index) ?? .Null, path, depth + 1)
+        }
+    }
+    old.encode() != new.encode()
+}
+
+/// An object with a key `$$type` of its own is stored as a tag with the object in it.
+priv fn fields_of(value: std.json.Value) -> std.json.Value {
+    if value.get_view("$$type") is .Some(tag) && (tag.as_str() ?? "") == "object" {
+        return value.get("value") ?? value.clone()
+    }
+    value.clone()
+}
+
+/// Deletes the store and its waiters, and wakes what waited, so that it makes a new store.
+priv fn delete_store(tx: sql.Tx, key: StoreKey, found: StoreRow, now: u64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM stores WHERE rowid = ${found.row}")?
+    for w in store_watchers(tx, key)? {
+        let _ = tx.exec(sql"DELETE FROM store_waiters WHERE store_name = ${key.name} AND store_id = ${key.id} AND execution_id = ${w.execution_id} AND step_key = ${w.step_key}")?
+        let _ = wake_execution(tx, w.execution_id, now, now)?
+    }
+}
+
+priv fn write_store(key: StoreKey, seen: StoredState, change: StoreChange) -> bool needs { sql.Db, Clock } fails { Infrastructure } {
+    try { sql.tx_write { tx => change_store(tx, key, seen, change, Clock.now())? }? } catch { e => fail storage_failed(e) }
 }
 
 /// Another delivery has recorded the attempt with another result.
 priv struct AttemptTaken {}
 
+/// Checks before a kind of step changes tables of its own in the transaction of its record.
+/// First the lease, so that a worker that lost it can't change anything. Answers `false` if
+/// the attempt is stored already, together with the change.
+pub fn begins_attempt(tx: sql.Tx, step: StepWrite) -> bool needs { sql.Db } fails { LeaseLost, AttemptTaken, sql.Error } {
+    let held = load_held(tx, step.lease)?
+    let earlier = stored_attempt(tx, held.execution_id, step.record)? ?? return true
+    if earlier.response != step.record.response || earlier.done != step.record.done {
+        fail AttemptTaken {}
+    }
+    false
+}
+
+priv fn attempt_taken(step: StepWrite) -> Infrastructure {
+    Infrastructure { message: "another delivery has recorded step \"${step.record.key}\"" }
+}
+
 priv fn write_store_step(
-    attempt: Attempt,
+    step: StepWrite,
+    workflow_id: str,
     key: StoreKey,
     seen: StoredState,
     change: StoreChange,
-) -> bool needs { sql.Db, Clock, std.sys.Random } fails { LeaseLost, Infrastructure } {
-    let instance = random_id()?
+    receipt: Option<str>,
+) -> bool needs { sql.Db, Clock } fails { LeaseLost, Infrastructure } {
+    let id = step.lease.execution_id.clone()
     try {
         sql.tx_write { tx =>
-            // First the lease, so that a worker that lost it can't change the store.
-            let held = load_held(tx, attempt.lease)?
-            if find_attempt(tx, held.execution_id, attempt.record)? is .Some(earlier) {
-                // The change was stored with the attempt.
-                if earlier != attempt.record {
-                    fail AttemptTaken {}
-                }
-                true
-            } else {
-                let changed = change_store(tx, key, seen, change, instance, Clock.now())?
-                if changed {
-                    if change is .Watch {
-                        add_waiter(tx, store_topic(key), held.execution_id, attempt.record.position)?
-                    }
-                    // Last, because it removes the wait of a branch that was abandoned.
-                    let _ = write_step(tx, attempt.lease, attempt.record)?
-                }
-                changed
+            if !begins_attempt(tx, step)? {
+                return true
             }
+            if receipt is .Some(result) {
+                // A TypeScript worker that lost its lease can have changed the store since.
+                if tx.query_opt<ReceiptRow>(receipt_query(key, id, step.record.key))?.is_some() {
+                    return false
+                }
+                let _ = tx.exec(sql"INSERT INTO store_applied_steps (store_name, store_id, execution_id, step_key, result) VALUES (${key.name}, ${key.id}, $id, ${step.record.key}, $result)")?
+            }
+            if !change_store(tx, key, seen, change, Clock.now())? {
+                fail StoreMoved {}
+            }
+            if change is .Watch {
+                let _ = tx.exec(sql"INSERT INTO store_waiters (workflow_id, execution_id, step_key, store_name, store_id, since_version, read_paths) VALUES ($workflow_id, $id, ${step.record.key}, ${key.name}, ${key.id}, ${seen.version}, $WHOLE_STATE) ON CONFLICT (store_name, store_id, execution_id, step_key) DO UPDATE SET since_version = excluded.since_version, read_paths = excluded.read_paths")?
+            }
+            let _ = write_step(tx, step.lease, step.record, step.workflow_version)?
+            true
         }?
     } catch {
         LeaseLost {} => fail LeaseLost {},
-        AttemptTaken {} => fail Infrastructure { message: "another delivery has recorded step ${attempt.record.position}" },
+        AttemptTaken {} => fail attempt_taken(step),
+        StoreMoved {} => false,
         e => fail storage_failed(e),
     }
 }
 
+/// The store has changed since it was read, so the transaction is rolled back.
+priv struct StoreMoved {}
+
 priv fn store_ids(name: str) -> Vec<str> needs { sql.Db } fails { Infrastructure } {
-    let rows = try { sql"SELECT id FROM stores WHERE name = $name ORDER BY id".query_as<StoreIdRow>()? } catch { e => fail storage_failed(e) }
-    [r.id.clone() for r in rows]
+    let rows = try { sql"SELECT store_id FROM stores WHERE store_name = $name ORDER BY store_id".query_as<StoreIdRow>()? } catch { e => fail storage_failed(e) }
+    [r.store_id.clone() for r in rows]
 }
 
 @derive(sql.Row)
 priv struct StoreIdRow {
-    id: str
+    store_id: str
 }
 
 priv fn remove_store(key: StoreKey) needs { sql.Db, Clock } fails { Infrastructure } {
     try {
         sql.tx_write { tx =>
             if tx.query_opt<StoreRow>(store_query(key))? is .Some(found) {
-                let _ = tx.exec(sql"DELETE FROM stores WHERE rowid = ${found.row}")?
-                wake_waiters(tx, store_topic(key), Clock.now())?
+                delete_store(tx, key, found, Clock.now())?
             }
         }?
     } catch { e => fail storage_failed(e) }

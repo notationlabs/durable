@@ -7,12 +7,14 @@ namespace durable
 pub shareable service Stores {
     /// `.None` if there is no such store yet.
     fn read(key: StoreKey) -> Option<StoredState> fails { Infrastructure }
-    /// Makes the store with this state, and answers with it. If another caller was
-    /// first, it answers with the state of that one.
-    fn create(key: StoreKey, state: str) -> StoredState fails { Infrastructure }
+    /// An ID for a store that is about to be made.
+    fn new_instance() -> str fails { Infrastructure }
+    /// Makes the store as `first` says, and answers with it. If another caller was
+    /// first, it answers with the store of that one.
+    fn create(key: StoreKey, first: StoredState) -> StoredState fails { Infrastructure }
     /// Changes the store and wakes the workflows that wait for it, in one write.
     /// Answers `false` and does neither if the store isn't as it was in `seen`. If that
-    /// is a `StoredState.missing`, the write makes the store first.
+    /// is missing, the write makes the store first.
     fn write(key: StoreKey, seen: StoredState, change: StoreChange) -> bool fails { Infrastructure }
     /// The IDs under a name, in ascending order.
     fn ids(name: str) -> Vec<str> fails { Infrastructure }
@@ -48,26 +50,19 @@ pub fn Stores.delete<T: Store>(id: str) needs { Stores } fails { Infrastructure 
     Stores.remove(store_key<T>(id))?
 }
 
-priv fn RuntimeStore.read<T: Store + std.Json>(s: RuntimeStore<T>) -> StoredState needs { Stores } fails { Infrastructure } {
+/// Reads a store, and makes it if there is none. A caller that is about to change it makes
+/// it with the change, so that a change that fails doesn't leave a store behind.
+priv fn RuntimeStore.read<T: Store + std.Json>(s: RuntimeStore<T>, to_change: bool = false) -> StoredState needs { Stores } fails { Infrastructure } {
     if Stores.read(s.key)? is .Some(found) {
         return found.clone()
     }
-    let first: T = Store.initial(s.key.id)
-    Stores.create(s.key, std.json.encode(first))?
-}
-
-/// Reads a store that the caller is about to change. It makes none, so that a change
-/// that fails doesn't leave one behind.
-priv fn RuntimeStore.read_to_change<T: Store + std.Json>(s: RuntimeStore<T>) -> StoredState needs { Stores } fails { Infrastructure } {
-    if Stores.read(s.key)? is .Some(found) {
-        return found.clone()
-    }
-    let first: T = Store.initial(s.key.id)
-    StoredState.missing(std.json.encode(first))
+    let initial: T = Store.initial(s.key.id)
+    let first = StoredState { state: encode_value(initial), instance: Stores.new_instance()?, version: 0, is_missing: true }
+    if to_change { first } else { Stores.create(s.key, first)? }
 }
 
 priv fn state_of<T: std.Json>(key: StoreKey, found: StoredState) -> T fails { Infrastructure } {
-    std.json.decode<T>(found.state) ?? fail Infrastructure {
+    decode_value<T>(found.state) ?? fail Infrastructure {
         message: "the state of store ${key.name} ${std.json.encode(key.id)} doesn't fit its type any more",
     }
 }
@@ -83,10 +78,10 @@ pub fn RuntimeStore.update<T: Store + std.Json, R>(
     change: (mut T) -> R fails E,
 ) -> R needs { Stores } fails { Infrastructure, E } {
     loop {
-        let seen = s.read_to_change()?
+        let seen = s.read(true)?
         let state = state_of<T>(s.key, seen)?
         let out = change(mut state)?
-        if Stores.write(s.key, seen, .Replace(std.json.encode(state)))? {
+        if Stores.write(s.key, seen, .Replace(encode_value(state)))? {
             return move out
         }
     }
@@ -105,7 +100,7 @@ pub fn RuntimeStore.update_from<T: Store + std.Json, R>(
         }
         let state = state_of<T>(s.key, seen)?
         let out = change(mut state)?
-        if Stores.write(s.key, seen, .Replace(std.json.encode(state)))? {
+        if Stores.write(s.key, seen, .Replace(encode_value(state)))? {
             return move out
         }
     }

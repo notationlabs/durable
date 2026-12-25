@@ -7,8 +7,8 @@ namespace durable
 // A call that has no answer yet returns the first sample. The storage then refuses the
 // next record, so the delivery ends without one, and the checker goes on from the same
 // records once for each answer. Stores, effects and children have state outside the
-// steps. A layer that checks them belongs next to `Checker.Trial`, and its state belongs in
-// `Point`.
+// steps, which is in `World`. Their layers for the checker are in checked_stores.blood and
+// so on.
 
 /// A result that a call can have.
 @derive(Eq, std.Json)
@@ -45,6 +45,9 @@ pub struct Question {
     /// Whether the other system recognises a repeated call.
     pub idempotent: bool
     pub outcomes: Vec<Outcome>
+    /// Asks what has happened in the meantime. It isn't a call, so it doesn't count as an
+    /// effect, and an outcome without a name isn't told in the story.
+    pub looks: bool = false
 }
 
 /// What the checker has chosen for a call of the block that is running.
@@ -99,11 +102,22 @@ pub fn trial_param<T: std.Json>(delivery: Delivery, name: str, is_option: bool) 
 pub struct Lasting {
     pub records: Vec<StepRecord> = []
     pub workflow_version: Option<u64> = .None
+    pub world: World = World {}
+}
+
+/// The state outside the steps on this path, for the layers that check a kind of step. A
+/// change is kept when the next record is written, and dropped if there is none.
+pub shareable service Worlds {
+    fn world() -> World
+    fn set_world(world: World)
+    /// Whether something else than time has woken the execution, and nobody has said yet
+    /// what it was.
+    fn take_wake() -> bool
 }
 
 /// Starts and ends the runs of the checker.
 pub shareable service Trials {
-    fn begin(delivery: Delivery, state: Lasting, now: u64, answers: Vec<Answer>)
+    fn begin(delivery: Delivery, state: Lasting, now: u64, answers: Vec<Answer>, is_woken: bool)
     fn end() -> Seen
 }
 
@@ -111,6 +125,7 @@ pub shareable service Trials {
 pub struct Seen {
     /// The call without an answer.
     pub asked: Option<Question>
+    /// The state at the end, or after the last record if a call has no answer.
     pub state: Lasting
     /// The state after each record that the run wrote.
     pub writes: Vec<Lasting>
@@ -126,6 +141,8 @@ priv struct Trial {
     /// Whether `delivery` has the params of the execution.
     priv has_params: bool = false
     priv state: Lasting = Lasting {}
+    /// The state when the run began.
+    priv before: Lasting = Lasting {}
     priv now: u64 = 0
     priv writes: Vec<Lasting> = []
     priv answers: Vec<Answer> = []
@@ -134,6 +151,7 @@ priv struct Trial {
     priv asked: Option<Question> = .None
     priv received: bool = false
     priv fault: Option<str> = .None
+    priv is_woken: bool = false
 }
 
 /// Stores the latest attempt of each step. It refuses to store what follows from a call
@@ -154,7 +172,7 @@ priv fn Trial.write(mut t: Trial, record: StepRecord, workflow_version: u64) -> 
 }
 
 /// A runtime for the checker.
-pub layer Checker.Trial: Heap, Clock, Explorer, Trials {
+pub layer Checker.Trial: Heap, Clock, Explorer, Trials, Worlds {
     let trial: std.sync.Shared<std.sync.Mutex<Trial>> = std.sync.Shared.new_mutex<Trial>(Trial { delivery: no_delivery() })
 
     fn read_steps(_execution_id: str) -> Recorded {
@@ -204,6 +222,16 @@ pub layer Checker.Trial: Heap, Clock, Explorer, Trials {
         }
     }
 
+    fn world() -> World { std.sync.Shared.with_mutex(trial) { mut t => t.state.world.clone() } }
+
+    fn set_world(world: World) {
+        std.sync.Shared.with_mutex(trial) { mut t => t.state.world = world.clone() }
+    }
+
+    fn take_wake() -> bool {
+        std.sync.Shared.with_mutex(trial) { mut t => std.mem.replace(mut t.is_woken, false) }
+    }
+
     fn stray(call: str) {
         std.sync.Shared.with_mutex(trial) { mut t =>
             if t.fault.is_none() {
@@ -212,7 +240,7 @@ pub layer Checker.Trial: Heap, Clock, Explorer, Trials {
         }
     }
 
-    fn begin(delivery: Delivery, state: Lasting, now: u64, answers: Vec<Answer>) {
+    fn begin(delivery: Delivery, state: Lasting, now: u64, answers: Vec<Answer>, is_woken: bool) {
         std.sync.Shared.with_mutex(trial) { mut t =>
             let next = Trial {
                 delivery: delivery.clone(),
@@ -220,6 +248,8 @@ pub layer Checker.Trial: Heap, Clock, Explorer, Trials {
                 state: state.clone(),
                 now,
                 answers: answers.clone(),
+                before: state.clone(),
+                is_woken,
             }
             std.mem.swap(mut t, mut next)
         }
@@ -229,7 +259,7 @@ pub layer Checker.Trial: Heap, Clock, Explorer, Trials {
         std.sync.Shared.with_mutex(trial) { mut t =>
             Seen {
                 asked: t.asked.clone(),
-                state: t.state.clone(),
+                state: if t.asked.is_none() { t.state.clone() } else if t.writes.is_empty() { t.before.clone() } else { t.writes[t.writes.len() - 1].clone() },
                 writes: t.writes.clone(),
                 received: t.received,
                 params: t.delivery.params.clone(),
@@ -257,6 +287,8 @@ pub struct Path {
     pub story: Vec<str> = []
     /// Milliseconds since the execution began.
     pub now: u64 = 0
+    /// The state outside the steps, as the last delivery left it.
+    pub world: World = World {}
 }
 
 /// How many times `op` has succeeded outside.
@@ -319,6 +351,8 @@ priv struct Point {
     priv cancel: CancelStage = .Never
     /// Whether the new code has been deployed.
     priv upgraded: bool = false
+    /// See `Worlds.take_wake`.
+    priv is_woken: bool = false
 }
 
 /// The parts of a point that decide what can follow, and what a rule can see.
@@ -332,6 +366,7 @@ priv struct Identity {
     priv cancel: CancelStage
     priv upgraded: bool
     priv now: u64
+    priv is_woken: bool
 }
 
 priv fn Point.identity(p: Point) -> str {
@@ -344,6 +379,7 @@ priv fn Point.identity(p: Point) -> str {
         cancel: p.cancel,
         upgraded: p.upgraded,
         now: p.path.now,
+        is_woken: p.is_woken,
     }
     id.state.records.sort_by { a, b => a.key.cmp(b.key) }
     std.json.encode(id)
@@ -387,17 +423,19 @@ priv fn Point.next_delivery(p: Point) -> Point {
     let out = p.clone()
     out.answers = []
     out.in_block = []
+    out.is_woken = false
     out
 }
 
 priv fn Point.state(p: Point) -> Lasting {
-    Lasting { records: p.path.records.clone(), workflow_version: p.workflow_version }
+    Lasting { records: p.path.records.clone(), workflow_version: p.workflow_version, world: p.path.world.clone() }
 }
 
 /// The point after the records in `state` were written, which ends the block.
 priv fn Point.at_state(p: Point, state: Lasting) -> Point {
     let out = p.next_delivery()
     out.path.records = state.records.clone()
+    out.path.world = state.world.clone()
     out.workflow_version = state.workflow_version
     out
 }
@@ -414,6 +452,9 @@ priv fn Point.cancellation(p: Point) -> Option<Cancellation> {
 /// The points after the call turned out in each possible way. An idempotent call that is
 /// repeated after a crash has the same result, and takes no effect again.
 priv fn Point.after_call(p: Point, q: Question) -> Vec<Point> {
+    if q.looks {
+        return p.after_look(q)
+    }
     let earlier: Option<Effect> = .None
     for e in p.unrecorded {
         if q.idempotent && e.call == q.call { earlier = .Some(e.clone()) }
@@ -433,6 +474,17 @@ priv fn Point.after_call(p: Point, q: Question) -> Vec<Point> {
         next.in_block.push(effect)
         next.answers.push(Answer { call: q.call.clone(), index: i })
         next.path.story.push("${q.call} -> ${q.outcomes[i].name}")
+        out.push(next)
+    }
+    out
+}
+
+priv fn Point.after_look(p: Point, q: Question) -> Vec<Point> {
+    let out: Vec<Point> = []
+    for i in 0..q.outcomes.len() {
+        let next = p.clone()
+        next.answers.push(Answer { call: q.call.clone(), index: i })
+        if !q.outcomes[i].name.is_empty() { next.path.story.push(q.outcomes[i].name.clone()) }
         out.push(next)
     }
     out
@@ -494,7 +546,7 @@ priv fn walk<R>(
             context: options.context.clone(),
             cancellation: point.cancellation(),
         }
-        Trials.begin(delivery, point.state(), point.path.now, point.answers)
+        Trials.begin(delivery, point.state(), point.path.now, point.answers, point.is_woken)
         let end = run(point.upgraded)
         let ending = Step.finish(if end is .Failed(error) { .Some(error.clone()) } else { .None })
         let seen = Trials.end()
@@ -502,7 +554,9 @@ priv fn walk<R>(
 
         let fault = seen.fault.clone()
         if fault.is_none() { fault = fault_in(point, end, ending, seen.asked.is_some()) }
-        if fault.is_none() { fault = rule(point.path, end) }
+        let reached = point.path.clone()
+        reached.world = seen.state.world.clone()
+        if fault.is_none() { fault = rule(reached, end) }
         if fault is .Some(why) {
             return .Broken { rule: why.clone(), story: point.path.story.clone() }
         }
@@ -535,7 +589,7 @@ priv fn walk<R>(
         if seen.asked is .Some(question) {
             for next in after.after_call(question) {
                 frontier.add(next)
-                if next.crashes < options.crashes { frontier.add_both(next.died()) }
+                if !question.looks && next.crashes < options.crashes { frontier.add_both(next.died()) }
             }
             continue
         }
@@ -547,9 +601,21 @@ priv fn walk<R>(
             }
             frontier.add(next)
         }
+        // Something else than time can end the wait. If the delivery recorded nothing, an
+        // earlier one had the same wait.
+        if ending is .Waiting(_) && !seen.writes.is_empty() && waits_outside(seen.state) {
+            let next = after.next_delivery()
+            next.is_woken = true
+            frontier.add(next)
+        }
     }
     let points = frontier.points.len()
     if frontier.is_bounded { .Bounded { points } } else { .Proved { points } }
+}
+
+/// Whether a step waits for something else than time.
+priv fn waits_outside(state: Lasting) -> bool {
+    state.records.any({ r => !r.done && (Response.parse(r.response) ?? .Other("")) is .Wait(_) })
 }
 
 /// A mistake that no workflow may make.

@@ -67,6 +67,17 @@ pub fn delay_response(wake_at: u64) -> str { "{\"type\":\"step-delay\",\"wakeAt\
 
 pub fn passed_response(wake_at: u64) -> str { "{\"passed\":true,\"type\":\"step-delay\",\"wakeAt\":$wake_at}" }
 
+pub fn store_wait_response(wake_at: Option<u64>) -> str { wait_response("store-wait", wake_at) }
+
+pub fn join_wait_response(wake_at: Option<u64>) -> str { wait_response("join-wait", wake_at) }
+
+pub fn effect_wait_response(wake_at: u64) -> str { wait_response("effect-wait", .Some(wake_at)) }
+
+priv fn wait_response(type_name: str, wake_at: Option<u64>) -> str {
+    let wake = if wake_at is .Some(at) { ",\"wakeAt\":$at" } else { "" }
+    "{\"type\":\"$type_name\"$wake}"
+}
+
 /// The key of the record with the result of the workflow.
 pub const RESULT_KEY: str = "$$$$workflow-result$$$$"
 
