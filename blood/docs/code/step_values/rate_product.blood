@@ -1,0 +1,10 @@
+namespace step_values
+
+@derive(durable.Workflow)
+pub fn rate_product(stars: f64, reviews: f64) -> str needs { durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
+    let rating = durable.Step.try_run("average", durable.InvalidValue.raise) { .Ok(stars / reviews) } catch {
+        durable.InvalidValue { .. } => return "No reviews yet",
+        _ => ?,
+    }
+    "$rating stars"
+}

@@ -63,12 +63,10 @@ priv enum CancelCase {
     RequestIsWhole
     @std.Name(text: "delivery: the step that receives the cancellation is stored with the time")
     DeliveryIsRecorded
-    @std.Name(text: "delivery: later steps do not change the time, and a repeated write is accepted")
+    @std.Name(text: "delivery: steps that receive it later do not change the time, and a repeated write is accepted")
     DeliveredOnce
-    @std.Name(text: "delivery: a step with another record receives nothing")
+    @std.Name(text: "delivery: if one of the steps has another record, none of them receives it")
     OtherStepStays
-    @std.Name(text: "delivery: a combinator that isn't done can receive the cancellation")
-    OpenMarkDelivers
     @std.Name(text: "delivery: the step and the time are stored together, or not at all")
     DeliveryIsWhole
     @std.Name(text: "delivery: a stale lease can't receive the cancellation")
@@ -133,7 +131,6 @@ priv fn run_cancellation_case(case: CancelCase, mut restart: Restart) needs { Ru
         .DeliveryIsRecorded => delivery_is_recorded()?,
         .DeliveredOnce => delivered_once()?,
         .OtherStepStays => other_step_stays()?,
-        .OpenMarkDelivers => open_mark_delivers()?,
         .DeliveryIsWhole => delivery_is_whole()?,
         .StaleDelivery => stale_delivery()?,
         .ForcedDelivery => forced_delivery()?,
@@ -194,17 +191,33 @@ priv fn expect_cancelled(id: str, reason: str, source: Option<str>) needs { dura
 }
 
 /// Lets a parent start a child, and suspends both. Answers with the ID of the child.
-priv fn add_child(parent: str, position: str, detached: bool) -> str needs { Runtime, SharedState } fails { Broken } {
+priv fn add_child(parent: str, key: str, detached: bool) -> str needs { Runtime, SharedState } fails { Broken } {
     let lease = deliver_again(parent)?
-    let id = start_new(lease, position, durable.ChildRequest { detached, ..ship("{}") })?
+    let id = start_new(lease, key, durable.ChildRequest { detached, ..ship("{}") })?
     suspend(lease)?
     suspend(claim_one(id)?)?
     id
 }
 
 /// The record of a step that receives the cancellation.
-priv fn cancelled_step(position: str) -> durable.StepRecord {
-    durable.StepRecord { cancelled: true, ..step(position, "") }
+priv fn cancelled_step(key: str) -> durable.StepRecord {
+    durable.StepRecord { response: durable.cancelled_response(durable.cancelled_error_of(.Some("abandoned"), .None).encode()), ..step(key, "") }
+}
+
+/// What is stored after the steps received the cancellation, or `.None` if the lease was
+/// lost.
+priv fn write_received(lease: durable.Lease, records: Vec<durable.StepRecord>) -> Option<Vec<durable.StepRecord>> needs { durable.Heap } fails { Broken } {
+    try { .Some(durable.Heap.write_cancellation(lease, records, VERSION)?) } catch {
+        durable.LeaseLost {} => .None,
+        durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
+    }
+}
+
+/// Lets the steps receive the cancellation.
+priv fn receive(lease: durable.Lease, keys: Vec<str>) needs { durable.Heap } fails { Broken } {
+    let records = [cancelled_step(key) for key in keys]
+    let stored = write_received(lease, records)? ?? fail Broken { detail: "the holder of a lease lost it when it received the cancellation" }
+    expect_text(records_text(stored), records_text(records), "the answer to the cancelled steps")?
 }
 
 /// Triggers an execution, suspends it, cancels it and claims it.
@@ -240,7 +253,7 @@ priv fn request_during_lease() needs { Runtime, SharedState } fails { Broken } {
     let lease = deliver_again("a")?
     cancel_on_peer("a", because("abandoned"))?
     expect_status("a", "running")?
-    store(lease, step("1", "ok:"))?
+    store(lease, step("1", "null"))?
     expect_nothing_due()?
     suspend(lease)?
     expect_due("a")?
@@ -335,7 +348,7 @@ priv fn forced_ends_at_once() needs { Runtime, SharedState } fails { Broken } {
     let before = look("a")?
     expect_number(before.updated_at, START + 5, "the time of the last change")?
     expect_lost(lease)?
-    expect(write(lease, cancelled_step("1"))?.is_none(), "a step received the cancellation after the end")?
+    expect(write_received(lease, [cancelled_step("1")])?.is_none(), "a step received the cancellation after the end")?
     expect_steps("a", [])?
     expect_unchanged(before)?
 }
@@ -395,7 +408,7 @@ priv fn admit_waits(id: str) needs { Runtime, SharedState } fails { Broken } {
 /// Makes everything happen that `admit_waits` waits for.
 priv fn end_all_waits() needs { Runtime, SharedState } fails { Broken } {
     put("b", "x")?
-    settle_first("pay:42", "ok:1")?
+    settle_first("pay:42", ok("1"))?
     end_with("target", .Completed("null"))?
 }
 
@@ -404,7 +417,7 @@ priv fn forced_ends_waits() needs { Runtime, SharedState } fails { Broken } {
     cancel("a", by_force("stuck"), "cancelled")?
     end_all_waits()?
     expect_nothing_due()?
-    expect_begun("pay:42", "ok:1")?
+    expect_ended("pay:42", ok("1"))?
 }
 
 priv fn forced_is_whole() needs { Runtime, SharedState } fails { Broken } {
@@ -509,20 +522,20 @@ priv fn child_of_cancelled() needs { Runtime, SharedState } fails { Broken } {
     expect_cancellation(child, "requested ${START + 5}, abandoned, by a, not delivered")?
     expect_cancellation(detached, "none")?
     // The answer to a repeat is the same child, although a cancelled one differs.
-    expect_text(start(lease, "1", ship("{}"))?, child, "the child when it is started again")?
+    expect_text(start(lease, "1", ship("{}")), child, "the child when it is started again")?
 }
 
 priv fn child_of_forced() needs { Runtime, SharedState } fails { Broken } {
     admit("a")?
     let lease = claim_one("a")?
     cancel("a", by_force("stuck"), "cancelled")?
-    expect_text(start(lease, "1", ship("{}"))?, "lost", "a start after a forced cancellation")?
+    expect_text(start(lease, "1", ship("{}")), "lost", "a start after a forced cancellation")?
     expect_nothing_due()?
 }
 
 priv fn child_of_cleanup() needs { Runtime, SharedState } fails { Broken } {
     let lease = claim_cancelled("a")?
-    store(lease, cancelled_step("1"))?
+    receive(lease, ["1"])?
     let cleanup = start_new(lease, "2", ship("{}"))?
     expect_cancellation(cleanup, "none")?
     // A forced cancellation ends the cleanup too.
@@ -549,56 +562,51 @@ priv fn request_is_whole() needs { Runtime, SharedState } fails { Broken } {
 
 priv fn delivery_is_recorded() needs { Runtime, SharedState } fails { Broken } {
     let lease = claim_cancelled("a")?
+    // A record that is the same already counts as written.
+    store(lease, cancelled_step("b"))?
     advance(500)
-    let record = durable.StepRecord { kind: "when", ..versioned("1", 2) }
-    let received = durable.StepRecord { cancelled: true, ..record.clone() }
-    let stored = Peer.write_step(lease, received) catch { _ => fail Broken { detail: "the peer couldn't store a cancelled step" } }
-    expect(stored == received, "the answer isn't the step that was stored")?
-    expect_steps("a", [received.clone()])?
+    let records: Vec<durable.StepRecord> = [cancelled_step("a"), cancelled_step("b")]
+    let stored = Peer.write_cancellation(lease, records, VERSION) catch { _ => fail Broken { detail: "the peer couldn't store the cancelled steps" } }
+    expect_text(records_text(stored), records_text(records), "the answer to the cancelled steps")?
+    expect_steps("a", records)?
     expect_cancellation("a", "requested $START, abandoned, by itself, delivered ${START + 500}")?
-    expect_version(look("a")?, "2")?
     expect_status("a", "running")?
 }
 
 priv fn delivered_once() needs { Runtime, SharedState } fails { Broken } {
     let lease = claim_cancelled("a")?
-    store(lease, cancelled_step("3.0.1"))?
+    receive(lease, ["a"])?
     advance(500)
-    store(lease, cancelled_step("3.0.1"))?
-    store(lease, cancelled_step("3.1.1"))?
-    expect_steps("a", [cancelled_step("3.0.1"), cancelled_step("3.1.1")])?
+    receive(lease, ["a"])?
+    receive(lease, ["b", "c"])?
+    expect_steps("a", [cancelled_step("a"), cancelled_step("b"), cancelled_step("c")])?
     expect_cancellation("a", "requested $START, abandoned, by itself, delivered $START")?
 }
 
 priv fn other_step_stays() needs { Runtime, SharedState } fails { Broken } {
-    let lease = claim_cancelled("a")?
-    wait_for_box(lease, "b", "1")?
-    let earlier = durable.StepRecord { attempt: 0, done: false, ..cancelled_step("1") }
-    expect_written(lease, earlier, waiting_step("1"))?
-    expect_steps("a", [waiting_step("1")])?
+    admit_waiting("a", "b")?
+    cancel("a", because("abandoned"), "suspended")?
+    let lease = claim_one("a")?
+    let open = durable.StepRecord { done: false, response: durable.store_wait_response(.None), ..step("2", "") }
+    store(lease, open)?
+    let stored = write_received(lease, [cancelled_step("1"), cancelled_step("2")])? ?? fail Broken { detail: "the holder of a lease lost it when it received the cancellation" }
+    expect_number(stored.len(), 2, "the number of records in the answer")?
+    expect(stored[1] == open, "the answer doesn't show the record that was stored before")?
+    expect_steps("a", [waiting_step("1"), open.clone()])?
     expect_cancellation("a", "requested $START, abandoned, by itself, not delivered")?
     suspend(lease)?
     put("b", "x")?
     expect_due("a")?
 }
 
-priv fn open_mark_delivers() needs { Runtime, SharedState } fails { Broken } {
-    let lease = claim_cancelled("a")?
-    wait_for_box(lease, "b", "3.0.1")?
-    store(lease, durable.StepRecord { done: false, ..cancelled_step("3") })?
-    expect_cancellation("a", "requested $START, abandoned, by itself, delivered $START")?
-    // The branches still have to receive it, so their waits stay.
-    suspend(lease)?
-    put("b", "x")?
-    expect_due("a")?
-}
+
 
 priv fn delivery_is_whole() needs { Runtime, SharedState } fails { Broken } {
     admit_waiting("a", "b")?
     cancel("a", because("abandoned"), "suspended")?
     let lease = claim_one("a")?
     inject(.Execution("a"))?
-    let written = try { durable.Heap.write_step(lease, cancelled_step("1"))?; true } catch { durable.Infrastructure { .. } => false, durable.LeaseLost { .. } => fail Broken { detail: "the lease was lost" } }
+    let written = try { durable.Heap.write_cancellation(lease, [cancelled_step("1")], VERSION)?; true } catch { durable.Infrastructure { .. } => false, durable.LeaseLost { .. } => fail Broken { detail: "the lease was lost" } }
     repair()?
     expect(!written, "a step received the cancellation, although a part of the write failed")?
     expect_steps("a", [waiting_step("1")])?
@@ -612,24 +620,24 @@ priv fn stale_delivery() needs { Runtime, SharedState } fails { Broken } {
     admit_suspended("a")?
     cancel("a", because("abandoned"), "suspended")?
     let (stale, current) = take_over("a")?
-    expect(write(stale, cancelled_step("1"))?.is_none(), "a stale lease received the cancellation")?
+    expect(write_received(stale, [cancelled_step("1")])?.is_none(), "a stale lease received the cancellation")?
     expect_steps("a", [])?
     expect_cancellation("a", "requested $START, abandoned, by itself, not delivered")?
-    store(current, cancelled_step("1"))?
+    receive(current, ["1"])?
     expect_cancellation("a", "requested $START, abandoned, by itself, delivered ${durable.Clock.now()}")?
 }
 
 priv fn forced_delivery() needs { Runtime, SharedState } fails { Broken } {
     let lease = claim_cancelled("a")?
     cancel("a", by_force("stuck"), "cancelled")?
-    expect(write(lease, cancelled_step("1"))?.is_none(), "a step received the cancellation after the end")?
+    expect(write_received(lease, [cancelled_step("1")])?.is_none(), "a step received the cancellation after the end")?
     expect_cancellation("a", "forced $START, abandoned, by itself, not delivered")?
 }
 
 priv fn nothing_to_deliver() needs { Runtime, SharedState } fails { Broken } {
     admit("a")?
     let lease = claim_one("a")?
-    let written = try { durable.Heap.write_step(lease, cancelled_step("1"))?; true } catch {
+    let written = try { durable.Heap.write_cancellation(lease, [cancelled_step("1")], VERSION)?; true } catch {
         durable.LeaseLost {} => fail Broken { detail: "the holder of a lease lost it" },
         durable.Infrastructure { .. } => false,
     }
@@ -643,9 +651,7 @@ priv fn delivery_ends_waits() needs { Runtime, SharedState } fails { Broken } {
     admit_waits("a")?
     cancel("a", because("abandoned"), "suspended")?
     let lease = claim_one("a")?
-    for position in ["1", "2", "3"] {
-        store(lease, cancelled_step(position))?
-    }
+    receive(lease, ["1", "2", "3"])?
     wait_for_box(lease, "c", "4")?
     suspend(lease)?
     end_all_waits()?
@@ -659,7 +665,7 @@ priv fn cleanup_can_wait() needs { Runtime, SharedState } fails { Broken } {
     admit_waiting("a", "b")?
     cancel("a", because("abandoned"), "suspended")?
     let lease = claim_one("a")?
-    store(lease, cancelled_step("1"))?
+    receive(lease, ["1"])?
     wait_for_box(lease, "b", "2")?
     expect_text(join(lease, "3", "target")?, "active", "the join of a cleanup")?
     suspend(lease)?
@@ -692,7 +698,7 @@ priv fn cancellation_after_restart(mut restart: Restart) needs { Runtime, Shared
         let receipt = add_child("a", "2", true)?
         cancel("a", because("abandoned"), "suspended")?
         let lease = claim_only("a")?
-        store(lease, cancelled_step("3"))?
+        receive(lease, ["3"])?
         restart.wanted = .Some([child.clone(), receipt.clone(), shown(look("a")?), shown(look(child)?), shown(look(receipt)?), "${lease.token}"])
         return
     }
@@ -700,7 +706,7 @@ priv fn cancellation_after_restart(mut restart: Restart) needs { Runtime, Shared
     expect_text(shown(look(before[0])?), before[3], "the child after a restart")?
     expect_text(shown(look(before[1])?), before[4], "the detached child after a restart")?
     let lease = durable.Lease { execution_id: "a", token: std.num.parse_u64(before[5]) ?? 0, expires_at: durable.Clock.now() + LEASE_MS }
-    expect_text(start(lease, "2", ship("{}"))?, "mismatch", "the start of a child that isn't detached any more")?
+    expect_text(start(lease, "2", ship("{}")), "mismatch", "the start of a child that isn't detached any more")?
     expect_steps("a", [cancelled_step("3")])?
     expect_due(before[0])?
 }

@@ -2,20 +2,29 @@ namespace interop.state
 
 // `interop.state.main` is what state.ts runs for each thing that Blood does:
 //
-//     deliver DB CALLS NOW ID WHOLE   makes one delivery, with one step in it if not WHOLE
-//     claim DB CALLS NOW ID       takes the lease and dies
-//     start DB CALLS NOW ID KEY WORKFLOW HOW   starts a child for a step, and dies
-//     late DB CALLS NOW ID like deliver, and the execution is cancelled after the claim
+//     deliver DB CALLS NOW ID WHOLE
+//         makes one delivery, which stops after one step unless WHOLE is `true`
+//     claim DB CALLS NOW ID
+//         takes the lease and dies
+//     start DB CALLS NOW ID KEY WORKFLOW HOW
+//         starts a child for a step, and dies
+//     late DB CALLS NOW ID
+//         makes a delivery of one step, and cancels the execution after the claim
 //     trigger DB NOW WORKFLOW ID PARAMS
 //     cancel DB NOW ID FORCE
-//     store DB NOW WHAT ID ARG    changes a store from outside
-//     begin DB NOW ORDER AMOUNT   records a payment that isn't made
-//     settle DB NOW ORDER PAID    settles a payment
-//     work DB MS                  delivers what is due for some time, next to a worker of
-//                                 TypeScript, with several calls at the same time
-//     prune DB NOW WORKFLOW COMPLETED FAILED CANCELLED STORES   prunes the executions of a
-//                                 workflow, with a period or `-` for each status
-//     look DB CALLS NOW ID WORKFLOW   notes what a client gets for an execution that is pruned
+//     store DB NOW WHAT ID ARG
+//         changes a store from outside
+//     begin DB NOW ORDER AMOUNT
+//         records a payment that isn't made
+//     settle DB NOW ORDER PAID
+//         settles a payment
+//     work DB MS
+//         delivers what is due for some time, next to a worker of TypeScript, with several
+//         calls at the same time
+//     prune DB NOW WORKFLOW COMPLETED FAILED CANCELLED STORES
+//         prunes the executions of a workflow, with a period or `-` for each status
+//     look DB CALLS NOW ID WORKFLOW
+//         notes what a client gets for an execution that is pruned
 
 /// Asks a delivery to stop after its first step.
 layer StopsIf(asks: bool): durable.Shutdown {
@@ -126,6 +135,7 @@ fn deliver(calls: str, is_whole: bool, claimed: durable.Claimed) needs { std.tas
         durable.Step.HandsOver,
         durable.Router.Empty,
         tour.Route,
+        unrecordable.Route,
         approval.Route,
         timed.Route,
         takes.Route,

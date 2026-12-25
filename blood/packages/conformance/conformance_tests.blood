@@ -13,14 +13,18 @@ priv layer SqlWakes: Wakes needs { durable_db.Connection, durable.Clock } {
 /// changed the table.
 priv layer SqlFaults: Faults needs { durable_db.Connection } {
     fn inject(fault: Fault) fails { durable.Infrastructure } {
-        let on = match fault {
-            .Execution(id) => "UPDATE ON executions WHEN NEW.execution_id = '$id'",
-            .NewExecution => "INSERT ON executions",
-            .Wait => "INSERT ON waiters",
+        let places: Vec<str> = match fault {
+            .Execution(id) => ["UPDATE ON executions WHEN NEW.execution_id = '$id'"],
+            .NewExecution => ["INSERT ON executions"],
+            .Wait => ["INSERT ON store_waiters", "INSERT ON effect_waiters", "INSERT ON join_waiters"],
         }
-        run_script("CREATE TRIGGER planted_fault AFTER $on BEGIN SELECT RAISE(ABORT, 'planted fault'); END;")?
+        for i in 0..places.len() {
+            run_script("CREATE TRIGGER planted_fault_$i AFTER ${places[i]} BEGIN SELECT RAISE(ABORT, 'planted fault'); END;")?
+        }
     }
-    fn repair() fails { durable.Infrastructure } { run_script("DROP TRIGGER planted_fault;")? }
+    fn repair() fails { durable.Infrastructure } {
+        run_script("DROP TRIGGER IF EXISTS planted_fault_0; DROP TRIGGER IF EXISTS planted_fault_1; DROP TRIGGER IF EXISTS planted_fault_2;")?
+    }
 }
 
 priv fn run_script(script: str) needs { durable_db.Connection } fails { durable.Infrastructure } {
@@ -28,7 +32,16 @@ priv fn run_script(script: str) needs { durable_db.Connection } fails { durable.
 }
 
 /// All that the runtime keeps in one database.
-priv bundle Everything = { durable.Stored, durable.Stores.Stored, durable.StoreSteps.Stored, durable.Effects.Stored, SqlWakes, SqlFaults }
+priv bundle Everything = {
+    durable.Stored,
+    durable.Stores.Stored,
+    durable.StoreSteps.Stored,
+    durable.Effects.Stored,
+    durable.EffectSteps.Stored,
+    durable.Children.Stored,
+    SqlWakes,
+    SqlFaults,
+}
 
 priv fn check_executions_on_file(part: u64) needs { std.sys.Host, std.r#test.Asserts } fails { std.sys.IoError, durable.Infrastructure } {
     let dir = std.r#test.TempDir.with_prefix("durable-conformance")?
@@ -251,7 +264,7 @@ priv const TASKS: u64 = 4
 
 /// The tasks share a connection, as the threads of a worker do.
 priv fn enter_together(contest: Contest) needs { durable_db.Connection, std.sys.Clock, std.sys.Random } fails { durable.Infrastructure } {
-    provide { durable.Clock.System, durable.Stored } { contest.enter() }
+    provide { durable.Clock.System, durable.Stored, durable.Children.Stored } { contest.enter() }
 }
 
 test "tasks that share a connection share out the work" {
@@ -267,7 +280,7 @@ test "tasks that share a connection share out the work" {
 }
 
 priv fn enter_on_file(path: str, contest: Contest) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { durable.Infrastructure } {
-    provide { durable_sqlite.File(path, .{}), durable.Clock.System, durable.Stored } { contest.enter() }
+    provide { durable_sqlite.File(path, .{}), durable.Clock.System, durable.Stored, durable.Children.Stored } { contest.enter() }
 }
 
 test "several connections to a file share out the work" {
@@ -282,7 +295,7 @@ test "several connections to a file share out the work" {
 }
 
 priv fn enter_state_together(contest: StateContest) needs { durable_db.Connection, std.sys.Clock, std.sys.Random } fails { durable.Infrastructure } {
-    provide { durable.Clock.System, std.Log.Null, durable.Stored, durable.Stores.Stored, durable.StoreSteps.Stored, durable.Effects.Stored } { contest.enter() }
+    provide { durable.Clock.System, std.Log.Null, durable.Stored, durable.Stores.Stored, durable.StoreSteps.Stored, durable.Effects.Stored, durable.EffectSteps.Stored, durable.Children.Stored } { contest.enter() }
 }
 
 test "tasks that share a connection share stores, effects and children" {
@@ -298,7 +311,7 @@ test "tasks that share a connection share stores, effects and children" {
 }
 
 priv fn enter_state_on_file(path: str, contest: StateContest) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { durable.Infrastructure } {
-    provide { durable_sqlite.File(path, .{}), durable.Clock.System, std.Log.Null, durable.Stored, durable.Stores.Stored, durable.StoreSteps.Stored, durable.Effects.Stored } { contest.enter() }
+    provide { durable_sqlite.File(path, .{}), durable.Clock.System, std.Log.Null, durable.Stored, durable.Stores.Stored, durable.StoreSteps.Stored, durable.Effects.Stored, durable.EffectSteps.Stored, durable.Children.Stored } { contest.enter() }
 }
 
 test "several connections to a file share stores, effects and children" {

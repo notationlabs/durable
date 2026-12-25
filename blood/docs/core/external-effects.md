@@ -121,7 +121,7 @@ A saved result or failure is permanent. Every step or execution with the same ef
 | `.Settled(result)` | Operation succeeded with `result` |
 | `.Failed(failure)` | Operation failed permanently with `failure` |
 | `.NotFound` | No operation was accepted, none is running, and none can still complete |
-| `.Unknown(reason)` | External state is not yet determinable |
+| `.Unknown` | External state is not yet determinable |
 
 ## Definite failures and uncertain retries
 
@@ -131,13 +131,17 @@ An error of the payment system does not prove that the operation failed. After a
 | :--- | :--- |
 | `.Settled(result)` | Operation succeeded with `result` |
 | `.Failed(failure)` | The operation did not happen and never will |
-| `.Unknown(reason)` | Anything else. Durable waits for `retry_in_ms`, and then calls `lookup` |
+| `.Unknown` | Anything else. Durable waits for `retry_in_ms`, and then calls `lookup` |
 
 ### Failures that are certain
 
 Return `.Failed` only for errors that prove that the operation did not happen, such as a declined card. Durable saves the failure, and `try_effect` raises it as `CardDeclined`. To try the operation again, use a new effect ID.
 
 Return `.Unknown` for timeouts, lost connections and unclear server errors.
+
+### Results that cannot be recorded
+
+If the result has a value that [cannot be recorded](./step-values.md#values-that-cannot-be-recorded), such as an infinite number, the effect stays pending. The delivery stops with an error in the log. A later delivery calls `lookup`, so the operation does not run a second time.
 
 ### A limit on attempts
 

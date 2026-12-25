@@ -55,6 +55,7 @@ pub fn Client.trigger(
     c: Client,
     request: durable.Trigger,
 ) -> durable.TriggerAck needs { http.Client } fails { durable.TriggerError, RequestError } {
+    if request.problem() is .Some(message) { fail durable.TriggerError { code: .InvalidExecutionEvent, message } }
     let body = trigger_json(request) catch {
         BadWire { message } => fail durable.TriggerError { code: .InvalidExecutionEvent, message },
     }
@@ -157,12 +158,12 @@ pub fn Client.list(
     add_optional_text(mut m, "workflowId", request.workflow_id)
     if request.status is .Some(status) { add_text(mut m, "status", status.as_str()) }
     if request.diverged is .Some(diverged) { add(mut m, "diverged", std.json.encode(diverged)) }
-    let (views, cursor) = list_views(c, move m, request.cursor, request.limit)?
+    let (views, cursor, unreadable) = list_views(c, move m, request.cursor, request.limit)?
     let executions: Vec<durable.Execution> = []
     for view in move views {
         executions.push(live(move view) catch { durable.ExecutionPruned { .. } => fail missing("executions") })
     }
-    durable.ExecutionPage { executions, cursor }
+    durable.ExecutionPage { executions, cursor, unreadable }
 }
 
 /// Lists the tombstones of pruned executions, in the same order as `list`.
@@ -173,7 +174,7 @@ pub fn Client.list_pruned(
     let m: Vec<Member> = []
     add_optional_text(mut m, "workflowId", request.workflow_id)
     add_text(mut m, "status", "pruned")
-    let (views, cursor) = list_views(c, move m, request.cursor, request.limit)?
+    let (views, cursor, unreadable) = list_views(c, move m, request.cursor, request.limit)?
     let executions: Vec<durable.Tombstone> = []
     for view in move views {
         match move view {
@@ -181,7 +182,7 @@ pub fn Client.list_pruned(
             .Live(_) => fail missing("executions"),
         }
     }
-    durable.PrunedPage { executions, cursor }
+    durable.PrunedPage { executions, cursor, unreadable }
 }
 
 /// Requests a cancellation, and doesn't wait for the workflow to stop. The execution
@@ -237,13 +238,14 @@ priv fn live(move view: View) -> durable.Execution fails { durable.ExecutionPrun
     }
 }
 
-/// Sends `/list` with the filters in `m`. It returns the page and its cursor.
+/// Sends `/list` with the filters in `m`. It returns the page, its cursor and
+/// the IDs that the server couldn't read. Only a server in Blood sends those.
 priv fn list_views(
     c: Client,
     move m: Vec<Member>,
     cursor: Option<str>,
     limit: u64,
-) -> (Vec<View>, Option<str>) needs { http.Client } fails { durable.ListRequestError, RequestError } {
+) -> (Vec<View>, Option<str>, Vec<str>) needs { http.Client } fails { durable.ListRequestError, RequestError } {
     add_optional_text(mut m, "cursor", cursor)
     add(mut m, "limit", "$limit")
     let response = send(c, "list", object(move m))?
@@ -259,7 +261,11 @@ priv fn list_views(
     for i in 0..items.len() {
         views.push(read_view(items.get(i))?)
     }
-    (move views, optional_text_in(value, "cursor"))
+    let unreadable: Vec<str> = []
+    if value.get_view("unreadable") is .Some(.List { items: ids }) {
+        for i in 0..ids.len() { unreadable.push(ids.get(i).as_str() ?? fail missing("unreadable")) }
+    }
+    (move views, optional_text_in(value, "cursor"), move unreadable)
 }
 
 /// Longer than a server holds a wait. These are the limits of `fetch` in Node.

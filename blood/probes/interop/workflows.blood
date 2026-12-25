@@ -157,6 +157,58 @@ fn diverges(@durable.Workflow(id: "diverges") _p: ()) needs { durable.Step, Worl
     durable.Step.run_unit("c") { let _ = World.call("c") }?
 }
 
+/// In TypeScript, each of these numbers has a fraction.
+@derive(durable.Workflow)
+fn fractions(_p: ()) needs { durable.Step, World } fails { durable.RetryableError, durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.delay("settle", 3)?
+    durable.Step.try_run_unit("reserve", durable.RetryableError.raise) {
+        if World.call("reserve") < 3 {
+            .Err(durable.RetryableError { message: "The shop is busy", retry: .{ max_attempts: 4, interval_ms: 338 } })
+        } else {
+            .Ok(())
+        }
+    }?
+    durable.Step.poll("wait", .{ max_attempts: 5, interval_ms: 101 }) { World.call("wait") >= 3 }?
+    durable.Step.try_run_unit("busy", durable.RetryableError.raise) {
+        let _ = World.call("busy")
+        .Err(durable.RetryableError { message: "Still busy", retry: .{ max_attempts: 2, interval_ms: 1 } })
+    }?
+}
+
+@derive(std.Json)
+struct Mean { mean: f64 }
+
+/// Its steps have results that can't be recorded.
+@derive(durable.Workflow)
+fn invalid_step(@durable.Workflow(id: "invalidStep") _p: ()) -> Vec<f64> needs { durable.Step, World } fails { durable.WorkflowCancelled, durable.Stopped } {
+    let said = try {
+        let _ = durable.Step.try_run("mean", durable.InvalidValue.raise) {
+            let _ = World.call("mean")
+            .Ok(Mean { mean: std.f64.NAN })
+        }?
+        ""
+    } catch {
+        durable.InvalidValue { code, step_key, .. } => "$code $step_key",
+        _ => ?,
+    }
+    durable.Step.run_unit("say") { let _ = World.call(said) }?
+    durable.Step.run<Vec<f64>>("most") {
+        let _ = World.call("most")
+        [1.0, std.f64.INFINITY]
+    }?
+}
+
+@derive(durable.Workflow)
+fn invalid_result(@durable.Workflow(id: "invalidResult") _p: ()) -> f64 needs { durable.Step, World } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.run_unit("only") { let _ = World.call("only") }?
+    std.f64.NAN
+}
+
+@derive(durable.Workflow)
+fn cancels_itself(@durable.Workflow(id: "cancelsItself") _p: ()) needs { durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
+    fail durable.WorkflowCancelled { reason: .Some("own"), source: .None }
+}
+
 /// Workers of both languages run it at the same time. Each step says who ran it.
 @derive(durable.Workflow)
 fn shares(_p: ()) -> str needs { durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {

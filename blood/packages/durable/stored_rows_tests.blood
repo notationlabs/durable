@@ -1,0 +1,139 @@
+namespace durable
+
+// Rows that TypeScript or a person has written, and that Blood can't read as its own.
+
+priv fn change(statement: sql.Query) needs { sql.Db } fails { sql.Error } {
+    let _ = statement.exec()?
+}
+
+priv fn add(ids: [str]) needs { Executions } fails { TriggerError, Infrastructure } {
+    for id in ids { let _ = Executions.trigger(Trigger { workflow_id: "w", execution_id: .Some(id.clone()) })? }
+}
+
+priv fn claimed(limit: u64) -> str needs { Leases } fails { Infrastructure } {
+    let found = Leases.claim_due(ClaimRequest { limit, lease_ms: 1_000 })?
+    "${std.text.join([d.lease.execution_id.clone() for d in found.deliveries], " ")}; ${std.text.join(found.unreadable, " ")}"
+}
+
+priv fn problem_of(id: str) -> str needs { Executions } fails { ExecutionPruned } {
+    try { if Executions.poll(id)?.is_some() { "readable" } else { "missing" } } catch {
+        Infrastructure { message } => message,
+        e => fail e,
+    }
+}
+
+test "a time with a fraction is rounded up" {
+    provide { durable_sqlite.Memory, durable_db.Over, TestWorker } {
+        add(["a"])?
+        change(sql"UPDATE executions SET admitted_at = 0.5, updated_at = 0.5, due_at = 337.5, next_claim_at = 337.5")?
+        Clock.Control.set(337)
+        assert claimed(1)? == "; "
+        let e = Executions.poll("a")? ?? fail Infrastructure { message: "gone" }
+        assert e.admitted_at == 1 && e.updated_at == 1
+        assert Executions.list(.{})?.executions.len() == 1
+        Clock.Control.set(338)
+        assert claimed(1)? == "a; "
+
+        // The lease of a dispatcher whose clock has fractions.
+        change(sql"UPDATE executions SET lease_expires_at = 500.25, claimed_due_at = 337.5, redeliver_at = 1.5, next_claim_at = 1500.25")?
+        Clock.Control.set(500)
+        assert (Executions.poll("a")? ?? fail Infrastructure { message: "gone" }).status == .Running
+        Clock.Control.set(501)
+        assert (Executions.poll("a")? ?? fail Infrastructure { message: "gone" }).status == .Admitted
+        // An interval can be any finite number.
+        change(sql"UPDATE executions SET due_at = 1e308, claimed_due_at = NULL, lease_expires_at = NULL, next_claim_at = 1e308")?
+        assert claimed(1)? == "; "
+        assert problem_of("a")? == "readable"
+    }
+}
+
+test "the end of an execution and a conflict can have a time with a fraction" {
+    provide { durable_sqlite.Memory, durable_db.Over, TestWorker } {
+        add(["a"])?
+        change(sql"UPDATE executions SET status = 'completed', outcome = '{\"result\":1,\"status\":\"completed\"}', updated_at = 9.5, due_at = NULL, next_claim_at = NULL")?
+        Clock.Control.set(1_000)
+        let result = Pruning.prune(Retention { default: RetentionPolicy { completed: .Some(100) } }, 10)?
+        assert result.pruned == 1 && result.failed.is_empty()
+        change(sql"UPDATE executions SET pruned_at = 1000.5")?
+        assert Executions.list_pruned(.{})?.executions[0].pruned_at == 1_001
+
+        let request = StoredRequest { effect_id: "e", operation: "o", input: "{}" }
+        let _ = EffectSteps.begin(request)?
+        let _ = EffectSteps.settle(request, .Settled("1"))?
+        let _ = EffectSteps.settle(request, .Settled("2"))?
+        change(sql"UPDATE effect_conflicts SET reported_at = 7.25")?
+        assert (Effects.read("e")? ?? fail Infrastructure { message: "gone" }).conflicts[0].reported_at == 8
+        assert EffectSteps.begin(request)? is .Ended(_)
+    }
+}
+
+test "executions behind one that can't be read are claimed" {
+    provide { durable_sqlite.Memory, durable_db.Over, TestWorker } {
+        add(["bad1", "bad2", "bad3", "c", "d", "e"])?
+        change(sql"UPDATE executions SET status = 'paused' WHERE execution_id = 'bad1'")?
+        change(sql"UPDATE executions SET due_at = 'soon' WHERE execution_id = 'bad2'")?
+        change(sql"UPDATE executions SET lease_token = -1 WHERE execution_id = 'bad3'")?
+        assert claimed(1)? == "c; bad1 bad2 bad3"
+        assert claimed(5)? == "d e; bad1 bad2 bad3"
+        // Nothing else is due, and the rows are as they were.
+        assert claimed(1)? == "; bad1 bad2 bad3"
+        assert sql"SELECT due_at FROM executions WHERE execution_id = 'bad2'".scalar<str>()? == "soon"
+        assert problem_of("bad1")? == "the row of execution \"bad1\" can't be read"
+    }
+}
+
+test "a page has the executions that can be read, and names the others" {
+    provide { durable_sqlite.Memory, durable_db.Over, TestWorker } {
+        add(["a", "b", "c", "d"])?
+        change(sql"UPDATE executions SET due_at = 'soon' WHERE execution_id = 'c'")?
+        change(sql"UPDATE executions SET status = 'paused' WHERE execution_id = 'b'")?
+        let first = Executions.list(.{ limit: 2 })?
+        assert [e.execution_id.clone() for e in first.executions] == ["d"]
+        assert first.unreadable == ["c"]
+        let second = Executions.list(.{ limit: 2, cursor: first.cursor.clone() })?
+        assert [e.execution_id.clone() for e in second.executions] == ["a"]
+        assert second.unreadable == ["b"]
+        assert second.cursor.is_none()
+
+        change(sql"UPDATE executions SET pruned_at = 5 WHERE execution_id = 'd'")?
+        change(sql"UPDATE executions SET pruned_at = 'x' WHERE execution_id = 'a'")?
+        let pruned = Executions.list_pruned(.{})?
+        assert pruned.executions.len() == 1
+        assert pruned.unreadable == ["a"]
+    }
+}
+
+test "an execution that can't be read is woken and cancelled like the others" {
+    provide { durable_sqlite.Memory, durable_db.Over, TestWorker } {
+        add(["parent", "child", "grandchild"])?
+        change(sql"UPDATE executions SET parent_execution_id = 'parent', parent_step_key = 'k', lease_token = -5 WHERE execution_id = 'child'")?
+        change(sql"UPDATE executions SET parent_execution_id = 'child', parent_step_key = 'k' WHERE execution_id = 'grandchild'")?
+        change(sql"UPDATE executions SET due_at = NULL, next_claim_at = NULL")?
+        Clock.Control.set(50)
+        assert sql.tx_write { tx => wake_execution(tx, "child", 70, 50)? }?
+        assert sql"SELECT next_claim_at FROM executions WHERE execution_id = 'child'".scalar<u64>()? == 70
+
+        let _ = Executions.cancel("parent", .{ reason: .Some("why") })?
+        let row = sql"SELECT cancellation_reason || ' ' || cancellation_source || ' ' || cancellation_requested_at || ' ' || next_claim_at FROM executions WHERE execution_id = 'child'"
+        assert row.scalar<str>()? == "why parent 50 50"
+        let below = (Executions.poll("grandchild")? ?? fail Infrastructure { message: "gone" }).cancellation
+        assert below is .Some(c) && c.source == .Some("parent")
+
+        let _ = Executions.cancel("parent", .{ force: true })?
+        let ended = sql"SELECT outcome FROM executions WHERE execution_id = 'child' AND status = 'cancelled' AND next_claim_at IS NULL AND lease_token = -4"
+        assert ended.scalar<str>()? == "{\"reason\":\"why\",\"source\":\"parent\",\"status\":\"cancelled\"}"
+        assert (Executions.poll("grandchild")? ?? fail Infrastructure { message: "gone" }).status == .Cancelled
+    }
+}
+
+test "executions that can't be pruned don't keep others from it" {
+    provide { durable_sqlite.Memory, durable_db.Over, TestWorker } {
+        add(["bad1", "bad2", "c"])?
+        change(sql"UPDATE executions SET status = 'completed', outcome = '{\"result\":1,\"status\":\"completed\"}'")?
+        change(sql"UPDATE executions SET lease_token = -1 WHERE execution_id <> 'c'")?
+        Clock.Control.set(1_000)
+        let result = Pruning.prune(Retention { default: RetentionPolicy { completed: .Some(100) } }, 1)?
+        assert result.pruned == 1
+        assert [f.execution_id.clone() for f in result.failed] == ["bad1", "bad2"]
+    }
+}

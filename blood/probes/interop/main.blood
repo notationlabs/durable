@@ -8,11 +8,14 @@ layer Stops: durable.Shutdown {
 
 layer At(ms: u64): durable.Clock { fn now() -> u64 { ms } }
 
-/// `interop deliver DB CALLS NOW` makes one delivery of what is due at the time
-/// NOW, with one step in it. `interop claim`
-/// only takes the lease. `interop trigger DB NOW WORKFLOW ID` starts an execution, and
-/// `interop cancel DB NOW ID` cancels one. `interop work DB MS` delivers what is due for some
-/// time, next to a worker of TypeScript, with one step in each delivery.
+/// What interop.ts runs for each thing that Blood does:
+///
+///     deliver DB CALLS NOW            makes one delivery of what is due at NOW, with one step in it
+///     claim DB CALLS NOW              only takes the lease
+///     trigger DB NOW WORKFLOW ID      starts an execution
+///     cancel DB NOW ID                cancels an execution
+///     work DB MS                      delivers what is due for some time, next to a worker of
+///                                     TypeScript, with one step in each delivery
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, log.Stderr(.{}) } {
         let args = std.os.args()
@@ -69,6 +72,10 @@ fn run(args: Vec<str>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.s
                     "changesBranches" => changes_branches.trigger(()),
                     "patchesBranch" => patches_branch.trigger(()),
                     "repeatsKey" => repeats_key.trigger(()),
+                    "fractions" => fractions.trigger(()),
+                    "invalidStep" => invalid_step.trigger(()),
+                    "invalidResult" => invalid_result.trigger(()),
+                    "cancelsItself" => cancels_itself.trigger(()),
                     _ => cancels.trigger(()),
                 }
                 let _ = durable.Executions.trigger(trigger.with_id(args[4]))?
@@ -99,6 +106,10 @@ fn run(args: Vec<str>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.s
                 changes_branches.Route,
                 patches_branch.Route,
                 repeats_key.Route,
+                fractions.Route,
+                invalid_step.Route,
+                invalid_result.Route,
+                cancels_itself.Route,
             } {
                 for delivery in durable.Leases.claim_due(.{})?.deliveries {
                     let outcome = try { durable.Router.deliver(delivery)? } catch {

@@ -195,29 +195,29 @@ priv struct ExecutionRow {
     context: str
     status: str
     outcome: Option<str>
-    admitted_at: u64
-    updated_at: u64
-    due_at: Option<u64>
-    claimed_due_at: Option<u64>
+    admitted_at: StoredMs
+    updated_at: StoredMs
+    due_at: Option<StoredMs>
+    claimed_due_at: Option<StoredMs>
     lease_token: u64
-    lease_expires_at: Option<u64>
+    lease_expires_at: Option<StoredMs>
     unacknowledged_delivery_count: u64
     expired_delivery_count: u64
-    redeliver_at: Option<u64>
+    redeliver_at: Option<StoredMs>
     parent_execution_id: Option<str>
     parent_step_key: Option<str>
     parent_detached: bool
     cancellation_reason: Option<str>
     cancellation_source: Option<str>
     cancellation_forced: Option<bool>
-    cancellation_requested_at: Option<u64>
-    cancellation_delivered_at: Option<u64>
+    cancellation_requested_at: Option<StoredMs>
+    cancellation_delivered_at: Option<StoredMs>
     workflow_version: Option<u64>
     divergence_code: Option<str>
     divergence_step_key: Option<str>
     divergence_message: Option<str>
-    divergence_detected_at: Option<u64>
-    pruned_at: Option<u64>
+    divergence_detected_at: Option<StoredMs>
+    pruned_at: Option<StoredMs>
     /// The place in the order in which the executions were stored.
     sequence: u64
 }
@@ -237,8 +237,8 @@ priv fn row_state(r: ExecutionRow) -> ExecutionState fails { sql.Error } {
             reason: r.cancellation_reason.clone(),
             source: r.cancellation_source.clone(),
             forced: r.cancellation_forced ?? false,
-            requested_at: at,
-            delivered_at: r.cancellation_delivered_at,
+            requested_at: at.ms,
+            delivered_at: stored_ms(r.cancellation_delivered_at),
         })
     }
     let divergence: Option<Divergence> = .None
@@ -247,7 +247,7 @@ priv fn row_state(r: ExecutionRow) -> ExecutionState fails { sql.Error } {
             code: code.clone(),
             step_key: r.divergence_step_key.clone(),
             message: r.divergence_message.clone() ?? "",
-            detected_at: r.divergence_detected_at ?? 0,
+            detected_at: stored_ms(r.divergence_detected_at) ?? 0,
         })
     }
     ExecutionState {
@@ -257,20 +257,20 @@ priv fn row_state(r: ExecutionRow) -> ExecutionState fails { sql.Error } {
         context: r.context.clone(),
         status: Status.parse(r.status) ?? fail sql.Error.Decode,
         outcome: r.outcome.clone(),
-        admitted_at: r.admitted_at,
-        updated_at: r.updated_at,
-        due_at: r.due_at,
-        claimed_due_at: r.claimed_due_at,
+        admitted_at: r.admitted_at.ms,
+        updated_at: r.updated_at.ms,
+        due_at: stored_ms(r.due_at),
+        claimed_due_at: stored_ms(r.claimed_due_at),
         lease_token: r.lease_token,
-        lease_expires_at: r.lease_expires_at,
+        lease_expires_at: stored_ms(r.lease_expires_at),
         unacknowledged: r.unacknowledged_delivery_count,
         expired: r.expired_delivery_count,
-        redeliver_at: r.redeliver_at,
+        redeliver_at: stored_ms(r.redeliver_at),
         workflow_version: r.workflow_version,
         divergence,
         cancellation,
         parent,
-        pruned_at: r.pruned_at,
+        pruned_at: stored_ms(r.pruned_at),
     }
 }
 
@@ -420,10 +420,21 @@ pub fn remove_waiters(tx: sql.Tx, execution_id: str, key: Option<str>) needs { s
     }
 }
 
+// What follows can change an execution on behalf of another one, such as a waiter of an
+// execution that ends. A row that can't be read must not undo the change of the other one, so
+// the same changes are also here as SQL, which leaves the columns alone that it doesn't need.
+// It happens after a manual change, or if a later version of the runtime stores something new.
+
+priv fn is_active() -> sql.Query { sql"status NOT IN ('completed', 'failed', 'cancelled')" }
+
 /// Makes an execution due at `at`, unless it is due earlier. Answers `false` if it
 /// has ended or there is none.
 pub fn wake_execution(tx: sql.Tx, execution_id: str, at: u64, now: u64) -> bool needs { sql.Db } fails { sql.Error } {
-    let e = load_execution(tx, execution_id)? ?? return false
+    let found = load_execution(tx, execution_id) catch {
+        sql.Error.Decode => return wake_unread(tx, execution_id, at, now)?,
+        e => fail e,
+    }
+    let e = found ?? return false
     if !e.wake(at, now) {
         return false
     }
@@ -431,12 +442,25 @@ pub fn wake_execution(tx: sql.Tx, execution_id: str, at: u64, now: u64) -> bool 
     true
 }
 
+/// Does what `ExecutionState.wake` does.
+priv fn wake_unread(tx: sql.Tx, execution_id: str, at: u64, now: u64) -> bool needs { sql.Db } fails { sql.Error } {
+    let row = tx.query_opt<RowidRow>(sql"SELECT rowid AS row FROM executions WHERE execution_id = $execution_id AND ${is_active()}")? ?? return false
+    let _ = tx.exec(sql"UPDATE executions SET due_at = min(coalesce(due_at, $at), $at), updated_at = $now WHERE rowid = ${row.row}")?
+    // While there is a lease, the time of the next claim only depends on the lease.
+    let _ = tx.exec(sql"UPDATE executions SET next_claim_at = max(due_at, coalesce(redeliver_at, 0)) WHERE rowid = ${row.row} AND lease_expires_at IS NULL AND divergence_code IS NULL")?
+    true
+}
+
 /// Saves an execution that has just ended. Its own waiters go, and the executions that
 /// joined it wake. Their waiters stay until the join is recorded.
 pub fn save_ended(tx: sql.Tx, e: ExecutionState, now: u64) needs { sql.Db } fails { sql.Error } {
     save_execution(tx, e)?
-    remove_waiters(tx, e.execution_id, .None)?
-    for waiter in tx.query_as<IdRow>(sql"SELECT DISTINCT execution_id FROM join_waiters WHERE target_execution_id = ${e.execution_id}")? {
+    announce_end(tx, e.execution_id, now)?
+}
+
+priv fn announce_end(tx: sql.Tx, execution_id: str, now: u64) needs { sql.Db } fails { sql.Error } {
+    remove_waiters(tx, execution_id, .None)?
+    for waiter in tx.query_as<IdRow>(sql"SELECT DISTINCT execution_id FROM join_waiters WHERE target_execution_id = $execution_id")? {
         let _ = wake_execution(tx, waiter.execution_id, now, now)?
     }
 }
@@ -444,7 +468,16 @@ pub fn save_ended(tx: sql.Tx, e: ExecutionState, now: u64) needs { sql.Db } fail
 /// Cancels an execution and its descendants, except those below a detached child or
 /// one that has ended.
 pub fn cancel_execution(tx: sql.Tx, execution_id: str, request: CancelRequest, now: u64) needs { sql.Db } fails { sql.Error } {
-    let e = load_execution(tx, execution_id)? ?? return
+    let found = load_execution(tx, execution_id) catch {
+        sql.Error.Decode => {
+            if cancel_unread(tx, execution_id, request, now)? is .Some(inherited) {
+                cancel_children(tx, execution_id, inherited, now)?
+            }
+            return
+        },
+        e => fail e,
+    }
+    let e = found ?? return
     if !e.cancel(request, now) {
         return
     }
@@ -453,7 +486,39 @@ pub fn cancel_execution(tx: sql.Tx, execution_id: str, request: CancelRequest, n
     } else {
         save_execution(tx, e)?
     }
+    cancel_children(tx, execution_id, e.inherited_request(), now)?
+}
+
+priv fn cancel_children(tx: sql.Tx, execution_id: str, request: CancelRequest, now: u64) needs { sql.Db } fails { sql.Error } {
     for child in tx.query_as<IdRow>(sql"SELECT execution_id FROM executions WHERE parent_execution_id = $execution_id AND parent_detached = 0 ORDER BY rowid")? {
-        cancel_execution(tx, child.execution_id, e.inherited_request(), now)?
+        cancel_execution(tx, child.execution_id, request, now)?
     }
+}
+
+@derive(sql.Row)
+priv struct RequestedRow {
+    row: u64
+    is_requested: bool
+    reason: Option<str>
+    source: Option<str>
+}
+
+/// Does what `ExecutionState.cancel` does. Answers with the request for the children, or
+/// `.None` if nothing has changed.
+priv fn cancel_unread(tx: sql.Tx, execution_id: str, request: CancelRequest, now: u64) -> Option<CancelRequest> needs { sql.Db } fails { sql.Error } {
+    let row = tx.query_opt<RequestedRow>(sql"SELECT rowid AS row, cancellation_requested_at IS NOT NULL AS is_requested, cancellation_reason AS reason, cancellation_source AS source FROM executions WHERE execution_id = $execution_id AND ${is_active()}")? ?? return .None
+    if row.is_requested && !request.force {
+        return .None
+    }
+    let reason = if row.is_requested { row.reason.clone() } else { request.reason.clone() }
+    let source = if row.is_requested { row.source.clone() } else { request.source.clone() }
+    let _ = tx.exec(sql"UPDATE executions SET cancellation_reason = $reason, cancellation_source = $source, cancellation_forced = ${request.force}, cancellation_requested_at = coalesce(cancellation_requested_at, $now) WHERE rowid = ${row.row}")?
+    if request.force {
+        let outcome = outcome_text(.Cancelled { reason: reason.clone(), source: source.clone() })
+        let _ = tx.exec(sql"UPDATE executions SET status = 'cancelled', outcome = $outcome, updated_at = $now, due_at = NULL, claimed_due_at = NULL, lease_token = lease_token + 1, lease_expires_at = NULL, unacknowledged_delivery_count = 0, expired_delivery_count = 0, redeliver_at = NULL, next_claim_at = NULL, divergence_code = NULL, divergence_step_key = NULL, divergence_message = NULL, divergence_detected_at = NULL WHERE rowid = ${row.row}")?
+        announce_end(tx, execution_id, now)?
+    } else {
+        let _ = wake_unread(tx, execution_id, now, now)?
+    }
+    .Some(CancelRequest { reason, source: .Some(source ?? execution_id.clone()), force: request.force })
 }

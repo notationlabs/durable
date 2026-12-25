@@ -103,6 +103,9 @@ pub struct PrunedPage {
     pub executions: Vec<Tombstone>
     /// Set when there are more.
     pub cursor: Option<str>
+    /// The IDs of executions that belong on the page, but whose rows can't be read. It is
+    /// empty if the page was read over HTTP, because the routes leave it out.
+    pub unreadable: Vec<str> = []
 }
 
 @derive(Eq)

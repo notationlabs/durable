@@ -5,7 +5,7 @@ pub struct RouteOptions {
     pub base_path: str = ""
     /// How often an open wait reads its execution, in milliseconds.
     pub poll_interval: u64 = 25
-    /// The longest that the server holds a `/wait` request, in milliseconds. A
+    /// The longest that the server keeps a `/wait` request open, in milliseconds. A
     /// client repeats a wait that ends early. Keep it below the idle timeout of
     /// every proxy in front of the server.
     pub max_wait: u64 = 8_000
@@ -98,8 +98,8 @@ pub layer Routes(move options: RouteOptions): http.Exchange, http.Ticker
                 let wait = OpenWait {
                     request_id: meta.request_id,
                     execution_id,
-                    deadline: now + timeout * 1_000_000,
-                    next_read: now + std.num.min(timeout, checked.poll_interval) * 1_000_000,
+                    deadline: now + durable.nanos_of(timeout),
+                    next_read: now + durable.nanos_of(std.num.min(timeout, checked.poll_interval)),
                     last,
                 }
                 std.sync.Shared.with_mutex(waits) { mut w => w.open.push(wait.clone()) }
@@ -122,7 +122,7 @@ pub layer Routes(move options: RouteOptions): http.Exchange, http.Ticker
                 send_part(mut w, meta.request_id, mut out) ?? .Abort
             },
             .None => {
-                let next = std.num.min(now + checked.poll_interval * 1_000_000, wait.deadline)
+                let next = std.num.min(now + durable.nanos_of(checked.poll_interval), wait.deadline)
                 std.sync.Shared.with_mutex(waits) { mut w => delay_wait(mut w, meta.request_id, next) }
                 .Wait
             },
@@ -475,7 +475,7 @@ priv fn answer_list(
     // A malformed request responds `400` whatever the policy says, so check this here.
     if cursor is .Some(text) { let _ = std.num.parse_u64(text) ?? fail bad_list("cursor is not a list cursor") }
     let limit = read_limit(body)?
-    let (views, next) = if pruned {
+    let (views, next, unreadable) = if pruned {
         let request = durable.PrunedRequest { workflow_id, cursor, limit }
         if denial(req, .ListPruned(request.clone()))? is .Some(response) { return response }
         // A diverged execution hasn't ended, so it is never pruned.
@@ -484,7 +484,7 @@ priv fn answer_list(
             durable.ListRequestError { message } => fail bad_list(message),
             _ => ?,
         }
-        ([view_json(.Pruned(t.clone())) for t in page.executions], page.cursor.clone())
+        ([view_json(.Pruned(t.clone())) for t in page.executions], page.cursor.clone(), page.unreadable.clone())
     } else {
         let request = durable.ListRequest { workflow_id, status, diverged, cursor, limit }
         if denial(req, .List(request.clone()))? is .Some(response) { return response }
@@ -492,11 +492,13 @@ priv fn answer_list(
             durable.ListRequestError { message } => fail bad_list(message),
             _ => ?,
         }
-        ([execution_json(e) for e in page.executions], page.cursor.clone())
+        ([execution_json(e) for e in page.executions], page.cursor.clone(), page.unreadable.clone())
     }
     let m: Vec<Member> = []
     add(mut m, "executions", list(views))
     add_optional_text(mut m, "cursor", next)
+    // The answer of TypeScript doesn't have this member.
+    if !unreadable.is_empty() { add(mut m, "unreadable", std.json.encode(unreadable)) }
     json_response(200, object(move m))
 }
 

@@ -16,8 +16,8 @@ priv layer Forgiving: durable.Leases needs { durable.Leases } {
 
 /// Answers with the record of the caller, and not with the one that is stored.
 priv layer Echoing: durable.Heap needs { durable.Heap } {
-    fn write_step(lease: durable.Lease, record: durable.StepRecord) -> durable.StepRecord fails { durable.LeaseLost, durable.Infrastructure } {
-        let _ = durable.Heap.write_step(lease, record)?
+    fn write_step(lease: durable.Lease, record: durable.StepRecord, workflow_version: u64) -> durable.StepRecord fails { durable.LeaseLost, durable.Infrastructure } {
+        let _ = durable.Heap.write_step(lease, record, workflow_version)?
         record.clone()
     }
     ..
@@ -50,7 +50,7 @@ priv fn titles(suite: Suite) -> Vec<str> {
 
 /// What a part of the suite finds in a storage that doesn't refuse a stale lease or
 /// show the stored step.
-priv fn found_in_forgiving(part: u64) -> Vec<str> needs { std.sys.Host } fails { sql.Error, durable.Infrastructure } {
+priv fn found_in_forgiving(part: u64) -> Vec<str> needs { std.sys.Host } fails { durable.Infrastructure } {
     let suite = executions(.{ restarts: false, part, parts: 2 })
     while suite.next() is .Some(_) {
         provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything, Forgiving, Echoing } {
@@ -63,10 +63,10 @@ priv fn found_in_forgiving(part: u64) -> Vec<str> needs { std.sys.Host } fails {
 test "the suite finds a stale lease or a wrong stored step, part 1 of 2" {
     provide { std.sys.Host } {
         assert found_in_forgiving(0)? == [
-            "outcomes: the first outcome of an execution stays",
-            "leases: a suspended outcome ends the lease",
-            "fencing: a stale lease can't write an outcome",
-            "fencing: a stored step isn't replaced, and the write returns it",
+            "leases: a stale lease can't be renewed",
+            "leases: a released execution is due after the redelivery delay",
+            "leases: a lease for an unknown execution is lost",
+            "fencing: a holder that paused can't disturb the next one",
         ]
     }
 }
@@ -74,10 +74,10 @@ test "the suite finds a stale lease or a wrong stored step, part 1 of 2" {
 test "the suite finds a stale lease or a wrong stored step, part 2 of 2" {
     provide { std.sys.Host } {
         assert found_in_forgiving(1)? == [
-            "leases: a stale lease can't be renewed",
-            "leases: a released execution is due after the redelivery delay",
-            "leases: a lease for an unknown execution is lost",
-            "fencing: a holder that paused can't disturb the next one",
+            "outcomes: the first outcome of an execution stays",
+            "leases: a suspended outcome ends the lease",
+            "fencing: a stale lease can't write an outcome",
+            "fencing: a stored step isn't replaced, and the write returns it",
         ]
     }
 }
@@ -97,15 +97,15 @@ test "the suite finds a storage that loses what it stored" {
 /// Forgets who still needs an execution, because it clears the waits before it prunes.
 priv layer Hasty: durable.Pruning needs { durable.Pruning, durable_db.Connection } {
     fn prune(retain: durable.Retention, limit: u64) -> durable.PruneResult fails { durable.Infrastructure } {
-        durable_db.Connection.exec_script("DELETE FROM waiters;") catch { e => fail durable.storage_failed(e) }
+        durable_db.Connection.exec_script("DELETE FROM join_waiters; DELETE FROM store_waiters; DELETE FROM effect_waiters;") catch { e => fail durable.storage_failed(e) }
         durable.Pruning.prune(retain, limit)?
     }
 }
 
 /// Reads no steps where the runtime refuses.
 priv layer Blank: durable.Heap needs { durable.Heap } {
-    fn read_steps(execution_id: str) -> Vec<durable.StepRecord> fails { durable.Infrastructure } {
-        try { durable.Heap.read_steps(execution_id)? } catch { durable.Infrastructure { .. } => [] }
+    fn read_steps(execution_id: str) -> durable.Recorded fails { durable.Infrastructure } {
+        try { durable.Heap.read_steps(execution_id)? } catch { durable.Infrastructure { .. } => durable.Recorded {} }
     }
     ..
 }
@@ -129,7 +129,6 @@ test "the suite finds a storage that prunes what is still needed" {
             "pruning: the steps are deleted, and a late delivery can't read or write any",
             "pruning: executions that are kept don't use up the limit",
             "keeping: an execution that waits for a deleted store wakes",
-            "keeping: a child stays until its parent has recorded the start",
             "joins: a target stays until the join is recorded",
             "joins: a target stays while a diverged execution waits for it",
         ]
@@ -144,7 +143,7 @@ test "a case that didn't run is broken" {
 
 test "a contest finds a storage that leases an execution twice" {
     provide { std.sys.Host } {
-        provide { durable_sqlite.Memory, durable.Clock.System, durable.Stored, Doubling } {
+        provide { durable_sqlite.Memory, durable.Clock.System, durable.Stored, durable.Children.Stored, Doubling } {
             let contest = Contest.new(1)
             contest.enter()
             assert !Contest.broken(move contest).is_empty()
@@ -154,27 +153,51 @@ test "a contest finds a storage that leases an execution twice" {
 
 /// Changes a store and waits for it without a look at what the caller has seen.
 priv layer Careless: durable.StoreSteps needs { durable.StoreSteps } {
-    fn write(attempt: durable.Attempt, key: durable.StoreKey, seen: durable.StoredState, change: durable.StoreChange) -> bool fails { durable.Stopped, durable.LeaseLost, durable.Infrastructure } {
+    fn write(step: durable.StepWrite, workflow_id: str, key: durable.StoreKey, seen: durable.StoredState, change: durable.StoreChange, receipt: Option<str>) -> bool fails { durable.LeaseLost, durable.Infrastructure } {
         let latest = durable.StoreSteps.read(key)? ?? seen.clone()
-        durable.StoreSteps.write(attempt, key, latest, change)?
+        durable.StoreSteps.write(step, workflow_id, key, latest, change, receipt)?
+    }
+    ..
+}
+
+/// Leaves no receipts, and doesn't look for them.
+priv layer Untidy: durable.StoreSteps needs { durable.StoreSteps } {
+    fn receipt(_key: durable.StoreKey, _execution_id: str, _step_key: str) -> Option<str> { .None }
+    fn write(step: durable.StepWrite, workflow_id: str, key: durable.StoreKey, seen: durable.StoredState, change: durable.StoreChange, _receipt: Option<str>) -> bool fails { durable.LeaseLost, durable.Infrastructure } {
+        durable.StoreSteps.write(step, workflow_id, key, seen, change, .None)?
+    }
+    ..
+}
+
+/// Keeps the waits of abandoned branches, and stores cancelled steps one after the other.
+priv layer Piecemeal: durable.Heap needs { durable.Heap } {
+    fn write_decision(lease: durable.Lease, record: durable.StepRecord, workflow_version: u64, _held: Vec<str>) -> durable.StepRecord fails { durable.LeaseLost, durable.Infrastructure } {
+        durable.Heap.write_step(lease, record, workflow_version)?
+    }
+    fn write_cancellation(lease: durable.Lease, records: Vec<durable.StepRecord>, workflow_version: u64) -> Vec<durable.StepRecord> fails { durable.LeaseLost, durable.Infrastructure } {
+        let stored: Vec<durable.StepRecord> = []
+        for record in records {
+            for one in durable.Heap.write_cancellation(lease, [record.clone()], workflow_version)? { stored.push(one.clone()) }
+        }
+        stored
     }
     ..
 }
 
 /// Answers a settlement with the outcome of the caller, and forgets who watches.
-priv layer Forgetful: durable.Effects needs { durable.Effects } {
-    fn settle_effect(effect_id: str, outcome: str) -> str fails { durable.Infrastructure } {
-        let _ = durable.Effects.settle_effect(effect_id, outcome)?
+priv layer Forgetful: durable.EffectSteps needs { durable.EffectSteps } {
+    fn settle(request: durable.StoredRequest, outcome: durable.EffectOutcome) -> durable.EffectOutcome fails { durable.Infrastructure } {
+        let _ = durable.EffectSteps.settle(request, outcome)?
         outcome.clone()
     }
-    fn watch_effect(_effect_id: str, _execution_id: str, _position: str) {}
+    fn watch(_effect_id: str, _execution_id: str, _step_key: str) {}
     ..
 }
 
 /// Registers each join for the same step, so that it doesn't end with its own.
 priv layer Muddled: durable.Children needs { durable.Children } {
-    fn look(lease: durable.Lease, _position: str, join: durable.JoinRequest) -> durable.JoinTarget fails { durable.Stopped, durable.LeaseLost, durable.Infrastructure } {
-        durable.Children.look(lease, "99", join)?
+    fn look(join: durable.JoinRequest) -> durable.JoinTarget fails { durable.Infrastructure } {
+        durable.Children.look(durable.JoinRequest { step_key: "another", ..join.clone() })?
     }
     ..
 }
@@ -209,6 +232,33 @@ test "the suite finds a storage that changes a store that the caller hasn't seen
     }
 }
 
+test "the suite finds a storage without receipts, and one that keeps the waits of abandoned branches" {
+    provide { std.sys.Host } {
+        let suite = stores(.{ restarts: false })
+        while suite.next() is .Some(_) {
+            provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything, Untidy, Piecemeal } {
+                provide { Peer.Outer } { suite.run_stores() }
+            }
+        }
+        assert titles(suite) == [
+            "steps: a change leaves a receipt, and a step with a receipt changes nothing",
+            "waits: the decision of a step with branches ends the waits that it names",
+        ]
+    }
+}
+
+test "the suite finds a storage that stores cancelled steps one after the other" {
+    provide { std.sys.Host } {
+        let suite = cancellation(.{ restarts: false })
+        while suite.next() is .Some(_) {
+            provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything, Piecemeal } {
+                provide { Peer.Outer } { suite.run_cancellation() }
+            }
+        }
+        assert titles(suite) == ["delivery: if one of the steps has another record, none of them receives it"]
+    }
+}
+
 test "the suite finds a storage that forgets who watches an effect" {
     provide { std.sys.Host } {
         let suite = effects(.{ restarts: false })
@@ -218,12 +268,11 @@ test "the suite finds a storage that forgets who watches an effect" {
             }
         }
         assert titles(suite) == [
-            "settle: an equal outcome in another form is no conflict",
             "settle: another outcome is reported once, and the first one stays",
             "settle: each different outcome has its own report",
             "settle: a second failure is no conflict",
             "settle: a result and a failure are a conflict, whichever is first",
-            "settle: an effect that was never begun is refused, and isn't made",
+            "settle: an unknown effect and another operation are refused, and change nothing",
             "watch: a settlement wakes each execution that watches",
             "watch: a failure wakes too",
             "watch: a watch of an effect that has ended wakes at once, each time",
@@ -231,7 +280,7 @@ test "the suite finds a storage that forgets who watches an effect" {
             "watch: a settlement during the delivery that watches is kept",
             "watch: only the first outcome wakes",
             "watch: the result of a step ends its watch, and no other",
-            "watch: a combinator that is decided ends the watches of its branches",
+            "watch: the decision of a step with branches ends the watches that it names",
             "watch: a result from a stale lease doesn't end the watch",
             "whole writes: a watch that fails registers nothing, and can be repeated",
             "whole writes: an outcome is stored with its wakes, or not at all",
@@ -250,7 +299,7 @@ test "the suite finds a storage that keeps a join after its step" {
         }
         assert titles(suite) == [
             "waits: the result of a step ends its join, and no other",
-            "waits: a combinator that is decided ends the joins of its branches",
+            "waits: the decision of a step with branches ends the joins that it names",
         ]
     }
 }
@@ -259,7 +308,7 @@ test "the suite finds a storage that doesn't force a cancellation, and one that 
     provide { std.sys.Host } {
         let suite = cancellation(.{ restarts: false })
         while suite.next() is .Some(_) {
-            provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, durable.Stored, durable.Stores.Stored, durable.StoreSteps.Stored, durable.Effects.Stored, SqlWakes, Faultless, Gentle } {
+            provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, durable.Stored, durable.Stores.Stored, durable.StoreSteps.Stored, durable.Effects.Stored, durable.EffectSteps.Stored, durable.Children.Stored, SqlWakes, Faultless, Gentle } {
                 provide { Peer.Outer } { suite.run_cancellation() }
             }
         }

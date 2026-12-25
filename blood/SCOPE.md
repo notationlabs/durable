@@ -2,13 +2,13 @@
 
 ## Summary
 
-The design was changed on 2026-12-24, so that Blood and TypeScript can run the same executions. The steps have keys now. The parts of this page about stores, effects, children and branches describe the design before that. [PLAN.md](PLAN.md#what-is-rebuilt) says which parts are rebuilt.
+Durable for Blood runs the same executions as the TypeScript version, on the same SQLite file. The steps have the same keys and the same records. [PLAN.md](PLAN.md#compatibility-with-typescript) has the rule for this.
 
-We should not translate the TypeScript API. In Durable for Blood, a workflow is an ordinary function. Durable records the steps in it, and a checker can try every path through it, including worker crashes.
+The API isn't a translation of the TypeScript API. In Durable for Blood, a workflow is an ordinary function. Durable records the steps in it, and a checker can try every path through it, including worker crashes.
 
 A second form, where the author writes a transition function, is possible but should wait until someone needs it. See [Machine workflows](#machine-workflows).
 
-The code in this folder is a prototype on Blood 0.0.19. [What we tested](#what-we-tested) separates what works from what we only expect.
+The code in this folder runs on Blood 0.0.22, which is a pre-alpha release. [What we tested](#what-we-tested) separates what works from what we only expect.
 
 | Folder | Contents |
 |---|---|
@@ -16,6 +16,7 @@ The code in this folder is a prototype on Blood 0.0.19. [What we tested](#what-w
 | `packages/db`, `packages/sqlite` | The connection that threads share, and SQLite behind it |
 | `packages/host` | What a program needs from the computer: threads, signals and a log on stderr |
 | `packages/http` | The HTTP routes and client |
+| `packages/conformance` | The suites that every runtime has to pass |
 | `examples/orders` | An order with a refund, planted mistakes, and new versions of the workflow |
 | `examples/expense` | A claim with a manager's decision |
 | `examples/charge` | The Blood version of `chargeOrder`, which looks up a payment before it makes it again |
@@ -63,17 +64,20 @@ pub struct Unavailable {
 }
 ```
 
-A payment that must not happen twice is an effect. The service says so, and names the operation that looks it up:
+A payment that must not happen twice is an effect. Its step has an ID for the payment, and two closures. One looks the payment up, and the other makes it:
 
 ```blood
-@durable.Activity(idempotent, effect: "acme:charge:order-{order}", lookup: "find_charge", fails_on: "Declined", interval: 60000, attempts: 5)
-fn charge(order: str, pence: u64) -> str fails { Declined, durable.OutcomeUnknown, durable.RequestMismatch, durable.Stopped }
-
-@durable.Activity(strict)
-fn find_charge(effect_id: str) -> str fails { Declined, durable.NotMade, durable.OutcomeUnknown, durable.Stopped }
+let request = durable.EffectRequest {
+    effect_id: "acme:charge:order-$order",
+    operation: "charge-v1",
+    input: Charge { amount: pence },
+    retry_in_ms: 60_000,
+    max_attempts: .Some(5),
+}
+let charge = durable.Step.try_effect("charge", request, Declined.raise, { id => Payments.find_charge(id) }, { id => Payments.charge(id, order, pence) })?
 ```
 
-After a crash, Durable calls `find_charge`. It makes the payment again only if `find_charge` raises `NotMade`. The workflow still only calls `Payments.charge`.
+After a crash, Durable calls `find_charge`. It calls `charge` again only if the answer is `durable.Found.NotFound`. The whole workflow is in [`examples/charge`](examples/charge/charge.blood).
 
 ### Workflows
 
@@ -107,9 +111,10 @@ Branches run together, and return typed results:
 
 ```blood
 let (in_stock, fraud, shipping) = durable.Step.all3(
-    { => Warehouse.check_stock(order)? },
-    { => Fraud.score(order)? },
-    { => Courier.quote("dhl", order)? },
+    "checks",
+    { => durable.Step.run("check-stock") { Warehouse.check_stock(order) }? },
+    { => durable.Step.run("score-fraud") { Fraud.score(order) }? },
+    { => durable.Step.try_run("quote-shipping", Refused.raise) { try Courier.quote("dhl", order) }? },
 )?
 ```
 
@@ -158,7 +163,7 @@ pub struct Approval {
 }
 
 let approval = durable.Step.store<Approval>(id)
-let approved = approval.when_by(.After(2 * DAY)) { a => a.approved }?
+let approved = approval.when_by("approved", .After(2 * DAY)) { a => a.approved }?
 ```
 
 An HTTP handler changes the same store, and this wakes the workflow:
@@ -211,7 +216,7 @@ The old code has to be available to the test, so a team has to keep each version
 ### Limits
 
 - **At-least-once calls.** If the worker dies after a call and before its record, the next delivery makes the call again. The checker finds a workflow where that breaks a rule. An operation that must not happen twice has to be an effect.
-- **`idempotent` is a claim.** Durable trusts the author. The real service must send an idempotency key. Durable supplies one for effects, such as `Payments.charge_id(order, pence)`, and not yet for other calls.
+- **`idempotent` is a claim.** Durable trusts the author. The real service must send an idempotency key. An effect gets its `effect_id` for this. For other calls, the workflow makes a key from its params.
 - **`durable.Stopped` is visible.** Blood has no generators, so a wait has to unwind the function with a failure. Each workflow must list it. If a workflow catches it, the delivery ends anyway and the checker reports the mistake. A workflow may catch `durable.WorkflowCancelled`, to clean up after a cancellation.
 - **A service call outside a block compiles.** Each replay repeats it. The checker reports it.
 - **Example values.** If a workflow branches on a number or on text, the author has to implement `durable.Sample` to supply values for each branch.
@@ -236,21 +241,21 @@ These parts of Durable carry over as designs. The code is new.
 
 | Part | Plan in Blood |
 |---|---|
-| Heap | Done. `Heap`, a service over SQLite in a file or in memory |
+| Heap | Done. `Heap`, a service over SQLite in a file or in memory, with the tables and records of TypeScript |
 | Leases and fencing tokens | Done, with the same protocol |
 | Dispatcher | Done. `durable.work` runs it on several threads, and hands its executions over after `SIGTERM` |
 | `step.delay`, `when`, `take` | Done. `Step.delay`, and the operations of a store |
-| `step.all`, `step.race`, `step.dag` | Done, in `branches.blood`. Each branch has its own positions, below that of the combinator |
-| `step.effect` | Done. `effect:` and `lookup:` on an operation of a service |
+| `step.all`, `step.race`, `step.dag` | Done, in `branches.blood` |
+| `step.effect` | Done. `Step.effect`, in `effect.blood` |
 | Retention | Done, in `retention.blood`. An option of the dispatcher |
 | Child workflows | Done, with typed functions from `durable.Child` |
-| Conformance suite | A `pkg/verify` model that each runtime is tested against |
+| Conformance suite | Done, in `packages/conformance`. `lease_model_tests.blood` and `store_model_tests.blood` also check the protocol with `pkg/verify` |
 
 The lease protocol is a good use of the model checker in Durable itself. It is small, it has real races, and the result also helps the TypeScript version. If the model finds a bad interleaving, we can add it to `packages/runtime-conformance`.
 
 ## What we tested
 
-Run `blood test` in this folder. All of the tests pass.
+Run `blood test` in this folder.
 
 - An order with a refund keeps its rules on every path, with up to two crashes.
 - The checker finds a missing refund, and a payment that is not idempotent and is made twice.
@@ -258,25 +263,25 @@ Run `blood test` in this folder. All of the tests pass.
 - With fake services, a run that dies continues without repeating a recorded call. It repeats a call that was not recorded.
 - `durable.upgrade` finds calls in another order, a changed argument, and a retry that sends a refunded order. It accepts a new call at the end.
 
-We checked the messages of the derives by hand, because code that does not compile cannot be a test here.
+Code that does not compile cannot be a test in Blood. `bun docs/check.ts refused` compiles the wrong examples of the docs, and compares the messages.
 
 - Delays, retries, versions and patches work in deliveries on an in-memory heap, and in the checker.
 - Calls in branches overlap in real time, and a delivery after a crash repeats only the calls without a record.
-
 - Stores, effects, child workflows and cancellations work in branches, in the checker and on SQLite with the calls on threads.
 - Workers that are killed at random moments finish their orders, with four processes on one file.
 - An execution can be started, observed and cancelled over HTTP while a worker in the same program runs it.
-
 - A worker that gets `SIGTERM` during a call records the call and exits, and another one goes on at once.
 - Executions are pruned after their retention period, by several processes at once, and stay as long as another execution needs them.
+- The runtime passes the conformance suites on a file and in memory, and the suites find planted mistakes.
+- A workflow can change between a TypeScript worker and a Blood worker at each step. `probes/interop` compares the records.
 
 **Not tested:** any storage except SQLite.
 
 ## Plan
 
-[PLAN.md](PLAN.md) lists the areas of work and what each one found. [PARITY.md](PARITY.md) compares each part with TypeScript. The Blood version of the docs and Cloudflare are left.
+[PLAN.md](PLAN.md) lists the areas of work and what each one found. [PARITY.md](PARITY.md) compares each part with TypeScript. A runtime for Cloudflare is left.
 
 ## Open questions
 
 - Can we find changed workflows from Blood's store? The compiler caches tests by a digest of the code that they reach. If a program can read that digest for a workflow, Durable could warn before a deploy that executions in flight run different code.
-- Blood is at 0.0.19 and makes no compatibility promise before 1.0. We should pin a version, and expect to rewrite the derives, which use `std.meta`.
+- Blood is at 0.0.22 and makes no compatibility promise before 1.0. We should pin a version, and expect to rewrite the derives, which use `std.meta`.
