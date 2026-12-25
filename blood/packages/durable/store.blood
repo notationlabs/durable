@@ -13,9 +13,10 @@ namespace durable
 /// A new store has the defaults of the fields. Implement the trait by hand if the
 /// first state depends on the ID.
 ///
-/// The path of the type is part of the stored format, so a store that is renamed or
-/// moved to another namespace starts again with no state.
-/// `@durable.Store(name: "approval")` chooses a name that doesn't change.
+/// The stores of a type are filed under its path, so a type that is renamed or moved to
+/// another namespace starts again with no state. `@durable.Store(name: "approval")` chooses
+/// a name that doesn't change. A store that TypeScript also uses needs the name of its
+/// `defineStore`, and the fields need the names that they have there.
 ///
 /// Workflows open a store with `Step.store`, and other code with `Stores.store`.
 @deriver(derive_store, attrs: StoreAttrs, uses: [store_text])
@@ -71,29 +72,20 @@ pub fn store_key<T: Store>(id: str) -> StoreKey {
 /// A store as it is kept.
 @derive(Eq, Hash, std.Json)
 pub struct StoredState {
-    /// JSON.
+    /// In the form of a record, see [[durable.encode_value]].
     pub state: str
     /// Differs for a store that was deleted and made again.
     pub instance: str
     /// 0 for a new store, and one more after each change.
     pub version: u64
+    /// There isn't such a store yet, and this is what it would begin with. A change that
+    /// has seen it makes the store in the same write.
+    pub is_missing: bool = false
 }
-
-/// Stands for a store that there isn't yet, with the state that it would begin with. A
-/// change that has seen it makes the store in the same write.
-pub fn StoredState.missing(first: str) -> StoredState {
-    StoredState { state: first.clone(), instance: "", version: 0 }
-}
-
-pub fn StoredState.is_missing(s: StoredState) -> bool { s.instance.is_empty() }
 
 /// Whether nothing has changed the store between the two reads.
 pub fn StoredState.is_same(a: StoredState, b: StoredState) -> bool {
-    a.is_at(b.instance, b.version)
-}
-
-priv fn StoredState.is_at(s: StoredState, instance: str, version: u64) -> bool {
-    s.instance == instance && s.version == version
+    a.instance == b.instance && a.version == b.version
 }
 
 /// What to do to a store that hasn't changed since it was read.
@@ -114,8 +106,15 @@ pub struct Snapshot<T> {
     pub instance: str
 }
 
+/// What an update has made of a store.
+pub struct Updated<T> {
+    pub state: T
+    pub previous_version: u64
+    pub version: u64
+}
+
 /// The store has changed since the snapshot was taken, so nothing was done to it.
-@derive(Eq, std.Json)
+@derive(Eq, Failure)
 pub struct StoreChanged {
     pub expected_instance: str
     pub actual_instance: str
@@ -124,7 +123,7 @@ pub struct StoreChanged {
 }
 
 priv fn changed_since<T>(s: Snapshot<T>, found: StoredState) -> Option<StoreChanged> {
-    if found.is_at(s.instance, s.version) {
+    if found.instance == s.instance && found.version == s.version {
         return .None
     }
     .Some(StoreChanged {

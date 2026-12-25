@@ -5,14 +5,16 @@ namespace durable
 pub bundle Worker = {
     Clock.System,
     Stored,
+    StoreSteps.Stored,
     Step.Live,
     Step.HandsOver,
     Log.Live,
     Router.Empty,
 }
 
-/// What a program needs besides a database to start and observe executions.
-pub bundle Client = { Clock.System, Stored }
+/// What a program needs besides a database to start and observe executions, and to use the
+/// stores of the workflows.
+pub bundle Client = { Clock.System, Stored, Stores.Stored }
 
 /// `Worker` for tests. It has a clock that `Clock.Control` moves, and works together with
 /// `durable_sqlite.Memory` and `dispatch_due`. A workflow that logs also needs a layer for
@@ -23,6 +25,8 @@ pub bundle TestWorker = {
     Random.Sequence,
     Clock.Manual,
     Stored,
+    Stores.Stored,
+    StoreSteps.Stored,
     Step.Live,
     Router.Empty,
 }

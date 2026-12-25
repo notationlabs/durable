@@ -97,6 +97,40 @@ priv const TABLES: str = """
         PRIMARY KEY (store_name, store_id, execution_id, step_key)
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS idx_store_waiters_step ON store_waiters(execution_id, step_key);
+    CREATE TABLE IF NOT EXISTS stores (
+        instance_id TEXT PRIMARY KEY,
+        store_name TEXT NOT NULL,
+        store_id TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        UNIQUE (store_name, store_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_stores_store_id ON stores(store_id);
+    CREATE TABLE IF NOT EXISTS store_applied_steps (
+        store_name TEXT NOT NULL,
+        store_id TEXT NOT NULL,
+        execution_id TEXT NOT NULL,
+        step_key TEXT NOT NULL,
+        result TEXT NOT NULL,
+        PRIMARY KEY (store_name, store_id, execution_id, step_key)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS idx_store_applied_steps_execution ON store_applied_steps(execution_id);
+    CREATE TABLE IF NOT EXISTS effects (
+        effect_id TEXT PRIMARY KEY,
+        operation TEXT NOT NULL,
+        input TEXT NOT NULL,
+        status TEXT NOT NULL,
+        result TEXT
+    );
+    CREATE TABLE IF NOT EXISTS effect_conflicts (
+        effect_id TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'settled',
+        result TEXT NOT NULL,
+        conflicting_status TEXT NOT NULL DEFAULT 'settled',
+        conflicting_result TEXT NOT NULL,
+        reported_at INTEGER NOT NULL,
+        PRIMARY KEY (effect_id, conflicting_result)
+    );
     """
 
 /// These come after the added columns. The last one is only for `bsqlite`.
@@ -120,6 +154,8 @@ pub fn prepare_tables() -> bool needs { durable_db.Connection } fails { Infrastr
             for line in ADDED_COLUMNS.trim().lines() { add_column("executions", line)? }
             add_column("step_responses", "step_kind TEXT")?
             add_column("start_requests", "detached INTEGER NOT NULL DEFAULT 0")?
+            add_column("effect_conflicts", "status TEXT NOT NULL DEFAULT 'settled'")?
+            add_column("effect_conflicts", "conflicting_status TEXT NOT NULL DEFAULT 'settled'")?
         } catch { e => fail storage_failed(e) }
     }
     prepare_tables_from(INDEXES)?
