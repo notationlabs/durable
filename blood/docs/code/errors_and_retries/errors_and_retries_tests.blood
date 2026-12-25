@@ -1,0 +1,51 @@
+namespace errors_and_retries
+
+/// Is never available, except for one customer.
+priv layer Crm.Down: contact.Crm {
+    fn upsert_contact(customer: str) fails { contact.CrmFailure } {
+        if customer == "customer-42" {
+            // One attempt, so that the test doesn't wait.
+            fail contact.CrmFailure.Unavailable { retry: durable.Retry { max_attempts: 1, interval_ms: 0 } }
+        }
+    }
+}
+
+priv layer Mailer.Silent: contact.Mailer {
+    fn send_invalid_contact(_customer: str, _field: str) {}
+}
+
+priv bundle Machine = { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, durable.Shutdown.Never }
+
+priv fn serve(worker: durable.Dispatcher, file: str) needs { Machine } fails { durable.Infrastructure } {
+    provide { durable_sqlite.File(file, .{}), durable.Worker, Crm.Down, Mailer.Silent, contact.sync_contact.Route } { worker.run()? }
+}
+
+priv fn answer(file: str, customer: str) -> str needs { Machine } {
+    try { provide { durable_sqlite.File(file, .{}), durable.Client } { sync_customer(customer)? } } catch {
+        durable.NotCompleted { message } | durable.Infrastructure { message } => message.clone(),
+    }
+}
+
+priv fn work_until_cancelled(file: str) -> str needs { Machine } {
+    let ended = try durable.work(.{ concurrency: 1 }) { worker => try serve(worker, file) }
+    if ended is .Err(e) { e.message.clone() } else { "the worker stopped" }
+}
+
+test "the caller gets the failure that the workflow didn't handle" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, durable.Shutdown.Never } {
+        let dir = std.r#test.TempDir.with_prefix("durable-docs")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = std.path.join(dir.path(), "durable.sqlite")
+        assert race { answer(file, "customer-42"), work_until_cancelled(file) } == "Could not sync the contact: CRM unavailable"
+        assert race { answer(file, "customer-7"), work_until_cancelled(file) } == "The contact is up to date"
+    }
+}
+
+test "an error without a type of its own keeps its name and its message" {
+    let known = durable.Thrown.decode("{\"$$type\":\"error\",\"fields\":{\"field\":\"email\"},\"message\":\"no\",\"name\":\"InvalidContactError\"}")?
+    let other = durable.Thrown.decode("{\"$$type\":\"error\",\"message\":\"x is undefined\",\"name\":\"TypeError\"}")?
+    let first: Option<RecordedFailure> = durable.Failure.from_thrown(known)
+    let second: Option<RecordedFailure> = durable.Failure.from_thrown(other)
+    assert first is .Some(.InvalidContact { field }) && field == "email"
+    assert second is .Some(.Other(e)) && e.name == "TypeError" && e.message == "x is undefined"
+}

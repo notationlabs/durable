@@ -3,13 +3,21 @@
 
 # Local SDK
 
-Blood has no `createLocalSdk`. The service `durable.Executions` has the same operations, and reads and writes [executions]{term} directly in the database. Use it in a server, a command-line tool or a background job that can open the SQLite file.
+The bundle `durable.Client` implements the service `durable.Executions`, which reads and writes [execution]{term} records directly in a database. Use it in API servers, command-line tools, or background jobs that run in the same process as the worker or share the same SQLite database file.
 
-The service doesn't run workflow code. A [worker](../environments/running-a-program.md) has to run on the same database, in this process or another one.
+The client only [admits]{term="admission"} and updates execution records – it does not run workflow code. A [worker](../environments/running-a-program.md) must be running on the same database for admitted executions to progress.
 
-## Providing the service
+## Creating and using the SDK
 
-A function that manages executions lists `durable.Executions` in `needs`. It doesn't know where the database is:
+A function that manages executions lists `durable.Executions` in its `needs`. The program provides `durable.Client` over a database:
+
+::code-group
+
+```blood [quickstart/main.blood]
+provide { durable.Client } {
+    onboarding.trigger_and_wait(email)?
+}
+```
 
 ```blood [exports.blood]
 pub fn start_export(
@@ -21,44 +29,39 @@ pub fn start_export(
 }
 ```
 
-The program provides the layers. This is how the [Quickstart](./quickstart.md) does it:
+::
 
-```blood [quickstart/main.blood]
-provide { durable.Client } {
-    onboarding.trigger_and_wait(email)?
-}
-```
-
-| Layer | What it does |
+| Layer | What it provides |
 | :--- | :--- |
-| `durable_sqlite.File(FILE, .{})` | Opens the database. `main` provides it once for the whole program |
-| `durable.Client` | A bundle that implements `durable.Executions` and `durable.Stores` over this database |
+| `durable_sqlite.File(path, .{})` | The connection to the database. `main` of the [Quickstart](./quickstart.md) provides it around the whole program |
+| `durable.Client` | `durable.Executions`, [`durable.Stores`](./external-store-access.md) and [`durable.Pruning`](./retention.md#running-the-pruner) over this connection |
 
-A test provides `durable_sqlite.Memory` and `durable.TestWorker` instead. See [Testing](./testing.md).
+In a test, provide `durable_sqlite.Memory` and `durable.TestWorker` instead. See [Testing](./testing.md).
 
-## Operations
+The workflow's functions carry the types:
 
-| Operation | TypeScript | Role |
-| :--- | :--- | :--- |
-| `durable.Executions.trigger(..)?` | `trigger` | Saves an execution, and returns its ID |
-| `export_report.trigger_and_wait(..)?` | `triggerAndWait` | Saves an execution, and returns its result |
-| `durable.trigger_and_wait(..)?` | | Saves an execution from a `durable.Trigger`, and returns its outcome |
-| `durable.Executions.poll(id)?` | `poll` | Reads an execution once |
-| `durable.wait(id, timeout)?` | `wait` | Waits until an execution ends, or the time is over |
-| `durable.Executions.list(..)?` | `list` | Returns a page of executions, the newest first |
-| `durable.Executions.cancel(id, ..)?` | `cancel` | Requests a cancellation |
-| `durable.Executions.clear_divergence(id)?` | `clearDivergence` | Makes a parked execution run again |
+- `export_report.trigger(account_id, month)` has the workflow ID and checks the params.
+- `export_report.result(outcome)` gives the outcome of an execution its type.
+- `export_report.trigger_and_wait(account_id, month)` does both.
 
-[Executions](./executions.md) explains each of them.
-
-## Types
-
-`createLocalSdk<Router>` checks the workflow ID, the params and the result together. In Blood, the functions of the workflow do this:
-
-- `export_report.trigger(account_id, month)` has the ID, and checks the params.
-- `export_report.trigger_and_wait(account_id, month)?` also returns the result, and raises the failures of the workflow.
-- `export_report.result(outcome)?` gives the outcome of an execution its type.
+A program that calls these functions therefore contains the code of the workflow, even if it does not run it.
 
 ## Waiting
 
-`durable.wait` and `durable.trigger_and_wait` read the execution at a fixed interval. There is no option like `invoker`, which ends a wait at once when the dispatcher runs in the same process.
+`durable.wait` and `trigger_and_wait` read the execution record at short intervals. They have no option for the interval, and a wait does not end earlier when the worker runs in the same process.
+
+## Methods
+
+| Function | Role |
+| :--- | :--- |
+| `durable.Executions.trigger` | Admits an execution and returns a `durable.TriggerAck` |
+| `export_report.trigger_and_wait` | Admits an execution and returns the workflow's return value |
+| `durable.trigger_and_wait` | Admits an execution from a `durable.Trigger` and returns its outcome |
+| `durable.Executions.poll` | Reads the current execution once |
+| `durable.wait` | Waits for a [terminal]{term="terminal status"} outcome or a timeout |
+| `durable.Executions.list` | Pages through executions newest first |
+| `durable.Executions.list_pruned` | Pages through the tombstones of pruned executions |
+| `durable.Executions.cancel` | Records a graceful or forced cancellation request |
+| `durable.Executions.clear_divergence` | Removes a parked execution's divergence and makes it due now |
+
+`poll`, `wait`, `cancel` and `trigger_and_wait` raise a failure for a pruned execution. See [Execution Retention](./retention.md#observing-a-pruned-execution).

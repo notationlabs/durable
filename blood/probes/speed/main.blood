@@ -13,10 +13,8 @@ namespace speed
 
 @derive(durable.Activity)
 priv shareable service Work {
-    fn is_recorded() -> bool { false }
-
     @durable.Activity(idempotent)
-    fn call(n: u64) -> u64 fails { durable.Stopped }
+    fn call(n: u64) -> u64
 }
 
 priv layer Work.Idle: Work {
@@ -25,72 +23,77 @@ priv layer Work.Idle: Work {
 
 @derive(durable.Activity)
 priv shareable service Bank {
-    fn is_recorded() -> bool { false }
-
-    @durable.Activity(idempotent, effect: "pay:{run}:{n}", lookup: "find", interval: 60000)
-    fn pay(run: str, n: u64) -> u64 fails { durable.OutcomeUnknown, durable.RequestMismatch, durable.Stopped }
+    @durable.Activity(idempotent)
+    fn pay(effect_id: str, n: u64) -> durable.Performed<u64, durable.NoFailure>
 
     @durable.Activity(strict)
-    fn find(effect_id: str) -> u64 fails { durable.NotMade, durable.OutcomeUnknown, durable.Stopped }
+    fn find(effect_id: str) -> durable.Found<u64, durable.NoFailure>
 }
 
 priv layer Bank.Idle: Bank {
-    fn pay(_run: str, n: u64) -> u64 { n }
-    fn find(_effect_id: str) -> u64 fails { durable.NotMade } { fail durable.NotMade {} }
+    fn pay(_effect_id: str, n: u64) -> durable.Performed<u64, durable.NoFailure> { .Settled(n) }
+    fn find(_effect_id: str) -> durable.Found<u64, durable.NoFailure> { .NotFound }
 }
 
 @derive(durable.Workflow)
-priv fn chain(steps: u64) -> u64 needs { Work, durable.Step } fails { durable.Stopped } {
+priv fn chain(steps: u64) -> u64 needs { Work, durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
     let sum: u64 = 0
     for i in 0..steps {
-        sum += Work.call(i)?
+        sum += durable.Step.run("call-$i") { Work.call(i) }?
     }
     sum
 }
 
 /// Waits after its steps, so that it is delivered a second time.
 @derive(durable.Workflow)
-priv fn waits(steps: u64) -> u64 needs { Work, durable.Step } fails { durable.Stopped } {
+priv fn waits(steps: u64) -> u64 needs { Work, durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
     let sum: u64 = 0
     for i in 0..steps {
-        sum += Work.call(i)?
+        sum += durable.Step.run("call-$i") { Work.call(i) }?
     }
-    durable.Step.delay(1)?
+    durable.Step.delay("wait", 1)?
     sum
 }
 
 @derive(durable.Store, std.Json)
+@durable.Store(name: "counter")
 priv struct Counter {
     priv count: u64 = 0
 }
 
 /// Changes a store of its own.
 @derive(durable.Workflow)
-priv fn stores(changes: u64) needs { durable.Step, durable.StoreSteps } fails { durable.Stopped } {
+priv fn stores(changes: u64) needs { durable.Step, durable.StoreSteps } fails { durable.WorkflowCancelled, durable.Stopped } {
     let counter = durable.Step.own_store<Counter>()
-    for _ in 0..changes {
-        counter.update { mut c => c.count += 1 }?
+    for i in 0..changes {
+        counter.update("update-$i") { mut c => c.count += 1 }?
     }
+}
+
+@derive(std.Json)
+priv struct Payment {
+    n: u64
 }
 
 /// Makes effects, which have a record of their own.
 @derive(durable.Workflow)
-priv fn effects(run: str, count: u64) needs { Bank } fails { durable.OutcomeUnknown, durable.RequestMismatch, durable.Stopped } {
+priv fn effects(run: str, count: u64) needs { Bank, durable.Step, durable.EffectSteps } fails { durable.EffectError, durable.WorkflowCancelled, durable.Stopped } {
     for n in 0..count {
-        let _ = Bank.pay(run, n)?
+        let request = durable.EffectRequest { effect_id: "pay:$run:$n", operation: "pay", input: Payment { n }, retry_in_ms: 60_000 }
+        let _ = durable.Step.effect("pay-$n", request, { id => Bank.find(id) }, { id => Bank.pay(id, n) })?
     }
 }
 
 /// Has `width` chains of nodes that depend on each other, `nodes` in total.
 @derive(durable.Workflow)
-priv fn graph(nodes: u64, width: u64) needs { Work, durable.Step, durable.Branches } fails { durable.Stopped } {
-    durable.Step.graph { g =>
+priv fn graph(nodes: u64, width: u64) needs { Work, durable.Step, durable.Branches } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.graph("graph") { g =>
         let last: Vec<durable.Node<u64>> = []
         for i in 0..nodes {
             let node = if i < width {
-                g.node { => Work.call(i)? }?
+                g.node("n$i") { => durable.Step.run("call-$i") { Work.call(i) }? }?
             } else {
-                g.after(last[i - width]) { n => Work.call(n)? }?
+                g.after("n$i", last[i - width]) { n => durable.Step.run("call-$i") { Work.call(n) }? }?
             }
             last.push(move node)
         }
@@ -107,7 +110,7 @@ priv struct Tally {
     priv last_ns: u64 = 0
 }
 
-priv layer Workflows(tally: std.sync.Mutex<Tally>): durable.Router needs { Work, Bank, durable.Step, durable.Branches, durable.StoreSteps, std.tasks.Tasks, std.sys.Clock } {
+priv layer Workflows(tally: std.sync.Mutex<Tally>): durable.Router needs { Work, Bank, durable.Step, durable.Branches, durable.StoreSteps, durable.EffectSteps, std.tasks.Tasks, std.sys.Clock } {
     fn deliver(delivery: durable.Delivery) -> durable.RunOutcome fails { durable.LeaseLost, durable.Infrastructure } {
         let began = std.sys.Clock.now()
         tally.with { mut t =>
@@ -147,11 +150,9 @@ priv fn serve(
         durable.Step.Live,
         durable.Branches.Live,
         Work.Idle,
-        Work.Recorded,
         durable.StoreSteps.Stored,
-        durable.Effects.Stored,
+        durable.EffectSteps.Stored,
         Bank.Idle,
-        Bank.Recorded,
         Workflows(tally),
     } {
         dispatcher.run()?
@@ -248,29 +249,29 @@ priv fn fill(file: str, count: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.R
     let rows: Vec<u64> = [i for i in 0..count]
     let steps: Vec<u64> = [i for i in 0..count * 3]
     let waiting: Vec<u64> = [i for i in 0..count / 10]
-    provide { durable_sqlite.File(file, .{}), durable.Clock.System, durable.Stored, durable.Effects.Stored, durable_db.Over } {
-        let _ = sql.insert_many("executions", ["execution_id", "workflow_id", "params", "context", "status", "result", "admitted_at", "updated_at", "lease_token", "unacknowledged", "expired", "workflow_version", "detached"], rows.view_of()) { i, mut v =>
-            for x in [sql.Val.Text("old-$i"), .Text("chain"), .Text("{\"steps\":3}"), .Text("{}"), .Text("completed"), .Text("3"), .Int(1), .Int(2), .Int(1), .Int(0), .Int(0), .Int(1), .Int(0)] {
+    provide { durable_sqlite.File(file, .{}), durable.Clock.System, durable.Stored, durable_db.Over } {
+        let _ = sql.insert_many("executions", ["execution_id", "workflow_id", "params", "context", "status", "outcome", "admitted_at", "updated_at"], rows.view_of()) { i, mut v =>
+            for x in [sql.Val.Text("old-$i"), .Text("chain"), .Text("{\"steps\":3}"), .Text("[]"), .Text("completed"), .Text("3"), .Int(1), .Int(2)] {
                 v.push(x.clone())
             }
         }?
-        let _ = sql.insert_many("steps", ["execution_id", "position", "attempt", "kind", "request", "done", "result", "workflow_version", "cancelled"], steps.view_of()) { i, mut v =>
-            for x in [sql.Val.Text("old-${i / 3}"), .Text("${i % 3}"), .Int(0), .Text("call"), .Text("Work.call ${i % 3}"), .Int(1), .Text("ok:${i % 3}"), .Int(1), .Int(0)] {
+        let _ = sql.insert_many("step_responses", ["execution_id", "step_key", "step_attempt", "step_done", "step_response"], steps.view_of()) { i, mut v =>
+            for x in [sql.Val.Text("old-${i / 3}"), .Text("call-${i % 3}"), .Int(0), .Int(1), .Text("1")] {
                 v.push(x.clone())
             }
         }?
-        let _ = sql.insert_many("stores", ["name", "id", "instance", "version", "state"], rows.view_of()) { i, mut v =>
-            for x in [sql.Val.Text("speed.Counter"), .Text("old-$i"), .Text("instance-$i"), .Int(1), .Text("{\"count\":1}")] {
+        let _ = sql.insert_many("stores", ["instance_id", "store_name", "store_id", "version", "state"], rows.view_of()) { i, mut v =>
+            for x in [sql.Val.Text("instance-$i"), .Text("counter"), .Text("old-$i"), .Int(1), .Text("{\"count\":1}")] {
                 v.push(x.clone())
             }
         }?
-        let _ = sql.insert_many("effects", ["effect_id", "operation", "input", "outcome", "conflicts"], rows.view_of()) { i, mut v =>
-            for x in [sql.Val.Text("pay:old-$i:0"), .Text("Bank.pay"), .Text("{\"run\":\"old\",\"n\":0}"), .Text("ok:0"), .Text("[]")] {
+        let _ = sql.insert_many("effects", ["effect_id", "operation", "input", "status", "result"], rows.view_of()) { i, mut v =>
+            for x in [sql.Val.Text("pay:old-$i"), .Text("pay"), .Text("{\"n\":0}"), .Text("settled"), .Text("0")] {
                 v.push(x.clone())
             }
         }?
-        let _ = sql.insert_many("waiters", ["topic", "execution_id", "position"], waiting.view_of()) { i, mut v =>
-            for x in [sql.Val.Text("store:\"speed.Counter\"/old-$i"), .Text("waiting-$i"), .Text("1")] {
+        let _ = sql.insert_many("store_waiters", ["workflow_id", "execution_id", "step_key", "store_name", "store_id", "since_version", "read_paths"], waiting.view_of()) { i, mut v =>
+            for x in [sql.Val.Text("chain"), .Text("waiting-$i"), .Text("wait"), .Text("counter"), .Text("old-$i"), .Int(1), .Text("[]")] {
                 v.push(x.clone())
             }
         }?

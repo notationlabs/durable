@@ -1,0 +1,34 @@
+namespace moving_from_typescript
+
+// A worker for the file of a TypeScript app. move.ts starts it.
+
+priv layer Warehouse.Printed: Warehouse needs { std.sys.Stdio } {
+    fn reserve(order: str, _quantity: u64) -> Hold {
+        std.sys.Stdio.eprintln("reserve $order")
+        Hold { hold_id: "hold-$order", expires_at: durable.Date { ms: 1_800_000_000_000 }, shelf: .None }
+    }
+    fn release(hold_id: str) { std.sys.Stdio.eprintln("release $hold_id") }
+}
+
+priv layer Courier.Printed: Courier needs { std.sys.Stdio } {
+    fn book(order: str) fails { NoCourier } {
+        std.sys.Stdio.eprintln("book $order")
+        if order.starts_with("remote") { fail NoCourier { message: "No courier goes there", postcode: "IM1" } }
+    }
+}
+
+/// Runs workflows on one thread.
+priv fn serve(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Serving } fails { durable.Infrastructure } {
+    provide { durable.Worker, Warehouse.Printed, Courier.Printed, place_order.Route } {
+        worker.run()?
+    }
+}
+
+pub fn main() fails { durable.Infrastructure } {
+    provide { std.sys.SystemEnv, durable_host.Serving } {
+        let file = std.os.args()[0]
+        provide { durable_sqlite.File(file, .{}) } {
+            durable.work(.{ concurrency: 2 }) { worker => try serve(worker) }?
+        }
+    }
+}

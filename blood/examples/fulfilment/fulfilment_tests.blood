@@ -5,6 +5,17 @@ priv layer Customer: durable.Outside needs { durable.Stores } {
     fn happen(_event: str) fails { durable.Infrastructure } { pay("42")? }
 }
 
+/// The layers of the checker for all the parts that an order uses.
+priv bundle Everything = {
+    durable.CheckedStores,
+    Customer,
+    durable.EffectSteps.Checked,
+    durable.Children.Checked,
+    durable.Branches.Live,
+    Warehouse.Checked,
+    Insurer.Checked,
+}
+
 /// What nobody may see, however the order goes.
 priv fn mistake(path: durable.Path, end: durable.End<Option<str>>) -> Option<str> {
     let is_paid = path.store<Payment>("42") is .Some(p) && p.paid
@@ -33,54 +44,54 @@ priv fn mistake(path: durable.Path, end: durable.End<Option<str>>) -> Option<str
 /// Whether the workflow knows that the order is insured, so that the step was over
 /// when the cancellation came.
 priv fn is_insured(path: durable.Path) -> bool {
-    path.records.any { r => r.kind == "effect" && r.done && !r.cancelled }
+    path.records.any { r => r.key == "insure" && r.done && !r.response.contains("step-cancelled") }
 }
 
 test "an order keeps its promises on every path" {
-    provide { durable.Checker, durable.CheckedStores, Customer, Warehouse.Checked, Insurer.Checked } {
-        durable.check(.{}, { => fulfil.run("42") }, { path, end => mistake(path, end) })
+    provide { durable.Checker, Everything } {
+        durable.check(.{ max_points: 200_000 }, { => fulfil.run("42") }, { path, end => mistake(path, end) })
     }
 }
 
 /// The shortest path that `is_it` describes, without crashes.
 priv fn story(is_it: (durable.Path, durable.End<Option<str>>) -> bool) -> str {
-    provide { durable.Checker, durable.CheckedStores, Customer, Warehouse.Checked, Insurer.Checked } {
+    provide { durable.Checker, Everything } {
         durable.explore(.{ crashes: 0 }, { => fulfil.run("42") }, { path, end => if is_it(path, end) { .Some("found") } else { .None } })
     }.text()
 }
 
 test "the checker reaches the paths where the parts meet" {
-    // The payment comes with the deadline, and counts.
+    // The payment and the deadline are both there in the same delivery, and the payment counts.
     let late = story({ path, end => end is .Done(.Some(_)) && path.now == 30 * MINUTE })
-    assert late.contains("1800000 ms pass\n  the customer pays\n")
+    assert late.contains("the customer pays\n  the worker stops\n  1800000 ms pass\n")
     // The order is cancelled while the child runs and nobody knows about the policy.
     let unknown = story({ path, end => end is .Cancelled && Insurer.revoke_count(path) == 1 && Insurer.insure_count(path) == 1 && deliver_parcel.start_count(path) == 1 && deliver_parcel.completed_count(path) == 0 })
-    assert unknown.contains("Insurer.insure \"42\" -> not known, but it was \"example\"") && unknown.ends_with("the execution is cancelled\n  Insurer.revoke \"42\" -> ok\n  Warehouse.release \"42\" -> ok")
+    assert unknown.contains("Insurer.insure \"insurer:policy:42\" \"42\" -> not known, but it was \"example\"") && unknown.ends_with("the execution is cancelled\n  Insurer.revoke \"42\" -> ok\n  Warehouse.release \"42\" -> ok")
     // The insurer never answers, and the order fails while the parcel is on its way.
-    let failed = story({ path, end => end is .Failed("OutcomeUnknown") && deliver_parcel.start_count(path) == 1 })
-    assert failed.starts_with("found") && failed.ends_with("Insurer.find_policy \"insurer:policy:42\" -> not known")
+    let failed = story({ path, end => end.failed_with<Option<str>, durable.EffectError>().is_some() && deliver_parcel.start_count(path) == 1 })
+    assert failed.starts_with("found") && failed.contains("Insurer.find_policy \"insurer:policy:42\" -> not known")
 }
 
 /// The same order, without the cleanup in the branch.
 @derive(durable.Workflow)
 priv fn forgets_the_policy(
     order: str,
-) -> Option<str> needs { Insurer, durable.Step, durable.Branches, durable.Children } fails { durable.OutcomeUnknown, durable.RequestMismatch, durable.JoinError, durable.Stopped } {
-    let (tracking, _) = durable.Step.all2({ => deliver_parcel.call(order)? }, { => Insurer.insure(order)? })?
+) -> Option<str> needs { Insurer, durable.Step, durable.Branches, durable.EffectSteps, durable.Children } fails { durable.EffectError, durable.ChildError, durable.WorkflowCancelled, durable.Stopped } {
+    let (tracking, _) = durable.Step.all2("send", { => deliver_parcel.call("deliver", deliver_parcel.child(order))? }, { => insure(order)? })?
     .Some(tracking)
 }
 
 test "the checker finds a policy that a cancelled branch leaves behind" {
-    let text = provide { durable.Checker, Insurer.Checked } {
+    let text = provide { durable.Checker, durable.EffectSteps.Checked, durable.Children.Checked, durable.Branches.Live, Insurer.Checked } {
         durable.explore(.{ crashes: 0 }, { => forgets_the_policy.run("42") }, { path, end =>
             if end is .Cancelled && Insurer.insure_count(path) == 1 { .Some("kept a policy") } else { .None }
         })
     }.text()
-    assert text == "kept a policy\n  Insurer.insure \"42\" -> \"example\"\n  the execution is cancelled"
+    assert text == "kept a policy\n  Insurer.insure \"insurer:policy:42\" \"42\" -> \"example\"\n  the execution is cancelled"
 }
 
 priv fn news_report(rule: (durable.Path, durable.End<News>) -> Option<str>) -> str {
-    provide { durable.Checker, durable.CheckedStores, Customer, Warehouse.Checked, Insurer.Checked } {
+    provide { durable.Checker, Everything } {
         durable.explore(.{ crashes: 0 }, { => first_news.run("42") }, { path, end => rule(path, end) })
     }.text()
 }
@@ -89,8 +100,8 @@ test "each wait can win the race, and a delay loses to a wait that is over" {
     let paid = news_report({ path, end =>
         if end is .Done(.Paid) && path.now == 130 * MINUTE { .Some("found") } else { .None }
     })
-    // The payment comes with the deadline, and the other waits are over by then.
-    assert paid.ends_with("480000 ms pass\n  the customer pays\n  7200000 ms pass")
+    // The payment and the end of the ten minutes are both there in the same delivery.
+    assert paid.ends_with("the customer pays\n  the worker stops\n  600000 ms pass\n  7200000 ms pass")
     assert news_report({ _path, end => if end is .Done(.Delivered(_)) { .Some("found") } else { .None } }).starts_with("found")
     assert news_report({ _path, end => if end is .Done(.Insured) { .Some("found") } else { .None } }).starts_with("found")
     assert news_report({ _path, end => if end is .Done(.Nothing) { .Some("found") } else { .None } }).starts_with("found")

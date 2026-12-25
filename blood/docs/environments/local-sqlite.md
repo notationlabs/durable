@@ -1,12 +1,12 @@
 # Local SQLite Coordination
 
-`packages/sqlite` keeps executions, step records, [stores]{term}, [effects]{term="external effect"} and joins in one SQLite file. Durable makes changes that belong together in one transaction, and you don't need a database server.
+The package `durable_sqlite` coordinates Notation Durable executions, step records, [stores]{term}, [effects]{term="external effect"}, and joins in a single local SQLite database file. Changes that belong together commit atomically inside a transaction, with no external database server to operate.
 
-Several processes on the same computer can use the file. Durable for Blood has no way to share it between computers yet. TypeScript has [Cloudflare coordination](./cloudflare-coordination.md) for this.
+Use local SQLite when your [programs](./running-a-program.md) run on a single host. Blood has no way to share coordination across multiple machines yet.
 
 ## Setup
 
-`durable_sqlite.File` opens the file, and the bundle `durable.Client` starts and reads executions in it. This function saves an order for any process that uses the same file:
+`durable_sqlite.File` opens the file. This function saves an order for any process that uses the same file:
 
 ```blood [start_order.blood]
 /// Saves an order in the database, for any process that shares the file.
@@ -22,42 +22,37 @@ pub fn start_order(
 
 | Layer | What it does |
 | :--- | :--- |
-| `durable_sqlite.File(file, .{})` | Opens the file, and creates it and its folder if they don't exist |
-| `durable.Client` | Executions, and stores for code outside a workflow |
-| `durable.Worker` | Everything that a [worker](./running-a-program.md) needs from Durable |
+| `durable_sqlite.File(path, .{})` | Opens the file, and creates it and its folder if they do not exist |
+| `durable_sqlite.Memory` | Keeps the database in memory, for [tests](../core/testing.md) |
+| `durable.Client` | Starts and reads executions, and reads and changes stores |
+| `durable.Worker` | Runs workflows. See [Running a Program](./running-a-program.md) |
 
-The last two are bundles. You can also list the layers in them yourself, such as `durable.Clock.System`, `durable.Stored` and `durable.Stores.Stored`.
+`durable_sqlite.File` sets WAL mode and a busy timeout of 5 seconds. It uses `synchronous = FULL`, so a commit is not lost when the power fails. If the file cannot be opened, it raises `durable.Infrastructure` with a message.
 
-If the file can't be opened, `File` raises `durable.Infrastructure`, like the operations of Durable. The message says why, for example that the file isn't a database.
+### One connection for the program
 
-## Connections
+A `durable_sqlite.File` layer has one connection. Provide it once, around everything in the program that uses the database, as in the [Quickstart](../core/quickstart.md). The threads then take turns.
 
-A `File` layer has one connection. Provide it once, around everything in the program that uses the database, as in the [Quickstart](../core/quickstart.md). The threads of a worker then take turns.
-
-A `File` for each thread also works, but it is slower. The connections then wait for each other's locks on the file. In our measurement with four workers on a Mac, a shared connection ran about 970 executions per second, and separate connections about 590.
-
-SQLite lets one process write at a time. If another process is writing, a write waits for up to five seconds, and then fails. `.{ busy_ms: 10_000 }` sets another limit.
-
-The write that waits keeps the connection of its program. Reads don't need the lock of the other process, but they need this connection, so they wait too. In a program with an HTTP server, all requests wait. The transactions of Durable are short, so this only matters if something else keeps the file locked, such as a long transaction in the `sqlite3` shell.
-
-`durable_sqlite` uses WAL mode with `synchronous = FULL`, so a commit isn't lost when the power fails. The layer `sql.sqlite` in Blood's own package doesn't give this guarantee, so don't use it for Durable.
+Threads with a `File` layer each would wait for each other's locks on the file, which is slower.
 
 ## WAL mode and backups
 
-SQLite keeps two more files next to the database, `durable.sqlite-wal` and `durable.sqlite-shm`.
+In WAL mode, SQLite maintains two companion files alongside the main database file: `durable.sqlite-wal` and `durable.sqlite-shm`.
 
-- **Use a local disk.** A database in WAL mode doesn't work on NFS or other network storage.
-- **Copy all three files together**, or use the backup function of SQLite.
+- **Local filesystem required** – Keep all three files on a local disk. Never place a WAL database on NFS or network-attached storage that lacks POSIX shared memory and file locking.
+- **Consistent backups** – Copy all three files atomically or use SQLite's online backup API when taking snapshots or moving the database.
 
-## Sharing the file between processes
+## Sharing one SQLite file across processes
 
-Every process runs its own worker. Any of them can run any execution in the file, also one that another process has started. The [example worker](../../examples/worker/main.blood) can run in several processes at the same time.
+Multiple processes on the same machine can share a single SQLite file. Each process runs its own worker, and any process sharing the file can claim and deliver any due [execution]{term} – including executions admitted by another process.
 
-A Blood process and a TypeScript process can't share a file, because their tables are different.
+Some of these processes can run TypeScript, because both languages use the same tables. A workflow then needs to have the same ID and the same steps in both languages, or its executions need a [filter](#sharing-one-sqlite-file-across-processes-scoping-work-with-filter). See [Moving from TypeScript](../core/moving-from-typescript.md).
 
-### Choosing executions with a filter
+Concurrent writes across processes wait up to 5 seconds for the SQLite write lock before they fail. The option `.{ busy_ms: 10_000 }` of `durable_sqlite.File` changes this limit. While a write waits, the other reads and writes of its program wait too, because they share the connection.
 
-A dispatcher with a filter runs only some of the executions:
+### Scoping work with `filter`
+
+To restrict a worker to specific executions in a shared SQLite file, use the option `filter`:
 
 ```blood [scoped.blood]
 /// The options of a dispatcher that runs only these orders.
@@ -69,4 +64,8 @@ pub fn only(orders: Vec<str>) -> durable.DispatcherOptions {
 }
 ```
 
-`ClaimFilter` can also have `workflow_ids`, which TypeScript doesn't have. A filter with an empty list traps when you create the dispatcher.
+The filter leaves unrelated executions unclaimed without accumulating redelivery backoff. `workflow_ids` filters by workflow. A filter with an empty list traps when the worker starts.
+
+## Cross-process schema upgrades
+
+`durable_sqlite` adds missing columns when it opens a database file that an earlier version has created. When multiple processes share one SQLite file, upgrade all of them together before using features that add new metadata, such as [retention](../core/retention.md).

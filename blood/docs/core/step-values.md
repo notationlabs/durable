@@ -2,9 +2,9 @@
 
 # Step Values
 
-Durable records every step result, workflow parameter, workflow result and store state as JSON, and reads it back on [replay]{term}. In Blood, a value can be recorded if its type has `std.Json`. The compiler checks this, so there are no checks at runtime.
+Notation Durable records every step result, workflow param, workflow result and store state, and reads the recorded value on [replay]{term}. In Blood, a value can be recorded if its type has `std.Json`. The compiler checks this, so a value can't turn out to be unsupported at runtime.
 
-This activity reserves stock and returns a value with several types in it:
+This workflow reserves stock, and gets a result with several types in it:
 
 ::code-group
 
@@ -14,8 +14,8 @@ pub fn reserve_stock(
     order: str,
     sku: str,
     quantity: u64,
-) -> Reserved needs { Stock } fails { durable.Stopped } {
-    let reservation = Stock.reserve(order, sku, quantity)?
+) -> Reserved needs { durable.Step, Stock } fails { durable.WorkflowCancelled, durable.Stopped } {
+    let reservation = durable.Step.run("reserve-stock") { Stock.reserve(order, sku, quantity) }?
 
     Reserved {
         reservation: reservation.id.clone(),
@@ -41,8 +41,7 @@ pub struct Reservation {
 @derive(durable.Activity)
 pub service Stock {
     @durable.Activity(idempotent)
-    fn reserve(order: str, sku: str, quantity: u64) -> Reservation fails { durable.Stopped }
-    fn is_recorded() -> bool { false }
+    fn reserve(order: str, sku: str, quantity: u64) -> Reservation
 }
 
 @derive(Eq, std.Json)
@@ -59,27 +58,46 @@ pub struct Reserved {
 
 ## Durable types
 
-Add `std.Json` to the derive of a struct or an enum to make it durable. All of its fields need `std.Json` too.
+Add `std.Json` to the derive of a struct or an enum to make it durable. The types of all its fields need `std.Json` too.
 
 | Value | Blood type |
 | :--- | :--- |
-| Text, booleans | `str`, `bool` |
+| Text and booleans | `str`, `bool` |
 | Numbers | `u64`, `i64`, `f64` and the smaller types |
 | A value that can be missing | `Option<T>` |
 | Lists | `Vec<T>` |
-| Maps | `Map<str, T>` |
+| Maps with text as keys | `Map<str, T>` |
 | Several shapes | An enum |
-| Times | `u64`, in milliseconds since the epoch |
+| Failures | A type with [`durable.Failure`](./errors-and-retries.md), or `durable.Thrown` for any error |
 
-TypeScript also records `Date`, `Set`, `bigint`, `undefined` and `Error`. Blood has no equivalent for them:
+### Values that TypeScript records
 
-- A time is a number, so use a name such as `expires_at` to say what it is.
-- `Set` exists in Blood, but has no `std.Json`. Use a `Vec`, as `tags` does here.
-- A failure is an ordinary struct or enum. See [Errors & Retries](./errors-and-retries.md).
+A Blood worker can read the records of a TypeScript worker, and the other way round. JavaScript has some types that plain JSON doesn't have, and Durable has a Blood type for each of them:
 
-## A type that isn't durable
+| TypeScript | Blood | Contents |
+| :--- | :--- | :--- |
+| `Date` | `durable.Date` | `ms`, the milliseconds since the epoch |
+| `Map` | `durable.Entries<K, V>` | `entries`, the pairs in their order |
+| `Set` | `durable.Values<T>` | `values`, in their order |
+| `bigint` | `durable.BigInt` | `value`, an `i64` |
+| `undefined` or `null` | `Option<T>` | Both are `.None` |
 
-A result without `std.Json` doesn't compile. In TypeScript, the same mistake can appear at runtime, as a `WorkflowValueError`:
+Use these types when both languages share an execution or a store. For a workflow that only Blood runs, the types in the first table are enough.
+
+[Moving from TypeScript](./moving-from-typescript.md#types) shows a struct that reads the record of a TypeScript step.
+
+## Where durability applies
+
+These values need a durable type:
+
+- **Step results** – What the block of a step returns, or fails with.
+- **Workflow inputs and outputs** – Params, values in the context, results and failures.
+- **Effect inputs** – The input of an [external effect](./external-effects.md).
+- **Store state and selections** – The state, and each value that a store operation returns to the workflow.
+
+## Non-durable types
+
+A step whose result has no `std.Json` doesn't compile:
 
 ::dont[`StockHold` has no `std.Json`]
 
@@ -91,13 +109,18 @@ struct StockHold {
 
 @derive(durable.Activity)
 service Stock {
-    fn reserve(sku: str) -> StockHold fails { durable.Stopped }
-    fn is_recorded() -> bool { false }
+    fn reserve(sku: str) -> StockHold
+}
+
+@derive(durable.Workflow)
+fn reserve_stock(sku: str) -> str needs { durable.Step, Stock } fails { durable.WorkflowCancelled, durable.Stopped } {
+    let hold = durable.Step.run("reserve-stock") { Stock.reserve(sku) }?
+    hold.id
 }
 ```
 
 ```text [refused/no_json.txt]
-no impl of `std.Json` for `refused.StockHold` (refused.Stock.Recorded)
+no impl of `std.Json` for `refused.StockHold` (refused.reserve_stock)
 ```
 
 ::
@@ -118,24 +141,22 @@ pub struct Reservation {
 
 ::
 
-## Where durability applies
+## Decode-copy guarantees
 
-These values need a type with `std.Json`:
+A step never returns the exact value that its block produced. Durable writes the value to the record, and returns what it reads from there, on the first run and on every replay. If a type writes something else than it reads, the workflow therefore sees the same value in every delivery.
 
-- **Activities** – The arguments and the results of every operation, and the failures in its `fails`.
-- **Workflows** – The arguments, the result and the failures.
-- **Stores** – The state, and each value that an operation on the store returns to the workflow.
+## Step schemas
 
-## The checker needs examples
+The type of the result is the schema of a step. `durable.Step.run` reads the record with the type that the code has now:
 
-The [checker](./testing.md) decides what an activity returns, so it needs example values of the result type. They come from the trait `durable.Sample`. Text, `u64`, `i64`, `bool`, `Option`, `Vec` and `Map` have it, and a struct or an enum can derive it:
+- A struct field that isn't in the record gets its default. A field without a default doesn't fit.
+- If the record doesn't fit the type, the delivery [diverges](./replay-stability.md#type-changes) with `STEP_SCHEMA_CHANGED`, and the workflow doesn't go on.
 
-```blood [contact/contact.blood]
-@derive(std.Json, durable.Sample)
-pub struct InvalidContact {
-    pub field: str
-}
-```
+A rule that a type can't express, such as a price above zero, belongs in the block of the step. Use `durable.Step.try_run` and fail there.
+
+## Example values for the checker
+
+The [checker](./testing.md) decides what each call of a service returns, so it needs example values of the result type. They come from the trait `durable.Sample`. Text, numbers, `bool`, `Option`, `Vec` and `Map` have it, and a struct or an enum can derive it.
 
 The sample of a text is `"example"`, and that of a number is `1`. If the workflow looks for a certain value, write the samples yourself. `reserve_stock` looks up a product and a tag, so its samples need them:
 
@@ -154,12 +175,4 @@ impl durable.Sample for Reservation {
 
 `sample(i)` returns the example with the number `i`, and `.None` when there are no more. The checker tries each of them.
 
-For a list, the checker tries an empty one, a list with one item for each sample of the item, and a list with all of these items. A map is empty or has one entry.
-
-A loop is therefore only tested with several items if their type has several samples. The type `Invoice` in [Steps](./steps.md#step-positions) has two for this reason.
-
-## Schemas
-
-TypeScript has the option `{ schema }`, which checks a recorded value and turns it into another type. Blood doesn't need it, because the result type of the operation is the schema.
-
-If you deploy a type that can't read a recorded value, the delivery [diverges](./replay-stability.md#type-changes) with the code `STEP_SCHEMA_CHANGED`. A new field with a default doesn't have this problem.
+For a `Vec`, the checker tries an empty one, one with each sample of the item, and one with all of the samples. To test a loop with several items, give the type of the item several samples.

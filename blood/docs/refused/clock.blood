@@ -2,13 +2,13 @@ namespace refused
 
 @derive(durable.Activity)
 service Codes {
-    fn send(email: str, code: str) fails { durable.Stopped }
-    fn is_recorded() -> bool { false }
+    fn send(email: str, code: str)
 }
 
 @derive(durable.Workflow)
-fn verify_email(email: str) needs { Codes, durable.Step, std.sys.Clock } fails { durable.Stopped } {
+fn verify_email(
+    email: str,
+) needs { Codes, durable.Step, std.sys.Clock } fails { durable.WorkflowCancelled, durable.Stopped } {
     let code = "${std.sys.Clock.now()}"
-    Codes.send(email, code)?
-    durable.Step.delay(60_000)?
+    durable.Step.run_unit("email-code") { Codes.send(email, code) }?
 }

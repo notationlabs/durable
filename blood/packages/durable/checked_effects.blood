@@ -56,9 +56,10 @@ pub layer EffectSteps.Checked: EffectSteps needs { Worlds } {
         outcome.clone()
     }
 
-    fn watch(_effect_id: str, _execution_id: str, _step_key: str) {
+    fn watch(effect_id: str, _execution_id: str, step_key: str) {
         let w = Worlds.world()
         w.calling = .None
+        w.wait(step_key, .Outcome(effect_id.clone()))
         Worlds.set_world(w)
     }
 }

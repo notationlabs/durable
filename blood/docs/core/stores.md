@@ -1,10 +1,6 @@
-<!-- code: code -->
-
 # Stores
 
-A store is state that lives outside any single [execution]{term}. It has a type and an ID. Several workflows, and [code outside workflows](./external-store-access.md), can read, change and wait on the same store.
-
-This store has the messages of a conversation:
+A store holds state outside any single [execution]{term}, identified by a store name and ID. Multiple workflows and [external application code](./external-store-access.md) can read, update, and wait on the same store concurrently.
 
 ::code-group
 
@@ -12,7 +8,7 @@ This store has the messages of a conversation:
 @derive(durable.Store, std.Json)
 @durable.Store(name: "conversation")
 pub struct Conversation {
-    pub is_open: bool = true
+    pub status: Status = Status.Open
     pub inbox: Vec<Message> = []
     pub messages: Vec<Message> = []
 }
@@ -20,9 +16,17 @@ pub struct Conversation {
 
 ```blood [conversation.blood (types)]
 @derive(Eq, std.Json)
+@std.Json(rename_all: "lowercase")
 pub enum Role {
     User
     Assistant
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Status {
+    Open
+    Closed
 }
 
 @derive(Eq, std.Json)
@@ -37,13 +41,13 @@ pub struct Message {
 
 ## Defining a store
 
-`@derive(durable.Store, std.Json)` on a struct makes it a store:
+`@derive(durable.Store, std.Json)` makes a struct the type of a store:
 
-- **The name** – `@durable.Store(name: "conversation")` names the kind of store. Without it, the name is the path of the type, so renaming the type would start new stores.
-- **The type** – The fields say what a valid state is. TypeScript needs a schema for this.
-- **The first state** – The defaults of the fields are the state of a store that is used for the first time. Every field needs a default.
+- **`name`** – Identifies the store family across workflows and external code. Without a name, Durable uses the path of the type, so a type that is renamed or moved starts again without state
+- **The fields** – Define which states are valid
+- **The defaults** – Are the starting state when a store ID is accessed for the first time. Every field needs a default
 
-If the first state depends on the ID, write the implementation yourself:
+If the starting state depends on the ID, implement the trait yourself:
 
 ```blood [first_state.blood]
 impl durable.Store for Profile {
@@ -52,66 +56,63 @@ impl durable.Store for Profile {
 }
 ```
 
-## Using a store in a workflow
+Store states must consist of [durable values](./step-values.md).
 
-`durable.Step.store<Conversation>(id)` returns a handle. This workflow adds a message and returns how many there are:
+## Obtaining handles and lazy creation
+
+Inside a workflow, call `durable.Step.store<T>(id)` to obtain a handle:
 
 ```blood [append_message.blood]
 /// Returns how many messages the conversation has after it.
 @derive(durable.Workflow)
 pub fn append_message(
-    conversation_id: str,
+    @durable.Workflow(name: "conversationId") conversation_id: str,
     text: str,
-) -> u64 needs { durable.Step, durable.StoreSteps } fails { durable.Stopped } {
+) -> u64 needs { durable.Step, durable.StoreSteps } fails { durable.WorkflowCancelled, durable.Stopped } {
     let conversation = durable.Step.store<Conversation>(conversation_id)
     let id = durable.Step.event().execution_id
 
-    conversation.update { mut state =>
+    conversation.update("append") { mut state =>
         state.messages.push(Message { id: id.clone(), role: .User, text: text.clone() })
     }?
 
-    let snapshot = conversation.get()?
+    let snapshot = conversation.get("read-after")?
     snapshot.state.messages.len()
 }
 ```
 
-The handle isn't a step, so you can create it as often as you like. Its operations are steps, and the workflow lists `durable.StoreSteps` in `needs` for them. `durable.Step.own_store<Conversation>()` returns the store that has the ID of the execution.
+`durable.Step.store` is not a step, so it has no key and records nothing. Call it as often as needed across loops or helper functions. Handles with the same type and ID target the same store. `durable.Step.own_store<T>()` uses the execution ID as the store ID, giving each execution an isolated store.
 
-The first operation on a missing store creates it at version `0`, in its first state. If two callers do this at the same time, Durable creates it once.
+A workflow that uses a store lists `durable.StoreSteps` in its `needs`.
+
+Neither the type nor the handle creates a store record. Instead, the first read, update, or wait operation on a missing store inserts the starting state at `version` 0 with a fresh `instance` ID.
+
+If two callers operate on a missing store at the same time, Notation Durable records one starting state and applies both operations cleanly.
 
 ## Reading with `get` and `select`
 
-```blood [append_message.blood]
-let snapshot = conversation.get()?
+Every operation on a handle is a step with its own [step key]{term}:
+
+```blood [read_conversation.blood]
+let snapshot = conversation.get("load")?
+let message = conversation.select("last-message") { state => (try state.messages.get(state.messages.len() - 1)).ok() }?
 ```
 
-A snapshot has these fields:
+`get` returns a snapshot with these fields:
 
-| Field | Description |
+| Field | Value |
 | :--- | :--- |
-| `state` | The state |
-| `version` | `0` for a new store, and one more after each change |
-| `instance` | An ID that is different if the store was deleted and created again |
+| `state` | The current `Conversation` |
+| `version` | 0 on creation, and one more after each change |
+| `instance` | A unique ID for this store instance |
 
-`select` records only the value that you need, and not the whole state:
+`select` records only what the closure returns, so prefer it to `get` for a large store.
 
-```blood [testing/trial_ending.blood]
-let plan = account.select { state => state.plan.clone() }?
-```
+Because `get` and `select` are recorded steps, [replays]{term} return the originally recorded snapshot or selection without reading the store again. Use a fresh step key to observe newer state later in the workflow.
 
-Both are recorded, so a [replay]{term} returns the same answer again. Call them again later in the workflow to see a newer state.
+## Mutating with `update`
 
-## Changing with `update`
-
-The closure of `update` receives the state, and changes it in place:
-
-```blood [append_message.blood]
-conversation.update { mut state =>
-    state.messages.push(Message { id: id.clone(), role: .User, text: text.clone() })
-}?
-```
-
-`update` returns nothing. `update_returning` returns the value of the closure. This ledger counts each entry once, and returns the new total:
+`update(key)` runs a closure that changes the state in place, and increments the store version. `update_and_get` also returns the new `state`, with the `previous_version` and the `version`. This ledger counts each entry once:
 
 ::code-group
 
@@ -119,21 +120,19 @@ conversation.update { mut state =>
 /// Returns the new total of the item.
 @derive(durable.Workflow)
 pub fn record_entry(
-    entry_id: str,
+    @durable.Workflow(name: "entryId") entry_id: str,
     item: str,
-    pence: i64,
-) -> i64 needs { durable.Step, durable.StoreSteps } fails { durable.Stopped } {
+    cents: i64,
+) -> i64 needs { durable.Step, durable.StoreSteps } fails { durable.WorkflowCancelled, durable.Stopped } {
     let ledger = durable.Step.store<Ledger>("main")
 
-    ledger.update_returning { mut state =>
-        let total = state.totals.lookup(item) ?? 0
-        if !state.seen.contains(entry_id) {
-            state.seen.push(entry_id.clone())
-            total += pence
-            state.totals.insert(item.clone(), total)
+    let after = ledger.update_and_get("apply-entry") { mut state =>
+        if !state.seen_ids.contains(entry_id) {
+            state.seen_ids.push(entry_id.clone())
+            state.totals.insert(item.clone(), (state.totals.lookup(item) ?? 0) + cents)
         }
-        total
     }?
+    after.state.totals.lookup(item) ?? 0
 }
 ```
 
@@ -142,59 +141,58 @@ pub fn record_entry(
 @durable.Store(name: "ledger")
 pub struct Ledger {
     pub totals: Map<str, i64> = Map.new()
-    pub seen: Vec<str> = []
+    @std.Json(rename: "seenIds")
+    pub seen_ids: Vec<str> = []
 }
 ```
 
 ::
 
-If another writer changes the store at the same moment, Durable runs the closure again on the new state. The closure can therefore run more than once, but its change is saved once. The change and the step record are saved in the same transaction, so a crash can't separate them.
+Closures must be deterministic and free of side effects. Another writer can change the store at the same time, and Durable then runs the closure again on the new state. The closure may therefore run more than once for a single `update` call.
 
-The closure of a workflow can't raise a failure. If it finds a problem, it leaves the state alone and returns a value that says so.
+Once committed, replays return the recorded result without running the closure again – even if a crash occurred between the store commit and recording the step.
 
-## Conditional changes
+### Refusing a change
 
-A workflow can read a snapshot, do some work, and then change the store only if nobody else has changed it. `update_from` does this. Here, the workflow writes a summary, and closes the conversation only if there is no new message:
+The closure of `try_update` can fail. The store then stays as it was, and Durable records the failure, as in [`try_run`](./errors-and-retries.md):
+
+```blood [withdraw.blood]
+let after = account.try_update("withdraw", Overdrawn.raise) { mut state =>
+    if state.cents < cents {
+        return .Err(Overdrawn { message: "Only ${state.cents} cents are left" })
+    }
+    state.cents -= cents
+    .Ok(())
+}?
+```
+
+The other operations that take a closure have such a form too, for example `try_select`, `try_update_from` and `try_take`.
+
+## Conditional updates and deletions
+
+When a workflow reads a snapshot, does other work, and only wants to commit if the store has not changed in the meantime, use `update_from(key, snapshot)` or `delete_from(key, snapshot)`:
 
 ```blood [close_conversation.blood]
-/// Closes the conversation with a summary. Returns `false` if somebody wrote in the
-/// meantime.
-@derive(durable.Workflow)
-pub fn close_conversation(
-    conversation_id: str,
-) -> bool needs { Assistant, durable.Step, durable.StoreSteps } fails { durable.Stopped } {
-    let conversation = durable.Step.store<Conversation>(conversation_id)
+let snapshot = conversation.get("before-summary")?
+let summary = durable.Step.run("summarize") { Assistant.summarize(snapshot.state.messages) }?
 
-    let snapshot = conversation.get()?
-    let summary = Assistant.summarize(snapshot.state.messages)?
-
-    conversation.update_from(snapshot) { mut state =>
-        state.is_open = false
-        state.messages.push(Message { id: "summary", role: .Assistant, text: summary.clone() })
-    } catch {
-        durable.StoreChanged { .. } => return false,
-        _ => ?,
-    }
-    true
+let _ = conversation.update_from("close", snapshot) { mut state =>
+    state.status = .Closed
+    state.messages.push(Message { id: "summary", role: .Assistant, text: summary.clone() })
+} catch {
+    durable.StoreChanged { .. } => return false,
+    _ => ?,
 }
 ```
 
-If the version or the instance is another one, `update_from` raises `durable.StoreChanged`, and the store stays as it is. TypeScript returns `{ updated: false }` instead.
+`update_from` checks both `instance` and `version` against `snapshot`. If they match, it returns a snapshot of the new state. Otherwise it leaves the store as it is and raises `durable.StoreChanged`, which has the fields `expected_instance`, `actual_instance`, `expected_version` and `actual_version`. To try again, read the store with a new key.
 
-`delete_from(snapshot)` deletes the store under the same condition. The next operation creates a new instance at version `0`.
+`delete_from` deletes the store and its [waiters]{term} under the same condition, and raises the same failure.
 
-## Changing the type
+Checking `instance` ensures that deleting and recreating a store at version 0 cannot be confused with an earlier instance that happened to have the same version number. After a deletion, the next store operation creates a fresh instance from the starting state.
 
-A new field with a default can be added at any time. States that are already stored get the default.
+## Validation and type changes
 
-If a stored state no longer fits the type, a workflow that uses the store [diverges](./replay-stability.md#divergence) with the code `STORE_SCHEMA_CHANGED`. Code outside a workflow gets `durable.Infrastructure`.
+The compiler checks that every change produces a valid state, so there is no validation error at runtime.
 
-## Compared with TypeScript
-
-| TypeScript | Blood |
-| :--- | :--- |
-| `defineStore(name, schema, { initial })` | A struct with `@derive(durable.Store, std.Json)` |
-| `StoreValidationError`, when the schema refuses a state | The compiler checks the state |
-| `update` returns the state and the versions | `update` returns nothing, and `update_returning` returns a value |
-| An updater can return a new state | The closure changes the state in place |
-| `Date` and `bigint` in a state | `u64` or `i64` |
+A deploy can change the type of a store. A new field with a default can be added at any time, and stored states get the default. If a stored state no longer fits the type, a workflow that uses the store [diverges](./replay-stability.md#divergence) with the code `STORE_SCHEMA_CHANGED`. Code outside a workflow gets `durable.Infrastructure`.

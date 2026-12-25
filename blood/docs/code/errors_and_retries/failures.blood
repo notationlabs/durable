@@ -1,0 +1,10 @@
+namespace errors_and_retries
+
+/// What the CRM steps of the TypeScript workflow recorded.
+@derive(Eq, durable.Failure, durable.Sample)
+pub enum RecordedFailure {
+    @durable.Failure(name: "InvalidContactError")
+    InvalidContact { field: str }
+    /// Every other error.
+    Other(durable.Thrown)
+}

@@ -1,0 +1,18 @@
+namespace moving_from_typescript
+
+test "an order that no courier takes gives its stock back" {
+    provide { durable.Checker, Warehouse.Checked, Courier.Checked } {
+        durable.check(.{}, { => place_order.run("order-42", 2) }, { path, end =>
+            if end is .Done(placed) && placed.status == .Cancelled && Warehouse.release_count(path) == 0 {
+                .Some("kept the stock of a cancelled order")
+            } else {
+                .None
+            }
+        })
+    }
+}
+
+test "the workflow has the ID and the params of the TypeScript version" {
+    assert place_order.id() == "place-order"
+    assert place_order.params("order-42", 2) == "{\"orderId\":\"order-42\",\"quantity\":2}"
+}

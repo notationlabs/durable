@@ -2,11 +2,11 @@
 
 # Step Graphs
 
-`durable.Step.graph` runs [branches](./concurrent-steps.md#branches) as a graph. Each branch, called a node, starts as soon as the nodes that it depends on have returned.
+`durable.Step.graph` runs [branches](./concurrent-steps.md#branches) as a graph, in which each branch starts as soon as the branches it depends on have returned. Like the combinators on [Concurrent Steps](./concurrent-steps.md), it runs its branches within a single [delivery]{term}.
 
-With `all2`, all branches start at the same time, so a branch that needs the result of another one has to wait for a second `all2`. The second `all2` waits for every branch of the first one, including those that it doesn't need.
+`all2` starts every branch at once, so a branch that needs another branch's result has to wait for a second `all2`. That second `all2` waits for every branch of the first one, including branches it does not need.
 
-For example, a deploy creates a queue, a CDN, and a function that needs the ID of the queue. The CDN takes several minutes to become ready:
+For example, a deploy creates a queue, a CDN and a function that needs the queue's ID. The CDN takes several minutes to become ready. With one `all2` per level, the function waits for the CDN:
 
 ```text [Timeline of the deploy]
 all2 per level                 graph
@@ -15,86 +15,90 @@ queue ██                       queue ██
 fn                        ██   fn      ██    <- starts when queue returns
 ```
 
-The graph has these three nodes:
+`durable.Step.graph(key)` declares the same three steps as nodes of a graph. Each node starts as soon as the nodes it depends on have returned:
 
 ::code-group
 
 ```blood [cloud/cloud.blood]
+/// The function needs the queue, and doesn't wait for the CDN.
+@derive(durable.Workflow)
+pub fn deploy(
+    app: str,
+) -> Deployed needs { Cloud, durable.Step, durable.Branches } fails { durable.RetryableError, durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.graph("deploy") { g =>
+        let queue = g.node("queue") { => durable.Step.run("queue:create") { Cloud.create_queue(app) }? }?
+        let cdn = g.node("cdn") { =>
+            let id = durable.Step.run("cdn:create") { Cloud.create_cdn(app) }?
+            durable.Step.poll("cdn:ready", .{ max_attempts: 30, interval_ms: MINUTE }) { Cloud.is_cdn_ready(id) }?
+            id
+        }?
+        let function = g.after("fn", queue) { queue =>
+            durable.Step.run("fn:create") { Cloud.create_function(app, queue) }?
+        }?
+        Deployed { cdn: g.get(cdn)?, function: g.get(function)? }
+    }?
+}
+```
+
+```blood [cloud/cloud.blood (types)]
 @derive(Eq, std.Json)
 pub struct Deployed {
     pub cdn: str
     pub function: str
 }
-
-/// The function needs the queue, and doesn't wait for the CDN.
-@derive(durable.Workflow)
-pub fn deploy(
-    app: str,
-) -> Deployed needs { Cloud, durable.Step, durable.Branches } fails { Building, durable.Stopped } {
-    durable.Step.graph() { g =>
-        let queue = g.node { => Cloud.create_queue(app)? }?
-        let cdn = g.node { =>
-            let id = Cloud.create_cdn(app)?
-            Cloud.cdn_ready(id)?
-            id
-        }?
-        let function = g.after(queue) { id => Cloud.create_function(app, id)? }?
-        Deployed { cdn: cdn.get()?, function: function.get()? }
-    }?
-}
 ```
 
 ```blood [cloud/cloud.blood (services)]
-/// The CDN isn't ready yet.
-@derive(std.Json, durable.Sample)
-pub struct Building {}
-
 @derive(durable.Activity)
 pub shareable service Cloud {
     @durable.Activity(idempotent)
-    fn create_queue(app: str) -> str fails { durable.Stopped }
+    fn create_queue(app: str) -> str
 
     @durable.Activity(idempotent)
-    fn create_cdn(app: str) -> str fails { durable.Stopped }
-
-    @durable.Activity(idempotent, retry: "Building", attempts: 30, interval: 60000)
-    fn cdn_ready(cdn: str) fails { Building, durable.Stopped }
+    fn create_cdn(app: str) -> str
 
     @durable.Activity(idempotent)
-    fn create_function(app: str, queue: str) -> str fails { durable.Stopped }
+    fn is_cdn_ready(cdn: str) -> bool
 
     @durable.Activity(idempotent)
-    fn create(resource: str) -> str fails { durable.Stopped }
-    fn is_recorded() -> bool { false }
+    fn create_function(app: str, queue: str) -> str
+    // ...
 }
 ```
 
 ::
 
-The node `cdn` polls over several deliveries, while `queue` and `function` finish in the first one.
+The `cdn` node polls over several deliveries, while `queue` and `fn` both finish in the first delivery.
 
-A workflow with a graph needs `durable.Branches` and `shareable` services, like every [workflow with branches](./concurrent-steps.md#what-a-workflow-with-branches-needs).
+Like every workflow with [branches](./concurrent-steps.md), a workflow with a graph lists `durable.Branches` in its `needs` and uses `shareable` services.
 
 ## Nodes
 
-The closure receives `g`, and adds nodes to it:
+The closure receives `g`, and declares the graph by calling it:
 
-| Call | Adds |
+| Call | Declares |
 | :--- | :--- |
-| `g.node { => .. }?` | A node without dependencies, which starts at once |
-| `g.after(a) { x => .. }?` | A node that starts after `a`, and receives its value |
-| `g.after2(a, b) { x, y => .. }?` | A node that starts after both, and receives both values |
-| `g.after_all(nodes) { values => .. }?` | A node that starts after every node of a list |
+| `g.node(id) { => .. }?` | A node with no dependencies, which starts at once |
+| `g.after(id, a) { a => .. }?` | A node that starts once `a` has returned, and receives its value |
+| `g.after2(id, a, b) { a, b => .. }?` | The same for two dependencies. `after3` takes three |
+| `g.after_all(id, nodes) { values => .. }?` | The same for a list of nodes whose values have the same type |
 
-Each call returns a `durable.Node<T>`. Use it as a dependency of a later node, or read its value at the end with `node.get()?`:
+Each call returns a handle, a `durable.Node<T>`, where `T` is the node's value. You use handles in these ways:
 
-```blood [cloud/cloud.blood]
-Deployed { cdn: cdn.get()?, function: function.get()? }
-```
+- **Dependencies** – A handle exists only after its node is declared, so a node can only depend on nodes declared before it. A cycle cannot be written.
+- **Results** – `g.get(node)?` reads the value of a node at the end of the closure. Declare every node before the first `g.get`.
 
-Read values only after you have added every node, because a node that you add later has to wait for `get`. If you call `get` in the closure of another node, only that node waits. Every node runs, also if you don't read its value. A node can only depend on a node that was added before it, so a graph can't have a cycle.
+Every declared node runs, including nodes whose value you do not read. In the example, `queue` runs although the result only contains `cdn` and `fn`.
 
-To build a graph from a list, keep the nodes in a map:
+When the graph depends on the result of a step, run that step before the graph, or run a graph inside a node.
+
+Node IDs must be non-empty and unique within the graph. The ID does not prefix [step keys]{term}, so the steps inside nodes need keys that are unique across the execution, as in any other branch.
+
+### Graphs from data
+
+`durable.Step.graph_of` runs a graph whose nodes come from a list. Each `durable.Job` has an ID and the IDs that it comes after. The closure runs once for each job:
+
+::code-group
 
 ```blood [cloud/cloud.blood]
 /// Creates resources in the order of their dependencies. Each one comes after
@@ -102,155 +106,140 @@ To build a graph from a list, keep the nodes in a map:
 @derive(durable.Workflow)
 pub fn deploy_all(
     resources: Vec<Resource>,
-) needs { Cloud, durable.Step, durable.Branches } fails { durable.Stopped } {
-    durable.Step.graph() { g =>
-        let nodes: Map<str, durable.Node<str>> = Map.new()
-        for r in resources {
-            let deps: Vec<durable.Node<str>> = []
-            for id in r.depends_on {
-                if nodes.lookup(id) is .Some(node) {
-                    deps.push(node.clone())
-                }
-            }
-            let node = g.after_all(deps) { _ids => Cloud.create(r.id)? }?
-            nodes.insert(r.id.clone(), move node)
-        }
+) needs { Cloud, durable.Step, durable.Branches } fails { durable.WorkflowCancelled, durable.Stopped } {
+    let jobs: Vec<durable.Job> = [durable.Job { id: r.id.clone(), after: r.depends_on.clone() } for r in resources]
+    let _: Vec<str> = durable.Step.graph_of("deploy", jobs) { job, _inputs =>
+        durable.Step.run("create:${job.id}") { Cloud.create(job.id) }?
     }?
 }
 ```
 
-If the graph depends on the result of a step, call that step before the graph.
+```blood [cloud/cloud.blood (types)]
+/// Something to create after the resources that it depends on.
+@derive(Eq, std.Json)
+pub struct Resource {
+    pub id: str
+    pub depends_on: Vec<str>
+}
+```
+
+::
+
+The `resources` list must be in dependency order. `graph_of` returns the values of all nodes in the order of the list, and passes the values of the dependencies to the closure as its second argument.
+
+Use `graph_of` for graphs with hundreds of nodes. `graph` becomes slow for them, because it runs its closure again for each node that begins to wait.
 
 ## Failure and concurrency
 
-A graph fails in the same way as `all2`:
+A graph fails fast in the same way as `all2`:
 
-- **First failure** – The graph raises the first failure that a node raises.
-- **Nodes that haven't started** – They run no steps, in this delivery or in a replay.
-- **Running nodes** – They start no new step. Durable waits for a call that has begun, and records its result.
+- **First failure** – The graph raises the first failure a node raises, unchanged, and records the rejection under `key`.
+- **Nodes not started** – A node that has not started when another node fails runs no steps, in this delivery or on replay. This includes every dependent of the failed node.
+- **Running nodes** – A running node starts no new step, but a block already in flight finishes and its result is recorded. A node can therefore stop between two of its steps.
 
-`durable.Step.graph(5) { g => .. }` makes at most five calls at the same time. A node that waits for its dependencies doesn't count.
+The option `at_once` has the same meaning as in [`all_of`](./concurrent-steps.md#all-modes-and-concurrency), so it caps the number of nodes with a live, unrecorded step in flight. A node that waits for its dependencies does not take a slot. A graph has no `settles` option.
 
-## Dependencies that wait
+## Suspended dependencies
 
-If a dependency waits, for example for a delay or a store, its dependents start in the later delivery in which it returns. The other nodes go on.
+A node whose dependency suspends, for example on a delay or a store wait, does not start in that delivery. It starts in the later delivery in which the dependency returns. Other branches keep running, as in [Suspending branches](./concurrent-steps.md#suspending-branches).
 
 ## Cancellation
 
-When an execution is [cancelled](./cancellation.md), every running node receives `durable.Stopped.Cancelled` at its next step.
+When an execution is [cancelled](./cancellation.md), every running node receives `durable.WorkflowCancelled` at its next unfinished step, as in any other [combinator]{term}. The cancellation also decides which nodes start:
 
-A node that still waits for a dependency doesn't start. This is also true if the dependency catches the cancellation and returns.
+- **Node not started** – A node that is still waiting for a dependency when the cancellation is delivered does not start. This is also true when the dependency catches the cancellation and returns, so a dependent never runs new steps in a cancelled execution.
+- **Dependencies already returned** – A node whose dependencies returned before the cancellation was delivered starts, and receives `durable.WorkflowCancelled` at its first unfinished step, like any other running node.
 
 ## Rules for replay
 
-Durable records the steps in a node, and not the value of the node. In every delivery, it runs the closure of the graph again and replays the steps of each node.
+A graph records only its outcome under `key`, like `all2`. On every delivery, Durable runs the closure again and replays each started node through its recorded steps to rebuild the node's value. The rules below follow from that.
 
-**Rule 1: Take the value of a node from its steps.** The workflow can't read the clock or a random number, so the usual mistake in TypeScript doesn't compile in Blood.
+**Rule 1: Nodes created in a loop need their own step keys.** Step keys are not scoped by node. Give each step a key that includes the node, such as `"create:${job.id}"` in `deploy_all`.
 
-**Rule 2: Add the same nodes in the same order in every delivery.** Build the graph from the arguments of the workflow or from step results.
+**Rule 2: A node's value must come from its steps.** Durable does not record a node's return value. A dependent that starts in a later delivery receives the value that replay rebuilds from the node's recorded steps. The compiler refuses a workflow that reads the clock or random numbers outside steps, so a value can hardly differ between deliveries.
 
-**Rule 3: Connect nodes that use the same variable.** If two nodes without an edge use a variable, the call that returns first decides what the second node reads. Here, the second node postpones the order if `reserve` hasn't returned yet:
+**Rule 3: Declare the same nodes in the same order on every delivery.** Durable records a failed node by its position in the graph. Build the graph from the workflow's params or from recorded step values, and iterate them in a fixed order.
 
-::dont[Don't share a variable between nodes that run at the same time]
+**Rule 4: Nodes whose closures use the same variable must be chained.** The graph cannot tell that two closures use the same variable, and it does not record the variable.
+
+In this example, `reserve` and `ship` both use `reserved`. There is no edge between them, so they run in parallel:
+
+::dont[Don't share a variable between nodes that run in parallel]
 
 ```blood [step_graphs_tests.blood]
-@derive(durable.Workflow)
-priv fn without_an_edge(
-    order_id: str,
-) needs { Warehouse, Courier, durable.Step, durable.Branches } fails { durable.Stopped } {
-    durable.Step.graph() { g =>
-        let reserved = false
+durable.Step.graph("reserve-and-ship") { g =>
+    let reserved = false
 
-        let _ = g.node { =>
-            Warehouse.reserve(order_id)?
-            reserved = true
-        }?
-        let _ = g.node { =>
-            Courier.label(order_id)?
-            if reserved {
-                Courier.ship(order_id)?
-            } else {
-                Courier.postpone(order_id)?
-            }
-        }?
+    let _ = g.node("reserve") { =>
+        durable.Step.run_unit("reserve") { Warehouse.reserve(order_id) }?
+        reserved = true
     }?
-}
+    let _ = g.node("ship") { =>
+        durable.Step.run_unit("label") { Courier.create_label(order_id) }?
+        if reserved { // [!code highlight]
+            durable.Step.run_unit("ship") { Courier.ship(order_id) }?
+        }
+    }?
+}?
 ```
 
 ::
 
-With an edge, the second node starts after the first one has returned:
+If `reserve` takes longer than `label`, a replay takes a different path from the first run:
 
-::do[Add an edge, so that the second node waits for the first one]
+| | First run | Replay |
+| :--- | :--- | :--- |
+| When `label` finishes, `reserve` is | still running | already saved |
+| `reserved` is | `false` | `true` |
+| The `ship` step | is skipped | [runs]{wrong} |
+
+Give each node that uses the variable an edge to the node declared before it. Each node then starts only after the previous one has returned, so the nodes use the variable one at a time and in the same order on every delivery:
+
+::do[Add an edge, so that `ship` waits for `reserve`]
 
 ```blood [reserve_and_ship.blood]
-@derive(durable.Workflow)
-pub fn reserve_and_ship(
-    order_id: str,
-) needs { Warehouse, Courier, durable.Step, durable.Branches } fails { durable.Stopped } {
-    durable.Step.graph() { g =>
-        let reserved = false
+durable.Step.graph("reserve-and-ship") { g =>
+    let reserved = false
 
-        let reserve = g.node { =>
-            Warehouse.reserve(order_id)?
-            reserved = true
-        }?
-        let _ = g.after(reserve) { _ =>
-            Courier.label(order_id)?
-            if reserved {
-                Courier.ship(order_id)?
-            } else {
-                Courier.postpone(order_id)?
-            }
-        }?
+    let reserve = g.node("reserve") { =>
+        durable.Step.run_unit("reserve") { Warehouse.reserve(order_id) }?
+        reserved = true
     }?
-}
+    let _ = g.after("ship", reserve) { _ => // [!code highlight]
+        durable.Step.run_unit("label") { Courier.create_label(order_id) }?
+        if reserved {
+            durable.Step.run_unit("ship") { Courier.ship(order_id) }?
+        }
+    }?
+}?
 ```
 
 ::
 
-When `reserve` returns later, Durable runs the workflow again from the top. `reserved` is then `true`, so the second node calls `ship` at the position where `postpone` is recorded. The delivery [diverges](./replay-stability.md#divergence), and Durable parks the execution. TypeScript parks it too, because replay doesn't reach the recorded `postpone`.
+The compiler accepts both graphs. The [checker](./testing.md) finds the missing edge, because it tries the orders in which the steps can finish:
 
-The compiler accepts both graphs. The [checker](./testing.md) finds the missing edge, because it tries each order in which the calls can return. It doesn't need a rule for this:
-
-```blood [step_graphs_tests.blood]
-test "the checker finds a missing edge" {
-    let report = provide { durable.Checker, Warehouse.Checked, Courier.Checked } {
-        durable.explore(.{ cancels: false }, { => without_an_edge.run("42") }, { _path, _end => .None })
-    }
-    assert report.text() == """
-        the workflow took another path when it was replayed
-          Courier.label "42" -> ok
-          Courier.postpone "42" -> ok
-          Warehouse.reserve "42" -> ok
-        """
-}
+```text [step_graphs_tests.blood]
+the workflow took another path when it was replayed: Step "ship" would run, but another run of the workflow did not reach it
+  Warehouse.reserve "42" -> ok
+  Courier.create_label "42" -> ok
 ```
 
-**Rule 4: Move the work of a large graph into child workflows.** Each delivery replays every recorded step of every node, so its cost grows with the graph. With a [child workflow](./child-workflows.md) for each node, the parent has only the steps that start the child and wait for it:
+Values that a node receives through its dependencies are safe, because the graph rebuilds them from step records.
+
+**Rule 5: Move the work of large graphs into child workflows.** Each delivery replays every recorded step of every started node, so the cost of a delivery grows with the number of nodes and their steps. Running each node's steps in a child workflow leaves one step per node in the parent, and each child replays only its own steps:
 
 ```blood [deploy_all.blood]
-@derive(durable.Workflow, durable.Child)
-pub fn deploy_resource(resource: str) needs { Cloud } fails { durable.Stopped } {
-    Cloud.create(resource)?
-}
-
 /// Deploys two resources at the same time, and then a third one.
 @derive(durable.Workflow)
-pub fn deploy_all() needs { durable.Step, durable.Branches, durable.Children } fails { durable.JoinError, durable.Stopped } {
-    durable.Step.graph() { g =>
-        let network = g.node { => deploy_resource.call("network")? }?
-        let bucket = g.node { => deploy_resource.call("bucket")? }?
-        let _ = g.after2(network, bucket) { _, _ => deploy_resource.call("server")? }?
+pub fn deploy_all() needs { durable.Step, durable.Branches, durable.Children } fails { durable.ChildError, durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.graph("deploy") { g =>
+        let network = g.node("network") { => deploy_resource.call("deploy:network", deploy_resource.child("network"))? }?
+        let bucket = g.node("bucket") { => deploy_resource.call("deploy:bucket", deploy_resource.child("bucket"))? }?
+        let _ = g.after2("server", network, bucket) { _, _ =>
+            deploy_resource.call("deploy:server", deploy_resource.child("server"))?
+        }?
     }?
 }
 ```
 
-## Compared with TypeScript
-
-| TypeScript | Blood |
-| :--- | :--- |
-| `node(id, deps, run)` | `g.after(dep) { value => .. }?`. Nodes have positions and no IDs |
-| `build` returns the nodes whose values it needs | `node.get()?` reads a value |
-| Steps in a loop need a key with the node in it | Each node has its own positions |
-| A dependent can change the value of another dependent | Each dependent gets its own value |
+See [Child Workflows](./child-workflows.md) for `call`.

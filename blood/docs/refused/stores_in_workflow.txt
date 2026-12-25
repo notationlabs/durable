@@ -1,0 +1,1 @@
+a workflow can't use `durable.Stores`, because its calls aren't recorded

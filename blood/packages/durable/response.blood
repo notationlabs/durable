@@ -16,7 +16,9 @@ pub enum Response {
     Delay { wake_at: u64, passed: bool }
     /// The step waits for something other than time, such as a store.
     Wait { wake_at: Option<u64> }
-    /// The decision of a step with branches, or a type from a later version.
+    /// How a step with branches ended.
+    Decision(Decision)
+    /// A type from a later version.
     Other { type_name: str }
 }
 
@@ -32,6 +34,7 @@ pub fn Response.parse(text: str) -> Response fails { std.json.Bad } {
             passed: record.bool_or("passed", false)?,
         },
         "store-wait" | "join-wait" | "effect-wait" => .Wait(wake_time(record)?),
+        "branches-decision" => .Decision(parse_decision(record)?),
         _ => .Other(type_name),
     }
 }

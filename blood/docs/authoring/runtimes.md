@@ -2,30 +2,30 @@
 
 # Custom Runtimes
 
-A runtime keeps workflow executions, step records, stores and effects. In TypeScript, it is a class with five clients. In Blood, it is a set of layers, and a program chooses each of them in `provide`.
+A [runtime]{term} persists workflow executions, step records, stores, external effects, and [waiters]{term} across processes. In Blood, a runtime is a set of layers, and a program chooses them in `provide`.
 
-Durable for Blood has one runtime, which keeps everything in SQLite. In a file, several processes can use it. In memory, it is for tests.
+Durable for Blood ships one runtime, which keeps everything in SQLite. `durable_sqlite.File` lets several processes on a machine share a file, and `durable_sqlite.Memory` is for tests.
 
-## The services
+## The services of a runtime
 
-These services are what the rest of Durable needs from a runtime:
+| Service | Responsibility | Layer |
+| :--- | :--- | :--- |
+| `durable.Executions` | Admission, reads, lists and cancellation requests | `durable.Stored` |
+| `durable.Leases` | Claims, renewals, releases and outcomes under [leases]{term} | `durable.Stored` |
+| `durable.Heap` | Step records, written under a lease | `durable.Stored` |
+| `durable.Pruning` | [Retention](../core/retention.md) | `durable.Stored` |
+| `durable.Children` | Starts of children, and joins | `durable.Children.Stored` |
+| `durable.StoreSteps` | Stores in a workflow | `durable.StoreSteps.Stored` |
+| `durable.Stores` | Stores outside a workflow | `durable.Stores.Stored` |
+| `durable.EffectSteps` | External effects in a workflow | `durable.EffectSteps.Stored` |
+| `durable.Effects` | The records of external effects, outside a workflow | `durable.Effects.Stored` |
+| `durable.Clock` | The time in milliseconds | `durable.Clock.System` |
 
-| Service | TypeScript | Responsibility | Layer |
-| :--- | :--- | :--- | :--- |
-| `durable.Executions` | `executions` | Triggers, reads, lists and cancellations | `durable.Stored` |
-| `durable.Leases` | `executions` | Claims, renewals, releases and outcomes | `durable.Stored` |
-| `durable.Heap` | `heap` | Step records, written under a lease | `durable.Stored` |
-| `durable.Children` | `joins` | Starts of children, and joins | `durable.Stored` |
-| `durable.StoreSteps` | `stores` | Stores in a workflow | `durable.StoreSteps.Stored` |
-| `durable.Stores` | `stores` | Stores outside a workflow | `durable.Stores.Stored` |
-| `durable.Effects` | `effects` | The records of external effects | `durable.Effects.Stored` |
-| `durable.Clock` | `clock` | The time in milliseconds | `durable.Clock.System` |
+The bundles `durable.Worker` and `durable.Client` contain these layers. The doc comments of each service describe its operations, and `blood show --docs durable.Leases` prints them.
 
-All of the layers in the last column, apart from the clock, use one more service. It is `durable_db.Connection`, a connection to a SQLite database.
+## Opening SQLite in another way
 
-## Another way to open SQLite
-
-To keep the data in SQLite but open it in another way, write a layer for `durable_db.Connection`. It has five operations:
+All layers with the name `Stored` use the service `durable_db.Connection`, a connection to a SQLite database. To keep the data in SQLite but open it in another way, write a layer for this service:
 
 ```blood [db.blood]
 pub shareable service Connection {
@@ -35,48 +35,34 @@ pub shareable service Connection {
     fn commit(tx_id: u64) fails { sql.Error }
     fn rollback(tx_id: u64) fails { sql.Error }
 }
-
-/// The database of a `Connection`. It opens nothing, so it can be provided for each
-/// call.
-pub layer Over: sql.Db needs { Connection } {
-    fn dialect() -> sql.Dialect { .Sqlite }
-    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } { Connection.run(tx, kind, s, params)? }
-    fn exec_script(s: str) fails { sql.Error } { Connection.exec_script(s)? }
-    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { Connection.begin(mode)? }
-    fn commit(tx_id: u64) fails { sql.Error } { Connection.commit(tx_id)? }
-    fn rollback(tx_id: u64) fails { sql.Error } { Connection.rollback(tx_id)? }
-}
 ```
 
 `durable_sqlite.File` is such a layer. A new one has to give these guarantees:
 
-- **A transaction has the connection to itself.** Other threads wait until it ends.
-- **`begin` in the mode for writing takes the write lock at once.** Two processes then can't both read a lease and take it.
-- **A commit is still there after a crash.** Durable acts on a commit as soon as it returns.
+- **A transaction has the connection to itself** – Other threads wait until it ends.
+- **`begin` in the mode for writing takes the write lock at once** – Two processes then cannot both read a lease and take it.
+- **A commit survives a crash** – Durable acts on a commit as soon as `commit` returns.
 
-## Another database
+## Using another database
 
-Durable doesn't support Postgres or another database. The layers write SQL for SQLite, and `durable_db.Over` always uses the dialect of SQLite.
+Durable for Blood does not support Postgres or another database yet. The `Stored` layers contain SQL for SQLite.
 
-To support another database, you have to implement each service in the table. The rules of an execution are in functions that use no database, as in TypeScript. For example, `ExecutionState.acknowledge` in [`execution.blood`](../../packages/durable/execution.blood) checks the lease and changes the state. Your layer reads the state in a transaction, calls the function, and saves the state.
+To support another database, implement each service in the table. The rules of an execution are in functions that perform no I/O, such as `ExecutionState.acknowledge` in `blood/packages/durable/execution.blood`. Your layer reads the state in a transaction, calls the function, and saves the new state.
 
-## Changes that belong together
+## Atomic companion writes
 
-These changes have to be in the same transaction. Otherwise a crash between them can leave an execution that waits for ever:
+Several operations require a companion write. If the primary write commits and a crash drops the companion write, waiting executions can stall permanently. Execute both writes inside the same transaction:
 
-| Change | Also in the transaction |
+| Triggering write | Required companion write |
 | :--- | :--- |
-| A store changes | The executions that wait for it wake |
-| An effect gets a result | The executions that wait for it wake |
-| An execution ends | The executions that join it wake |
-| A step is finished | Its waits are removed |
-| An execution is cancelled | Its children are cancelled, unless they are detached |
+| Store mutation | Request a wake on every waiting execution |
+| Effect settles or fails | Request a wake on every waiting execution |
+| Execution reaches terminal status | Request a wake on every joining execution |
+| A step is recorded as finished | Delete the store, effect, and join waiters of the step |
+| Execution is cancelled | Propagate to [non-detached children]{term="detached child"}; force-cancel also deletes waiters and wakes joiners |
 
-Waiting has the same rule. A layer looks at the store and saves the wait in one transaction, so a change can't come between them.
+Registering a waiter has the same rule. Read the store, the effect or the target execution in the transaction that saves the waiter, so that a change cannot come between them.
 
-## What is different from TypeScript
+## Verifying a runtime
 
-- There are no optional members for slow connections, such as `wakes` and `readStepRecords`. The dispatcher always polls.
-- There are no separate pages for the clients of a runtime. The doc comments of each service describe its operations. `blood show --docs durable.Leases` prints them.
-
-[Conformance](./conformance.md) describes the tests for a runtime.
+The conformance suites for Blood are not available yet. See [Conformance](./conformance.md).

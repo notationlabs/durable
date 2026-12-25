@@ -1,37 +1,36 @@
 # Testing
 
-There are two ways to test a workflow in Blood:
+There are two ways to test a workflow:
 
-- **The checker** runs a workflow through every way in which its steps can turn out, and tells you when a rule is broken. TypeScript has no equivalent.
-- **A runtime in memory** runs a workflow once, with your own layers and a clock that the test moves. This is the equivalent of `createTestSdk`.
+- **A runtime in memory** runs a workflow once, with your own layers and a clock that the test moves.
+- **The checker** runs a workflow through every way in which its steps can turn out, and tells you when a rule is broken.
 
-The examples test a workflow that waits 11 days, reads the plan of an account from a [store]{term}, and sends a reminder if the account is still on trial:
+The examples below test a trial-ending workflow that waits 11 days, reads an account's plan from a [store]{term}, and sends a reminder email when the account is still on trial:
 
 ::code-group
 
 ```blood [trial_ending.blood]
 @derive(durable.Workflow)
 pub fn trial_ending(
-    account_id: str,
+    @durable.Workflow(name: "accountId") account_id: str,
     email: str,
-) -> Reminder needs { Email, durable.Step, durable.StoreSteps } fails { durable.Stopped } {
-    durable.Step.delay(11 * DAY)?
+) -> Reminder needs { Email, durable.Step, durable.StoreSteps } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.delay("wait-for-trial", 11 * DAY)?
 
     let account = durable.Step.store<Account>(account_id)
-    let plan = account.select { state => state.plan.clone() }?
+    let plan = account.select("check-plan") { state => state.plan.clone() }?
     if plan == .Paid {
         return .Skipped
     }
 
-    Email.send(email, "Your trial ends in 3 days")?
+    durable.Step.run_unit("send-reminder") { Email.send(email, "Your trial ends in 3 days") }?
     .Sent
 }
 ```
 
-```blood [trial_ending.blood (services)]
-const DAY: u64 = 24 * 60 * 60 * 1000
-
+```blood [trial_ending.blood (types)]
 @derive(Eq, std.Json, durable.Sample)
+@std.Json(rename_all: "lowercase")
 pub enum Plan {
     Trial
     Paid
@@ -45,12 +44,91 @@ pub struct Account {
 
 @derive(durable.Activity)
 pub service Email {
-    fn send(to: str, subject: str) fails { durable.Stopped }
-    fn is_recorded() -> bool { false }
+    fn send(to: str, subject: str)
 }
 ```
 
 ::
+
+## Running a workflow in memory
+
+The bundle `durable.TestWorker` runs workflows inside your test, with no database file and no worker in the background. Together with `durable_sqlite.Memory`, every test has its own executions, step records, and stores.
+
+A test provides these layers:
+
+| Layer | Purpose |
+| :--- | :--- |
+| `durable_sqlite.Memory` | A database in memory |
+| `durable.TestWorker` | The [runtime]{term}, with a clock that stands still until the test moves it |
+| `trial_ending.Route` | The workflow. Add a `Route` for each workflow of the test |
+| `Email.Outbox(..)` | Your own layer for a service of the app |
+
+### Mocking external side effects
+
+Write a layer for each service that the workflow uses. This layer keeps the emails for the test:
+
+```blood [runtime_tests.blood]
+/// Keeps the emails for the test.
+layer Email.Outbox(move sent: std.sync.Shared<std.sync.Mutex<Vec<str>>>): Email {
+    fn send(to: str, subject: str) {
+        std.sync.Shared.with_mutex(sent) { mut s => s.push("$to: $subject") }
+    }
+}
+```
+
+### Advancing the clock
+
+`durable.dispatch_due` delivers every execution that is due, and returns when there are no more. `durable.Clock.Control.advance` moves the clock, so that a test can skip multi-day delays:
+
+```blood [runtime_tests.blood]
+test "the reminder is sent on day 11" {
+    let sent = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move sent)
+    provide { durable_sqlite.Memory, durable.TestWorker, Email.Outbox(sent.share()), trial_ending.Route } {
+        let ack = durable.Executions.trigger(trial_ending.trigger("acct-1", "ada@example.com"))?
+
+        let _ = durable.dispatch_due(.{})?
+        assert durable.Executions.poll(ack.execution_id)? is .Some(e) && e.status == .Suspended
+
+        durable.Clock.Control.advance(11 * DAY)
+        let _ = durable.dispatch_due(.{})?
+        assert durable.Executions.poll(ack.execution_id)? is .Some(e)
+            && e.outcome is .Some(outcome)
+            && trial_ending.result(outcome)? == .Sent
+    }
+    let emails = std.sync.Shared.with_mutex(sent) { mut s => s.clone() }
+    assert emails == ["ada@example.com: Your trial ends in 3 days"]
+}
+```
+
+Call `dispatch_due` before you advance the clock. The first [delivery]{term} computes the wake time of the delay from the clock.
+
+Delays, retries, and the deadlines of waits all use this clock.
+
+### Pre-seeding and inspecting stores
+
+Use `durable.Stores.store<T>(id)` to seed store state before triggering a workflow or to inspect state after an execution finishes:
+
+```blood [runtime_tests.blood]
+test "a customer who has paid gets no reminder" {
+    let sent = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move sent)
+    provide { durable_sqlite.Memory, durable.TestWorker, Email.Outbox(sent.share()), trial_ending.Route } {
+        durable.Stores.store<Account>("acct-2").update { mut state => state.plan = .Paid }?
+
+        let ack = durable.Executions.trigger(trial_ending.trigger("acct-2", "ada@example.com"))?
+        let _ = durable.dispatch_due(.{})?
+        durable.Clock.Control.advance(11 * DAY)
+        let _ = durable.dispatch_due(.{})?
+
+        assert durable.Executions.poll(ack.execution_id)? is .Some(e)
+            && e.outcome is .Some(outcome)
+            && trial_ending.result(outcome)? == .Skipped
+        assert durable.Stores.store<Account>("acct-2").get()?.state.plan == .Paid
+    }
+    assert std.sync.Shared.with_mutex(sent) { mut s => s.is_empty() }
+}
+```
 
 ## Checking every path
 
@@ -123,9 +201,10 @@ The report shows the shortest way to the problem. If an email that is sent twice
 | `path.store<Account>("acct-1")` | The state of a store |
 | `path.effects`, `path.story` | The calls, and everything that has happened |
 | `end is .Done(result)` | The workflow returned |
-| `end is .Failed(name)` | The workflow failed |
+| `end is .Failed(error)` | The workflow failed |
+| `end.failed_with<R, F>()` | The failure `F`, if the workflow raised it |
 | `end is .Cancelled` | The workflow was cancelled |
-| `end.is_over()` | Any of these ends |
+| `end.is_over()` | The execution has ended in any of these ways |
 
 A rule about the end usually has to look at `.Cancelled` too, because the checker also cancels the workflow.
 
@@ -156,77 +235,12 @@ The checker tries each event before each operation on a store, during each wait,
 | `cancels` | `true` | Whether to cancel the workflow |
 | `max_calls` | `100` | The longest path |
 | `max_points` | `100_000` | The most points to visit |
+| `overtakes` | `true` | Whether a worker can lose its lease and still make the call of an effect |
+| `merge_orders` | `true` | Whether two paths count as the same if only the order of their calls differs. Set it to `false` for a rule about this order |
 
 If a path is longer than the limits, `durable.check` fails, because it hasn't proved the rule. A workflow with many branches has many points. Test it with a list of two or three items.
 
 The checker finds mistakes in the workflow, and not in your layers. It believes that an operation marked as `idempotent` really is.
-
-## Running a workflow in memory
-
-A test can also run the workflow with the real runtime, on a SQLite database in memory. `durable.TestWorker` is a bundle with the layers for it. Its clock stands still until the test moves it.
-
-The test adds the database, its own layer for `Email`, and the workflow. `Email.Outbox` keeps the emails for the test:
-
-```blood [runtime_tests.blood]
-/// Keeps the emails for the test.
-layer Email.Outbox(move sent: std.sync.Shared<std.sync.Mutex<Vec<str>>>): Email {
-    fn send(to: str, subject: str) {
-        std.sync.Shared.with_mutex(sent) { mut s => s.push("$to: $subject") }
-    }
-}
-```
-
-### Moving the clock
-
-`durable.dispatch_due` runs everything that is ready, and returns when there is no more. `durable.Clock.Control.advance` moves the clock, so the test doesn't wait for 11 days:
-
-```blood [runtime_tests.blood]
-test "the reminder is sent on day 11" {
-    let sent = std.sync.Shared.new_mutex<Vec<str>>([])
-    defer std.sync.Shared.release_mutex(move sent)
-    provide { durable_sqlite.Memory, durable.TestWorker, Email.Outbox(sent.share()), Email.Recorded, trial_ending.Route } {
-        let ack = durable.Executions.trigger(trial_ending.trigger("acct-1", "ada@example.com"))?
-
-        let _ = durable.dispatch_due(.{})?
-        assert durable.Executions.poll(ack.execution_id)? is .Some(e) && e.status == .Suspended
-
-        durable.Clock.Control.advance(11 * DAY)
-        let _ = durable.dispatch_due(.{})?
-        assert durable.Executions.poll(ack.execution_id)? is .Some(e)
-            && e.outcome is .Some(outcome)
-            && trial_ending.result(outcome)? == .Sent
-    }
-    let emails = std.sync.Shared.with_mutex(sent) { mut s => s.clone() }
-    assert emails == ["ada@example.com: Your trial ends in 3 days"]
-}
-```
-
-There is no dispatcher in the background, so the test doesn't have to wait for a status before it moves the clock, as it does in TypeScript.
-
-### Preparing and reading stores
-
-`durable.Stores` changes a store before the workflow starts, and reads it afterwards:
-
-```blood [runtime_tests.blood]
-test "a customer who has paid gets no reminder" {
-    let sent = std.sync.Shared.new_mutex<Vec<str>>([])
-    defer std.sync.Shared.release_mutex(move sent)
-    provide { durable_sqlite.Memory, durable.TestWorker, Email.Outbox(sent.share()), Email.Recorded, trial_ending.Route } {
-        durable.Stores.store<Account>("acct-2").update { mut state => state.plan = .Paid }?
-
-        let ack = durable.Executions.trigger(trial_ending.trigger("acct-2", "ada@example.com"))?
-        let _ = durable.dispatch_due(.{})?
-        durable.Clock.Control.advance(11 * DAY)
-        let _ = durable.dispatch_due(.{})?
-
-        assert durable.Executions.poll(ack.execution_id)? is .Some(e)
-            && e.outcome is .Some(outcome)
-            && trial_ending.result(outcome)? == .Skipped
-        assert durable.Stores.store<Account>("acct-2").get()?.state.plan == .Paid
-    }
-    assert std.sync.Shared.with_mutex(sent) { mut s => s.is_empty() }
-}
-```
 
 ## Which test to use
 
@@ -236,12 +250,3 @@ test "a customer who has paid gets no reminder" {
 | Does a deploy break executions that are in progress? | [`durable.upgrade`](./replay-stability.md#checking-a-deploy) |
 | Does my layer work with the real service? | The runtime in memory, or a test of the layer alone |
 | Do the router and the params fit together? | The runtime in memory |
-
-## Compared with TypeScript
-
-| TypeScript | Blood |
-| :--- | :--- |
-| `createTestSdk(router)` | The bundle `durable.TestWorker`, with your own layers |
-| `{ clock: () => now }` | `durable.Clock.Manual` and `durable.Clock.Control.advance(ms)` |
-| `spyOn(email, "send")` | A layer for the service, such as `Email.Outbox` |
-| Waiting until the status is `suspended` | `durable.dispatch_due(.{})?` |

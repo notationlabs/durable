@@ -1,21 +1,19 @@
 # Cancellation
 
-Code outside a workflow can cancel an active [execution]{term} with `durable.Executions.cancel`. A graceful cancellation raises `durable.Stopped.Cancelled` at the next unfinished step, so the workflow can clean up before it ends as `.Cancelled`. A forced cancellation ends the execution at once, and runs no workflow code.
-
-This workflow holds seats until the customer pays. If somebody cancels the booking, it gives the seats back:
+Code outside a workflow can cancel an active [execution]{term} with `durable.Executions.cancel`. Graceful cancellation raises `durable.WorkflowCancelled` at the execution's next unfinished step so workflow code can run cleanup before ending as `.Cancelled`. Forced cancellation ends the execution immediately without running workflow code.
 
 ::code-group
 
 ```blood [hold_seats.blood]
 @derive(durable.Workflow)
 pub fn hold_seats(
-    booking_id: str,
-    seats: u64,
-) needs { Venue, durable.Step, durable.StoreSteps, durable.Children } fails { durable.Stopped } {
+    @durable.Workflow(name: "bookingId") booking_id: str,
+    seats: Vec<str>,
+) needs { Venue, durable.Step, durable.StoreSteps, durable.Children } fails { durable.ChildError, durable.WorkflowCancelled, durable.Stopped } {
     wait_for_payment(booking_id, seats) catch {
-        durable.Stopped.Cancelled => {
-            Venue.release(booking_id)?
-            fail durable.Stopped.Cancelled
+        durable.WorkflowCancelled { reason, source } => {
+            durable.Step.run_unit("release-seats") { Venue.release(booking_id) }?
+            fail durable.WorkflowCancelled { reason, source }
         },
         _ => ?,
     }
@@ -23,42 +21,40 @@ pub fn hold_seats(
 
 priv fn wait_for_payment(
     booking_id: str,
-    seats: u64,
-) needs { Venue, durable.Step, durable.StoreSteps, durable.Children } fails { durable.Stopped } {
-    Venue.hold(booking_id, seats)?
-    let _ = send_payment_reminders.start(booking_id)?
+    seats: Vec<str>,
+) needs { Venue, durable.Step, durable.StoreSteps, durable.Children } fails { durable.ChildError, durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.run_unit("hold-seats") { Venue.hold(booking_id, seats) }?
+    let _ = send_payment_reminders.start("start-reminders", send_payment_reminders.child(booking_id))?
 
     let booking = durable.Step.store<Booking>(booking_id)
-    let _ = booking.when_some { state => state.paid_at }?
+    let _ = booking.when_some("paid") { state => state.paid_at }?
 }
 ```
 
-```blood [hold_seats.blood (services)]
+```blood [hold_seats.blood (types)]
 @derive(durable.Store, std.Json)
 @durable.Store(name: "booking")
 pub struct Booking {
-    pub paid_at: Option<u64> = .None
+    @std.Json(rename: "paidAt")
+    pub paid_at: Option<durable.Date> = .None
 }
 
 @derive(durable.Activity)
 pub service Venue {
     @durable.Activity(idempotent)
-    fn hold(booking_id: str, seats: u64) fails { durable.Stopped }
+    fn hold(booking_id: str, seats: Vec<str>)
 
     /// Gives back the seats of a booking. It does nothing if there are none.
     @durable.Activity(idempotent)
-    fn release(booking_id: str) fails { durable.Stopped }
-    fn is_recorded() -> bool { false }
+    fn release(booking_id: str)
 }
 ```
 
 ::
 
-`hold_seats` catches the cancellation around everything else, because the cancellation can arrive at any step. The section [Cleanup](#cleanup) explains this.
+## Requesting cancellation
 
-## Requesting a cancellation
-
-`cancel` records the request, makes the execution ready to run, and returns without waiting for the workflow to stop:
+`durable.Executions.cancel` works with the [Local SDK](./local-sdk.md) and the [HTTP SDK](./http-sdk.md). It records the request, makes the execution due when graceful, and returns without waiting for the workflow to stop:
 
 ```blood [cancel_booking.blood]
 pub fn cancel_booking(booking_id: str) -> str needs { durable.Executions } fails { durable.ExecutionPruned, durable.Infrastructure } {
@@ -70,56 +66,60 @@ pub fn cancel_booking(booking_id: str) -> str needs { durable.Executions } fails
 }
 ```
 
-| Execution | `cancel` returns |
+| Execution state | Return value |
 | :--- | :--- |
-| Active | The execution, with a status that isn't terminal |
-| [Terminal]{term="terminal status"} | The execution, unchanged |
-| Unknown ID | `.None` |
+| Active execution | The execution, with a status that is not terminal |
+| [Terminal]{term="terminal status"} execution | The execution, unchanged |
+| Unknown execution ID | `.None` |
+| [Pruned](./retention.md) execution | Raises `durable.ExecutionPruned` |
 
-TypeScript also returns `status: "requested"`. In Blood, `status.is_terminal()` says the same.
+After a forced cancel with `force: true`, `cancel` returns the execution with the status `.Cancelled`.
 
-`execution.cancellation` describes the request:
+An execution carries the recorded `cancellation` once cancellation has been requested:
 
 | Field | Description |
 | :--- | :--- |
-| `reason` | The text that was passed to `cancel` |
-| `source` | The execution where the cancellation began, if it came from a parent |
+| `reason` | Optional text passed to `cancel` |
+| `source` | Execution ID where a propagated cancellation began |
 | `forced` | Whether the cancellation was forced |
-| `requested_at` | The time of the request |
-| `delivered_at` | The time at which the workflow received it. It is `.None` before that, and after a forced cancellation |
+| `requested_at` | Time when the cancellation request was recorded |
+| `delivered_at` | Time when `durable.WorkflowCancelled` was delivered to workflow code |
 
-The [HTTP SDK](./http-sdk.md) has the same operation.
+`source` appears only on child executions cancelled via propagation. `delivered_at` stays `.None` until workflow code receives the cancellation, and after a forced cancel.
 
-## How a workflow receives it
+## How graceful cancellation is delivered
 
-In the next [delivery]{term}, Durable replays the finished steps, and raises `durable.Stopped.Cancelled` at the first step that isn't finished. This can be:
+On the next [delivery]{term} after a graceful request, Notation Durable replays completed steps from their records and raises `durable.WorkflowCancelled` at the first unfinished step instead of running or suspending it. An unfinished step is any of:
 
-- a new step;
-- a wait for a store, a child or the outcome of an effect;
-- a retry that isn't due;
-- a delay that hasn't ended.
+- **New step** – A step with no recorded attempt yet
+- **Waiting store step** – A `when` or `take` waiting on a store
+- **Waiting child step** – A `join` or `call` waiting for a target execution
+- **Pending effect** – An effect waiting to look up its outcome
+- **Retrying step** – A `run` or `poll` waiting between retry attempts
+- **Active delay** – A delay whose wake time has not passed
 
-A delivery that is already running isn't interrupted. If it finishes the workflow, the execution ends as `.Completed`, and the request has no effect.
+A delivery already in progress when `cancel` is called is not interrupted, and running steps finish normally. If that in-flight delivery completes the workflow before suspending, the execution ends `.Completed` and the request has no effect. Otherwise, the next delivery raises `durable.WorkflowCancelled` at the next unfinished step.
 
-The step that receives the cancellation stops waiting. If it was an effect, the external operation can still happen.
+When the cancellation is raised at a waiting step, that step stops waiting – for example, `booking.when_some("paid")` removes its store waiter so later store updates do not wake the execution. For an effect, cancelling stops the workflow from waiting but does not cancel the external operation itself.
 
-`durable.Step.cancellation()` returns the reason and the source, after the workflow has received the cancellation.
+## Catching and cleanup steps
 
-## Cleanup
+Workflow code can catch `durable.WorkflowCancelled` to release reservations or compensate earlier work. Steps in the `catch` – such as `release-seats` above – behave like ordinary durable steps: they record results, retry, suspend, and wake across deliveries.
 
-Steps in the `catch` of `durable.Stopped.Cancelled` are ordinary steps. They can wait and retry, over several deliveries. If a cleanup step waits, the next delivery raises the recorded cancellation again at the same step, and continues with the cleanup.
+If a cleanup step suspends, such as on a delay or a retry, the next delivery replays the recorded cancellation at the cancelled step, re-enters the `catch`, and resumes from the unfinished cleanup step.
 
-Follow these rules:
+### Writing a cleanup that always runs
 
-- **Catch the cancellation around the whole work.** A `catch` that handles other failures passes a cancellation on through `_ => ?`. If the cancellation arrives during the cleanup after another failure, that cleanup doesn't finish.
-- **Don't rely on the result of the cancelled step.** A worker can die after it held the seats, but before Durable recorded the step. If the cancellation arrives then, the workflow doesn't know whether the seats are held. `Venue.release` therefore takes the ID of the booking, and does nothing if there are no seats to give back.
+**Catch the cancellation around the whole work.** The cancellation can arrive at any step. `hold_seats` therefore has a separate function for the work, and catches the cancellation around it. A `catch` that handles only other failures passes the cancellation on through `_ => ?`, without cleanup.
 
-The compiler can't check these rules, but the [checker](./testing.md) can. It cancels the execution before every step and after every crash. The rule of this test is that a cancelled booking never keeps its seats:
+**Do not rely on the result of the cancelled step.** The worker can die after it held the seats, but before Durable recorded the step. If the cancellation arrives then, the workflow does not know that the seats are held. `Venue.release` therefore takes the booking ID, and does nothing if there are no seats to give back.
+
+The compiler cannot check these rules, but the [checker](./testing.md) can. It cancels the execution before every step and after every crash. The rule of this test is that a cancelled booking never keeps its seats:
 
 ```blood [cancellation_tests.blood]
 test "a cancelled booking gives its seats back" {
-    provide { durable.Checker, durable.CheckedStores, Customer, Venue.Checked } {
-        durable.check(.{}, { => hold_seats.run("42", 2) }, { path, end =>
+    provide { durable.Checker, durable.CheckedStores, Customer, Venue.Checked, durable.Children.Checked } {
+        durable.check(.{}, { => hold_seats.run("42", ["A1", "A2"]) }, { path, end =>
             if end is .Cancelled && Venue.hold_count(path) > 0 && Venue.release_count(path) == 0 {
                 .Some("kept the seats")
             } else {
@@ -130,52 +130,57 @@ test "a cancelled booking gives its seats back" {
 }
 ```
 
-The example on the TypeScript page catches the cancellation only around the wait. If a worker dies between the hold and the wait, and the booking is then cancelled, that workflow keeps the seats.
-
 ## Terminal outcomes
 
-What the workflow does with the cancellation decides how the execution ends:
+The execution's terminal status depends on what workflow code does with `durable.WorkflowCancelled`:
 
-| Workflow | Status |
+| Workflow behavior | Terminal status |
 | :--- | :--- |
-| Raises `durable.Stopped.Cancelled` again, or doesn't catch it | `.Cancelled` |
+| Raises it again or does not catch it | `.Cancelled` |
 | Catches it and returns | `.Completed` |
 | Raises another failure | `.Failed` |
 
-A caller that waits for the result gets `durable.NoResult.Cancelled`, with the reason and the source. A parent that joins the execution gets `durable.JoinError.Cancelled`.
+Raising `durable.WorkflowCancelled` without a recorded cancellation request fails the execution with status `.Failed`.
+
+External callers observe a cancelled execution differently depending on the method:
+
+- **`durable.wait`** – Returns the execution with the outcome `.Cancelled`, which has the reason and the source
+- **`f.result`** – Raises `durable.NoResult.Cancelled` with the reason and the source
+- **Child joins and calls** – Raise `durable.ChildError` with the code `.Cancelled`, carrying the reason and source
 
 ## Child workflow propagation
 
-A cancellation of a parent also cancels all of its children that haven't ended, and their children. They get the same reason, and `source` is the execution where the cancellation began.
+Requesting cancellation on a parent execution propagates the request recursively to every non-terminal descendant started by `start` or `call` in one atomic write. Each descendant inherits the parent's first reason, the forced flag, and `source` pointing to the root execution ID.
 
-A detached child goes on. Here, the customer gets a receipt also if the booking is cancelled:
+To allow a child workflow to outlive its parent – such as sending a confirmation receipt after an order is cancelled – start it `as_detached()`:
 
 ```blood [reminders.blood]
-/// Starts a child that goes on if the booking is cancelled.
-@derive(durable.Workflow)
-pub fn hold_seats_with_receipt(
-    booking_id: str,
-) needs { durable.Step, durable.Children } fails { durable.Stopped } {
-    let _ = send_receipt.start_detached(booking_id)?
-    durable.Step.delay(DAY)?
-}
+let _ = send_receipt.start("start-receipt", send_receipt.child(booking_id).as_detached())?
 ```
 
-These children aren't cancelled with their parent:
+These children do not receive propagated cancellation requests:
 
-- **Detached children**
-- **Children that have ended**
-- **Children that the cleanup starts**, after the parent has received the cancellation
+- **Detached children** – Started with `as_detached()`
+- **Terminal children** – Already in a completed, failed, or cancelled state
+- **Cleanup children** – Started by the cleanup after cancellation was delivered
 
-## In branches
+If an in-flight delivery starts a non-detached child after `cancel` was requested on the parent (before delivery of the request), that child inherits the parent's pending cancellation request when created.
 
-If a workflow is cancelled in a [combinator]{term}, every branch that isn't finished receives `durable.Stopped.Cancelled` at its next step, and can clean up. When all branches have ended, the combinator raises `durable.Stopped.Cancelled`. See [Concurrent Steps](./concurrent-steps.md#cancellation) and [Step Graphs](./step-graphs.md#cancellation).
+## Inside combinators
 
-If the combinator had recorded its decision before the cancellation, it replays as usual. The step after it receives the cancellation.
+When cancellation arrives while execution is suspended inside a [combinator](./concurrent-steps.md), every unfinished branch receives `durable.WorkflowCancelled` at its own next unfinished step.
+
+Unlike losing branches in a race or siblings after a failure, cancelled branches run their cleanup steps across deliveries, including any that suspend. Once every branch finishes, the enclosing [combinator]{term} raises `durable.WorkflowCancelled` even if a branch caught it and returned a value.
+
+In a step graph, each node is a branch. A node that is still waiting for a dependency when the cancellation is delivered does not start (see [Step Graphs](./step-graphs.md#cancellation)).
+
+A pending cancellation request takes precedence over an unrecorded combinator decision. If one branch of a race returned while another was waiting and cancellation arrives before the race records a winner, all unfinished branches receive the cancellation.
+
+A combinator whose decision was already recorded before cancellation replays normally, and cancellation lands at the next unfinished step after it.
 
 ## Forced cancellation
 
-Use `force: true` if the cleanup doesn't finish, or if the execution has to end at once:
+When cleanup steps are stuck or immediate termination is required, pass `force: true`:
 
 ```blood [cancel_booking.blood]
 pub fn abort_booking(booking_id: str) -> Option<durable.Execution> needs { durable.Executions } fails { durable.ExecutionPruned, durable.Infrastructure } {
@@ -183,21 +188,19 @@ pub fn abort_booking(booking_id: str) -> Option<durable.Execution> needs { durab
 }
 ```
 
-A forced cancellation does the following in one transaction:
+A forced cancellation performs these actions in one atomic operation:
 
-1. It sets the status to `.Cancelled`.
-2. It removes everything that the execution waits for.
-3. It takes the lease away, so a delivery that is running can't record anything else.
-4. It wakes the executions that wait for this one.
+1. Sets the execution's status and outcome to cancelled
+2. Deletes all pending store, effect, and join [waiters]{term} of the execution
+3. Fences out any in-flight delivery so it cannot record further steps or outcomes
+4. Wakes any parent or peer executions waiting on it via `join` or `call`
 
-No cleanup runs, and the children that aren't detached are forced to end too.
+No workflow cleanup code runs, and `delivered_at` remains `.None`. Forced cancellation propagates to all non-terminal, non-detached descendants.
 
-The checker doesn't try a forced cancellation, because no workflow code runs after it.
-
-## Repeated requests
+## Repeated cancel calls
 
 | Request | Behavior |
 | :--- | :--- |
-| Graceful after graceful | Changes nothing, and keeps the first reason |
-| Forced after graceful | Ends the execution, and keeps the first reason |
-| Any request after the end | Changes nothing |
+| Graceful cancel after graceful cancel | Changes nothing and keeps the first `reason` |
+| Forced cancel after graceful cancel | Ends the execution immediately while keeping the first `reason` |
+| Any cancel on a terminal execution | Changes nothing and returns the execution |
