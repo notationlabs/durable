@@ -1,8 +1,8 @@
 namespace durable_conformance
 
 /// Uses a storage from several tasks at the same moment, which the cases of a `Suite`
-/// don't do. They all trigger the same executions, share out the
-/// deliveries, and then prune what has ended.
+/// don't do. They all trigger the same executions, share out the deliveries, and then
+/// prune what has ended.
 ///
 /// ```blood
 /// let contest = durable_conformance.Contest.new(4)
