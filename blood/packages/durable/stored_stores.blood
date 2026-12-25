@@ -204,6 +204,9 @@ priv fn delete_store(tx: sql.Tx, key: StoreKey, found: StoreRow, now: u64) needs
 }
 
 priv fn write_store(key: StoreKey, seen: StoredState, change: StoreChange) -> bool needs { sql.Db, Clock } fails { Infrastructure } {
+    if change is .Replace { state } && problem_in(state) is .Some(why) {
+        fail Infrastructure { message: "${state_name(key)} is not a durable value: $why" }
+    }
     try { sql.tx_write { tx => change_store(tx, key, seen, change, Clock.now())? }? } catch { e => fail storage_failed(e) }
 }
 

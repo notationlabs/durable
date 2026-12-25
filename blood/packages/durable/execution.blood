@@ -225,7 +225,7 @@ pub fn ExecutionState.next_claim_at(e: ExecutionState) -> Option<u64> {
     let due = earliest(e.due_at, e.claimed_due_at) ?? return .None
     if e.lease_expires_at is .Some(at) {
         // Once the lease expires, the delivery counts as unacknowledged.
-        return .Some(std.num.max(due, at + redelivery_delay(e.unacknowledged + 1)))
+        return .Some(std.num.max(due, ms_after(at, redelivery_delay(e.unacknowledged + 1))))
     }
     .Some(std.num.max(due, e.redeliver_at ?? 0))
 }
@@ -263,9 +263,9 @@ pub fn ExecutionState.claim(mut e: ExecutionState, now: u64, duration: u64, max_
     e.claimed_due_at = earliest(e.due_at, e.claimed_due_at)
     e.due_at = .None
     e.lease_token += 1
-    e.lease_expires_at = .Some(now + duration)
+    e.lease_expires_at = .Some(ms_after(now, duration))
     e.redeliver_at = .None
-    .Leased(Lease { execution_id: e.execution_id.clone(), token: e.lease_token, expires_at: now + duration })
+    .Leased(Lease { execution_id: e.execution_id.clone(), token: e.lease_token, expires_at: ms_after(now, duration) })
 }
 
 /// The failure of an execution that reached the delivery limit. No workflow code
@@ -289,8 +289,8 @@ pub fn ExecutionState.renew(mut e: ExecutionState, lease: Lease, now: u64, durat
     if !e.is_held_by(lease) {
         fail LeaseLost {}
     }
-    e.lease_expires_at = .Some(now + duration)
-    Lease { execution_id: lease.execution_id.clone(), token: lease.token, expires_at: now + duration }
+    e.lease_expires_at = .Some(ms_after(now, duration))
+    Lease { execution_id: lease.execution_id.clone(), token: lease.token, expires_at: ms_after(now, duration) }
 }
 
 /// Ends a delivery without an outcome. The next one waits for the redelivery
@@ -303,7 +303,7 @@ pub fn ExecutionState.release(mut e: ExecutionState, lease: Lease, now: u64) fai
     e.claimed_due_at = .None
     e.lease_expires_at = .None
     e.unacknowledged += 1
-    e.redeliver_at = .Some(now + redelivery_delay(e.unacknowledged))
+    e.redeliver_at = .Some(ms_after(now, redelivery_delay(e.unacknowledged)))
 }
 
 /// Records how a delivery ended, and ends its lease.
@@ -335,6 +335,7 @@ pub fn ExecutionState.acknowledge(mut e: ExecutionState, lease: Lease, outcome: 
         } else {
             .Failed(Thrown.new("Error", "Workflow reported cancelled, but no cancellation was requested"))
         },
+        .Completed(result) => if invalid_result(result) is .Some(error) { .Failed(error.clone()) } else { outcome.clone() },
         _ => outcome.clone(),
     }
     e.status = match ended {

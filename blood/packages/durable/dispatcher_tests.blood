@@ -48,7 +48,7 @@ priv fn delivered(script: std.sync.Shared<std.sync.Mutex<Script>>) -> Vec<str> {
 test "what is due is delivered once, in order" {
     let script = std.sync.Shared.new_mutex<Script>(Script {})
     defer std.sync.Shared.release_mutex(move script)
-    provide { std.sys.Clock.Fixed, std.Log.Null, durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored, Router.Scripted(script) } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, std.Log.Null, durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored, Router.Scripted(script) } {
         trigger_all(["a", "b"])?
         assert dispatch_due(.{})? == 2
         assert dispatch_due(.{})? == 0
@@ -60,7 +60,7 @@ test "what is due is delivered once, in order" {
 test "a delivery that ends with an error is made again after the delay" {
     let script = std.sync.Shared.new_mutex<Script>(Script { errors: 1 })
     defer std.sync.Shared.release_mutex(move script)
-    provide { std.sys.Clock.Fixed, std.Log.Null, durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored, Router.Scripted(script) } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, std.Log.Null, durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored, Router.Scripted(script) } {
         trigger_all(["a"])?
         assert dispatch_due(.{})? == 1
         assert (Executions.poll("a")? ?? fail Infrastructure { message: "gone" }).status == .Admitted
@@ -75,7 +75,7 @@ test "a delivery that ends with an error is made again after the delay" {
 test "an execution of a workflow that the worker doesn't have fails" {
     let script = std.sync.Shared.new_mutex<Script>(Script {})
     defer std.sync.Shared.release_mutex(move script)
-    provide { std.sys.Clock.Fixed, std.Log.Null, durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored, Router.Scripted(script) } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, std.Log.Null, durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored, Router.Scripted(script) } {
         let _ = Executions.trigger(Trigger { workflow_id: "unknown", execution_id: .Some("a") })?
         assert dispatch_due(.{})? == 1
         assert (Executions.poll("a")? ?? fail Infrastructure { message: "gone" }).status == .Failed
@@ -159,5 +159,31 @@ test "a dispatcher runs its deliveries at the same time" {
 test "a delivery that takes longer than its lease keeps it" {
     provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, Shutdown.Never } {
         assert dispatch_all(["slow"], .{ concurrency: 2, lease_ms: 2_000, renew_ms: .Some(300) }, Script { slow_ms: 5_000 })? == ["slow"]
+    }
+}
+
+/// Runs for three leases. Its result is how many executions another worker could claim then.
+priv layer Router.Slow: Router needs { Leases, std.sys.Clock } {
+    fn deliver(_delivery: Delivery) -> RunOutcome fails { LeaseLost, Infrastructure } {
+        std.sys.Clock.sleep(std.time.millis(1_800))
+        let claimed = Leases.claim_due(ClaimRequest { limit: 5 })?
+        .Completed("${claimed.deliveries.len()}")
+    }
+}
+
+test "dispatch_due keeps the lease of a delivery that takes longer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, durable_sqlite.Memory, Clock.System, Stored, Router.Slow } {
+        trigger_all(["a"])?
+        assert dispatch_due(.{ lease_ms: 600 })? == 1
+        assert (Executions.poll("a")? ?? fail Infrastructure { message: "gone" }).outcome == .Some(.Completed("0"))
+    }
+}
+
+test "the largest options don't end the process" {
+    let most = std.u64.MAX
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, Shutdown.Never } {
+        let options = DispatcherOptions { concurrency: 2, poll_ms: 5, lease_ms: most, renew_ms: .Some(most - 1), stop_ms: most, prune_ms: most, retain: .Some(Retention {}) }
+        assert dispatch_all(["a", "b"], options, Script {})?.len() == 2
+        assert nanos_of(most) == std.i64.MAX.to_u64()
     }
 }

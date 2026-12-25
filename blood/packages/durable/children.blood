@@ -303,6 +303,9 @@ priv fn start_target(step: OpenStep, child: ChildRequest) -> Result<str, ChildEr
     if child.workflow_id.is_empty() {
         return .Err(ChildError { code: .InvalidStart, message: "workflowId must be a non-empty string" })
     }
+    if problem_in(child.params) is .Some(why) {
+        return .Err(ChildError { code: .InvalidStart, message: "params: $why" })
+    }
     let lease = Step.prepare(step, false, "")?.lease
     let (started, problem): (Option<Started>, Option<Ending>) = try { (.Some(Children.start(lease, step.key, child)?), .None) } catch {
         LeaseLost {} => (.None, .Some(.Lost)),

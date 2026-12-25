@@ -159,6 +159,9 @@ pub struct ExecutionPage {
     pub executions: Vec<Execution>
     /// Set when there are more.
     pub cursor: Option<str>
+    /// The IDs of executions that belong on the page, but whose rows can't be read. It is
+    /// empty if the page was read over HTTP, because the routes leave it out.
+    pub unreadable: Vec<str> = []
 }
 
 @derive(Eq)
@@ -236,6 +239,9 @@ pub struct Claimed {
     /// What to deliver. The execution that was due first is first.
     pub deliveries: Vec<Delivery>
     pub exhausted: Vec<Exhausted>
+    /// The IDs of executions that are due, but whose rows can't be read. They stay as they
+    /// are, and don't count towards the limit.
+    pub unreadable: Vec<str> = []
 }
 
 pub shareable service Leases {

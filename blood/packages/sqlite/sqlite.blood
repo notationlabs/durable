@@ -127,7 +127,7 @@ priv fn close_conn(move conn: Conn) needs { std.sys.Fs } {
 /// the last to close it.
 priv fn open_database(path: Option<str>, busy_ms: u64) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let .Some(file) = path else { return bsqlite.Database.open_memory_rw()? }
-    let give_up_at = std.sys.Clock.now() + busy_ms * 1_000_000
+    let give_up_at = std.sys.Clock.now() + durable.nanos_of(busy_ms)
     loop {
         match move (try open_file(file, busy_ms)) {
             .Ok(db) => return move db,
@@ -173,7 +173,7 @@ priv fn put_again<T: ?Discard + std.Portable>(ch: std.sync.Channel<T>, move refu
 /// Takes the connection for a statement or a transaction, and opens another if
 /// a fault closed it. A database in memory is lost with its connection.
 priv fn take_idle(pool: Pool) -> Conn needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
-    let slot = match move std.sync.Channel.recv_timeout(pool.idle, pool.busy_ms * 1_000_000) {
+    let slot = match move std.sync.Channel.recv_timeout(pool.idle, durable.nanos_of(pool.busy_ms)) {
         .Ok(slot) => move slot,
         .Err(_) => fail .Busy,
     }

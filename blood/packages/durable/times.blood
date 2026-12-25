@@ -1,0 +1,45 @@
+namespace durable
+
+// Times and intervals are whole milliseconds here, and can have a fraction in TypeScript. A
+// fraction is rounded up, so that something is never due, or over, too early. With a clock
+// that has whole milliseconds, a comparison has the same result as before the rounding.
+
+/// The latest time and the longest interval. It is the largest integer that TypeScript reads
+/// back exactly.
+priv const LAST_MS: u64 = MAX_SAFE
+
+/// Whole milliseconds for a number of TypeScript. A value that is out of range becomes the
+/// nearest that is in range.
+pub fn whole_ms(ms: f64) -> u64 {
+    // `max` and `min` give the other number for a NaN.
+    std.f64.ceil(std.f64.min(std.f64.max(ms, 0.0), LAST_MS.to_f64())).to_u64()
+}
+
+/// The time `ms` after `now`, or the latest time.
+priv fn ms_after(now: u64, ms: u64) -> u64 {
+    std.num.min(std.u64.saturating_add(now, ms), LAST_MS)
+}
+
+/// For the functions of `std` that take nanoseconds. A time that doesn't fit becomes the
+/// longest, which is about 292 years.
+pub fn nanos_of(ms: u64) -> u64 {
+    std.num.min(std.u64.saturating_mul(ms, 1_000_000), std.i64.MAX.to_u64())
+}
+
+/// A time in a column. TypeScript stores a `REAL` for a time with a fraction.
+@derive(Copy)
+priv struct StoredMs { ms: u64 }
+
+impl sql.FromVal for StoredMs {
+    fn from_val(v: sql.Val) -> StoredMs fails { sql.Error } {
+        match v {
+            .Int(ms) => StoredMs { ms: std.num.min(std.num.max(ms, 0).to_u64(), LAST_MS) },
+            .Real(ms) => StoredMs { ms: whole_ms(ms) },
+            _ => fail sql.Error.Decode,
+        }
+    }
+}
+
+priv fn stored_ms(column: Option<StoredMs>) -> Option<u64> {
+    if column is .Some(c) { .Some(c.ms) } else { .None }
+}

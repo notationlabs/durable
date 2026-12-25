@@ -25,7 +25,7 @@ priv bundle Runtime = {
     withdraw.Route,
 }
 
-priv fn run(trigger: durable.Trigger) -> durable.RunOutcome needs { durable.Executions, durable.Leases, durable.Router, std.Log } fails { durable.TriggerError, durable.ExecutionPruned, durable.Infrastructure } {
+priv fn run(trigger: durable.Trigger) -> durable.RunOutcome needs { durable.Executions, durable.Leases, durable.Router, std.tasks.Tasks, std.Log } fails { durable.TriggerError, durable.ExecutionPruned, durable.Infrastructure } {
     let ack = durable.Executions.trigger(trigger)?
     let _ = durable.dispatch_due(.{})?
     let execution = durable.Executions.poll(ack.execution_id)? ?? fail durable.Infrastructure { message: "gone" }

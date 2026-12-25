@@ -114,13 +114,16 @@ pub shareable service Step {
     fn patched(id: str) -> bool fails { Stopped }
     /// The cancellation, once the workflow has received it.
     fn cancellation() -> Option<Cancellation>
+    /// The cancellation, also if the workflow hasn't received it yet.
+    fn requested_cancellation() -> Option<Cancellation>
     /// The step whose block is running.
     fn open_key() -> Option<str>
     /// Whether steps of an earlier delivery are recorded.
     fn has_records() -> bool
     /// Ends the delivery. `raised` is the failure of the workflow.
     fn finish(raised: Option<Thrown>) -> Ending
-    /// Records what the workflow returned, after `finish`.
+    /// Records what the workflow returned, after `finish`. A value that a record can't have is
+    /// recorded as an error.
     fn store_result(value: str) -> Ending
 
     // For the functions in branches.blood. Each `open_branches` is followed by
@@ -676,6 +679,10 @@ pub layer Step.Live: Step needs { Heap, Clock } {
         }
     }
 
+    fn requested_cancellation() -> Option<Cancellation> {
+        std.sync.Shared.with_mutex(state) { mut r => r.delivery.cancellation.clone() }
+    }
+
     fn open_key() -> Option<str> {
         std.sync.Shared.with_mutex(state) { mut r =>
             r.focus()
@@ -706,7 +713,8 @@ pub layer Step.Live: Step needs { Heap, Clock } {
         if is_stored {
             return .Ran
         }
-        let record = StepRecord { key: RESULT_KEY, kind: .Some("result"), attempt: 0, done: true, response: workflow_response(value) }
+        let response = if invalid_result(value) is .Some(error) { error_response(error.encode(), .None, .None) } else { workflow_response(value) }
+        let record = StepRecord { key: RESULT_KEY, kind: .Some("result"), attempt: 0, done: true, response }
         let written = try write_record(state, record, [])
         if written.is_ok() { .Ran } else { std.sync.Shared.with_mutex(state) { mut r =>
             r.focus()
