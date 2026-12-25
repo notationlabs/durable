@@ -366,6 +366,14 @@ const router = createWorkflowRouter({
     }
     return who;
   }),
+  sharesBranches: workflow(async function* (step: any): AsyncGenerator<any, any, any> {
+    const parts = yield* step.all("both", [0, 1, 2].map(async function* (n): AsyncGenerator<any, any, any> {
+      const before = yield* step.run(`before-${n}`, () => "t");
+      yield* step.race(`race-${n}`, [step.delay(`pause-${n}`, 10 + 5 * n), step.delay(`never-${n}`, 1_000_000)]);
+      return before + (yield* step.run(`after-${n}`, () => "t"));
+    }));
+    return parts.join("");
+  }),
 } as any);
 
 function blood(...args: string[]) {
@@ -518,14 +526,14 @@ async function compareAll(name: string, workflowId: string, more: Pick<Plan, "ca
 }
 
 /** A worker of each language works on the same file at the same time. */
-async function shareFile() {
+async function shareFile(workflowId: string) {
   const dir = mkdtempSync(join(tmpdir(), "durable-interop-"));
   const path = join(dir, "x.db");
   const count = 40;
   const db = createSqliteDb({ path });
   const runtime = new SqliteRuntime(db);
   const sdk = createLocalSdk<any>(runtime as unknown as Runtime);
-  for (let i = 0; i < count; i++) await sdk.trigger({ workflowId: "shares", executionId: `x${i}` } as any);
+  for (let i = 0; i < count; i++) await sdk.trigger({ workflowId, executionId: `x${i}` } as any);
   const worker = spawn(binary!, ["work", path, "15000"], { stdio: ["ignore", "ignore", "inherit"] });
   const exited = new Promise<number | null>((resolve) => worker.on("exit", resolve));
   const rows = () => db.query<any>("SELECT status, outcome FROM executions").all() as any[];
@@ -545,7 +553,7 @@ async function shareFile() {
   const mixed = results.filter((who) => who.includes("t") && who.includes("b")).length;
   const ok = results.every((who) => /^[tb]{6}$/.test(who)) && Number(steps) === count * 6 && intact === "ok" && mixed > 0;
   if (!ok) failures++;
-  console.log(`${ok ? "ok" : "FAIL"} two workers at once: ${count} executions, ${mixed} of them run by both languages, ${steps} steps, integrity ${intact}`);
+  console.log(`${ok ? "ok" : "FAIL"} two workers at once, ${workflowId}: ${count} executions, ${mixed} of them run by both languages, ${steps} steps, integrity ${intact}`);
   if (!ok) console.log(results.join(" "));
 }
 
@@ -554,6 +562,9 @@ for (const workflowId of ["placeOrder", "failsLate", "exhausts", "checks", "reje
 }
 if (!only || only === "dies") {
   for (const n of [0, 3, 8]) await compareAll(`placeOrder, whose worker dies in delivery ${n}`, "placeOrder", { dies: n });
+  for (const workflowId of ["checks", "rejects"]) {
+    for (const n of [0, 3, 6]) await compareAll(`${workflowId}, whose worker dies in delivery ${n}`, workflowId, { dies: n });
+  }
 }
 if (!only || only === "cancels") {
   for (let n = 0; n < 4; n++) await compareAll(`cancels before delivery ${n}`, "cancels", { cancelBefore: n });
@@ -572,6 +583,8 @@ if (!only || only === "changesBranches") {
     for (const before of [3, 6, 9, 11]) await compareAll(`${to || "same code"} before delivery ${before}`, "changesBranches", { change: { before, to } });
   }
 }
-if (!only || only === "shares") await shareFile();
+for (const workflowId of ["shares", "sharesBranches"]) {
+  if (!only || only === workflowId) await shareFile(workflowId);
+}
 console.log(`${runs} runs compared, ${failures} different`);
 process.exit(failures === 0 ? 0 : 1);

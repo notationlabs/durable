@@ -24,7 +24,7 @@ pub fn main() -> u8 {
     }
 }
 
-fn work(path: str, ms: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { durable.Infrastructure } {
+fn work(path: str, ms: i64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { durable.Infrastructure } {
     provide {
         durable_sqlite.File(path, .{}),
         durable.Clock.System,
@@ -33,7 +33,9 @@ fn work(path: str, ms: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, s
         durable.Step.Live,
         durable.Step.HandsOver,
         durable.Router.Empty,
+        durable.Branches.Live,
         shares.Route,
+        shares_branches.Route,
     } {
         for _ in 0..ms / 2 {
             let _ = durable.dispatch_due(.{ concurrency: 1 })?
