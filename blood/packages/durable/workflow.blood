@@ -74,6 +74,9 @@ pub fn end_cancelled<R>() -> End<R> { .Cancelled }
 /// reason it refuses the services of Durable that are for code outside a workflow. The
 /// services of the app belong in the block of a step. The compiler can't see where they are
 /// called, but `durable.check` reports a call outside a block.
+///
+/// If the workflow needs `durable.Branches`, `<fn>.deliver` also needs `std.tasks.Tasks`,
+/// and the services of the workflow have to be `shareable`.
 @deriver(
     derive_workflow,
     attrs: WorkflowAttrs,
@@ -86,6 +89,7 @@ pub fn end_cancelled<R>() -> End<R> { .Cancelled }
         "fn {T}.trigger",
         "fn {T}.trigger_and_wait",
         "layer {T}.Route",
+        "layer {T}.Turns",
     ],
     uses: [
         End,
@@ -124,6 +128,9 @@ pub fn end_cancelled<R>() -> End<R> { .Cancelled }
         Router,
         is_for,
         and_workflow,
+        Turns,
+        no_turns,
+        drive,
         Trigger,
         trigger_of,
         Executions,
@@ -279,6 +286,30 @@ priv fn workflow_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
     add_endings(s, mut b, mut arms, sig, shape, left)?
     finished = caught(mut b, finished, arms)
     let started = generic_call(s, mut b, "durable.start", [], [delivery, version])?
+    // The threads of a workflow with branches run it through the layer `Turns`.
+    let has_branches = sig.needs.any { need => std.meta.def_info(s, need).path == "durable.Branches" }
+    let turns_service = std.meta.declared_use(s, "durable.Turns")?
+    let turns = std.meta.Item.Layer {
+        name: "${info.name}.Turns",
+        params: [],
+        needs: if has_branches { needs.clone() } else { [] },
+        ops: [std.meta.ImplFn {
+            name: "run",
+            overflow: .Default,
+            body: if has_branches { finished } else { generic_call(s, mut b, "durable.no_turns", [], [delivery])? },
+        }],
+        target: .Some(turns_service),
+    }
+    let deliver_needs = needs.clone()
+    if has_branches {
+        deliver_needs.push(std.meta.named_ty(mut b, std.meta.declared_use(s, "std.tasks.Tasks")?))
+        let driven = generic_call(s, mut b, "durable.drive", [], [delivery])?
+        let layer = std.meta.push_expr(mut b, .Def { target: std.meta.emitted_def(TURNS_ITEM) })
+        finished = std.meta.push_expr(mut b, .ProvideItems {
+            items: [std.meta.ProvideItem.Wiring { item: std.meta.read_arg(layer) }],
+            body: driven,
+        })
+    }
     let concluded = propagate(mut b, generic_call(s, mut b, "durable.conclude", [], [finished])?)
     let deliver = std.meta.block_tail(mut b, [started], concluded)
 
@@ -307,10 +338,11 @@ priv fn workflow_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
     let borrowed: Vec<std.meta.ParamSig> = [read_param(p.name, p.ty) for p in sig.params]
     let trigger_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.Trigger")?)
     let owned_id = generic_call(s, mut b, "durable.own", [], [id])?
-    let route = route(s, mut b, info.name, id, needs)?
+    let route = route(s, mut b, info.name, id, deliver_needs)?
     std.meta.items(b, [
-        // `route` calls it by its place in this list.
-        function("${info.name}.deliver", [read_param("delivery", delivery_ty)], outcome_ty, needs, deliver),
+        // Other items use these two by their places in this list.
+        turns,
+        function("${info.name}.deliver", [read_param("delivery", delivery_ty)], outcome_ty, deliver_needs, deliver),
         function("${info.name}.run", taken, end_ty, run_needs, run),
         function("${info.name}.params", borrowed, str_ty, [], object),
         function("${info.name}.result", [read_param("outcome", outcome_ty)], ret, [], result),
@@ -321,8 +353,9 @@ priv fn workflow_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
     ])
 }
 
-/// Where `workflow_items` puts the function `<fn>.deliver`.
-priv const DELIVER_ITEM: u64 = 0
+/// Where `workflow_items` puts the layer `<fn>.Turns` and the function `<fn>.deliver`.
+priv const TURNS_ITEM: u64 = 0
+priv const DELIVER_ITEM: u64 = 1
 
 priv fn function(name: str, params: Vec<std.meta.ParamSig>, ret: std.meta.Ty, needs: Vec<std.meta.Ty>, body: std.meta.Expr) -> std.meta.Item {
     .Fn { name: name.clone(), params: params.clone(), return_type: ret, needs: needs.clone(), overflow: .Default, body }

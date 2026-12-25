@@ -348,6 +348,15 @@ pub fn write_step(tx: sql.Tx, lease: Lease, record: StepRecord, workflow_version
     record.clone()
 }
 
+/// Like `write_step`, for a decision that ends the steps `held`. It removes what they wait for.
+pub fn write_decision(tx: sql.Tx, lease: Lease, record: StepRecord, workflow_version: u64, held: Vec<str>) -> StepRecord needs { sql.Db } fails { LeaseLost, sql.Error } {
+    let stored = write_step(tx, lease, record, workflow_version)?
+    if stored == record {
+        for key in held { remove_waiters(tx, lease.execution_id, .Some(key.clone()))? }
+    }
+    stored
+}
+
 @derive(sql.Row)
 priv struct WaiterRow {
     step_key: str

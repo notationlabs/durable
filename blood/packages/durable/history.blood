@@ -53,6 +53,10 @@ pub layer History.Store(move history: std.sync.Shared<std.sync.Mutex<History>>):
         std.sync.Shared.with_mutex(history) { mut h => h.write(record, workflow_version)? }
     }
 
+    fn write_decision(_lease: Lease, record: StepRecord, workflow_version: u64, _held: Vec<str>) -> StepRecord fails { LeaseLost, Infrastructure } {
+        std.sync.Shared.with_mutex(history) { mut h => h.write(record, workflow_version)? }
+    }
+
     fn write_cancellation(_lease: Lease, records: Vec<StepRecord>, workflow_version: u64) -> Vec<StepRecord> fails { LeaseLost, Infrastructure } {
         std.sync.Shared.with_mutex(history) { mut h => [h.write(record, workflow_version)? for record in records] }
     }

@@ -167,6 +167,10 @@ pub layer Checker.Trial: Heap, Clock, Explorer, Trials {
         std.sync.Shared.with_mutex(trial) { mut t => t.write(record, workflow_version)? }
     }
 
+    fn write_decision(_lease: Lease, record: StepRecord, workflow_version: u64, _held: Vec<str>) -> StepRecord fails { LeaseLost, Infrastructure } {
+        std.sync.Shared.with_mutex(trial) { mut t => t.write(record, workflow_version)? }
+    }
+
     fn write_cancellation(_lease: Lease, records: Vec<StepRecord>, workflow_version: u64) -> Vec<StepRecord> fails { LeaseLost, Infrastructure } {
         std.sync.Shared.with_mutex(trial) { mut t =>
             for record in records { let _ = t.write(record, workflow_version)? }
