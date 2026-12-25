@@ -4,7 +4,8 @@
 //     bun docs/check.ts refused      also that the wrong examples don't compile
 //     bun docs/check.ts quickstart   also that the quickstart prints what its page says
 //
-// `blood test` compiles and tests the code itself.
+// `blood test` compiles and tests the code itself. Blocks in TypeScript and JSON with comments
+// are checked if a file with the name in their title exists.
 //
 // The title of a code block is the name of a file. A block has to be in that file, with
 // any indentation. A line with only `// ...` stands for lines that are left out. The file
@@ -75,7 +76,8 @@ function checkPage(page: string) {
     const [, language, label, code] = match;
     // Two tabs with the same file have titles such as `account.blood (types)`.
     const title = label?.replace(/ \(.+\)$/, "");
-    if (language !== "blood" && !(language === "text" && /\.(blood|txt)$/.test(title ?? ""))) continue;
+    const isOfWorker = (language === "ts" || language === "jsonc") && title && dirs.some((dir) => existsSync(join(dir, title)));
+    if (language !== "blood" && !isOfWorker && !(language === "text" && /\.(blood|txt)$/.test(title ?? ""))) continue;
     blocks++;
     const line = text.slice(0, match.index).split("\n").length;
     const file = title && dirs.map((dir) => join(dir, title)).find((path) => existsSync(path));

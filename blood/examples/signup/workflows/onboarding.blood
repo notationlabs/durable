@@ -1,0 +1,19 @@
+namespace signup
+
+@derive(Eq, durable.Failure, durable.Sample)
+pub struct EmailFailed {
+    pub message: str
+    pub retry: durable.Retry = durable.Retry { max_attempts: 5, interval_ms: 60_000 }
+}
+
+@derive(durable.Activity)
+pub service Email {
+    fn send(to: str, subject: str) fails { EmailFailed }
+}
+
+@derive(durable.Workflow)
+pub fn onboarding(email: str) needs { Email, durable.Step } fails { EmailFailed, durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.try_run_unit("send-welcome", EmailFailed.raise) { try Email.send(email, "Welcome") }?
+    durable.Step.delay("wait", 3_000)?
+    durable.Step.try_run_unit("send-tips", EmailFailed.raise) { try Email.send(email, "Three tips") }?
+}

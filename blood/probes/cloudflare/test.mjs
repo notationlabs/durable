@@ -1,0 +1,79 @@
+// Runs workflows in Blood in workerd, the runtime of Cloudflare Workers. It is a real build
+// with the sources of the TypeScript packages. From this directory:
+//
+//   npm ci && npm test
+//   npm test interop|state|dispatched [PATTERN OF A NAME]
+//   npm test remote
+//
+// `interop` and `state` are the comparisons of ../interop with Blood as WebAssembly, on the
+// SQLite of a Durable Object. `dispatched` uses the real `DispatcherObject`.
+// `remote` connects the native program of ../remote to a `RuntimeObject`.
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { bundle, here, start } from "./build.mjs";
+import { run } from "./dispatched.mjs";
+
+const [suite, only] = process.argv.slice(2);
+
+function build(...args) {
+  const { status } = spawnSync("blood", ["build", ...args], { cwd: join(here, "../.."), stdio: "inherit" });
+  if (status !== 0) process.exit(1);
+}
+
+/** Runs without blocking, because the Worker runs in the meantime. */
+async function connect() {
+  const program = join(tmpdir(), "durable-remote-probe");
+  build("remote_probe.main", "-o", program);
+  const mf = start({
+    workers: [
+      {
+        name: "state",
+        modules: await bundle("remote.ts", {}),
+        durableObjects: { STATE: { className: "State", useSQLite: true } },
+        bindings: { TOKEN: "secret" },
+      },
+    ],
+  });
+  try {
+    const { host } = await mf.ready;
+    const child = spawn(program, [`ws://${host}/shop?protocol=1`, "secret"], { stdio: "inherit" });
+    const [status] = await once(child, "exit");
+    return status === 0 ? 0 : 1;
+  } finally {
+    await mf.dispose();
+  }
+}
+
+if (suite === "remote") process.exit(await connect());
+
+build("cloudflare_probe", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o", join(here, "probe.wasm"));
+
+async function compare(name) {
+  const mf = start({
+    workers: [
+      {
+        name: "compare",
+        modules: await bundle("compare.ts", { "probe.wasm": join(here, "probe.wasm") }),
+        durableObjects: { COMPARE: { className: "Compare", useSQLite: true } },
+      },
+    ],
+  });
+  try {
+    const query = only ? `?only=${encodeURIComponent(only)}` : "";
+    const response = await mf.dispatchFetch(`http://compare/${name}${query}`);
+    if (!response.ok) throw new Error(await response.text());
+    return (await response.json()).failures;
+  } finally {
+    await mf.dispose();
+  }
+}
+
+let failures = 0;
+for (const name of ["interop", "state"]) {
+  if (!suite || suite === name) failures += await compare(name);
+}
+if (!suite || suite === "dispatched") failures += await run(only);
+console.log(failures === 0 ? "everything is right" : `${failures} failures`);
+process.exit(failures === 0 ? 0 : 1);

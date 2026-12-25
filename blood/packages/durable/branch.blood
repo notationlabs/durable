@@ -838,6 +838,7 @@ fn Replay.close(mut r: Replay, now: u64, opened: Opened, has_raised: bool) -> Cl
             r.drop_wanted(key)
             r.wait(.Call)?
         }
+        if r.rehearses.is_some() { r.wait(.Stopped)? }
         let decision = Decision { verdict: verdict.clone() }
         if verdict.index() is .Some(index) {
             decision.keys = r.groups[group].keys_outside(index)
@@ -978,6 +979,29 @@ fn Replay.has_room(r: Replay, call: Call) -> bool {
             }
         }
         busy.contains(p.branch) || busy.len() < limit
+    }
+}
+
+/// Answers with the call of a run that begins. A step that raises the failure of a race, or
+/// a cancellation, needs what its branches raised. That isn't recorded, so in a program that
+/// resumes a delivery the main run comes first, until it finds nothing new.
+fn Replay.rehearse(mut r: Replay, call: Option<u64>) -> Option<u64> {
+    if call.is_some() {
+        if r.groups.is_empty() && r.has_raising_decision() {
+            r.rehearses = call
+            return .None
+        }
+        return call
+    }
+    if r.has_news { return .None }
+    std.mem.take(mut r.rehearses)
+}
+
+fn Replay.has_raising_decision(r: Replay) -> bool {
+    r.records.keys().any { key =>
+        let record = r.records.lookup(key) ?? return false
+        if !(record.kind is .Some(kind) && (kind == "all" || kind == "race")) { return false }
+        (Response.parse(record.response) ?? .Other("")) is .Decision(d) && (d.verdict is .Failed || d.verdict is .Cancelled { .. })
     }
 }
 
@@ -1147,6 +1171,58 @@ fn Replay.deciding_keys(r: Replay) -> Set<str> {
         }
     }
     out
+}
+
+/// A call for another copy of the program. That copy also needs the records, as they were at
+/// the time of the call.
+@derive(std.Json)
+pub struct Errand {
+    pub number: u64
+    pub progress: Progress
+}
+
+/// What came of an [[durable.Errand]].
+@derive(std.Json)
+pub struct Landing {
+    /// `.None` if none of the calls comes back.
+    pub number: Option<u64>
+    /// What the call has recorded.
+    pub records: Vec<StepRecord> = []
+    /// Whether the step waits until another delivery, and until when.
+    pub sleep: Option<Sleep> = .None
+    /// Set if the call ends the delivery.
+    pub ended: Option<Ending> = .None
+}
+
+fn Replay.landing(r: Replay, errand: Errand) -> Landing {
+    let before = errand.progress.written.len()
+    let landing = Landing { number: .Some(errand.number), ended: r.ended.clone() }
+    for key in r.written.keys() {
+        if (r.written.lookup(key) ?? 0) > before {
+            if r.records.lookup(key) is .Some(record) { landing.records.push(record.clone()) }
+        }
+    }
+    let call = errand.progress.flying.find_index { c => c.number == errand.number }
+    if call is .Some(i) {
+        let key = errand.progress.flying[i].key.clone()
+        landing.sleep = r.suspended.lookup(key).map { move at => Sleep { key: key.clone(), wake_at: at } }
+    }
+    landing
+}
+
+/// Takes in what a call did in another copy of the program.
+fn Replay.landed(mut r: Replay, landing: Landing) {
+    for record in landing.records { r.wrote(record) }
+    if landing.sleep is .Some(s) { r.suspended.insert(s.key.clone(), s.wake_at) }
+    if r.ended.is_none() { r.ended = landing.ended.clone() }
+    let number = landing.number ?? {
+        r.flying = []
+        return
+    }
+    let at = r.flying.find_index({ c => c.number == number }) ?? return
+    let path = r.flying[at].path.clone()
+    r.flying = r.flying.filter { c => c.number != number }
+    r.mark_news(path)
 }
 
 fn Replay.resume(mut r: Replay, p: Progress) {
