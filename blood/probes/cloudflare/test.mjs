@@ -3,22 +3,52 @@
 //
 //   npm ci && npm test
 //   npm test interop|state|dispatched [PATTERN OF A NAME]
+//   npm test remote
 //
 // `interop` and `state` are the comparisons of ../interop with Blood as WebAssembly, on the
 // SQLite of a Durable Object. `dispatched` uses the real `DispatcherObject`.
-import { spawnSync } from "node:child_process";
+// `remote` connects the native program of ../remote to a `RuntimeObject`.
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bundle, here, start } from "./build.mjs";
 import { run } from "./dispatched.mjs";
 
 const [suite, only] = process.argv.slice(2);
 
-const built = spawnSync(
-  "blood",
-  ["build", "cloudflare_probe", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o", join(here, "probe.wasm")],
-  { cwd: join(here, "../.."), stdio: "inherit" }
-);
-if (built.status !== 0) process.exit(1);
+function build(...args) {
+  const { status } = spawnSync("blood", ["build", ...args], { cwd: join(here, "../.."), stdio: "inherit" });
+  if (status !== 0) process.exit(1);
+}
+
+/** Runs without blocking, because the Worker runs in the meantime. */
+async function connect() {
+  const program = join(tmpdir(), "durable-remote-probe");
+  build("remote_probe.main", "-o", program);
+  const mf = start({
+    workers: [
+      {
+        name: "state",
+        modules: await bundle("remote.ts", {}),
+        durableObjects: { STATE: { className: "State", useSQLite: true } },
+        bindings: { TOKEN: "secret" },
+      },
+    ],
+  });
+  try {
+    const { host } = await mf.ready;
+    const child = spawn(program, [`ws://${host}/shop?protocol=1`, "secret"], { stdio: "inherit" });
+    const [status] = await once(child, "exit");
+    return status === 0 ? 0 : 1;
+  } finally {
+    await mf.dispose();
+  }
+}
+
+if (suite === "remote") process.exit(await connect());
+
+build("cloudflare_probe", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o", join(here, "probe.wasm"));
 
 async function compare(name) {
   const mf = start({
