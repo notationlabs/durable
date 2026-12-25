@@ -73,8 +73,28 @@ priv fn json_of<T: std.Json>(value: T) -> str {
     text
 }
 
+/// Whether `s` is a plain JSON integer within JavaScript's safe range (<= 15 digits, not `-0`).
+priv fn is_safe_plain_int(s: str) -> bool {
+    let b: [u8] = s
+    if b.len == 0 || b.len > 15 { return false }
+    let start: u64 = 0
+    if b[0] == '-' {
+        if b.len == 1 || b[1] == '0' { return false }
+        start = 1
+    } else if b[0] == '0' {
+        return b.len == 1
+    }
+    for i in start..b.len {
+        if b[i] < '0' || b[i] > '9' { return false }
+    }
+    true
+}
+
 /// The text in a record for the JSON that `json_of` makes.
 priv fn stored_text(json: str) -> str {
+    if json == "true" || json == "false" || json == "null" || json == "[]" || json == "{}" || is_safe_plain_int(json) || json.starts_with("\"") {
+        return json.clone()
+    }
     let text = canonical(json) ?? return invalid_text(TOO_DEEP)
     if !text.starts_with("{") && !text.starts_with("[") {
         return text

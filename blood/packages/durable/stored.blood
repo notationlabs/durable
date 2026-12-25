@@ -271,13 +271,13 @@ priv fn store_cleared(execution_id: str) -> Option<bool> needs { sql.Db, Clock }
     let now = Clock.now()
     try {
         sql.tx_write { tx =>
-            match load_execution(tx, execution_id)? {
+            match load_execution_with_rowid(tx, execution_id)? {
                 .None => .None,
-                .Some(found) => {
+                .Some((rowid, found)) => {
                     let e = found.clone()
                     let cleared = e.clear_divergence(now)
                     if cleared {
-                        save_execution(tx, e)?
+                        save_execution_at(tx, rowid, e)?
                     }
                     .Some(cleared)
                 },
@@ -356,6 +356,18 @@ priv fn first_due(request: ClaimRequest) -> FirstDue needs { sql.Db, Clock } fai
     if request.limit == 0 {
         return FirstDue { is_readable: false, unreadable }
     }
+    // Fast path: fetch the first due row directly in one query.
+    let fast: Result<Option<ExecutionRow>, sql.Error> = try due_executions(request, row_columns(), now, 1).query_opt<ExecutionRow>()
+    match move fast {
+        .Ok(.None) => return FirstDue { is_readable: false, unreadable },
+        .Ok(.Some(row)) => {
+            if (try row_state(row)).is_ok() {
+                return FirstDue { is_readable: true, unreadable }
+            }
+        },
+        .Err(.Decode) => (),
+        .Err(e) => fail e,
+    }
     let limit: u64 = 1
     loop {
         let due = due_executions(request, sql"execution_id", now, limit).query_as<IdRow>()?
@@ -386,9 +398,29 @@ priv fn claim_in(tx: sql.Tx, request: ClaimRequest) -> Claimed needs { sql.Db, C
     // lock would issue a lease that is already partly over.
     let now = Clock.now()
     let claimed = Claimed { deliveries: [], exhausted: [] }
+    let limit = std.num.min(request.limit, MAX_LIMIT)
+    // Fast path: read all candidate rows in one query when every row decodes cleanly.
+    let fast: Result<Vec<ExecutionRow>, sql.Error> = try tx.query_as<ExecutionRow>(due_executions(request, row_columns(), now, limit))
+    if fast is .Ok(rows) {
+        let all_ok = true
+        for row in rows {
+            if Status.parse(row.status).is_none() {
+                all_ok = false
+                break
+            }
+        }
+        if all_ok {
+            for row in rows {
+                let e = row_state(row)?
+                claim_execution(tx, row.sequence, e, request, now, mut claimed)?
+            }
+            return claimed
+        }
+    } else if fast is .Err(e) && !(e is .Decode) {
+        fail e
+    }
     // Executions whose rows can't be read stay due, so each query finds them again. Then the
     // next query has to return more, until it finds others behind them.
-    let limit = std.num.min(request.limit, MAX_LIMIT)
     let wanted = limit
     let seen: Set<str> = Set.new()
     while wanted > 0 {
@@ -396,15 +428,15 @@ priv fn claim_in(tx: sql.Tx, request: ClaimRequest) -> Claimed needs { sql.Db, C
         for row in due {
             if wanted == 0 { break }
             if !seen.insert(row.execution_id.clone()) { continue }
-            let found = load_execution(tx, row.execution_id) catch {
+            let found = load_execution_with_rowid(tx, row.execution_id) catch {
                 sql.Error.Decode => {
                     claimed.unreadable.push(row.execution_id.clone())
                     continue
                 },
                 e => fail e,
             }
-            let e = found ?? continue
-            claim_execution(tx, e, request, now, mut claimed)?
+            let (rowid, e) = found ?? continue
+            claim_execution(tx, rowid, e, request, now, mut claimed)?
             wanted -= 1
         }
         if due.len() < limit { break }
@@ -413,11 +445,11 @@ priv fn claim_in(tx: sql.Tx, request: ClaimRequest) -> Claimed needs { sql.Db, C
     claimed
 }
 
-priv fn claim_execution(tx: sql.Tx, found: ExecutionState, request: ClaimRequest, now: u64, mut claimed: Claimed) needs { sql.Db } fails { sql.Error } {
+priv fn claim_execution(tx: sql.Tx, rowid: u64, found: ExecutionState, request: ClaimRequest, now: u64, mut claimed: Claimed) needs { sql.Db } fails { sql.Error } {
     let e = found.clone()
     match e.claim(now, request.lease_ms, request.max_expired_deliveries) {
         .Leased(lease) => {
-            save_execution(tx, e)?
+            save_claimed_at(tx, rowid, e)?
             claimed.deliveries.push(Delivery {
                 workflow_id: e.workflow_id.clone(),
                 lease: lease.clone(),
@@ -427,7 +459,7 @@ priv fn claim_execution(tx: sql.Tx, found: ExecutionState, request: ClaimRequest
             })
         },
         .Exhausted { deliveries: count } => {
-            save_ended(tx, e, now)?
+            save_ended_at(tx, rowid, e, now)?
             claimed.exhausted.push(Exhausted { execution_id: e.execution_id.clone(), deliveries: count })
         },
     }
@@ -436,9 +468,9 @@ priv fn claim_execution(tx: sql.Tx, found: ExecutionState, request: ClaimRequest
 priv fn store_renewal(lease: Lease, lease_ms: u64) -> Lease needs { sql.Db, Clock } fails { LeaseLost, Infrastructure } {
     try {
         sql.tx_write { tx =>
-            let e = load_held(tx, lease)?
+            let (rowid, e) = load_held_with_rowid(tx, lease)?
             let renewed = e.renew(lease, Clock.now(), lease_ms)?
-            save_execution(tx, e)?
+            save_renewed_at(tx, rowid, e)?
             renewed
         }?
     } catch {
@@ -450,9 +482,9 @@ priv fn store_renewal(lease: Lease, lease_ms: u64) -> Lease needs { sql.Db, Cloc
 priv fn store_release(lease: Lease) needs { sql.Db, Clock } fails { LeaseLost, Infrastructure } {
     try {
         sql.tx_write { tx =>
-            let e = load_held(tx, lease)?
+            let (rowid, e) = load_held_with_rowid(tx, lease)?
             e.release(lease, Clock.now())?
-            save_execution(tx, e)?
+            save_execution_at(tx, rowid, e)?
         }?
     } catch {
         LeaseLost {} => fail LeaseLost {},
@@ -464,12 +496,12 @@ priv fn store_outcome(lease: Lease, outcome: RunOutcome) needs { sql.Db, Clock }
     try {
         sql.tx_write { tx =>
             let now = Clock.now()
-            let e = load_held(tx, lease)?
+            let (rowid, e) = load_held_with_rowid(tx, lease)?
             e.acknowledge(lease, outcome, now)?
             if e.status.is_terminal() {
-                save_ended(tx, e, now)?
+                save_ended_at(tx, rowid, e, now)?
             } else {
-                save_execution(tx, e)?
+                save_execution_at(tx, rowid, e)?
             }
         }?
     } catch {
@@ -478,10 +510,16 @@ priv fn store_outcome(lease: Lease, outcome: RunOutcome) needs { sql.Db, Clock }
     }
 }
 
+@derive(sql.Row)
+priv struct MetaRow {
+    pruned_at: Option<StoredMs>
+    workflow_version: Option<u64>
+}
+
 priv fn read_latest_steps(execution_id: str) -> Recorded needs { sql.Db } fails { Infrastructure } {
     let (found, rows) = try {
         sql.tx { tx =>
-            let found = load_execution(tx, execution_id)?
+            let found = tx.query_opt<MetaRow>(sql"SELECT pruned_at, workflow_version FROM executions WHERE execution_id = $execution_id")?
             let rows = tx.query_as<StepRow>(sql"SELECT step_key, step_kind, step_attempt, step_done, step_response FROM step_responses WHERE execution_id = $execution_id ORDER BY step_key, step_attempt")?
             (move found, move rows)
         }?

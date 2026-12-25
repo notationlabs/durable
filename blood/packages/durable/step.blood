@@ -606,17 +606,41 @@ pub layer Step.Live: Step needs { Heap, Clock } {
     fn now() -> u64 { Clock.now() }
 
     fn settle(step: OpenStep, response: str) fails { Stopped } {
-        write_attempt(state, step, true, response)?
+        let record = step_record(step, true, response)
+        let (lease, version) = std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.assert_can_write()?
+            r.run.open = .None
+            r.run.prepared = .None
+            (r.delivery.lease.clone(), r.version)
+        }
+        let problem = store_step_record(lease, record, version, [])
         std.sync.Shared.with_mutex(state) { mut r =>
             r.focus()
+            if problem is .Some(why) {
+                r.end(why)?
+            }
+            r.wrote(record)
             r.settled(step, response)?
         }
     }
 
     fn hold(step: OpenStep, response: str, wake_at: Option<u64>) fails { Stopped } {
-        write_attempt(state, step, false, response)?
+        let record = step_record(step, false, response)
+        let (lease, version) = std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.assert_can_write()?
+            r.run.open = .None
+            r.run.prepared = .None
+            (r.delivery.lease.clone(), r.version)
+        }
+        let problem = store_step_record(lease, record, version, [])
         std.sync.Shared.with_mutex(state) { mut r =>
             r.focus()
+            if problem is .Some(why) {
+                r.end(why)?
+            }
+            r.wrote(record)
             r.suspend(wake_at)?
         }
     }
@@ -909,6 +933,14 @@ fn Replay.assert_can_write(r: Replay) fails { Stopped } {
 
 /// Takes in that the workflow goes on after a step, or that its thread is done.
 fn Replay.settled(mut r: Replay, step: OpenStep, response: str) fails { Stopped } {
+    // Fast path for normal step results: avoids re-parsing JSON we just built.
+    if response.ends_with(",\"type\":\"step-result\"}") {
+        if r.run.call.is_some() {
+            r.land()?
+        }
+        r.passed(step.key, .Result(""))
+        return
+    }
     let parsed = Response.parse(response) ?? .Other("")
     if r.run.call.is_some() {
         // The next run could find that a short delay is over by now.
@@ -920,6 +952,16 @@ fn Replay.settled(mut r: Replay, step: OpenStep, response: str) fails { Stopped 
     r.passed(step.key, parsed)
 }
 
+priv fn store_step_record(lease: Lease, record: StepRecord, version: u64, held: Vec<str>) -> Option<Ending> needs { Heap } {
+    try {
+        let stored = if held.is_empty() { Heap.write_step(lease, record, version)? } else { Heap.write_decision(lease, record, version, held)? }
+        conflict(record, stored)
+    } catch {
+        LeaseLost {} => .Some(.Lost),
+        Infrastructure { message } => .Some(.Aborted(message)),
+    }
+}
+
 /// Writes a record, and ends the delivery if there is a problem. `held` are the steps that a
 /// decision ends.
 priv fn write_record(state: std.sync.Shared<std.sync.Mutex<Replay>>, record: StepRecord, held: Vec<str>) needs { Heap } fails { Stopped } {
@@ -927,13 +969,7 @@ priv fn write_record(state: std.sync.Shared<std.sync.Mutex<Replay>>, record: Ste
         r.focus()
         (r.delivery.lease.clone(), r.version)
     }
-    let problem: Option<Ending> = try {
-        let stored = if held.is_empty() { Heap.write_step(lease, record, version)? } else { Heap.write_decision(lease, record, version, held)? }
-        conflict(record, stored)
-    } catch {
-        LeaseLost {} => .Some(.Lost),
-        Infrastructure { message } => .Some(.Aborted(message)),
-    }
+    let problem = store_step_record(lease, record, version, held)
     std.sync.Shared.with_mutex(state) { mut r =>
         r.focus()
         if problem is .Some(why) {

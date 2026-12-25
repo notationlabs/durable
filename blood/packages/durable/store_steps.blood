@@ -26,6 +26,13 @@ pub shareable service StoreSteps {
     fn create(key: StoreKey, first: StoredState) -> StoredState fails { Infrastructure }
     /// The result of a step that has changed the store, but has no record.
     fn receipt(key: StoreKey, execution_id: str, step_key: str) -> Option<str> fails { Infrastructure }
+    /// Reads the receipt and current store state together when supported.
+    fn read_with_receipt(key: StoreKey, execution_id: str, step_key: str) -> (Option<str>, Option<StoredState>) fails { Infrastructure } {
+        if StoreSteps.receipt(key, execution_id, step_key)? is .Some(r) {
+            return (.Some(r), .None)
+        }
+        (.None, StoreSteps.read(key)?)
+    }
     /// Changes the store and stores the record of the step, in one write. Answers `false`
     /// and does neither if the store isn't as it was in `seen`. If that is missing, the
     /// write makes the store first. An attempt that is stored already doesn't change the
@@ -276,7 +283,10 @@ pub fn WorkflowStore.update<T: Store + std.Json>(
     key: str,
     change: (mut T) -> (),
 ) needs { StoreSteps, Step } fails { WorkflowCancelled, Stopped } {
-    let _ = s.update_and_get(key, { mut state => change(mut state) })?
+    let _ = never_failed(s.update_raw<T, NoFailure>(key, { mut state =>
+        change(mut state)
+        .Ok(())
+    })?)?
 }
 
 /// Changes the state, and returns the new one.
@@ -305,34 +315,56 @@ pub fn WorkflowStore.try_update<T: Store + std.Json, F: Failure>(
     raise_failure(key, raise, s.update_result<T, F>(key, { mut state => change(mut state) })?)?
 }
 
+priv fn WorkflowStore.update_raw<T: Store + std.Json, F: Failure>(
+    s: WorkflowStore<T>,
+    key: str,
+    change: (mut T) -> Result<(), F>,
+) -> Result<str, F> needs { StoreSteps, Step } fails { WorkflowCancelled, Stopped } {
+    match Step.begin("store.update", key)? {
+        .Recorded(response) => recorded_text<F>(key, response)?,
+        .Open(step) => {
+            let execution_id = Step.event().execution_id
+            loop {
+                let (receipt, found) = expect_storage(try StoreSteps.read_with_receipt(s.key, execution_id, step.key))?
+                if receipt is .Some(result) {
+                    Step.settle(step, result_response(result))?
+                    return .Ok(result.clone())
+                }
+                let seen = if found is .Some(stored) {
+                    stored.clone()
+                } else {
+                    let initial: T = Store.initial(s.key.id)
+                    let instance = expect_storage(try StoreSteps.new_instance())?
+                    let first = StoredState { state: encode_value(initial), instance, version: 0, is_missing: true }
+                    if problem_in(first.state) is .Some(why) {
+                        Step.break_off(invalid_value(key, state_name(s.key), why))?
+                    }
+                    first
+                }
+                let state = fit_state<T>(s.key, step, seen.state)?
+                match move change(mut state) {
+                    .Ok(_) => (),
+                    .Err(failure) => return .Err(settle_refusal(step, failure)?),
+                }
+                let next = encode_value(state)
+                if problem_in(next) is .Some(why) { return .Err(settle_invalid<F>(step, state_name(s.key), why)?) }
+                let result = "{\"previousVersion\":${seen.version},\"state\":$next,\"version\":${seen.version + 1}}"
+                if write_with_step(step, true, result_response(result), s.key, seen, .Replace(next), .Some(result.clone()))? {
+                    return .Ok(result)
+                }
+            }
+        },
+    }
+}
+
 priv fn WorkflowStore.update_result<T: Store + std.Json, F: Failure>(
     s: WorkflowStore<T>,
     key: str,
     change: (mut T) -> Result<(), F>,
 ) -> Result<Updated<T>, F> needs { StoreSteps, Step } fails { WorkflowCancelled, Stopped } {
-    let result = match Step.begin("store.update", key)? {
-        .Recorded(response) => match move recorded_text<F>(key, response)? {
-            .Ok(text) => move text,
-            .Err(failure) => return .Err(move failure),
-        },
-        .Open(step) => loop {
-            if read_receipt(s.key, step)? is .Some(result) {
-                Step.settle(step, result_response(result))?
-                break result.clone()
-            }
-            let seen = read_or_create<T>(key, s.key, true)?
-            let state = fit_state<T>(s.key, step, seen.state)?
-            match move change(mut state) {
-                .Ok(_) => (),
-                .Err(failure) => return .Err(settle_refusal(step, failure)?),
-            }
-            let next = encode_value(state)
-            if problem_in(next) is .Some(why) { return .Err(settle_invalid<F>(step, state_name(s.key), why)?) }
-            let result = "{\"previousVersion\":${seen.version},\"state\":$next,\"version\":${seen.version + 1}}"
-            if write_with_step(step, true, result_response(result), s.key, seen, .Replace(next), .Some(result.clone()))? {
-                break result
-            }
-        },
+    let result = match move s.update_raw<T, F>(key, change)? {
+        .Ok(text) => move text,
+        .Err(failure) => return .Err(move failure),
     }
     .Ok(Updated {
         state: part<T>(key, result, "state")?,

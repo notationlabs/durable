@@ -112,6 +112,16 @@ pub enum EffectBegun {
     Mismatch
 }
 
+/// Result of settling an effect and optionally recording its step in one transaction.
+pub enum SettledWithStep {
+    /// Settled the effect and attempted to record the step in the same transaction.
+    Written { outcome: EffectOutcome, problem: Option<Ending> }
+    /// The effect already had a different outcome; the caller records the standing outcome.
+    Conflict { stands: EffectOutcome }
+    /// Not supported by this layer; fall back to `settle` followed by `Step.settle`.
+    Fallback
+}
+
 /// The effects as a step uses them. A workflow that calls `Step.effect` lists it in `needs`.
 pub shareable service EffectSteps {
     /// Records a pending effect, or answers with what an earlier one has become.
@@ -124,6 +134,8 @@ pub shareable service EffectSteps {
     fn settle(request: StoredRequest, outcome: EffectOutcome) -> EffectOutcome fails { Infrastructure }
     /// Wakes the execution when the effect has an outcome, until the step has a result.
     fn watch(effect_id: str, execution_id: str, step_key: str) fails { Infrastructure }
+    /// Records the outcome and writes the step record in one transaction when supported.
+    fn settle_with_step(_request: StoredRequest, _outcome: EffectOutcome, _step: StepWrite) -> SettledWithStep fails { Infrastructure } { .Fallback }
 }
 
 /// Makes an operation of another system that must not happen twice. `lookup` asks the other
@@ -313,11 +325,30 @@ priv fn effect_failure<F: Failure>(key: str, error: str) -> F needs { Step } fai
     }
 }
 
+priv fn effect_outcome_response(outcome: EffectOutcome) -> str {
+    match outcome {
+        .Settled(value) => result_response(value),
+        .Failed(error) => error_response(error, .None, .None),
+    }
+}
+
 priv fn settle_effect<F: Failure>(step: OpenStep, request: StoredRequest, outcome: EffectOutcome) -> Result<str, F> needs { EffectSteps, Step } fails { EffectError, Stopped } {
     // The operation was made, so the effect stays pending. The execution is delivered again,
     // and `lookup` finds the result once the code has a type for it that fits.
     if outcome is .Settled(value) && problem_in(value) is .Some(why) {
         Step.wrote(.Some(.Aborted("Effect \"${request.effect_id}\" result is not a durable value: $why")))?
+    }
+    let write = Step.prepare(step, true, effect_outcome_response(outcome))?
+    match expect_storage(try EffectSteps.settle_with_step(request, outcome, write))? {
+        .Written { outcome: stands, problem } => {
+            Step.wrote(problem)?
+            return match stands {
+                .Settled(value) => .Ok(value.clone()),
+                .Failed(error) => .Err(effect_failure<F>(step.key, error)?),
+            }
+        },
+        .Conflict { stands } => return settle_outcome<F>(step, stands)?,
+        .Fallback => (),
     }
     let stands = expect_storage(try EffectSteps.settle(request, outcome))?
     settle_outcome<F>(step, stands)?
