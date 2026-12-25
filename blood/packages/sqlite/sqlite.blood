@@ -21,13 +21,30 @@ priv linear struct Conn {
     ready: Vec<Prepared>
 }
 
+/// The connection while no transaction is open, and who waits for it. A channel for all
+/// of them has no order, so a task could wait forever while others use the connection
+/// again and again.
+priv linear struct Line {
+    /// Has the connection if nobody uses it. It has `.None` after a fault closed the
+    /// connection, and the next use opens another.
+    idle: std.sync.Channel<Option<Conn>>
+    /// The longest wait is first.
+    waiting: Vec<Turn>
+    next_turn: u64
+}
+
+/// A task that waits for the connection.
+priv linear struct Turn {
+    id: u64
+    /// Has room for the connection, so that whoever returns it doesn't wait.
+    hand: std.sync.Sink<Option<Conn>>
+}
+
 priv struct Pool {
     /// `.None` for a database in memory.
     path: Option<str>
     busy_ms: u64
-    /// Has the connection when no transaction is open. It has `.None` after a
-    /// fault closed the connection, and the next use opens another.
-    idle: std.sync.Channel<Option<Conn>>
+    line: std.sync.Mutex<Line>
     /// Has the connection between the statements of a transaction.
     in_tx: std.sync.Channel<Conn>
     next_tx: std.sync.Atomic<u64>
@@ -98,7 +115,7 @@ priv fn open_pool(path: Option<str>, busy_ms: u64) -> Pool needs { std.sys.Fs, s
     Pool {
         path: path.clone(),
         busy_ms,
-        idle: move idle,
+        line: std.sync.Mutex.new(Line { idle: move idle, waiting: Vec.new_linear(), next_turn: 0 }),
         in_tx: std.sync.Channel.new(1),
         next_tx: std.sync.Atomic.new(1u64),
     }
@@ -106,7 +123,9 @@ priv fn open_pool(path: Option<str>, busy_ms: u64) -> Pool needs { std.sys.Fs, s
 
 /// Closing a connection rolls back what is open on it.
 priv fn close_pool(move pool: Pool) needs { std.sys.Fs } {
-    let Pool { idle, in_tx, .. } = move pool
+    let Pool { line, in_tx, .. } = move pool
+    let Line { idle, waiting, .. } = std.sync.Mutex.into_inner(move line)
+    for turn in move waiting { leave(move turn) }
     for slot in move std.sync.Channel.into_vec<Option<Conn>>(move idle) {
         match move slot {
             .Some(conn) => close_conn(move conn),
@@ -173,25 +192,88 @@ priv fn put_again<T: ?Discard + std.Portable>(ch: std.sync.Channel<T>, move refu
 /// Takes the connection for a statement or a transaction, and opens another if
 /// a fault closed it. A database in memory is lost with its connection.
 priv fn take_idle(pool: Pool) -> Conn needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
-    let slot = match move std.sync.Channel.recv_timeout(pool.idle, pool.busy_ms * 1_000_000) {
-        .Ok(slot) => move slot,
-        .Err(_) => fail .Busy,
+    let slot = match move wait_in_line(pool) {
+        .Some(slot) => move slot,
+        .None => fail .Busy,
     }
     match move slot {
         .Some(conn) => move conn,
         .None => {
             if pool.path.is_none() {
-                put(pool.idle, .None)
+                give_back(pool, .None)
                 fail .Connection
             }
             match move (try open_database(pool.path, pool.busy_ms)) {
                 .Ok(db) => Conn { db: move db, tx: 0, ready: Vec.new_linear() },
                 .Err(e) => {
-                    put(pool.idle, .None)
+                    give_back(pool, .None)
                     fail sql_error(e, .None)
                 },
             }
         },
+    }
+}
+
+/// The connection when it is this task's turn, or `.None` if that takes too long.
+priv fn wait_in_line(pool: Pool) -> Option<Option<Conn>> {
+    let hand: std.sync.Channel<Option<Conn>> = std.sync.Channel.new(1)
+    let id = pool.line.with { mut line =>
+        line.next_turn += 1
+        match move std.sync.Channel.try_recv(line.idle) {
+            .Ok(slot) => put(hand, move slot),
+            .Err(_) => line.waiting.push_linear(Turn { id: line.next_turn, hand: std.sync.Channel.sink(hand) }),
+        }
+        line.next_turn
+    }
+    let got = std.sync.Channel.recv_timeout(hand, pool.busy_ms * 1_000_000)
+    if got is .Err(_) {
+        pool.line.with { mut line => leave_line(mut line, id) }
+    }
+    // The connection can have come between the end of the wait and the end of the turn.
+    let slots = std.sync.Channel.into_vec<Option<Conn>>(move hand)
+    match move got {
+        .Ok(slot) => {
+            for other in move slots { give_back(pool, move other) }
+            .Some(move slot)
+        },
+        .Err(_) => {
+            let late = slots.try_pop()
+            for other in move slots { give_back(pool, move other) }
+            move late
+        },
+    }
+}
+
+/// Ends a turn, if it hasn't come yet.
+priv fn leave_line(mut line: Line, id: u64) {
+    let found = line.waiting.find_index { turn => turn.id == id }
+    let .Some(at) = found else { return }
+    match move line.waiting.try_remove(at) {
+        .Some(turn) => leave(move turn),
+        .None => (),
+    }
+}
+
+priv fn leave(move turn: Turn) {
+    let Turn { hand, .. } = move turn
+    std.sync.Sink.release(move hand)
+}
+
+/// Passes the connection to the task that has waited longest.
+priv fn give_back(pool: Pool, move slot: Option<Conn>) {
+    pool.line.with { mut line =>
+        match move line.waiting.try_remove(0) {
+            .None => put(line.idle, move slot),
+            .Some(turn) => {
+                let Turn { hand, .. } = move turn
+                // The hand is empty and open until its task has left the line.
+                match move std.sync.Sink.send(hand, move slot) {
+                    .Ok(_) => (),
+                    .Err(refused) => put_again(line.idle, move refused),
+                }
+                std.sync.Sink.release(move hand)
+            },
+        }
     }
 }
 
@@ -203,11 +285,11 @@ priv fn put_idle(pool: Pool, move conn: Conn) needs { std.sys.Fs } {
     }
     if conn.db.is_poisoned() || conn.db.is_in_transaction() {
         close_conn(move conn)
-        put(pool.idle, .None)
+        give_back(pool, .None)
         return
     }
     conn.tx = 0
-    put(pool.idle, .Some(move conn))
+    give_back(pool, .Some(move conn))
 }
 
 /// Takes the connection of transaction `tx`. A transaction is used by one task at
