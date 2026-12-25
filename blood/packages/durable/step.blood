@@ -153,6 +153,12 @@ pub shareable service Step {
     /// Ends the delivery at `call` and the other calls that haven't begun. The execution is
     /// due again at `wake_at`.
     fn postpone(call: Call, wake_at: u64)
+    /// Why the delivery ended early, if it did. `finish` can only answer when no call is
+    /// being made.
+    fn problem() -> Option<Ending>
+    /// Whether the run raised the failure of a branch before the step with the branches was
+    /// over. What the run returned then means nothing.
+    fn is_early() -> bool
     fn progress() -> Progress
     /// Continues a delivery that had got to `progress`.
     fn resume(progress: Progress)
@@ -192,8 +198,12 @@ struct Replay {
     priv parked: Vec<Parked> = []
     priv groups: Vec<Group> = []
     priv group_at: Map<str, u64> = Map.new()
+    /// The nodes of graphs that an earlier part of the delivery has declared.
+    priv graphs: Map<str, Vec<Vec<u64>>> = Map.new()
     /// Whether another run gets further than the last one.
     priv has_news: bool = false
+    /// Whether the last run found nothing new to record.
+    priv is_settled: bool = false
 
     priv run: Run = Run {}
     /// The task that `run` belongs to, and the runs of the other tasks.
@@ -396,7 +406,7 @@ fn Replay.want(mut r: Replay, now: u64, step: OpenStep) fails { Stopped } {
     let is_known = r.flying.any({ c => c.key == step.key }) || r.wanted.any({ c => c.key == step.key })
     let top = r.run.top()
     if !is_known {
-        r.add_wanted(Call { number: 0, key: step.key.clone(), kind: step.kind.clone(), path: r.path(), depth: r.run.frames[top].trail.depth })
+        r.add_wanted(Call { number: 0, key: step.key.clone(), kind: step.kind.clone(), path: r.path(), passed: r.run.frames[top].trail.passed })
     }
     r.run.frames[top].looks = step.unfinished is .Some(.Wait { .. })
     r.wait(.Call)?
@@ -409,7 +419,7 @@ fn Replay.begin_call(mut r: Replay, call: Call, step: OpenStep) -> Next fails { 
         r.wait(.Stopped)?
     }
     r.run.has_found = true
-    if r.is_abandoned(call) {
+    if !call.has_begun && r.is_abandoned(call) {
         r.wait(.Stopped)?
     }
     r.run.open = .Some(step.key.clone())
@@ -808,6 +818,17 @@ pub layer Step.Live: Step needs { Heap, Clock } {
         std.sync.Shared.with_mutex(state) { mut r =>
             r.focus()
             r.postpone(call, wake_at)
+        }
+    }
+
+    fn problem() -> Option<Ending> {
+        std.sync.Shared.with_mutex(state) { mut r => r.ended.clone() }
+    }
+
+    fn is_early() -> bool {
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.run.is_early && r.run.frames[0].waits.is_some()
         }
     }
 

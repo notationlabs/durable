@@ -103,7 +103,7 @@ test "the first failure stops the other branches and is raised again by a replay
         let params = two_of.params("slow", "bad")
         assert text(two_of.deliver(next(h, 0, params))?).starts_with("failed Broke: bad")
         // The slow call was running, so it is recorded, and a replay stops there.
-        assert decided(h, "both") == "{\"decision\":\"rejected\",\"held\":[\"slow\"],\"index\":1,\"keys\":[\"slow\"],\"type\":\"branches-decision\"}"
+        assert decided(h, "both") == "{\"decision\":\"rejected\",\"index\":1,\"held\":[\"slow\"],\"keys\":[\"slow\"],\"type\":\"branches-decision\"}"
         assert sorted_keys(h) == "bad both slow"
         assert text(two_of.deliver(next(h, 0, params))?).starts_with("failed Broke: bad")
         assert Lab.calls() == "bad slow"

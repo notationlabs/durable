@@ -331,6 +331,9 @@ const router = createWorkflowRouter({
       });
       if (change === "goes on") yield* run("c-more");
     };
+    const third = async function* (): AsyncGenerator<any, any, any> {
+      yield* run("d");
+    };
     const branches = [wait("a"), wait("b")];
     if (change === "more branches") branches.push(wait("n"));
     if (change === "less branches") branches.pop();
@@ -338,7 +341,7 @@ const router = createWorkflowRouter({
     else if (change === "renamed") yield* step.all("both-2", branches);
     else yield* step.all("both", branches);
     try {
-      yield* step.all("fails", change === "moved" ? [run("d"), second()] : [second(), ...(change === "removed" ? [] : [run("d")])]);
+      yield* step.all("fails", change === "moved" ? [third(), second()] : [second(), ...(change === "removed" ? [] : [third()])]);
     } catch (err) {
       if (!(err instanceof OutOfStockError)) throw err;
     }
