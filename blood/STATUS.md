@@ -1,6 +1,6 @@
 # Status
 
-On 2026-12-25 the first slice of the rebuild on keys was finished on the branch `blood-keys`. [PLAN.md](PLAN.md#what-is-rebuilt) says what it has and what is left. The rest of this page is about the state before that.
+On 2026-12-25 the first slice of the rebuild on keys was finished on the branch `blood-keys`. [PLAN.md](PLAN.md#what-is-rebuilt) says what it has and what is left. Retention and HTTP followed on the branch `blood-http2`. The rest of this page is about the state before that.
 
 Work paused on 2026-12-24, after the fixes for the second review were merged into the local branch `blood`. Nothing has been pushed. Delete this file when the port is finished.
 

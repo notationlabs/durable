@@ -9,5 +9,4 @@ Package {
         Dep { name: "durable_sqlite", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "verify", source: .Blood, caps: [] }
     ]
-    unloaded: ["packages/durable/pruned.blood", "packages/durable/retention.blood", "packages/durable/retention_tests.blood"]
 }

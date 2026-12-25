@@ -11,7 +11,7 @@ pub fn wait_for_export(
         executions.export_report.result(outcome)?
     } catch {
         executions.QuotaExceeded { limit } => "You can export $limit reports a month",
-        durable.NoResult.Failed(failure) => "The export failed: ${failure.name}",
+        durable.NoResult.Failed(error) => "The export failed: ${error.message}",
         durable.NoResult.Cancelled { .. } => "The export was cancelled",
         durable.NoResult.Unfinished => "The export needs more time",
         durable.ExecutionPruned { .. } => "The export is too old",

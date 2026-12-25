@@ -288,10 +288,10 @@ function blood(...args: string[]) {
 }
 
 /** One language's view of the file. It closes the connection after each use. */
-async function withTypescript<T>(path: string, now: number, body: (runtime: any) => Promise<T>) {
+async function withTypescript<T>(path: string, now: number, body: (runtime: any) => Promise<T>, retain?: unknown) {
   const db = createSqliteDb({ path });
   try {
-    return await body(new SqliteRuntime(db, { clock: () => now }));
+    return await body(new SqliteRuntime(db, { clock: () => now, retain } as any));
   } finally {
     db.close();
   }
@@ -299,11 +299,30 @@ async function withTypescript<T>(path: string, now: number, body: (runtime: any)
 
 type Start = { workflowId: string; id: string; params?: Record<string, unknown> };
 
-async function trigger(language: Language, path: string, start: Start) {
-  if (language === "blood") return blood("trigger", path, String(START), start.workflowId, start.id, start.params ? JSON.stringify(start.params) : '{"$type":"undefined"}');
-  await withTypescript(path, START, (runtime) =>
+async function trigger(language: Language, path: string, start: Start, now = START) {
+  if (language === "blood") return blood("trigger", path, String(now), start.workflowId, start.id, start.params ? JSON.stringify(start.params) : '{"$type":"undefined"}');
+  await withTypescript(path, now, (runtime) =>
     createLocalSdk<any>(runtime as Runtime).trigger({ workflowId: start.workflowId, params: start.params, executionId: start.id } as any)
   );
+}
+
+type Periods = { completed?: number; failed?: number; cancelled?: number; pruneExecutionStores?: boolean };
+
+/** What the clients answer about an execution that is pruned. The text is the same in Blood. */
+async function whatIsLeft(runtime: any, id: string, workflowId: string): Promise<string> {
+  const sdk = createLocalSdk<any>(runtime as Runtime);
+  const refusal = (idempotent: boolean) =>
+    sdk.trigger({ workflowId, executionId: id, idempotent } as any).then(
+      () => "accepted",
+      (err: any) => `${err.code} ${err.message}`
+    );
+  const seen = (await sdk.poll(id)) as any;
+  const poll = seen?.status === "pruned" ? `${seen.workflowId} ${seen.terminalStatus} at ${seen.prunedAt}` : seen?.status;
+  const cancel = ((await sdk.cancel(id, { force: true })) as any).status;
+  const cleared = ((await sdk.clearDivergence(id)) as any).status === "cleared";
+  const listed = (await sdk.list()).executions.length;
+  const pruned = (await sdk.list({ status: "pruned" })).executions.length;
+  return `left of ${id}: ${poll}, ${cancel}, ${await refusal(false)}, ${await refusal(true)}, ${cleared}, ${listed}, ${pruned}`;
 }
 
 /** Something that happens before a delivery. */
@@ -314,8 +333,13 @@ type Happening =
   | { begins: string; amount: number }
   /** A late worker, or an operator, settles an effect. */
   | { settles: string; paid: string }
-  /** Retention removes what an execution that has ended came to. */
-  | { prunes: string }
+  /** Retention removes the executions of a workflow, by the end that has a period. */
+  | ({ prunes: string } & Periods)
+  /** Like `prunes`, by a TypeScript process that dies between the tombstone and the cleanup. */
+  | ({ prunesHalf: string } & Periods)
+  /** Notes what a client gets for an execution that is pruned. */
+  | { looksAt: string; workflowId: string }
+  | { starts: Start }
   /** The worker dies after it started a child for the step. */
   | { startsAndDies: { stepKey: string; workflowId: string; how: string } }
   /** The execution is cancelled after the worker took the lease, so the delivery doesn't know. */
@@ -332,10 +356,29 @@ async function happen(language: Language, path: string, now: number, what: Happe
     if (language === "blood") return blood("store", path, String(now), what.store, what.id, what.arg ?? "");
     return withTypescript(path, now, (runtime) => outside[what.store]!(runtime, what.id, what.arg ?? ""));
   }
-  if ("prunes" in what) {
-    const db = createSqliteDb({ path });
-    db.query("UPDATE executions SET pruned_at = $now, outcome = NULL WHERE execution_id = $id").run({ $now: now, $id: what.prunes });
-    db.close();
+  if ("starts" in what) return trigger(language, path, what.starts, now);
+  if ("prunes" in what || "prunesHalf" in what) {
+    const { completed, failed, cancelled, pruneExecutionStores } = what;
+    const workflowId = "prunes" in what ? what.prunes : what.prunesHalf;
+    if (language === "blood" && "prunes" in what) {
+      const periods = [completed, failed, cancelled].map((period) => String(period ?? "-"));
+      return blood("prune", path, String(now), workflowId, ...periods, String(pruneExecutionStores ?? false));
+    }
+    const retain = { workflows: { [workflowId]: { completed, failed, cancelled, pruneExecutionStores } } };
+    return withTypescript(
+      path,
+      now,
+      async (runtime) => {
+        if ("prunesHalf" in what) return runtime.executions.prune({ retain: runtime.retain, limit: 100 });
+        const { errors } = await runtime.prune();
+        if (errors.length > 0) throw errors[0];
+      },
+      retain
+    );
+  }
+  if ("looksAt" in what) {
+    if (language === "blood") return blood("look", path, callsPath, String(now), what.looksAt, what.workflowId);
+    return withTypescript(path, now, async (runtime) => void call(await whatIsLeft(runtime, what.looksAt, what.workflowId)));
   }
   if ("begins" in what) {
     if (language === "blood") return blood("begin", path, String(now), what.begins, String(what.amount));
@@ -446,8 +489,12 @@ type Scene = {
   starts: Start[];
   /** What happens before the delivery with this number. It can also come when nothing is due. */
   before?: Record<number, Happening[]>;
+  /** What happens when nothing is due any more, each by the next language of the plan. */
+  lastly?: Happening[];
   /** What the first execution has to end with, so that a scene can't pass by doing nothing. */
   ends: string;
+  /** Texts that other rows or the calls have to contain. */
+  also?: string[];
   /** Changes the language only next to this delivery. A long scene takes too long otherwise. */
   around?: number;
   /**
@@ -468,6 +515,7 @@ async function play(scene: Scene, plan: Plan): Promise<{ lines: string[]; delive
     for (const start of scene.starts) await trigger(plan.first, path, start);
     let now = START;
     let deliveries = 0;
+    let lastly = scene.lastly ?? [];
     for (; deliveries < 80; deliveries++) {
       const language = plan.language(deliveries);
       const happenings = scene.before?.[deliveries] ?? [];
@@ -478,7 +526,12 @@ async function play(scene: Scene, plan: Plan): Promise<{ lines: string[]; delive
         .query<any>("SELECT execution_id, next_claim_at FROM executions WHERE next_claim_at IS NOT NULL ORDER BY next_claim_at, rowid LIMIT 1")
         .get();
       db.close();
-      if (!due) break;
+      if (!due) {
+        if (lastly.length === 0) break;
+        for (const [i, what] of lastly.entries()) await happen(plan.language(deliveries + i), path, now, what);
+        lastly = [];
+        continue;
+      }
       now = Math.max(now, Number(due.next_claim_at));
       await deliver(language, path, now, due.execution_id, happenings, scene.whole ?? false);
     }
@@ -495,9 +548,10 @@ const other = (language: Language): Language => (language === "ts" ? "blood" : "
 async function compareAll(scene: Scene) {
   if (only && !new RegExp(only).test(scene.name)) return;
   const base = await play(scene, { first: "ts", language: () => "ts" });
-  let ok = base.lines[0]!.includes(scene.ends) && Math.max(0, ...Object.keys(scene.before ?? {}).map(Number)) <= base.deliveries;
+  const has = (text: string) => base.lines.some((line) => line.includes(text));
+  let ok = base.lines[0]!.includes(scene.ends) && (scene.also ?? []).every(has) && Math.max(0, ...Object.keys(scene.before ?? {}).map(Number)) <= base.deliveries;
   if (!ok) {
-    console.log(`FAIL ${scene.name}: TypeScript ends with\n  ${base.lines[0]}\n  after ${base.deliveries} deliveries`);
+    console.log(`FAIL ${scene.name}: TypeScript ends with\n  ${base.lines.join("\n  ")}\n  after ${base.deliveries} deliveries`);
     failures++;
   }
   const plans: [string, Plan][] = [
@@ -643,10 +697,102 @@ const scenes: Scene[] = [
   { name: "a join of itself", starts: one("joins", { target: "x" }), ends: "JOIN_SELF" },
   {
     name: "a join of a pruned execution",
-    starts: [{ workflowId: "joins", id: "x", params: { target: "y" } }, { workflowId: "quiet", id: "y" }],
-    before: { 3: [{ prunes: "y" }] },
-    ends: "JOIN_TARGET_PRUNED",
+    starts: [{ workflowId: "quiet", id: "y" }],
+    lastly: [{ prunes: "quiet", completed: 0 }, { starts: { workflowId: "joins", id: "x", params: { target: "y" } } }],
+    ends: '"params":""',
+    also: ["JOIN_TARGET_PRUNED"],
   },
+  {
+    name: "an execution that another one joins is pruned after the join is recorded",
+    starts: [{ workflowId: "joins", id: "x", params: { target: "y" } }, { workflowId: "doWork", id: "y", params: { howItGoes: "waits" } }],
+    before: { 4: [{ prunes: "doWork", completed: 0 }, { looksAt: "y", workflowId: "doWork" }] },
+    lastly: [{ prunes: "doWork", completed: 0 }, { looksAt: "y", workflowId: "doWork" }],
+    ends: "waits 951",
+    also: ["left of y: completed, completed", "left of y: doWork completed at"],
+  },
+  {
+    name: "an execution whose joiner was cancelled is pruned",
+    starts: [{ workflowId: "joins", id: "x", params: { target: "y" } }, { workflowId: "quiet", id: "y" }],
+    before: { 1: [{ cancel: "x", force: true }] },
+    lastly: [{ prunes: "quiet", completed: 0 }],
+    ends: "cancelled",
+    also: ['"execution_id":"y","workflow_id":"quiet","params":""'],
+  },
+  ...[true, false].map((pruneExecutionStores) => ({
+    name: `a pruned execution whose own stores ${pruneExecutionStores ? "go" : "stay"}`,
+    starts: one("tour"),
+    lastly: [{ prunes: "tour", completed: 0, pruneExecutionStores }, { looksAt: "x", workflowId: "tour" }],
+    around: 2,
+    ends: `"prune_cleanup_pending":0,"prune_execution_stores":${pruneExecutionStores ? 1 : 0}`,
+    also: ["left of x: tour completed at"],
+  })),
+  {
+    name: "a tombstone that TypeScript left unfinished",
+    starts: one("tour"),
+    lastly: [
+      { prunesHalf: "tour", completed: 0, pruneExecutionStores: true },
+      { looksAt: "x", workflowId: "tour" },
+      { prunes: "tour" },
+      { looksAt: "x", workflowId: "tour" },
+    ],
+    around: 2,
+    ends: '"prune_cleanup_pending":0,"prune_execution_stores":1',
+    also: ["left of x: tour completed at"],
+  },
+  {
+    name: "a wait for a store that is pruned",
+    starts: [{ workflowId: "approval", id: "x" }, { workflowId: "quiet", id: "7" }],
+    before: { 3: [{ prunes: "quiet", completed: 0, pruneExecutionStores: true }], 4: [approve] },
+    ends: '\\"ann\\"',
+    also: ['"execution_id":"7","workflow_id":"quiet","params":""'],
+  },
+  {
+    name: "a wait for a store whose cleanup TypeScript left",
+    starts: [{ workflowId: "approval", id: "x" }, { workflowId: "quiet", id: "7" }],
+    before: { 3: [{ prunesHalf: "quiet", completed: 0, pruneExecutionStores: true }, { prunes: "quiet" }], 4: [approve] },
+    ends: '\\"ann\\"',
+  },
+  {
+    name: "pruned children",
+    starts: one("family", { deadline: START + 200 }),
+    lastly: [{ prunes: "doWork", completed: 0 }, { prunes: "quiet", completed: 0 }],
+    ends: "late, waits 951782400123",
+    also: ['"workflow_id":"doWork","params":""'],
+  },
+  {
+    name: "a pruned parent",
+    starts: one("family", { deadline: START + 200 }),
+    lastly: [{ prunes: "family", completed: 0 }, { looksAt: "x", workflowId: "family" }],
+    ends: '"params":"","context":"","status":"completed","outcome":null',
+    also: ["left of x: family completed at"],
+  },
+  {
+    name: "a pruned payment, whose effect stays",
+    starts: [pay("d")],
+    lastly: [{ prunes: "pay", completed: 0 }],
+    ends: '"pruned_at":17',
+  },
+  {
+    name: "a period that isn't over, and one for another end",
+    starts: one("quiet"),
+    lastly: [{ prunes: "quiet", completed: 1, failed: 0, cancelled: 0 }],
+    ends: '"pruned_at":null',
+  },
+  {
+    name: "a failed execution is pruned",
+    starts: one("doWork", { howItGoes: "fails" }),
+    lastly: [{ prunes: "doWork", failed: 0 }, { looksAt: "x", workflowId: "doWork" }],
+    ends: '"status":"failed","outcome":null',
+    also: ["left of x: doWork failed at"],
+  },
+  ...[true, false].map((force) => ({
+    name: `an execution that was cancelled${force ? " by force" : ""} is pruned`,
+    starts: one("cleans"),
+    before: { [force ? 1 : 0]: [{ cancel: "x", force } as const] },
+    ends: "cancelled",
+    lastly: [{ prunes: "cleans", cancelled: 0 }, { looksAt: "x", workflowId: "cleans" }] as Happening[],
+    also: ["left of x: cleans cancelled at"],
+  })),
   {
     name: "a join of an execution that is cancelled",
     starts: [{ workflowId: "joins", id: "x", params: { target: "y" } }, { workflowId: "doWork", id: "y", params: { howItGoes: "waits" } }],
@@ -679,6 +825,16 @@ const scenes: Scene[] = [
     starts: one("parent", { how: "ok" }),
     before: { 0: [{ startsAndDies: { stepKey: "work", workflowId: "doWork", how: "waits" } }] },
     ends: "START_REQUEST_MISMATCH",
+  },
+  {
+    name: "a child that is pruned before its parent records the start",
+    starts: one("parent", { how: "ends" }),
+    before: {
+      0: [{ startsAndDies: { stepKey: "work", workflowId: "doWork", how: "ends" } }],
+      2: [{ prunes: "doWork", completed: 0 }],
+    },
+    ends: "JOIN_TARGET_PRUNED",
+    also: ['"workflow_id":"doWork","params":""'],
   },
   { name: "a worker dies in a join", starts: one("parent", { how: "waits" }), before: { 1: [{ dies: true }], 4: [{ dies: true }] }, ends: "waits 951" },
   ...[0, 1, 2, 3, 4, 5].flatMap((n) =>

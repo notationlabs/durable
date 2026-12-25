@@ -73,10 +73,19 @@ test "a trigger that is refused stores nothing" {
     provide { durable_sqlite.Memory, durable_db.Over, std.sys.Clock.Fixed, Clock.System, std.sys.Random.Fixed, Stored } {
         assert refusal_code(Trigger { workflow_id: "" })? == "INVALID_EXECUTION_EVENT"
         assert refusal_code(Trigger { execution_id: .Some(""), ..order("x") })? == "INVALID_EXECUTION_EVENT"
-        assert refusal_code(Trigger { params: "[1]", ..order("x") })? == "INVALID_EXECUTION_EVENT"
+        assert refusal_code(Trigger { params: "[1", ..order("x") })? == "INVALID_EXECUTION_EVENT"
         assert refusal_code(Trigger { context: "{", ..order("x") })? == "INVALID_EXECUTION_EVENT"
         assert refusal_code(Trigger { workflow_id: "order", idempotent: true })? == "IDEMPOTENT_TRIGGER_REQUIRES_ID"
         assert Executions.list(.{})?.executions.is_empty()
+    }
+}
+
+test "params can be any value, as in TypeScript" {
+    provide { durable_sqlite.Memory, durable_db.Over, std.sys.Clock.Fixed, Clock.System, std.sys.Random.Fixed, Stored } {
+        for params in ["[1,\"two\"]", "5", "null", UNDEFINED] {
+            assert refusal_code(Trigger { params: params.clone(), ..order(params) })? == "accepted"
+        }
+        assert Executions.list(.{})?.executions.len() == 4
     }
 }
 
