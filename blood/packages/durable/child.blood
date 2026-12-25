@@ -7,52 +7,38 @@ namespace durable
 /// @derive(durable.Workflow, durable.Child)
 /// pub fn ship_order(order: str) -> str needs { durable.Step, Courier } fails { Lost, durable.WorkflowCancelled, durable.Stopped } { .. }
 ///
-/// let tracking = ship_order.call("ship", order)?
+/// let tracking = ship_order.call("ship", ship_order.child(order))?
 /// ```
 ///
-/// It writes these functions. The first argument of those that a workflow calls is the key
+/// `<fn>.child` comes from [[durable.Workflow]], and `.as_detached()` makes a child that goes
+/// on when its parent is cancelled. It writes these functions. The first argument is the key
 /// of the step:
 ///
-/// - `<fn>.call(key, ..)` starts a child with the arguments of the workflow, waits for it,
-///   and returns its result.
-/// - `<fn>.start(key, ..)` starts a child and returns its execution ID at once.
+/// - `<fn>.call(key, child)` starts a child, waits for it, and returns its result.
+/// - `<fn>.start(key, child)` starts a child and returns its execution ID at once.
 /// - `<fn>.join(key, id)` waits for an execution, whoever started it.
-/// - `<fn>.call_by(key, deadline, ..)` and `<fn>.join_by(key, deadline, id)` return `.None`
+/// - `<fn>.call_by(key, deadline, child)` and `<fn>.join_by(key, deadline, id)` return `.None`
 ///   if the [[durable.Deadline]] passes first. The other execution goes on.
-/// - `<fn>.start_detached`, `<fn>.call_detached` and `<fn>.call_detached_by` start a child
-///   that goes on when its parent is cancelled.
 ///
 /// A failure of the child is raised in its parent with its own type. Everything else that
 /// can go wrong is a [[durable.ChildError]].
-///
-/// For the rules of `durable.check` there are `<fn>.start_count(path)`, and
-/// `<fn>.completed_count(path)` for the children that returned a result.
 @deriver(
     derive_child,
     outputs: [
         "fn {T}.call",
         "fn {T}.call_by",
-        "fn {T}.call_detached",
-        "fn {T}.call_detached_by",
         "fn {T}.start",
-        "fn {T}.start_detached",
         "fn {T}.join",
         "fn {T}.join_by",
-        "fn {T}.start_count",
-        "fn {T}.completed_count",
     ],
     uses: [
         std.Option,
         Step,
         Children,
-        Path,
         ChildError,
         Deadline,
         Joined,
-        with_param,
-        params_text,
-        no_params,
-        child_request,
+        ChildRequest,
         start_execution,
         join_execution,
         join_execution_by,
@@ -68,7 +54,6 @@ namespace durable
         joined_unit,
         sample_some,
         sample_none,
-        count,
     ],
 )
 pub trait Child {}
@@ -79,7 +64,6 @@ pub fn derive_child(s: std.meta.Schema) -> std.meta.DerivePlan {
 
 /// What the generated functions of a child have in common.
 priv struct ChildShape {
-    workflow: Shape
     ret: std.meta.Ty
     is_unit: bool
     /// The failures that a parent sees with their own type.
@@ -93,7 +77,6 @@ priv fn child_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
         _ => fail std.meta.Refused { field: "", reason: "this derive goes on a workflow" },
     }
     let shape = ChildShape {
-        workflow: shape_of(s, info.name, sig)?,
         ret: sig.return_type,
         is_unit: std.meta.ty_node(s, sig.return_type) is .Unit,
         // A parent couldn't tell a `ChildError` of its child from its own.
@@ -102,60 +85,35 @@ priv fn child_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
 
     let b = std.meta.builder(s)
     let str_ty = std.meta.push_ty(mut b, .Str)
-    let count_ty = std.meta.u64_ty(mut b)
-    let path_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.Path")?)
     let deadline_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.Deadline")?)
+    let child_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.ChildRequest")?)
     let limited_ty = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "std.Option")?, args: [shape.ret] })
     let needs: Vec<std.meta.Ty> = [
         std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.Step")?),
         std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.Children")?),
     ]
-    // These names can't be those of a parameter of the workflow.
-    let key_param = read_param("step_key", str_ty)
-    let deadline_param = read_param("step_deadline", deadline_ty)
-    let args: Vec<std.meta.ParamSig> = [key_param.clone()]
-    let limited_args: Vec<std.meta.ParamSig> = [key_param.clone(), deadline_param.clone()]
-    for p in sig.params {
-        args.push(read_param(p.name, p.ty))
-        limited_args.push(read_param(p.name, p.ty))
-    }
-    let id = std.meta.str_lit(mut b, shape.workflow.id)
+    let key_param = read_param("key", str_ty)
+    let deadline_param = read_param("deadline", deadline_ty)
+    let child_param = read_param("child", child_ty)
     let key = std.meta.param(mut b, 0)
-    let deadline = std.meta.param(mut b, 1)
-    let items: Vec<std.meta.Item> = []
-
-    for detached in [false, true] {
-        let suffix = if detached { "_detached" } else { "" }
-        let is_detached = std.meta.bool_lit(mut b, detached)
-        let params = params_object(s, mut b, shape.workflow, 1)?
-        let request = generic_call(s, mut b, "durable.child_request", [], [id, params, is_detached])?
-        let started = propagate(mut b, generic_call(s, mut b, "durable.start_execution", [], [key, request])?)
-        items.push(function("${info.name}.start$suffix", args, str_ty, needs, started))
-        let possible = possible_ends(s, mut b, shape)?
-        let called = generic_call(s, mut b, "durable.call_child", [], [key, request, possible])?
-        items.push(function("${info.name}.call$suffix", args, shape.ret, needs, joined_expr(s, mut b, shape, key, called, false)?))
-
-        let limited_params = params_object(s, mut b, shape.workflow, 2)?
-        let limited = generic_call(s, mut b, "durable.child_request", [], [id, limited_params, is_detached])?
-        let called_by = generic_call(s, mut b, "durable.call_child_by", [], [key, deadline, limited, possible])?
-        items.push(function("${info.name}.call${suffix}_by", limited_args, limited_ty, needs, joined_expr(s, mut b, shape, key, called_by, true)?))
-    }
-
-    let target = read_param("execution_id", str_ty)
-    let possible = possible_ends(s, mut b, shape)?
     let second = std.meta.param(mut b, 1)
     let third = std.meta.param(mut b, 2)
-    let joined = generic_call(s, mut b, "durable.join_execution", [], [key, second, id, possible])?
+    let possible = possible_ends(s, mut b, shape)?
+    let items: Vec<std.meta.Item> = []
+
+    let started = propagate(mut b, generic_call(s, mut b, "durable.start_execution", [], [key, second])?)
+    items.push(function("${info.name}.start", [key_param.clone(), child_param.clone()], str_ty, needs, started))
+    let called = generic_call(s, mut b, "durable.call_child", [], [key, second, possible])?
+    items.push(function("${info.name}.call", [key_param.clone(), child_param.clone()], shape.ret, needs, joined_expr(s, mut b, shape, key, called, false)?))
+    let called_by = generic_call(s, mut b, "durable.call_child_by", [], [key, second, third, possible])?
+    items.push(function("${info.name}.call_by", [key_param.clone(), deadline_param.clone(), child_param.clone()], limited_ty, needs, joined_expr(s, mut b, shape, key, called_by, true)?))
+
+    let target = read_param("execution_id", str_ty)
+    let joined = generic_call(s, mut b, "durable.join_execution", [], [key, second, possible])?
     items.push(function("${info.name}.join", [key_param.clone(), target.clone()], shape.ret, needs, joined_expr(s, mut b, shape, key, joined, false)?))
-    let joined_by = generic_call(s, mut b, "durable.join_execution_by", [], [key, deadline, third, id, possible])?
+    let joined_by = generic_call(s, mut b, "durable.join_execution_by", [], [key, second, third, possible])?
     items.push(function("${info.name}.join_by", [key_param.clone(), deadline_param.clone(), target.clone()], limited_ty, needs, joined_expr(s, mut b, shape, key, joined_by, true)?))
 
-    let start_call = std.meta.str_lit(mut b, "start ${shape.workflow.id}")
-    let join_call = std.meta.str_lit(mut b, "join ${shape.workflow.id}")
-    let start_count = generic_call(s, mut b, "durable.count", [], [key, start_call])?
-    let completed_count = generic_call(s, mut b, "durable.count", [], [key, join_call])?
-    items.push(function("${info.name}.start_count", [read_param("path", path_ty)], count_ty, [], start_count))
-    items.push(function("${info.name}.completed_count", [read_param("path", path_ty)], count_ty, [], completed_count))
     std.meta.items(b, items)
 }
 

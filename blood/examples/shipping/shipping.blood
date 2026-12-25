@@ -49,7 +49,7 @@ pub fn audit_order(order: str) needs { Orders, durable.Step } fails { durable.Wo
 pub fn place_order(
     order: str,
 ) -> Option<str> needs { Orders, durable.Step, durable.Children } fails { durable.ChildError, durable.WorkflowCancelled, durable.Stopped } {
-    try { .Some(ship_order.call("ship", order)?) } catch {
+    try { .Some(ship_order.call("ship", ship_order.child(order))?) } catch {
         Lost {} | Refused {} => {
             durable.Step.run_unit("cancel") { Orders.cancel(order) }?
             .None
@@ -63,8 +63,8 @@ pub fn place_order(
 pub fn place_order_with_receipt(
     order: str,
 ) -> str needs { Orders, durable.Step, durable.Children } fails { Lost, Refused, durable.ChildError, durable.WorkflowCancelled, durable.Stopped } {
-    let _ = audit_order.start_detached("audit", order)?
-    let shipment = ship_order.start("ship", order)?
+    let _ = audit_order.start("audit", audit_order.child(order).as_detached())?
+    let shipment = ship_order.start("ship", ship_order.child(order))?
     durable.Step.run_unit("send-receipt") { Orders.send_receipt(order) }?
     ship_order.join("shipped", shipment)?
 }
@@ -76,7 +76,7 @@ const DAY: u64 = 86_400_000
 pub fn place_order_with_deadline(
     order: str,
 ) -> Option<str> needs { Orders, durable.Step, durable.Children } fails { Lost, Refused, durable.ChildError, durable.WorkflowCancelled, durable.Stopped } {
-    let tracking = ship_order.call_by("ship", .After(3 * DAY), order)?
+    let tracking = ship_order.call_by("ship", .After(3 * DAY), ship_order.child(order))?
     if tracking.is_none() {
         durable.Step.run_unit("send-delay-notice") { Orders.send_delay_notice(order) }?
     }

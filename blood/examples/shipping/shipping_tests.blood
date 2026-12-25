@@ -75,7 +75,7 @@ test "an execution that somebody else started can be missing" {
             if end.failed_with<str, durable.ChildError>().is_some() && path.story[0].contains("no such") { .Some("found") } else { .None }
         })
     }.text()
-    assert text == "found\n  join ship-order order-7 -> there is no such execution"
+    assert text == "found\n  join order-7 -> there is no such execution"
 }
 
 test "the ID of a workflow is its name with hyphens" {

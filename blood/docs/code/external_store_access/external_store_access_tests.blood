@@ -1,9 +1,7 @@
 namespace external_store_access
 
-priv bundle Runtime = { durable.Random.Sequence, durable_sqlite.Memory, durable.Clock.Manual, durable.Stored, durable.Stores.Stored }
-
 test "a message that is sent twice arrives once" {
-    provide { std.sys.Clock.Fixed, Runtime } {
+    provide { durable_sqlite.Memory, durable.TestWorker } {
         post_message("7", "m1", "hello")?
         post_message("7", "m1", "hello")?
         assert durable.Stores.store<stores.Conversation>("7").get()?.state.inbox.len() == 1
@@ -11,7 +9,7 @@ test "a message that is sent twice arrives once" {
 }
 
 test "a conversation with an unread message stays open" {
-    provide { std.sys.Clock.Fixed, Runtime } {
+    provide { durable_sqlite.Memory, durable.TestWorker } {
         post_message("7", "m1", "hello")?
         assert !close_if_answered("7")? && close_if_answered("8")?
         assert durable.Stores.list<stores.Conversation>()? == ["7", "8"]
@@ -22,7 +20,7 @@ test "a conversation with an unread message stays open" {
 }
 
 test "a failure of the closure leaves the store as it was" {
-    provide { std.sys.Clock.Fixed, Runtime } {
+    provide { durable_sqlite.Memory, durable.TestWorker } {
         let is_refused = try {
             reopen("7")?
             false

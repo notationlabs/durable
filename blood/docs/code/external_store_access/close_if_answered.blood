@@ -10,7 +10,7 @@ pub fn close_if_answered(conversation_id: str) -> bool needs { durable.Stores } 
         return false
     }
 
-    conversation.update_from(snapshot) { mut state => state.is_open = false } catch {
+    conversation.update_from(snapshot) { mut state => state.status = .Closed } catch {
         durable.StoreChanged { .. } => return false,
         _ => ?,
     }

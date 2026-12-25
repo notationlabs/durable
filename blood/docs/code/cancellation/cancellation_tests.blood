@@ -4,13 +4,13 @@ namespace cancellation
 priv layer Customer: durable.Outside needs { durable.Stores } {
     fn events() -> Vec<str> { ["the customer pays"] }
     fn happen(_event: str) fails { durable.Infrastructure } {
-        durable.Stores.store<Booking>("42").update { mut state => state.paid_at = .Some(1) }?
+        durable.Stores.store<Booking>("42").update { mut state => state.paid_at = .Some(durable.Date { ms: 1 }) }?
     }
 }
 
 test "a cancelled booking gives its seats back" {
-    provide { durable.Checker, durable.CheckedStores, Customer, Venue.Checked } {
-        durable.check(.{}, { => hold_seats.run("42", 2) }, { path, end =>
+    provide { durable.Checker, durable.CheckedStores, Customer, Venue.Checked, durable.Children.Checked } {
+        durable.check(.{}, { => hold_seats.run("42", ["A1", "A2"]) }, { path, end =>
             if end is .Cancelled && Venue.hold_count(path) > 0 && Venue.release_count(path) == 0 {
                 .Some("kept the seats")
             } else {
@@ -27,7 +27,7 @@ priv struct Seen {
 }
 
 priv layer Venue.Fake(move seen: std.sync.Shared<std.sync.Mutex<Seen>>): Venue {
-    fn hold(_booking_id: str, _seats: u64) { std.sync.Shared.with_mutex(seen) { mut s => s.held += 1 } }
+    fn hold(_booking_id: str, _seats: Vec<str>) { std.sync.Shared.with_mutex(seen) { mut s => s.held += 1 } }
     fn release(_booking_id: str) { std.sync.Shared.with_mutex(seen) { mut s => s.released += 1 } }
 }
 
@@ -48,8 +48,8 @@ priv fn statuses() -> Vec<str> needs { durable.Executions } fails { durable.List
 test "a cancellation reaches the workflow and its child" {
     let seen = std.sync.Shared.new_mutex<Seen>(Seen {})
     defer std.sync.Shared.release_mutex(move seen)
-    provide { durable_sqlite.Memory, durable.TestWorker, Venue.Fake(seen.share()), Venue.Recorded, Mailer.Fake(seen.share()), Mailer.Recorded, Workflows } {
-        let _ = durable.Executions.trigger(hold_seats.trigger("42", 2).with_id("booking-42"))?
+    provide { durable_sqlite.Memory, durable.TestWorker, Venue.Fake(seen.share()), Mailer.Fake(seen.share()), Workflows } {
+        let _ = durable.Executions.trigger(hold_seats.trigger("42", ["A1", "A2"]).with_id("booking-42"))?
         let _ = durable.dispatch_due(.{})?
         assert cancel_booking("booking-42")? == "requested"
         assert cancel_booking("nobody")? == "no such booking"
@@ -67,8 +67,8 @@ test "a cancellation reaches the workflow and its child" {
 test "a forced cancellation runs no cleanup, and a detached child goes on" {
     let seen = std.sync.Shared.new_mutex<Seen>(Seen {})
     defer std.sync.Shared.release_mutex(move seen)
-    provide { durable_sqlite.Memory, durable.TestWorker, Venue.Fake(seen.share()), Venue.Recorded, Mailer.Fake(seen.share()), Mailer.Recorded, Workflows } {
-        let _ = durable.Executions.trigger(hold_seats.trigger("1", 2).with_id("a"))?
+    provide { durable_sqlite.Memory, durable.TestWorker, Venue.Fake(seen.share()), Mailer.Fake(seen.share()), Workflows } {
+        let _ = durable.Executions.trigger(hold_seats.trigger("1", ["A1"]).with_id("a"))?
         let _ = durable.Executions.trigger(hold_seats_with_receipt.trigger("2").with_id("b"))?
         let _ = durable.dispatch_due(.{})?
         assert abort_booking("a")? is .Some(a) && a.status == .Cancelled && a.cancellation is .Some(c) && c.delivered_at.is_none()

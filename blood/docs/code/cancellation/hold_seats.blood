@@ -3,29 +3,29 @@ namespace cancellation
 @derive(durable.Store, std.Json)
 @durable.Store(name: "booking")
 pub struct Booking {
-    pub paid_at: Option<u64> = .None
+    @std.Json(rename: "paidAt")
+    pub paid_at: Option<durable.Date> = .None
 }
 
 @derive(durable.Activity)
 pub service Venue {
     @durable.Activity(idempotent)
-    fn hold(booking_id: str, seats: u64) fails { durable.Stopped }
+    fn hold(booking_id: str, seats: Vec<str>)
 
     /// Gives back the seats of a booking. It does nothing if there are none.
     @durable.Activity(idempotent)
-    fn release(booking_id: str) fails { durable.Stopped }
-    fn is_recorded() -> bool { false }
+    fn release(booking_id: str)
 }
 
 @derive(durable.Workflow)
 pub fn hold_seats(
-    booking_id: str,
-    seats: u64,
-) needs { Venue, durable.Step, durable.StoreSteps, durable.Children } fails { durable.Stopped } {
+    @durable.Workflow(name: "bookingId") booking_id: str,
+    seats: Vec<str>,
+) needs { Venue, durable.Step, durable.StoreSteps, durable.Children } fails { durable.ChildError, durable.WorkflowCancelled, durable.Stopped } {
     wait_for_payment(booking_id, seats) catch {
-        durable.Stopped.Cancelled => {
-            Venue.release(booking_id)?
-            fail durable.Stopped.Cancelled
+        durable.WorkflowCancelled { reason, source } => {
+            durable.Step.run_unit("release-seats") { Venue.release(booking_id) }?
+            fail durable.WorkflowCancelled { reason, source }
         },
         _ => ?,
     }
@@ -33,11 +33,11 @@ pub fn hold_seats(
 
 priv fn wait_for_payment(
     booking_id: str,
-    seats: u64,
-) needs { Venue, durable.Step, durable.StoreSteps, durable.Children } fails { durable.Stopped } {
-    Venue.hold(booking_id, seats)?
-    let _ = send_payment_reminders.start(booking_id)?
+    seats: Vec<str>,
+) needs { Venue, durable.Step, durable.StoreSteps, durable.Children } fails { durable.ChildError, durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.run_unit("hold-seats") { Venue.hold(booking_id, seats) }?
+    let _ = send_payment_reminders.start("start-reminders", send_payment_reminders.child(booking_id))?
 
     let booking = durable.Step.store<Booking>(booking_id)
-    let _ = booking.when_some { state => state.paid_at }?
+    let _ = booking.when_some("paid") { state => state.paid_at }?
 }

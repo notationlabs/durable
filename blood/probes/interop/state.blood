@@ -214,7 +214,7 @@ struct Work {
 }
 
 @derive(durable.Workflow, durable.Child)
-fn work(how: str) -> Work needs { durable.Step } fails { Overdrawn, Broken, durable.WorkflowCancelled, durable.Stopped } {
+fn work(@durable.Workflow(id: "doWork", name: "howItGoes") how: str) -> Work needs { durable.Step } fails { Overdrawn, Broken, durable.WorkflowCancelled, durable.Stopped } {
     let at = durable.Step.run("do") { durable.Date { ms: 951_782_400_123 } }?
     if how == "waits" { durable.Step.delay("pause", 1_000)? }
     if how == "fails" { fail Overdrawn { by: 7 } }
@@ -246,16 +246,15 @@ fn told(e: durable.ChildError) -> str {
 
 @derive(durable.Workflow)
 fn parent(how: str, deadline: Option<u64>, detached: Option<bool>) -> str needs { durable.Step, durable.Children, interop.World } fails { durable.WorkflowCancelled, durable.Stopped } {
-    let request = durable.ChildRequest { workflow_id: work.id(), params: work.params(how), detached: detached ?? false }
+    let request = if detached ?? false { work.child(how).as_detached() } else { work.child(how) }
     let said = try {
         if deadline is .Some(at) {
-            let done = if detached ?? false { work.call_detached_by("work", .At(at), how)? } else { work.call_by("work", .At(at), how)? }
-            if done is .Some(w) { shown(w) } else { "late" }
+            if work.call_by("work", .At(at), request)? is .Some(w) { shown(w) } else { "late" }
         } else if how == "breaks" {
             // A typed call raises the failure of the child, and TypeScript the one of the join.
             shown(durable.Step.call_child<Work>("work", request)?)
         } else {
-            shown(if detached ?? false { work.call_detached("work", how)? } else { work.call("work", how)? })
+            shown(work.call("work", request)?)
         }
     } catch {
         Overdrawn { by, .. } => "overdrawn by $by",
@@ -269,7 +268,7 @@ fn parent(how: str, deadline: Option<u64>, detached: Option<bool>) -> str needs 
 
 @derive(durable.Workflow)
 fn middle(how: str) -> Work needs { durable.Step, durable.Children } fails { durable.ChildError, durable.WorkflowCancelled, durable.Stopped } {
-    durable.Step.call_child("work", .{ workflow_id: "work", params: work.params(how) })?
+    durable.Step.call_child("work", .{ workflow_id: "doWork", params: work.params(how) })?
 }
 
 @derive(durable.Workflow)
@@ -282,8 +281,8 @@ fn top(how: str) -> str needs { durable.Step, durable.Children } fails { durable
 
 @derive(durable.Workflow)
 fn family(deadline: u64) -> str needs { durable.Step, durable.Children } fails { Overdrawn, Broken, durable.ChildError, durable.WorkflowCancelled, durable.Stopped } {
-    let first = work.start("first", "waits")?
-    let second = quiet.start_detached("second", ())?
+    let first = work.start("first", work.child("waits"))?
+    let second = quiet.start("second", quiet.child(()).as_detached())?
     let late = if work.join_by("first-late", .At(deadline), first)? is .Some(w) { shown(w) } else { "late" }
     let done = shown(work.join("first-done", first)?)
     let again = shown(work.join("again", first)?)
@@ -303,11 +302,11 @@ fn joins(target: str) -> str needs { durable.Step, durable.Children } fails { du
 @derive(durable.Workflow)
 fn cleans(_p: ()) needs { durable.Step, durable.Children } fails { Overdrawn, Broken, durable.ChildError, durable.WorkflowCancelled, durable.Stopped } {
     try {
-        let _ = work.start_detached("on", "waits")?
-        let _ = work.call("work", "waits")?
+        let _ = work.start("on", work.child("waits").as_detached())?
+        let _ = work.call("work", work.child("waits"))?
     } catch {
         durable.WorkflowCancelled { reason, source } => {
-            let _ = work.start("late", "ok")?
+            let _ = work.start("late", work.child("ok"))?
             fail durable.WorkflowCancelled { reason, source }
         },
         _ => ?,
