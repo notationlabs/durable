@@ -145,7 +145,7 @@ The services of Durable that are for code outside a workflow are refused too. `d
 a workflow can't use `durable.Stores`, because its calls aren't recorded
 ```
 
-The compiler can't see whether a service of your app is called inside a step. The checker finds a call that isn't. See [Code outside steps](./steps.md#code-outside-steps).
+The compiler can't see whether a service of your app is called inside a step. The checker finds a call that isn't. See [Code outside steps](./steps.md#deliveries-and-replay-code-outside-steps).
 
 ### Attributes
 
@@ -182,7 +182,7 @@ expected `str`, found `u64` (refused.start)
 | Function | Description |
 | :--- | :--- |
 | `send_invoice.trigger(invoice_id, email)` | Returns a `durable.Trigger` with the ID and the params, for [`durable.Executions.trigger`](./executions.md#starting-executions) |
-| `send_invoice.trigger_and_wait(invoice_id, email)?` | Starts an execution and [returns its result](./executions.md#starting-and-waiting-in-one-call) |
+| `send_invoice.trigger_and_wait(invoice_id, email)?` | Starts an execution and [returns its result](./executions.md#waiting-for-outcomes-starting-and-waiting-in-one-call) |
 | `send_invoice.child(invoice_id, email)` | Returns the request with which another workflow starts this one as a [child](./child-workflows.md) |
 | `send_invoice.result(outcome)?` | Reads the result from an outcome, or raises the failure of the workflow |
 | `send_invoice.id()` | Returns the ID, `"send-invoice"` |

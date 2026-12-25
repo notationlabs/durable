@@ -160,7 +160,7 @@ durable.Step.run_unit("save-code") { Codes.save(email, code) }?
 
 ::
 
-The compiler refuses a workflow that [uses the clock or a random number directly](./workflows.md#forbidden-services). It accepts the wrong example above, because it can't tell where a service of the app is called. A test with the [checker](./testing.md) reports the mistake:
+The compiler refuses a workflow that [uses the clock or a random number directly](./workflows.md#function-signature-forbidden-services). It accepts the wrong example above, because it can't tell where a service of the app is called. A test with the [checker](./testing.md) reports the mistake:
 
 ```text [steps_tests.blood]
 Codes.create was called outside the block of a step, so each replay repeats it

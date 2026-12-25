@@ -78,8 +78,8 @@ pub layer OwnExecutionsOnly: durable_http.Observation needs { durable.Executions
 | Layer | What it does |
 | :--- | :--- |
 | `durable_http.Trigger.Admit` | Admits the execution for a request to `/trigger` |
-| `RequireUser` | [Trigger middleware](#trigger-middleware) of this app |
-| `OwnExecutionsOnly` | [Observation policy](#observation-policy) of this app |
+| `RequireUser` | [Trigger middleware](#auth-and-execution-privacy-trigger-middleware) of this app |
+| `OwnExecutionsOnly` | [Observation policy](#auth-and-execution-privacy-observation-policy) of this app |
 
 ## Serving the routes
 
@@ -144,7 +144,7 @@ curl -X POST http://localhost:8080/durable/trigger \
   -d '{"workflowId":"export-report","params":{"accountId":"acct-1","month":"2026-10"}}'
 ```
 
-The names in `params` are the [stored names of the params](./workflows.md#attributes), such as `accountId`.
+The names in `params` are the [stored names of the params](./workflows.md#function-signature-attributes), such as `accountId`.
 
 Request bodies are parsed and validated before your layers run, so malformed JSON or invalid field types return `400` even for unauthenticated requests. If a layer or the database raises `durable.Infrastructure`, the server logs it and returns `500` with `{ code: "INTERNAL_ERROR", message: "Internal error" }`, keeping internal messages off the wire.
 
