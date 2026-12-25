@@ -67,12 +67,12 @@ Decisions 3, 4 and 6 were overruled by the rule above, and were removed. Their n
 
 ### Cloudflare: what is known so far
 
-There is no runtime for Cloudflare yet. The probe was made on an older release of Blood:
+Workflows run in the runtime of Cloudflare Workers since Blood 0.0.22, but there is no package for it yet. `probes/wasm` builds the `contact` example for `wasm32-unknown-unknown` and runs it in `workerd`, with its steps in memory and the CRM in JavaScript. The retries and the failure after five attempts are as in the tests of `contact`.
 
-- `sync_contact` was built for `wasm32-unknown-unknown`, with the CRM call as a JavaScript import. The build was refused because `pthread_self` can be reached and doesn't exist on that target.
-- The likely source is `std.sync.Mutex`, which stores the ID of the thread that locks it. `Step.Live` keeps the state of a delivery in a mutex. On Blood 0.0.22, a program with a mutex builds for this target and runs in Node, so this may be solved. The next step is to build the probe again with the current steps.
-- There is a second problem. A call from WebAssembly to JavaScript is synchronous, and `fetch` is not. The delivery could end at each call, let JavaScript make it, record the result and deliver again. This is untested.
-- The storage and the dispatcher would also need layers over the Durable Object's API. This is untested too.
+- **A call to JavaScript can be asynchronous.** The probe wraps the call in `WebAssembly.Suspending` and the export in `WebAssembly.promising` (JSPI), so a service in Blood waits for a promise. This works in `workerd` 1.20261012.1. Node 24.19 doesn't have it.
+- Up to Blood 0.0.19 the build was refused because `pthread_self` could be reached.
+- The next step is a Worker that runs deliveries for the TypeScript `DispatcherObject`, over the protocol in `packages/cloudflare/src/remote-delivery.ts`. The Durable Object then keeps the records, and Blood needs no storage there. This is untested.
+- Branches use threads, which `wasm32-unknown-unknown` doesn't have. A way to run them there is still needed.
 
 ### Docs: how the pages are checked
 
