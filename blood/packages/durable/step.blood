@@ -28,6 +28,7 @@ pub const NONDETERMINISTIC_REPLAY: str = "NONDETERMINISTIC_REPLAY"
 pub const STEP_SCHEMA_CHANGED: str = "STEP_SCHEMA_CHANGED"
 
 /// Why a delivery ended.
+@derive(std.Json)
 pub enum Ending {
     /// The workflow returned, or raised a failure of its own.
     Ran
@@ -162,6 +163,10 @@ pub shareable service Step {
     fn progress() -> Progress
     /// Continues a delivery that had got to `progress`.
     fn resume(progress: Progress)
+    /// What the call of `errand` did, after `end_call`.
+    fn landing(errand: Errand) -> Landing
+    /// Takes in what a call did in another copy of the program.
+    fn landed(landing: Landing)
 }
 
 /// The state of a delivery.
@@ -847,6 +852,20 @@ pub layer Step.Live: Step needs { Heap, Clock } {
         std.sync.Shared.with_mutex(state) { mut r =>
             r.focus()
             r.resume(progress)
+        }
+    }
+
+    fn landing(errand: Errand) -> Landing {
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.landing(errand)
+        }
+    }
+
+    fn landed(landing: Landing) {
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.landed(landing)
         }
     }
 }

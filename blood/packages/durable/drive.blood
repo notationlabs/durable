@@ -11,9 +11,16 @@ pub shareable service Turns {
 /// For a workflow without branches, which `deliver` runs itself.
 pub fn no_turns(_delivery: Delivery) -> Finished { .Stopped }
 
-/// Runs the workflow again and again, and each call of a branch on a thread, until the
-/// delivery is over. Returns how the last run ended.
+/// Runs the workflow again and again, and each call of a branch on a thread or in another copy
+/// of the program, until the delivery is over. Returns how the last run ended.
 pub fn drive(delivery: Delivery) -> Finished needs { Turns, Step, Branches, std.tasks.Tasks } {
+    if Branches.errand() is .Some(errand) {
+        Step.resume(errand.progress)
+        replay_call(errand.number, delivery)
+        Branches.land(Step.landing(errand))
+        return .Stopped
+    }
+    let is_remote = Branches.is_remote()
     let at_once = std.num.max(Branches.at_once(), 1)
     // A thread sends something when its call is recorded.
     let inbox: std.sync.Channel<bool> = std.sync.Channel.unbounded()
@@ -29,11 +36,19 @@ pub fn drive(delivery: Delivery) -> Finished needs { Turns, Step, Branches, std.
                 },
                 .Calls(call) => {
                     let number = call.number
-                    let task = fork { make_call(number, delivery, inbox) }
-                    tasks.push_linear(move task)
+                    if is_remote {
+                        Branches.send(Errand { number, progress: Step.progress() })
+                    } else {
+                        let task = fork { make_call(number, delivery, inbox) }
+                        tasks.push_linear(move task)
+                    }
                 },
                 .Waits => {
-                    let _ = inbox.recv() ?? false
+                    if is_remote {
+                        Step.landed(Branches.next_landing())
+                    } else {
+                        let _ = inbox.recv() ?? false
+                    }
                 },
                 .Ends => break,
             }
@@ -46,8 +61,12 @@ pub fn drive(delivery: Delivery) -> Finished needs { Turns, Step, Branches, std.
 }
 
 priv fn make_call(number: u64, delivery: Delivery, inbox: std.sync.Channel<bool>) needs { Turns, Step } {
+    replay_call(number, delivery)
+    let _ = inbox.try_send(true)
+}
+
+priv fn replay_call(number: u64, delivery: Delivery) needs { Turns, Step } {
     Step.begin_run(.Some(number))
     let _ = Turns.run(delivery)
     Step.end_call()
-    let _ = inbox.try_send(true)
 }

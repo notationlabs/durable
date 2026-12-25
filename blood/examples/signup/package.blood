@@ -1,0 +1,12 @@
+/// Workflows in Blood on Cloudflare Workers.
+Package {
+    name: "signup"
+    deps: [
+        Dep { name: "durable", caps: [.Clock] }
+        Dep { name: "durable_cloudflare", caps: [.Clock], allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["durable_deliver"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+}
