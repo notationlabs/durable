@@ -473,22 +473,23 @@ let dispatcher = durable.Dispatcher.new(.{
 
 ### Speed
 
-`probes/speed` measures the runtime on a file, with calls that do nothing. `probes/speed/compare.ts` measures the TypeScript version in the same way, in one Bun process. The table has the median and the range of four runs on a shared Mac, in turns, with a load average between 5 and 12. "Old" means that the file already has 5,000 finished executions.
+`probes/speed` measures the runtime on a file, with calls that do nothing. `probes/speed/compare.ts` measures the TypeScript version in the same way, in one Bun process. The table has medians from 2026-12-25 on a shared Mac, with the two versions in turns. There were five rounds on the disk, and three on a RAM disk, where a flush costs almost nothing. The file already had 5,000 finished executions, except for the workflow of 2,000 steps and the graphs.
 
-| Scenario | Blood | TypeScript |
-| :--- | :--- | :--- |
-| Steps per second, one after another, new file | 1,307 (804–2,715) | 8,504 (8,278–8,855) |
-| Steps per second in a workflow of 2,000 | 3,052 (1,580–3,175) | 12,080 (11,144–12,116) |
-| Replay of 2,000 steps | 3 ms | 19 ms |
-| Executions of one step per second, 10 at a time, new file | 625 (176–657) | 2,073 (1,654–2,095) |
-| The same, old file | 641 (630–654) | 2,095 (1,879–2,148) |
-| The same with 4 connections, old file | 330 (310–452) | |
-| Store updates per second, old file | 2,213 (2,085–2,309) | 3,760 (3,379–4,019) |
-| Effects per second, old file | 1,065 (964–1,134) | 4,019 (3,567–4,062) |
-| Nodes per second in a graph of 800 | 1,335 (1,291–1,591) | 11,370 (10,705–11,655) |
-| Nodes per second in a graph of 3,200 | 309 (296–319) | 11,711 (11,054–11,822) |
+| Scenario | Blood | TypeScript | Blood, RAM disk | TypeScript, RAM disk |
+| :--- | :--- | :--- | :--- | :--- |
+| Steps per second, one after another | 3,263 | 10,792 | 4,203 | 14,208 |
+| Steps per second in a workflow of 2,000 | 3,178 | 11,790 | 4,226 | 17,684 |
+| Replay of 2,000 steps | 3 ms | 19 ms | 3 ms | 20 ms |
+| Executions of one step per second, 10 at a time | 637 | 2,167 | 821 | 2,708 |
+| The same with 4 connections | 326 | | 499 | |
+| Store updates per second | 2,193 | 3,954 | 2,669 | 4,918 |
+| Effects per second | 726 | 4,099 | 1,410 | 5,473 |
+| Nodes per second in a graph of 800 | 1,350 | 11,555 | 1,432 | 16,575 |
+| Nodes per second in a graph of 3,200 | 306 | 11,960 | 317 | 17,430 |
 
-- **The two versions don't flush a commit in the same way on macOS.** Both have `synchronous = FULL`. SQLite calls `fsync`, and `bsqlite` uses `F_BARRIERFSYNC`. One row in a transaction took less than 0.1 ms with SQLite, and between 0.2 and 0.7 ms with `bsqlite`. A large part of the difference in the table comes from this. We haven't measured on Linux.
+- **Blood is slower without the disk too**, by about three times for short executions. We haven't looked for the reason in the code of Durable and `bsqlite`.
+- The speed on the disk varied a lot in Blood. Steps one after another on a new file ran at 808 to 2,354 per second.
+- **The two versions don't flush a commit in the same way on macOS.** Both have `synchronous = FULL`. SQLite calls `fsync`, and `bsqlite` uses `F_BARRIERFSYNC`. One row in a transaction took less than 0.1 ms with SQLite, and between 0.2 and 0.7 ms with `bsqlite`. In a sample of short executions, about 70% of the time in which a thread wasn't waiting was in this flush. We haven't measured on Linux.
 - **`Step.graph` slows down with the number of nodes, and TypeScript doesn't.** It runs the function that declares the nodes again for each node that begins to wait. Use `graph_of` for hundreds of nodes.
 - **The commits limit the speed of steps.** An execution with one step has a commit for its claim, one for the step and one for its end, and a file has one writer at a time. Several steps or claims in one commit would help most.
 - **Tasks of one process should share one `durable_sqlite.File`.** They get its connection in the order in which they ask for it. Provide it once, outside `durable.work`. In ten comparisons with 4 workers, a shared connection ran about 970 executions per second and separate ones about 590. With a connection each, they wait for each other in `bsqlite`, which sleeps between 0.5 and 10 ms before it tries again.
