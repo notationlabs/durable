@@ -353,7 +353,7 @@ priv fn cancelled_outcome(c: Cancellation) -> RunOutcome {
 pub fn outcome_text(outcome: RunOutcome) -> str {
     match outcome {
         .Completed { result } => "{\"result\":$result,\"status\":\"completed\"}",
-        .Failed { error } => "{\"error\":${error.encode()},\"status\":\"failed\"}",
+        .Failed { error } => "{\"error\":${failed_error(error)},\"status\":\"failed\"}",
         .Cancelled { reason, source } => {
             let text = "{"
             if reason is .Some(why) { text.push("\"reason\":${std.json.encode(why)},") }
@@ -362,6 +362,13 @@ pub fn outcome_text(outcome: RunOutcome) -> str {
         },
         _ => "",
     }
+}
+
+/// TypeScript code can throw a value that isn't an error, and a step records it as it is. In
+/// an outcome, TypeScript expects an error, and can't read the execution otherwise.
+priv fn failed_error(error: Thrown) -> str {
+    let text = error.encode()
+    if text.starts_with("{\"$$type\":\"error\"") { text } else { Thrown.new("Error", error.message).encode() }
 }
 
 pub fn outcome_of(text: str) -> RunOutcome fails { std.json.Bad } {
