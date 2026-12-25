@@ -142,7 +142,7 @@ pub fn notify_suppliers(
     }?
 }
 
-/// Makes every check, whether or not another one fails.
+/// Asks every courier for a quote, also if another one refuses.
 @derive(durable.Workflow)
 pub fn quote_all(
     order: str,

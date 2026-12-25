@@ -389,9 +389,9 @@ pub struct Call {
     /// the order of TypeScript.
     pub passed: u64
     /// Whether the call has got past the point where a decision could still stop it. Only the
-    /// checker sets this one and the next.
+    /// checker sets it.
     pub has_begun: bool = false
-    /// Whether a decision came before the call was done.
+    /// Whether a decision came before the call was done. Only the checker reads it.
     pub is_abandoned: bool = false
 }
 
@@ -849,7 +849,8 @@ fn Replay.close(mut r: Replay, now: u64, opened: Opened, has_raised: bool) -> Cl
     .Stops
 }
 
-/// Whether the workflow goes on in this run after the decision was recorded.
+/// Lets the workflow go on after the decision was recorded, if the step is fulfilled or
+/// settled and this run has the results of all branches. Otherwise the workflow runs again.
 fn Replay.decided(mut r: Replay, decision: Decision, key: str, has_all: bool) fails { Stopped } {
     let group = r.group_at.lookup(key) ?? 0
     r.groups[group].decide(decision, r.groups[group].step.attempt)

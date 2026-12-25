@@ -31,8 +31,8 @@ namespace durable
 /// `strict` says that the other system finds an operation as soon as it was made. Without
 /// it, the checker also tries that a lookup comes too early and answers `NotFound`.
 ///
-/// It also writes `<Service>.<op>_count`, which says how many times a call has taken effect
-/// on a path of the checker.
+/// The derive also writes `<Service>.<op>_count`, which says how many times a call has taken
+/// effect on a path of the checker.
 ///
 /// The derive changes nothing in production, so a service without it works too, but not in
 /// the checker.

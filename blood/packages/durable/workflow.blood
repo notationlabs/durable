@@ -42,7 +42,7 @@ pub fn end_cancelled<R>(_cancellation: WorkflowCancelled) -> End<R> { .Cancelled
 /// }
 /// ```
 ///
-/// It writes these functions:
+/// It writes these layers and functions:
 ///
 /// - `<fn>.Route` is a layer that adds the workflow to a worker.
 /// - `<fn>.trigger` turns the arguments into a `Trigger`.
@@ -58,6 +58,7 @@ pub fn end_cancelled<R>(_cancellation: WorkflowCancelled) -> End<R> { .Cancelled
 /// - `<fn>.result` turns the outcome of an execution into what the workflow
 ///   returned, or raises its failure.
 /// - `<fn>.deliver` makes a delivery for a worker.
+/// - `<fn>.Turns` is a layer that only `<fn>.deliver` uses.
 /// - `<fn>.run` takes the same arguments, and returns how one delivery ended. It
 ///   is for the checker.
 ///

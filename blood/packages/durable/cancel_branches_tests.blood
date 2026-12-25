@@ -1,7 +1,7 @@
 namespace durable
 
 // Cancellations inside branches. The cases follow the tests of TypeScript in
-// test/concurrent-steps.test.ts and test/step-graph.test.ts.
+// test/concurrent-steps.test.ts.
 
 @derive(Copy, Eq, Failure, Sample)
 struct Declined {}
