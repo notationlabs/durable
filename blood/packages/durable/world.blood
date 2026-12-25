@@ -13,4 +13,7 @@ pub struct World {
     pub effects: Vec<KeptEffect> = []
     /// The effect whose `lookup` or `perform` is running.
     pub calling: Option<str> = .None
+    pub children: Vec<KeptChild> = []
+    /// How the executions that steps have waited for ended.
+    pub ends: Vec<KeptEnd> = []
 }

@@ -1,0 +1,101 @@
+namespace durable
+
+// Children in the checker, which chooses how they end. An execution that has ended stays as
+// it is on the rest of the path, so two steps that wait for it get the same.
+
+/// A child that a step has started.
+@derive(Eq, std.Json)
+pub struct KeptChild {
+    pub execution_id: str
+    pub step_key: str
+    pub request: ChildRequest
+}
+
+/// An execution that isn't there, was pruned or has ended with the text of an outcome.
+@derive(Eq, std.Json)
+pub enum EndState {
+    Ended(str)
+    Pruned
+    Missing
+}
+
+@derive(Eq, std.Json)
+pub struct KeptEnd {
+    pub execution_id: str
+    pub state: EndState
+}
+
+/// Children that end in every way: with each sample of the result and of the failures, at
+/// the delivery limit, cancelled or pruned. They can also run on.
+pub layer Children.Checked: Children needs { Explorer, Worlds } {
+    fn start(_lease: Lease, step_key: str, child: ChildRequest) -> Started {
+        let w = Worlds.world()
+        for earlier in w.children {
+            if earlier.step_key == step_key {
+                return if earlier.request == child { .Child(earlier.execution_id.clone()) } else { .Mismatch(earlier.request.workflow_id.clone()) }
+            }
+        }
+        let id = "${child.workflow_id} $step_key"
+        w.children.push(KeptChild { execution_id: id.clone(), step_key: step_key.clone(), request: child.clone() })
+        // The child is there even if the worker dies before it records the step.
+        let _ = Explorer.choose(Question {
+            call: "start ${child.workflow_id} ${child.params}",
+            idempotent: false,
+            outcomes: unit_outcomes(),
+            leaves: [w.clone()],
+        })
+        Worlds.set_world(w)
+        .Child(id)
+    }
+
+    fn look(join: JoinRequest) -> JoinTarget fails { Infrastructure } {
+        let w = Worlds.world()
+        for earlier in w.ends {
+            if earlier.execution_id == join.target { return target_of(earlier.state)? }
+        }
+        // `.None` is a target that still runs. The delivery can stand for its end.
+        let has_ended = Worlds.take_wake()
+        let states: Vec<Option<EndState>> = []
+        let outcomes: Vec<Outcome> = []
+        for end in join.possible {
+            let failed = !end.outcome.starts_with("{\"result\"")
+            outcomes.push(Outcome { name: end.name.clone(), failed })
+            states.push(.Some(.Ended(end.outcome.clone())))
+        }
+        outcomes.push(Outcome { name: "it reaches the delivery limit", failed: true })
+        states.push(.Some(.Ended(outcome_text(.Failed(delivery_limit_reached(1))))))
+        outcomes.push(Outcome { name: "it was cancelled", failed: true })
+        states.push(.Some(.Ended(outcome_text(.Cancelled { reason: .None, source: .None }))))
+        if !has_ended {
+            outcomes.push(Outcome { name: "it still runs", failed: true })
+            states.push(.None)
+        }
+        if !join.has_waited {
+            outcomes.push(Outcome { name: "it was pruned", failed: true })
+            states.push(.Some(.Pruned))
+            if !w.children.any({ c => c.execution_id == join.target }) {
+                outcomes.push(Outcome { name: "there is no such execution", failed: true })
+                states.push(.Some(.Missing))
+            }
+        }
+        let leaves: Vec<World> = []
+        for state in states {
+            let next = w.clone()
+            if state is .Some(ended) { next.ends.push(KeptEnd { execution_id: join.target.clone(), state: ended.clone() }) }
+            leaves.push(next)
+        }
+        let known = join.workflow_id.is_empty() || join.target.starts_with("${join.workflow_id} ")
+        let call = if known { "join ${join.target}" } else { "join ${join.workflow_id} ${join.target}" }
+        let chosen = Explorer.choose(Question { call, idempotent: false, outcomes, leaves: leaves.clone() })
+        Worlds.set_world(leaves[chosen])
+        if states[chosen] is .Some(state) { target_of(state)? } else { .Active }
+    }
+}
+
+priv fn target_of(state: EndState) -> JoinTarget fails { Infrastructure } {
+    match state {
+        .Ended(text) => .Ended(outcome_of(text) ?? fail Infrastructure { message: "the checker made an outcome that can't be read: $text" }),
+        .Pruned => .Pruned,
+        .Missing => .Missing,
+    }
+}

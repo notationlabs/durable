@@ -108,7 +108,8 @@ test "a worker that lost its lease makes no call" {
         let _ = Executions.trigger(Trigger { workflow_id: "pay", execution_id: .Some("x") })?
         let lease = Leases.claim_due(ClaimRequest { lease_ms: 1_000 })?.deliveries[0].lease.clone()
         EffectSteps.before_call(lease, "e", false)?
-        Clock.Control.advance(1_000)
+        // The lease is over, and so is the delay before the next delivery.
+        Clock.Control.advance(10_000)
         let _ = Leases.claim_due(ClaimRequest { lease_ms: 1_000 })?
         let refused = try { EffectSteps.before_call(lease, "e", false)?; false } catch { LeaseLost {} => true, _ => ? }
         assert refused

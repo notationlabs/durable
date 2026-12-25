@@ -7,6 +7,7 @@ pub bundle Worker = {
     Stored,
     StoreSteps.Stored,
     EffectSteps.Stored,
+    Children.Stored,
     Step.Live,
     Step.HandsOver,
     Log.Live,
@@ -30,6 +31,7 @@ pub bundle TestWorker = {
     Effects.Stored,
     StoreSteps.Stored,
     EffectSteps.Stored,
+    Children.Stored,
     Step.Live,
     Router.Empty,
 }

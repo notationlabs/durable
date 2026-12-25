@@ -17,6 +17,8 @@ import { WorkflowRunner, type Runtime } from "../../../packages/core/src/index";
 import {
   WorkflowCancelledError,
   WorkflowEffectError,
+  WorkflowJoinError,
+  WorkflowStartError,
   createLocalSdk,
   createWorkflowRouter,
   defineStore,
@@ -85,6 +87,21 @@ const Desk = defineStore(
     }),
   } as any
 ) as any;
+
+/** What a step that starts or joins an execution came to, as text. */
+async function* told(result: Steps): Steps {
+  try {
+    const got = yield* result;
+    if (got?.status === "timed-out") return "late";
+    const done = got?.status === "completed" ? got.result : got;
+    return done === undefined ? "nothing" : `${done.how} ${done.at.getTime()}`;
+  } catch (err) {
+    if (err instanceof WorkflowStartError) return `${err.code} ${err.message}`;
+    if (!(err instanceof WorkflowJoinError)) throw err;
+    if (err.cause instanceof OverdrawnError) return `overdrawn by ${err.cause.by}`;
+    return [err.code, err.message, err.reason ?? "-", err.source ?? "-", err.cause?.message ?? "-"].join("|");
+  }
+}
 
 /** What code outside the workflows does to a store. */
 const outside: Record<string, (runtime: any, id: string, arg: string) => Promise<unknown>> = {
@@ -205,6 +222,57 @@ const router = createWorkflowRouter({
     });
     return said;
   }),
+  work: workflow(async function* (step: any, event: any): Steps {
+    const { how } = event.params;
+    const at = yield* step.run("do", () => new Date(951_782_400_123));
+    if (how === "waits") yield* step.delay("pause", 1_000);
+    if (how === "fails") throw new OverdrawnError(7);
+    if (how === "breaks") throw new Error("broken");
+    return { how, at };
+  }),
+  quiet: workflow(async function* (step: any): Steps {
+    yield* step.delay("pause", 500);
+  }),
+  parent: workflow(async function* (step: any, event: any): Steps {
+    const { how, deadline, detached } = event.params;
+    const target = { workflowId: "work", params: { how } };
+    const options = deadline === undefined ? { detached } : { detached, deadline };
+    const said = yield* told(step.call("work", target, options));
+    yield* step.run("tell", () => void call(`tell ${said}`));
+    return said;
+  }),
+  /** Lets the error of its child through. */
+  middle: workflow(async function* (step: any, event: any): Steps {
+    return yield* step.call("work", { workflowId: "work", params: { how: event.params.how } });
+  }),
+  top: workflow(async function* (step: any, event: any): Steps {
+    return yield* told(step.call("middle", { workflowId: "middle", params: { how: event.params.how } }));
+  }),
+  family: workflow(async function* (step: any, event: any): Steps {
+    const { deadline } = event.params;
+    const { executionId: first } = yield* step.start("first", { workflowId: "work", params: { how: "waits" } });
+    const { executionId: second } = yield* step.start("second", { workflowId: "quiet" }, { detached: true });
+    const said = [
+      yield* told(step.join("first-late", first, { deadline })),
+      yield* told(step.join("first-done", first)),
+      yield* told(step.join("again", first)),
+      yield* told(step.join("second-done", second)),
+      yield* told(step.join("in-time", second, { deadline })),
+    ];
+    return said.join(", ");
+  }),
+  joins: workflow(async function* (step: any, event: any): Steps {
+    return yield* told(step.join("join", event.params.target));
+  }),
+  cleans: workflow(async function* (step: any): Steps {
+    try {
+      yield* step.start("on", { workflowId: "work", params: { how: "waits" } }, { detached: true });
+      yield* step.call("work", { workflowId: "work", params: { how: "waits" } });
+    } catch (err) {
+      if (err instanceof WorkflowCancelledError) yield* step.start("late", { workflowId: "work", params: { how: "ok" } });
+      throw err;
+    }
+  }),
 } as any);
 
 function blood(...args: string[]) {
@@ -239,6 +307,12 @@ type Happening =
   | { begins: string; amount: number }
   /** A late worker, or an operator, settles an effect. */
   | { settles: string; paid: string }
+  /** Retention removes what an execution that has ended came to. */
+  | { prunes: string }
+  /** The worker dies after it started a child for the step. */
+  | { startsAndDies: { stepKey: string; workflowId: string; how: string } }
+  /** The execution is cancelled after the worker took the lease, so the delivery doesn't know. */
+  | { cancelsLate: true }
   /** The worker takes the lease and dies, and the lease has to expire. */
   | { dies: true }
   /** Like `dies`, after the step has changed its own tables. Blood has one write for both. */
@@ -248,6 +322,11 @@ async function happen(language: Language, path: string, now: number, what: Happe
   if ("store" in what) {
     if (language === "blood") return blood("store", path, String(now), what.store, what.id, what.arg ?? "");
     return withTypescript(path, now, (runtime) => outside[what.store]!(runtime, what.id, what.arg ?? ""));
+  }
+  if ("prunes" in what) {
+    const db = createSqliteDb({ path });
+    db.query("UPDATE executions SET pruned_at = $now, outcome = NULL WHERE execution_id = $id").run({ $now: now, $id: what.prunes });
+    db.close();
   }
   if ("begins" in what) {
     if (language === "blood") return blood("begin", path, String(now), what.begins, String(what.amount));
@@ -267,12 +346,25 @@ async function happen(language: Language, path: string, now: number, what: Happe
   }
 }
 
-async function deliver(language: Language, path: string, now: number, id: string, how: "runs" | "dies" | "losesRecord") {
-  if (language === "blood") return blood(how === "runs" ? "deliver" : "claim", path, callsPath, String(now), id);
+async function deliver(language: Language, path: string, now: number, id: string, happenings: Happening[]) {
+  const how = happenings.some((what) => "dies" in what) ? "dies" : happenings.some((what) => "losesRecord" in what) ? "losesRecord" : "runs";
+  const child = happenings.flatMap((what) => ("startsAndDies" in what ? [what.startsAndDies] : []))[0];
+  const late = happenings.flatMap((what) => ("cancelsLate" in what ? [what] : []))[0];
+  if (language === "blood") {
+    if (child) return blood("start", path, callsPath, String(now), id, child.stepKey, child.workflowId, child.how);
+    if (late) return blood("late", path, callsPath, String(now), id);
+    return blood(how === "runs" ? "deliver" : "claim", path, callsPath, String(now), id);
+  }
   await withTypescript(path, now, async (runtime) => {
     const [lease] = await runtime.executions.claimDue({ limit: 1, duration: 30_000, filter: { executionIds: [id] } });
+    if (child) {
+      const { stepKey, workflowId, how } = child;
+      await runtime.executions.start({ requestId: { executionId: id, stepKey }, workflowId, params: { how } });
+      return;
+    }
     if (how === "dies") return;
     const { workflowId, executionId, params, context, cancellation } = await runtime.executions.get(id);
+    if (late) await runtime.executions.cancel({ executionId: id, reason: "stop" });
     if (how === "losesRecord") {
       runtime.heap.writeStep = async () => {
         throw new Error("the worker died");
@@ -304,6 +396,8 @@ const TABLES: [table: string, order: string][] = [
   ["stores", "store_name, store_id"],
   ["store_applied_steps", "store_name, store_id, execution_id, step_key"],
   ["store_waiters", "store_name, store_id, execution_id, step_key"],
+  ["start_requests", "(SELECT rowid FROM executions e WHERE e.execution_id = caller_execution_id), step_key"],
+  ["join_waiters", "(SELECT rowid FROM executions e WHERE e.execution_id = join_waiters.execution_id), step_key"],
   ["effects", "effect_id"],
   ["effect_conflicts", "effect_id, conflicting_result"],
   ["effect_waiters", "effect_id, execution_id, step_key"],
@@ -369,8 +463,7 @@ async function play(scene: Scene, plan: Plan): Promise<{ lines: string[]; delive
       db.close();
       if (!due) break;
       now = Math.max(now, Number(due.next_claim_at));
-      const how = happenings.some((what) => "dies" in what) ? "dies" : happenings.some((what) => "losesRecord" in what) ? "losesRecord" : "runs";
-      await deliver(language, path, now, due.execution_id, how);
+      await deliver(language, path, now, due.execution_id, happenings);
     }
     return { lines: read(path), deliveries };
   } finally {
@@ -515,6 +608,75 @@ const scenes: Scene[] = [
     name: `a cancellation before delivery ${n} of an effect`,
     starts: [pay("uuo")],
     before: { [n]: [{ cancel: "x" } as const] },
+    ends: "cancelled",
+  })),
+  ...["ok", "waits", "fails", "breaks"].map((how) => ({
+    name: `a call of a child that ${how}`,
+    starts: one("parent", { how }),
+    ends: { ok: "ok 951782400123", waits: "waits 951782400123", fails: "overdrawn by 7", breaks: "JOINED_EXECUTION_FAILED" }[how]!,
+  })),
+  { name: "a detached call", starts: one("parent", { how: "waits", detached: true }), ends: "waits 951" },
+  { name: "a call that ends before its deadline", starts: one("parent", { how: "waits", deadline: START + 5_000 }), ends: "waits 951" },
+  { name: "a call whose deadline passes", starts: one("parent", { how: "waits", deadline: START + 500 }), ends: "late" },
+  { name: "a call whose deadline has passed", starts: one("parent", { how: "waits", deadline: START - 5 }), ends: "late" },
+  { name: "a timed call of a child that fails", starts: one("parent", { how: "fails", deadline: START + 500 }), ends: "overdrawn by 7" },
+  { name: "a call of a child whose child fails", starts: one("top", { how: "fails" }), ends: "failed: Joined execution" },
+  { name: "started children, joined in every way", starts: one("family", { deadline: START + 200 }), ends: "late, waits 951782400123, waits 951782400123, nothing, nothing" },
+  { name: "a join of a missing execution", starts: one("joins", { target: "nobody" }), ends: "JOIN_TARGET_NOT_FOUND" },
+  { name: "a join of itself", starts: one("joins", { target: "x" }), ends: "JOIN_SELF" },
+  {
+    name: "a join of a pruned execution",
+    starts: [{ workflowId: "joins", id: "x", params: { target: "y" } }, { workflowId: "quiet", id: "y" }],
+    before: { 3: [{ prunes: "y" }] },
+    ends: "JOIN_TARGET_PRUNED",
+  },
+  {
+    name: "a join of an execution that is cancelled",
+    starts: [{ workflowId: "joins", id: "x", params: { target: "y" } }, { workflowId: "work", id: "y", params: { how: "waits" } }],
+    before: { 3: [{ cancel: "y" }] },
+    ends: "was cancelled: stop|stop|-",
+  },
+  {
+    name: "a join of an execution that is cancelled by force",
+    starts: [{ workflowId: "joins", id: "x", params: { target: "y" } }, { workflowId: "work", id: "y", params: { how: "waits" } }],
+    before: { 3: [{ cancel: "y", force: true }] },
+    ends: "was cancelled: stop|stop|-",
+  },
+  {
+    name: "two executions that join one",
+    starts: [
+      { workflowId: "joins", id: "x", params: { target: "z" } },
+      { workflowId: "joins", id: "y", params: { target: "z" } },
+      { workflowId: "work", id: "z", params: { how: "waits" } },
+    ],
+    ends: "waits 951",
+  },
+  ...["call", "start"].map((kind) => ({
+    name: `a worker dies after it started a child for a ${kind}`,
+    starts: one(kind === "call" ? "parent" : "family", { how: "waits", deadline: START + 200 }),
+    before: { 0: [{ startsAndDies: { stepKey: kind === "call" ? "work" : "first", workflowId: "work", how: "waits" } }] },
+    ends: "waits 951",
+  })),
+  {
+    name: "a worker dies after it started another child",
+    starts: one("parent", { how: "ok" }),
+    before: { 0: [{ startsAndDies: { stepKey: "work", workflowId: "work", how: "waits" } }] },
+    ends: "START_REQUEST_MISMATCH",
+  },
+  { name: "a worker dies in a join", starts: one("parent", { how: "waits" }), before: { 1: [{ dies: true }], 4: [{ dies: true }] }, ends: "waits 951" },
+  ...[0, 1, 2, 3, 4, 5].flatMap((n) =>
+    [false, true].map((force) => ({
+      name: `a cancellation${force ? " by force" : ""} before delivery ${n} of a parent`,
+      starts: one("cleans"),
+      before: { [n]: [{ cancel: "x", force } as const] },
+      ends: "cancelled",
+    }))
+  ),
+  // By force, Blood starts no child after the end of the parent, and TypeScript does.
+  ...[0, 1].map((n) => ({
+    name: `a cancellation during delivery ${n} of a parent`,
+    starts: one("cleans"),
+    before: { [n]: [{ cancelsLate: true } as const] },
     ends: "cancelled",
   })),
 ];
