@@ -1,0 +1,50 @@
+namespace durable
+
+@derive(Eq, Show, Failure)
+priv enum CrmFailure {
+    @durable.Failure(name: "InvalidContactError")
+    InvalidContact { @durable.Failure(name: "fieldName") field: str, code: str }
+    Unavailable { message: str = "The CRM is down", retry: Retry = Retry { max_attempts: 5, interval_ms: 60_000 } }
+    Other(Thrown)
+}
+
+@derive(Eq, Show, Failure)
+priv struct Closed {}
+
+priv fn revived<F: Failure>(e: F) -> Option<F> {
+    Failure.from_thrown(Thrown.decode(e.to_thrown().encode()) ?? return .None)
+}
+
+test "a failure is recorded as an error" {
+    let invalid = CrmFailure.InvalidContact { field: "email", code: "BAD" }
+    assert invalid.to_thrown().encode() == "{\"$$type\":\"error\",\"code\":\"BAD\",\"fields\":{\"fieldName\":\"email\"},\"message\":\"InvalidContactError\",\"name\":\"InvalidContactError\"}"
+    assert Closed {}.to_thrown().encode() == "{\"$$type\":\"error\",\"message\":\"Closed\",\"name\":\"Closed\"}"
+    assert revived(invalid) == .Some(invalid)
+    assert revived(Closed {}) == .Some(Closed {})
+}
+
+test "the retry policy is a part of the failure" {
+    let down = CrmFailure.Unavailable {}
+    assert down.retry() == .Some(Retry { max_attempts: 5, interval_ms: 60_000 })
+    assert down.to_thrown().encode() == "{\"$$type\":\"error\",\"fields\":{\"maxAttempts\":5,\"retryInterval\":60000},\"message\":\"The CRM is down\",\"name\":\"Unavailable\"}"
+    assert revived(down) == .Some(down)
+    assert CrmFailure.InvalidContact { field: "", code: "" }.retry().is_none()
+}
+
+test "an unknown error keeps its text" {
+    let text = "{\"$$type\":\"error\",\"cause\":{\"$$type\":\"undefined\"},\"message\":\"no\",\"name\":\"TypeError\",\"stack\":\"at x\"}"
+    let found: Option<CrmFailure> = Failure.from_thrown(Thrown.decode(text)?)
+    assert found is .Some(.Other(e)) && e.name == "TypeError" && e.encode() == text
+    let closed: Option<Closed> = Failure.from_thrown(Thrown.decode(text)?)
+    assert closed.is_none()
+    assert Thrown.decode("\"just text\"")?.message == "just text"
+}
+
+test "raise raises the failure" {
+    let got = try { CrmFailure.raise(CrmFailure.InvalidContact { field: "a", code: "b" })?
+        "nothing" } catch {
+        CrmFailure.InvalidContact { field, .. } => field,
+        _ => "another",
+    }
+    assert got == "a"
+}

@@ -1,0 +1,227 @@
+namespace durable
+
+// The kinds of steps that depend only on their own record: `run`, `poll` and `delay`.
+
+/// Runs `block` once and records what it returns, under a key that no other step of the
+/// workflow has. A replay returns the recorded value. A call that changes something
+/// outside the workflow, or that can have another answer the next time, belongs in a block.
+///
+/// ```blood
+/// let price = durable.Step.run("load-price") { Prices.current(item) }?
+/// ```
+///
+/// The key names the step in all versions of the workflow. A step can move, and others can
+/// come before it, as long as its key stays.
+///
+/// The worker can die after the call and before the record. The step then runs again, so
+/// the other system has to accept a repeated call.
+///
+/// A block that can fail needs [[durable.Step.try_run]], and one that returns nothing needs
+/// [[durable.Step.run_unit]].
+pub fn Step.run<T: std.Json>(key: str, block: () -> T) -> T needs { Step } fails { WorkflowCancelled, Stopped } {
+    match Step.begin("run", key)? {
+        .Recorded(response) => recorded_value<T>(key, response)?,
+        .Open(step) => settle_value(step, block())?,
+    }
+}
+
+/// Like [[durable.Step.run]], for a block that returns nothing.
+pub fn Step.run_unit(key: str, block: () -> ()) needs { Step } fails { WorkflowCancelled, Stopped } {
+    match Step.begin("run", key)? {
+        .Recorded(response) => recorded_ok(key, response)?,
+        .Open(step) => {
+            block()
+            Step.settle(step, result_response(UNDEFINED))?
+        },
+    }
+}
+
+/// Like [[durable.Step.run]], for a block that can fail. It records the failure too, so a
+/// replay raises it again:
+///
+/// ```blood
+/// let id = durable.Step.try_run("create-contact", CrmFailure.raise) { try Crm.create(email) }?
+/// ```
+///
+/// `block` returns its failure as a `Result`, which `try` makes. `<Failure>.raise` turns it
+/// back into a failure, and [[durable.Failure]] writes it. A block has one type of failure,
+/// so use an enum if there are several.
+///
+/// A failure with a [[durable.Retry]] is recorded only as the last attempt. Until then the
+/// delivery ends, and the step runs again after the interval.
+pub fn Step.try_run<T: std.Json, F: Failure>(
+    key: str,
+    raise: (move F) -> () fails E,
+    block: () -> Result<T, F>,
+) -> T needs { Step } fails { WorkflowCancelled, Stopped, E } {
+    let failure: F = match Step.begin("run", key)? {
+        .Recorded(.Error { error, .. }) => recorded_failure<F>(key, error)?,
+        .Recorded(response) => return recorded_value<T>(key, response)?,
+        .Open(step) => match move block() {
+            .Ok(value) => return settle_value(step, value)?,
+            .Err(failure) => settle_failure(step, failure)?,
+        },
+    }
+    raise(move failure)?
+    never_raised(key)?
+}
+
+/// Like [[durable.Step.try_run]], for a block that returns nothing.
+pub fn Step.try_run_unit<F: Failure>(
+    key: str,
+    raise: (move F) -> () fails E,
+    block: () -> Result<(), F>,
+) needs { Step } fails { WorkflowCancelled, Stopped, E } {
+    let failure: F = match Step.begin("run", key)? {
+        .Recorded(.Error { error, .. }) => recorded_failure<F>(key, error)?,
+        .Recorded(response) => return recorded_ok(key, response)?,
+        .Open(step) => match move block() {
+            .Ok(_) => return Step.settle(step, result_response(UNDEFINED))?,
+            .Err(failure) => settle_failure(step, failure)?,
+        },
+    }
+    raise(move failure)?
+    never_raised<()>(key)?
+}
+
+/// Runs `is_ready` until it answers `true`, and waits for the interval in between. Raises a
+/// [[durable.RetryableError]] if the last attempt answers `false`.
+///
+/// ```blood
+/// durable.Step.poll("wait-for-build", .{ max_attempts: 30, interval_ms: 10_000 }) { Builds.is_done(build) }?
+/// ```
+pub fn Step.poll(
+    key: str,
+    retry: Retry,
+    is_ready: () -> bool,
+) needs { Step } fails { RetryableError, WorkflowCancelled, Stopped } {
+    let failure: RetryableError = match Step.begin("poll", key)? {
+        .Recorded(.Error { error, .. }) => recorded_failure<RetryableError>(key, error)?,
+        .Recorded(response) => return recorded_ok(key, response)?,
+        .Open(step) => {
+            if is_ready() {
+                return Step.settle(step, result_response(UNDEFINED))?
+            }
+            settle_failure(step, not_ready(retry))?
+        },
+    }
+    fail move failure
+}
+
+/// Like [[durable.Step.poll]], if the question itself can fail. That failure ends the poll,
+/// unless it has a [[durable.Retry]] of its own. The attempts are counted together.
+pub fn Step.try_poll<F: Failure>(
+    key: str,
+    retry: Retry,
+    raise: (move F) -> () fails E,
+    is_ready: () -> Result<bool, F>,
+) needs { Step } fails { RetryableError, WorkflowCancelled, Stopped, E } {
+    let failure: F = match Step.begin("poll", key)? {
+        .Recorded(.Error { error, .. }) => {
+            let not_ready: Option<RetryableError> = Failure.from_thrown(Thrown.decode(error) ?? Thrown.new("", ""))
+            match move not_ready {
+                .Some(failure) => fail move failure,
+                .None => (),
+            }
+            recorded_failure<F>(key, error)?
+        },
+        .Recorded(response) => return recorded_ok(key, response)?,
+        .Open(step) => match move is_ready() {
+            .Ok(true) => return Step.settle(step, result_response(UNDEFINED))?,
+            .Ok(false) => {
+                let failure: RetryableError = settle_failure(step, not_ready(retry))?
+                fail move failure
+            },
+            .Err(failure) => settle_failure(step, failure)?,
+        },
+    }
+    raise(move failure)?
+    never_raised<()>(key)?
+}
+
+priv fn not_ready(retry: Retry) -> RetryableError {
+    RetryableError { message: "Polling reached max retries", retry }
+}
+
+/// Waits for `ms` milliseconds. No worker runs during the wait.
+///
+/// The first delivery decides when the wait ends, so a new `ms` in the code doesn't change
+/// a wait that has begun.
+pub fn Step.delay(key: str, ms: u64) needs { Step } fails { WorkflowCancelled, Stopped } {
+    match Step.begin("delay", key)? {
+        .Recorded(.Delay { .. }) => (),
+        .Recorded(_) => unfit(key, "it isn't a delay")?,
+        .Open(step) => {
+            if step.unfinished is .Some(.Delay { wake_at, .. }) {
+                return Step.suspend(.Some(wake_at))?
+            }
+            let wake_at = Step.now() + ms
+            if ms == 0 {
+                return Step.settle(step, passed_response(wake_at))?
+            }
+            Step.settle(step, delay_response(wake_at))?
+            Step.suspend(.Some(wake_at))?
+        },
+    }
+}
+
+/// Records the value, and returns what a replay reads, so that the first delivery can't see
+/// something else.
+priv fn settle_value<T: std.Json>(step: OpenStep, value: T) -> T needs { Step } fails { Stopped } {
+    let text = encode_value(value)
+    Step.settle(step, result_response(text))?
+    recorded_value<T>(step.key, .Result(text))?
+}
+
+/// Records the failure, and returns what a replay reads. If the step is retried, the
+/// delivery ends instead.
+priv fn settle_failure<F: Failure>(step: OpenStep, failure: F) -> F needs { Step } fails { Stopped } {
+    let error = failure.to_thrown().encode()
+    let retry = failure.retry()
+    if retry is .Some(policy) && policy.max_attempts > step.attempt + 1 {
+        let wake_at = Step.now() + policy.interval_ms
+        Step.hold(step, error_response(error, retry, .Some(wake_at)), .Some(wake_at))?
+    }
+    Step.settle(step, error_response(error, retry, .None))?
+    recorded_failure<F>(step.key, error)?
+}
+
+priv fn recorded_value<T: std.Json>(key: str, response: Response) -> T needs { Step } fails { Stopped } {
+    recorded_ok(key, response)?
+    let text = if response is .Result(value) { value.clone() } else { "" }
+    decode_value<T>(text) ?? unfit<T>(key, "the value ${shortened(text)} doesn't fit its type")?
+}
+
+/// Checks that the step has a result.
+priv fn recorded_ok(key: str, response: Response) needs { Step } fails { Stopped } {
+    match response {
+        .Result { .. } => (),
+        .Error { error, .. } => unfit(key, "it failed with ${shortened(error)}, which its block can't raise")?,
+        _ => unfit(key, "it has no result")?,
+    }
+}
+
+priv fn recorded_failure<F: Failure>(key: str, error: str) -> F needs { Step } fails { Stopped } {
+    let found: Option<F> = Failure.from_thrown(Thrown.decode(error) ?? Thrown.new("", ""))
+    match move found {
+        .Some(failure) => move failure,
+        .None => unfit<F>(key, "it failed with ${shortened(error)}, which its block can't raise")?,
+    }
+}
+
+/// Parks the execution, because the record of a step doesn't fit the code.
+priv fn unfit<T>(key: str, why: str) -> T needs { Step } fails { Stopped } {
+    Step.diverge(STEP_SCHEMA_CHANGED, .Some(key.clone()), "The record of step \"$key\" doesn't fit the code: $why")?
+    fail Stopped {}
+}
+
+priv fn never_raised<T>(key: str) -> T needs { Step } fails { Stopped } {
+    Step.break_off(Thrown.new("Error", "The `raise` function of step \"$key\" returned. Pass the one that `durable.Failure` writes."))?
+    fail Stopped {}
+}
+
+priv const SHOWN_BYTES: u64 = 200
+
+priv fn shortened(text: str) -> str {
+    if text.len() <= SHOWN_BYTES { text.clone() } else { "${text[..text.floor_char_boundary(SHOWN_BYTES)]}.." }
+}

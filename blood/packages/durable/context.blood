@@ -1,34 +1,43 @@
 namespace durable
 
-// The context of an execution is a JSON object. The app chooses the names in it.
+// The context of an execution is a list of `[name, value]` pairs, as TypeScript stores it.
+// The app chooses the names.
 
-/// Sets a text in the context, and replaces an earlier value with the same name. The
-/// workflow reads it with `Step.event().text(name)`.
-pub fn Trigger.set_context(mut t: Trigger, name: str, text: str) {
-    t.context = context_with(t.context, name, text)
-}
-
-/// The same trigger, with one more value in the context. It replaces an earlier value
-/// with the same name.
+/// The same trigger, with one more value in the context. It replaces an earlier value with
+/// the same name. The workflow reads it with `Step.event().value<T>(name)`.
 pub fn Trigger.with_context<T: std.Json>(t: Trigger, name: str, value: T) -> Trigger {
-    Trigger { context: context_with(t.context, name, value), ..t.clone() }
+    let entries: Vec<(str, std.json.Value)> = context_entries(t.context).filter { entry => entry.0 != name }
+    entries.push((name.clone(), value_of(value)))
+    Trigger { context: encode_value(entries_list(entries)), ..t.clone() }
 }
 
-priv fn context_with<T: std.Json>(context: str, name: str, value: T) -> str {
-    let others = std.json.object()
-    if (try std.json.Value.parse(context)).ok() is .Some(.Object { keys, values }) {
-        for i in 0..keys.len() {
-            if keys.get(i) != name { others.push(keys.get(i), values.get(i).clone()) }
+priv fn entries_list(entries: Vec<(str, std.json.Value)>) -> std.json.Value {
+    list_of([list_of([.Str(name.clone()), value.clone()]) for (name, value) in entries])
+}
+
+/// The names and values. Something else than a list of pairs has none.
+priv fn context_entries(context: str) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    let text = plain(context) ?? return out
+    let .List { items } = std.json.Value.parse(text) ?? return out else { return out }
+    for i in 0..items.len() {
+        let pair = items.get(i)
+        let name = pair.at_view(0) ?? continue
+        let key = name.as_str() ?? continue
+        let value = pair.at_view(1) ?? continue
+        out.push((key, value.to_owned()))
+    }
+    out
+}
+
+/// The value called `name` in the context, or `.None` if there isn't one of that type.
+pub fn ExecutionDetails.value<T: std.Json>(d: ExecutionDetails, name: str) -> Option<T> { context_value<T>(d.context, name) }
+
+priv fn context_value<T: std.Json>(context: str, name: str) -> Option<T> {
+    for (key, value) in context_entries(context) {
+        if key == name {
+            return try std.json.decode<T>(value.encode())
         }
     }
-    with_param(std.json.ObjectBuilder.finish(move others).encode(), name, value)
-}
-
-/// The text called `name` in the context, or `.None` if there isn't one.
-pub fn ExecutionDetails.text(d: ExecutionDetails, name: str) -> Option<str> {
-    context_text(d.context, name)
-}
-
-priv fn context_text(context: str, name: str) -> Option<str> {
-    try { std.json.Cursor.new(std.bytes.of_str(context)).opt_str(name)? } catch { std.json.Bad { .. } => .None }
+    .None
 }

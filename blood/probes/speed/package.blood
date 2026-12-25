@@ -9,4 +9,5 @@ Package {
         Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
     ]
+    unloaded: ["probes/speed/*"]
 }

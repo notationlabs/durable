@@ -5,4 +5,5 @@ Package {
         Dep { name: "durable_sqlite", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "stability", caps: [.Clock] }
     ]
+    unloaded: ["docs/code/replay_stability/*"]
 }

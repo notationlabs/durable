@@ -1,0 +1,56 @@
+namespace durable
+
+@derive(Eq, Failure)
+enum MailFailure {
+    @durable.Failure(name: "MailRefused")
+    Refused { address: str }
+    Busy { retry: Retry = Retry { max_attempts: 3, interval_ms: 1_000 } }
+}
+
+/// Answers `Busy` twice and refuses "bad".
+service Mail {
+    fn send(address: str) -> u64 fails { MailFailure }
+    fn calls() -> u64
+}
+
+layer Mail.Fake: Mail {
+    let sent: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn send(address: str) -> u64 fails { MailFailure } {
+        let n = sent.fetch_add(1, std.sync.Ordering.SeqCst) + 1
+        if address == "bad" { fail MailFailure.Refused { address: address.clone() } }
+        if n < 3 { fail MailFailure.Busy {} }
+        n
+    }
+    fn calls() -> u64 { sent.load(std.sync.Ordering.SeqCst) }
+}
+
+@derive(Workflow)
+fn greet(
+    @durable.Workflow(id: "greetCustomer", version: 2, name: "customerId") customer: str,
+) -> u64 needs { Step, Mail } fails { MailFailure, WorkflowCancelled, Stopped } {
+    let n = Step.try_run("send", MailFailure.raise) { try Mail.send(customer) }?
+    Step.delay("pause", 5_000)?
+    Step.run("add") { n + 1 }?
+}
+
+test "a workflow runs over the tables" {
+    provide { TestWorker, durable_sqlite.Memory, Mail.Fake, greet.Route } {
+        assert greet.id() == "greetCustomer"
+        assert greet.trigger("ann").params == "{\"customerId\":\"ann\"}"
+        let id = Executions.trigger(greet.trigger("ann"))?.execution_id
+        for _ in 0..5 {
+            let _ = dispatch_due(.{})?
+            let e = Executions.poll(id)? ?? return
+            dbg((e.status.as_str(), e.workflow_version ?? 0, Clock.now()))
+            Clock.Control.advance(1_000)
+        }
+        Clock.Control.advance(5_000)
+        let _ = dispatch_due(.{})?
+        let e = Executions.poll(id)? ?? return
+        assert greet.result(e.outcome.clone() ?? .Suspended(.None))? == 4
+        for r in Heap.read_steps(id)?.steps { dbg((r.key.clone(), r.attempt, r.done, r.response.clone())) }
+        let bad = Executions.trigger(greet.trigger("bad"))?.execution_id
+        let _ = dispatch_due(.{})?
+        provide { durable_db.Over } { let o = sql"SELECT outcome FROM executions WHERE execution_id = $bad".scalar<str>()?; let _ = dbg(o) }
+    }
+}

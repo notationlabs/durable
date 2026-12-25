@@ -10,4 +10,5 @@ Package {
         Dep { name: "durable_sqlite", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
     ]
+    unloaded: ["packages/http/*"]
 }
