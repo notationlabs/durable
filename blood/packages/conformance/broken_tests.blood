@@ -143,7 +143,7 @@ test "a case that didn't run is broken" {
 
 test "a contest finds a storage that leases an execution twice" {
     provide { std.sys.Host } {
-        provide { durable_sqlite.Memory, durable.Clock.System, durable.Stored, Doubling } {
+        provide { durable_sqlite.Memory, durable.Clock.System, durable.Stored, durable.Children.Stored, Doubling } {
             let contest = Contest.new(1)
             contest.enter()
             assert !Contest.broken(move contest).is_empty()

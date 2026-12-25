@@ -48,6 +48,7 @@ pub bundle Contested = {
     durable.Leases,
     durable.Heap,
     durable.Pruning,
+    durable.Children,
     durable.Clock,
 }
 
@@ -111,8 +112,12 @@ priv fn prune_together(c: Contest) needs { Contested } fails { Broken } {
     }
 }
 
-/// Checks that an execution is there with all that it had, or with its tombstone.
-priv fn expect_whole(id: str) needs { durable.Executions } fails { Broken } {
+/// Checks that an execution is there with all that it had, or with its tombstone. A join
+/// mustn't wait in either case.
+priv fn expect_whole(id: str) needs { Contested } fails { Broken } {
+    let joined = durable.Children.look(request_to_join("joiner", "1", id)) catch { e => fail failed(e) }
+    let answer = joined_text(joined)
+    expect(answer == "completed 1" || answer == "pruned", "a join of `$id` while it is pruned was answered with `$answer`")?
     let e = try { durable.Executions.poll(id)? } catch {
         durable.ExecutionPruned { .. } => return,
         durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),

@@ -264,7 +264,7 @@ priv const TASKS: u64 = 4
 
 /// The tasks share a connection, as the threads of a worker do.
 priv fn enter_together(contest: Contest) needs { durable_db.Connection, std.sys.Clock, std.sys.Random } fails { durable.Infrastructure } {
-    provide { durable.Clock.System, durable.Stored } { contest.enter() }
+    provide { durable.Clock.System, durable.Stored, durable.Children.Stored } { contest.enter() }
 }
 
 test "tasks that share a connection share out the work" {
@@ -280,7 +280,7 @@ test "tasks that share a connection share out the work" {
 }
 
 priv fn enter_on_file(path: str, contest: Contest) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { durable.Infrastructure } {
-    provide { durable_sqlite.File(path, .{}), durable.Clock.System, durable.Stored } { contest.enter() }
+    provide { durable_sqlite.File(path, .{}), durable.Clock.System, durable.Stored, durable.Children.Stored } { contest.enter() }
 }
 
 test "several connections to a file share out the work" {
