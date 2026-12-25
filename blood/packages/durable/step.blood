@@ -226,7 +226,8 @@ priv fn Replay.begin(mut r: Replay, now: u64, kind: str, key: str) -> Next fails
         step.unfinished = .Some(response)
     }
     r.assert_consumed(now, key)?
-    if !r.is_cancelled && r.delivery.cancellation is .Some(c) && c.delivered_at.is_none() {
+    let is_requested = if r.delivery.cancellation is .Some(c) { c.delivered_at.is_none() } else { false }
+    if is_requested && !r.is_cancelled {
         return .Cancels(step)
     }
     r.open = .Some(key.clone())

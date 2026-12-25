@@ -156,3 +156,14 @@ fn diverges(@durable.Workflow(id: "diverges") _p: ()) needs { durable.Step, Worl
     }
     durable.Step.run_unit("c") { let _ = World.call("c") }?
 }
+
+/// Workers of both languages run it at the same time. Each step says who ran it.
+@derive(durable.Workflow)
+fn shares(_p: ()) -> str needs { durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
+    let who = ""
+    for i in 0..6 {
+        who.push(durable.Step.run<str>("step-$i") { "b" }?)
+        if i == 2 { durable.Step.delay("pause", 20)? }
+    }
+    who
+}

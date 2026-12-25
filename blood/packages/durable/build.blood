@@ -19,11 +19,6 @@ pub fn generic_call(
     })
 }
 
-/// The ID of a workflow, from the name of its function.
-pub fn workflow_id_of(name: str) -> str {
-    name.replace("_", "-")
-}
-
 /// `service.op(args)`.
 pub fn op_call(
     mut b: std.meta.Builder,
@@ -66,27 +61,6 @@ priv fn failure_order(s: std.meta.Schema, f: std.meta.Def) -> str {
 
 pub fn read_param(name: str, ty: std.meta.Ty) -> std.meta.ParamSig {
     std.meta.ParamSig { name: name.clone(), ty, convention: .Read, attrs: [], refined: .None }
-}
-
-/// `match value { .Some(found) => found, .None => otherwise }`.
-pub fn some_or(
-    s: std.meta.Schema,
-    mut b: std.meta.Builder,
-    value: std.meta.Expr,
-    otherwise: std.meta.Expr,
-) -> std.meta.Expr fails { std.meta.Refused } {
-    let option = std.meta.declared_use(s, "std.Option")?
-    let bound = std.meta.bind_pat(mut b, "found")
-    let some = std.meta.push_pat(mut b, .Variant {
-        ty: option,
-        variant: "Some",
-        fields: [std.meta.PatField { name: "value", pat: bound }],
-    })
-    let none = std.meta.push_pat(mut b, .Variant { ty: option, variant: "None", fields: [] })
-    let found = std.meta.local(mut b, "found")
-    let owned = generic_call(s, mut b, "durable.own", [], [found])?
-    let arms: Vec<std.meta.MatchArm> = [std.meta.arm(mut b, some, owned), std.meta.arm(mut b, none, otherwise)]
-    std.meta.match_expr(mut b, value, arms)
 }
 
 pub fn own(text: str) -> str { text.clone() }

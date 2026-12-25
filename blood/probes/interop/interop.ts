@@ -9,7 +9,7 @@
  *
  * The workflows are also in workflows.blood.
  */
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -140,6 +140,14 @@ const router = createWorkflowRouter({
     }
     yield* run("c");
   }),
+  shares: workflow(async function* (step: any): AsyncGenerator<any, any, any> {
+    let who = "";
+    for (let i = 0; i < 6; i++) {
+      who += yield* step.run(`step-${i}`, () => "t");
+      if (i === 2) yield* step.delay("pause", 20);
+    }
+    return who;
+  }),
 } as any);
 
 function blood(...args: string[]) {
@@ -179,21 +187,23 @@ async function claim(language: Language, path: string, now: number) {
 
 async function deliver(language: Language, path: string, now: number) {
   if (language === "blood") return blood("deliver", path, callsPath, String(now));
-  await withTypescript(path, now, async (runtime) => {
-    const runner = new WorkflowRunner(runtime as unknown as Runtime, { router: router as any, logger: quiet });
-    for (const lease of await runtime.executions.claimDue({ limit: 1, duration: 30_000 })) {
-      const record = (await runtime.executions.get(lease.executionId)) as any;
-      const { workflowId, executionId, params, context, cancellation } = record;
-      const outcome = await runner.run({ workflowId, executionId, params, context }, {
-        lease,
-        signal: new AbortController().signal,
-        // It has passed, so the delivery runs one step.
-        deadline: now,
-        ...(cancellation ? { cancellation } : {}),
-      });
-      await runtime.executions.acknowledge({ lease, outcome });
-    }
-  });
+  await withTypescript(path, now, (runtime) => deliverDue(runtime, now));
+}
+
+async function deliverDue(runtime: SqliteRuntime, now: number) {
+  const runner = new WorkflowRunner(runtime as unknown as Runtime, { router: router as any, logger: quiet });
+  for (const lease of await runtime.executions.claimDue({ limit: 1, duration: 30_000 })) {
+    const record = (await runtime.executions.get(lease.executionId)) as any;
+    const { workflowId, executionId, params, context, cancellation } = record;
+    const outcome = await runner.run({ workflowId, executionId, params, context }, {
+      lease,
+      signal: new AbortController().signal,
+      // It has passed, so the delivery runs one step.
+      deadline: now,
+      ...(cancellation ? { cancellation } : {}),
+    });
+    await runtime.executions.acknowledge({ lease, outcome });
+  }
 }
 
 type Rows = { execution: Record<string, unknown>; steps: Record<string, unknown>[]; calls: string };
@@ -288,6 +298,38 @@ async function compareAll(name: string, workflowId: string, more: Pick<Plan, "ca
   console.log(`${failures === before ? "ok" : "FAIL"} ${name}: ${base.rows.execution.divergence_code ?? base.rows.execution.status}, ${base.deliveries} deliveries, ${plans.length} ways to share them`);
 }
 
+/** A worker of each language works on the same file at the same time. */
+async function shareFile() {
+  const dir = mkdtempSync(join(tmpdir(), "durable-interop-"));
+  const path = join(dir, "x.db");
+  const count = 40;
+  const db = createSqliteDb({ path });
+  const runtime = new SqliteRuntime(db);
+  const sdk = createLocalSdk<any>(runtime as unknown as Runtime);
+  for (let i = 0; i < count; i++) await sdk.trigger({ workflowId: "shares", executionId: `x${i}` } as any);
+  const worker = spawn(binary!, ["work", path, "15000"], { stdio: ["ignore", "ignore", "inherit"] });
+  const exited = new Promise<number | null>((resolve) => worker.on("exit", resolve));
+  const rows = () => db.query<any>("SELECT status, outcome FROM executions").all() as any[];
+  const until = Date.now() + 60_000;
+  while (Date.now() < until && rows().some((row) => row.status !== "completed")) {
+    await deliverDue(runtime, Date.now());
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+  worker.kill();
+  await exited;
+  const results = rows().map((row) => (row.status === "completed" ? JSON.parse(row.outcome).result : row.status) as string);
+  const steps = db.query<any>("SELECT count(*) AS n FROM step_responses WHERE step_kind = 'run'").get()!.n;
+  const intact = Object.values(db.query<any>("PRAGMA integrity_check").get()!)[0];
+  db.close();
+  rmSync(dir, { recursive: true, force: true });
+  runs++;
+  const mixed = results.filter((who) => who.includes("t") && who.includes("b")).length;
+  const ok = results.every((who) => /^[tb]{6}$/.test(who)) && Number(steps) === count * 6 && intact === "ok" && mixed > 0;
+  if (!ok) failures++;
+  console.log(`${ok ? "ok" : "FAIL"} two workers at once: ${count} executions, ${mixed} of them run by both languages, ${steps} steps, integrity ${intact}`);
+  if (!ok) console.log(results.join(" "));
+}
+
 for (const workflowId of ["placeOrder", "failsLate", "exhausts"]) {
   if (!only || only === workflowId) await compareAll(workflowId, workflowId);
 }
@@ -302,5 +344,6 @@ if (!only || only === "diverges") {
     for (const before of [1, 2]) await compareAll(`${to} before delivery ${before}`, "diverges", { change: { before, to } });
   }
 }
+if (!only || only === "shares") await shareFile();
 console.log(`${runs} runs compared, ${failures} different`);
 process.exit(failures === 0 ? 0 : 1);

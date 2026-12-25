@@ -2,7 +2,9 @@
 
 ## Summary
 
-We should not translate the TypeScript API. In Durable for Blood, a workflow is an ordinary function. Durable records the service calls that it makes, and a checker can try every path through it, including worker crashes.
+The design was changed on 2026-12-24, so that Blood and TypeScript can run the same executions. The steps have keys now. The parts of this page about stores, effects, children and branches describe the design before that. [PLAN.md](PLAN.md#what-is-rebuilt) says which parts are rebuilt.
+
+We should not translate the TypeScript API. In Durable for Blood, a workflow is an ordinary function. Durable records the steps in it, and a checker can try every path through it, including worker crashes.
 
 A second form, where the author writes a transition function, is possible but should wait until someone needs it. See [Machine workflows](#machine-workflows).
 
@@ -35,30 +37,31 @@ The author writes services, workflows and rules.
 
 ### Services
 
-A service lists the calls that Durable records:
+A service lists the calls that a workflow makes to the outside:
 
 ```blood
 @derive(durable.Activity)
 pub service Payments {
     @durable.Activity(idempotent)
-    fn charge(order: str, pence: u64) -> str fails { Declined, durable.Stopped }
+    fn charge(order: str, pence: u64) -> str fails { Declined }
 
     @durable.Activity(idempotent)
-    fn refund(charge: str) fails { durable.Stopped }
-    fn is_recorded() -> bool { false }
+    fn refund(charge: str)
 }
-```
-
-A call can be repeated after a failure. The workflow doesn't change:
-
-```blood
-@durable.Activity(idempotent, retry: "Unavailable", attempts: 5, interval: 60000)
-fn upsert_contact(customer: str) fails { InvalidContact, Unavailable, durable.Stopped }
 ```
 
 `idempotent` says that the payment provider recognises a repeated call, and answers it as it did the first time.
 
-The derive writes two layers. `Payments.Recorded` goes in front of the real service and records each call. It also answers `is_recorded` with `true`, so that a workflow can refuse to run without it. `Payments.Checked` replaces the real service in a test.
+The derive writes `Payments.Checked`, which replaces the real service in a test.
+
+A failure can say that its step should run again:
+
+```blood
+@derive(durable.Failure, durable.Sample)
+pub struct Unavailable {
+    pub retry: durable.Retry = durable.Retry { max_attempts: 5, interval_ms: 60_000 }
+}
+```
 
 A payment that must not happen twice is an effect. The service says so, and names the operation that looks it up:
 
@@ -74,31 +77,31 @@ After a crash, Durable calls `find_charge`. It makes the payment again only if `
 
 ### Workflows
 
-A workflow is a function. It has no keys and no generator:
+A workflow is a function. It isn't a generator, and each step in it has a key and a block:
 
 ```blood
 @derive(durable.Workflow)
 pub fn place_order(
     order: str,
-) -> str needs { Payments, Courier } fails { Declined, Cancelled, durable.Stopped } {
-    let charge = Payments.charge(order, 1200)?
-    Courier.book(order) catch {
+) -> str needs { durable.Step, Payments, Courier } fails { Declined, Refunded, durable.WorkflowCancelled, durable.Stopped } {
+    let charge = durable.Step.try_run("charge", Declined.raise) { try Payments.charge(order, 1200) }?
+    durable.Step.try_run("book-courier", Lost.raise) { try Courier.book(order) } catch {
         Lost {} => {
-            Payments.refund(charge)?
-            fail Cancelled {}
+            durable.Step.run_unit("refund") { Payments.refund(charge) }?
+            fail Refunded {}
         },
         _ => ?,
     }
 }
 ```
 
-When the workflow calls `Payments.charge`:
+When the workflow gets to the step `charge`:
 
-1. `Payments.Recorded` asks `durable.Step` for the record of the next step.
-2. If there is a record, the layer returns the recorded result or raises the recorded failure.
-3. If there is no record, the layer calls the real service, records the outcome and returns it.
+1. Durable looks for a record with this key.
+2. If there is a record, the step returns the recorded result or raises the recorded failure.
+3. If there is no record, the block runs, and Durable records what it returned or failed with.
 
-Waits, versions and patches are calls to `durable.Step`, such as `durable.Step.delay(60_000)?`.
+Waits and patches are calls to `durable.Step`, such as `durable.Step.delay("wait", 60_000)?`.
 
 Branches run together, and return typed results:
 
@@ -132,7 +135,7 @@ test "every order keeps the money rules" {
 }
 ```
 
-A workflow is deterministic, so the calls in its journal decide what it does next. The checker runs the workflow until it makes a new call. It then continues once for each result that the call can have, and once for a worker that dies before the result is recorded.
+A workflow is deterministic, so the records of its steps decide what it does next. The checker runs the workflow until it makes a new call. It then continues once for each result that the call can have, and once for a worker that dies before the result is recorded.
 
 The results come from the types. A failure in `fails` is a result, and an enum has a result for each variant. Text and numbers have an example value. `@derive(durable.Sample)` writes this for the author's own types.
 
@@ -141,7 +144,7 @@ If a rule is broken, the test prints the shortest path that breaks it:
 ```text
 kept the money
   Payments.charge "42" 1200 -> "example"
-  Courier.book "42" -> Lost:{}
+  Courier.book "42" -> Lost
 ```
 
 ### Stores
@@ -181,25 +184,26 @@ Executions can be in progress when new code is deployed. `durable.upgrade` tries
 durable.upgrade(.{}, { => place_order.run("42") }, { => tries_again.run("42") }, { path, end => .. })
 ```
 
-It reports new code that doesn't fit an old journal or the stored params. It also finds mistakes that neither version has on its own. Here the new version tries the courier again before it refunds:
+It reports new code that doesn't fit the recorded steps or the stored params. It also finds mistakes that neither version has on its own. Here the new version tries the courier again before it refunds:
 
 ```text
 sent a refunded order
   Payments.charge "42" 1200 -> "example"
-  Courier.book "42" -> Lost:{}
+  Courier.book "42" -> Lost
   Payments.refund "example" -> ok, then the worker dies
   the new code is deployed
   Courier.book "42" -> "example"
 ```
 
-The old code has to be available to the test, so a team has to keep each version that still has executions. This check says that a change is unsafe. The author can make it safe with `durable.Step.version` or `durable.Step.patched`, as in [`examples/stability`](examples/stability/stability.blood).
+The old code has to be available to the test, so a team has to keep each version that still has executions. This check says that a change is unsafe. The author can make it safe with a version or with `durable.Step.patched`, as in [`examples/stability`](examples/stability/stability.blood).
 
 ### Compared with TypeScript
 
 | Problem in TypeScript | In Blood |
 |---|---|
 | A workflow can call `Date.now()` or `fetch`, and replay then gets a different answer | The code does not compile |
-| The author forgets `yield*`, or forgets to wrap an action in a step | There is no step to forget |
+| The author forgets `yield*` | There is no `yield*` |
+| The author forgets to wrap an action in a step | `durable.check` reports the call |
 | Custom error classes must be registered, or replay revives them as plain errors | Failures are typed, and are in the function's signature |
 | Some values that cannot be saved, such as class instances, are found only at runtime | The code does not compile without `std.Json` |
 | A deploy that breaks executions in progress is found after the deploy | A test can find it before the deploy |
@@ -208,8 +212,8 @@ The old code has to be available to the test, so a team has to keep each version
 
 - **At-least-once calls.** If the worker dies after a call and before its record, the next delivery makes the call again. The checker finds a workflow where that breaks a rule. An operation that must not happen twice has to be an effect.
 - **`idempotent` is a claim.** Durable trusts the author. The real service must send an idempotency key. Durable supplies one for effects, such as `Payments.charge_id(order, pence)`, and not yet for other calls.
-- **`durable.Stopped` is visible.** Blood has no generators, so a wait has to unwind the function with a failure. Each operation and workflow must list it. If a workflow catches `Stopped.Waiting`, the journal refuses all further calls and the checker reports the mistake. A workflow may catch `Stopped.Cancelled`, to clean up after a cancellation.
-- **A missing `Recorded` layer compiles.** The worker refuses to start without it, and names it. Each activity has the line `fn is_recorded() -> bool { false }` for this check.
+- **`durable.Stopped` is visible.** Blood has no generators, so a wait has to unwind the function with a failure. Each workflow must list it. If a workflow catches it, the delivery ends anyway and the checker reports the mistake. A workflow may catch `durable.WorkflowCancelled`, to clean up after a cancellation.
+- **A service call outside a block compiles.** Each replay repeats it. The checker reports it.
 - **Example values.** If a workflow branches on a number or on text, the author has to implement `durable.Sample` to supply values for each branch.
 - **Endless loops.** A loop with no end has no full proof. The checker says that it found no broken rule within its limits.
 - **Speed.** Each different history is a separate path for the checker. The speed of the runtime is in the findings of [PLAN.md](PLAN.md#speed).
@@ -251,7 +255,7 @@ Run `blood test` in this folder. All of the tests pass.
 - An order with a refund keeps its rules on every path, with up to two crashes.
 - The checker finds a missing refund, and a payment that is not idempotent and is made twice.
 - The checker tries each variant of a decision, and each value of a field in it.
-- With the generated `Recorded` layers and fake services, a run that dies continues without repeating a recorded call. It repeats a call that was not recorded.
+- With fake services, a run that dies continues without repeating a recorded call. It repeats a call that was not recorded.
 - `durable.upgrade` finds calls in another order, a changed argument, and a retry that sends a refunded order. It accepts a new call at the end.
 
 We checked the messages of the derives by hand, because code that does not compile cannot be a test here.
@@ -264,7 +268,6 @@ We checked the messages of the derives by hand, because code that does not compi
 - An execution can be started, observed and cancelled over HTTP while a worker in the same program runs it.
 
 - A worker that gets `SIGTERM` during a call records the call and exits, and another one goes on at once.
-- A worker without the `Recorded` layer of a service doesn't start.
 - Executions are pruned after their retention period, by several processes at once, and stay as long as another execution needs them.
 
 **Not tested:** any storage except SQLite.
@@ -275,7 +278,5 @@ We checked the messages of the derives by hand, because code that does not compi
 
 ## Open questions
 
-- How can a derive on a workflow provide the `Recorded` layer of each service in `needs`? It only sees the names of the services today.
 - Can we find changed workflows from Blood's store? The compiler caches tests by a digest of the code that they reach. If a program can read that digest for a workflow, Durable could warn before a deploy that executions in flight run different code.
-- Should a Blood worker and a TypeScript worker share a SQLite file? That would need the same tables and the same value codec. I suggest that they do not share one at first.
 - Blood is at 0.0.19 and makes no compatibility promise before 1.0. We should pin a version, and expect to rewrite the derives, which use `std.meta`.

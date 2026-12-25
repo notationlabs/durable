@@ -25,7 +25,7 @@ layer Mail.Fake(busy: u64): Mail {
         if n <= busy { fail MailFailure.Busy {} }
         n
     }
-    fn sent() -> str { std.sync.Shared.with_mutex(log) { mut l => std.text.join(l.clone(), " ") } }
+    fn sent() -> str { std.sync.Shared.with_mutex(log) { mut l => std.text.join(l, " ") } }
 }
 
 /// The delivery of the execution at the time `now`.
@@ -119,8 +119,8 @@ test "a failure without a policy ends its step at once" {
     provide { History.Store(h.share()), Step.Live, Mail.Fake(0) } {
         let outcome = greet.deliver(next(h, 0, greet.params("bad")))?
         assert text(outcome) == "failed MailRefused {\"address\":\"bad\"}"
-        let failure: Option<MailFailure> = try { let _ = greet.result(outcome)?; .None } catch { MailFailure.Refused { address } => .Some(MailFailure.Refused { address: address.clone() }), _ => .None }
-        assert failure == .Some(MailFailure.Refused { address: "bad" })
+        let address = try { greet.result(outcome)?; "" } catch { MailFailure.Refused { address } => address.clone(), _ => ? }
+        assert address == "bad"
     }
 }
 
@@ -168,6 +168,28 @@ test "a poll asks again until the answer is yes, or the attempts are used up" {
         std.sync.Shared.with_mutex(h) { mut history => history.records = [] }
         assert text(polls_forever.deliver(next(h, 0, polls.params(())))?) == "until 100"
         assert text(polls_forever.deliver(next(h, 100, polls.params(())))?).starts_with("failed RetryableError: Polling reached max retries")
+    }
+}
+
+@derive(Workflow)
+fn polls_mail(address: str) needs { Step, Mail } fails { MailFailure, RetryableError, WorkflowCancelled, Stopped } {
+    Step.try_poll("ready", .{ max_attempts: 2, interval_ms: 100 }, MailFailure.raise) { let n = try Mail.send(address); match move n { .Ok(n) => .Ok(n > 5), .Err(e) => .Err(e) } }?
+}
+
+test "a question that fails ends the poll, or is asked again after its own interval" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { History.Store(h.share()), Step.Live, Mail.Fake(1) } {
+        // Busy, which has its own policy, and then twice the answer no.
+        assert text(polls_mail.deliver(next(h, 0, polls_mail.params("ann")))?) == "until 1000"
+        for _ in 0..2 {
+            assert text(polls_mail.deliver(next(h, 1_000, polls_mail.params("ann")))?).starts_with("failed RetryableError")
+        }
+        std.sync.Shared.with_mutex(h) { mut history => history.records = [] }
+        for _ in 0..2 {
+            assert text(polls_mail.deliver(next(h, 0, polls_mail.params("bad")))?).starts_with("failed MailRefused")
+        }
+        assert Mail.sent() == "ann ann bad"
     }
 }
 

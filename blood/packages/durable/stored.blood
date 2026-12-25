@@ -339,12 +339,6 @@ priv fn store_outcome(lease: Lease, outcome: RunOutcome) needs { sql.Db, Clock }
     }
 }
 
-priv fn is_pruned(execution_id: str) -> bool needs { sql.Db } fails { Infrastructure } {
-    try {
-        sql"SELECT count(*) FROM executions WHERE execution_id = $execution_id AND pruned_at IS NOT NULL".scalar<i64>()? > 0
-    } catch { e => fail storage_failed(e) }
-}
-
 priv fn read_latest_steps(execution_id: str) -> Recorded needs { sql.Db } fails { Infrastructure } {
     let (found, rows) = try {
         sql.tx { tx =>

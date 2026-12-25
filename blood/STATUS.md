@@ -1,5 +1,7 @@
 # Status
 
+On 2026-12-25 the first slice of the rebuild on keys was finished on the branch `blood-keys`. [PLAN.md](PLAN.md#what-is-rebuilt) says what it has and what is left. The rest of this page is about the state before that.
+
 Work paused on 2026-12-24, after the fixes for the second review were merged into the local branch `blood`. Nothing has been pushed. Delete this file when the port is finished.
 
 ## Next
@@ -22,12 +24,7 @@ Work paused on 2026-12-24, after the fixes for the second review were merged int
 
 ## For the maintainer to decide
 
-- Steps have positions and not keys, so reordering finished steps parks running executions.
-- An operation has one retry policy. In TypeScript each failure can choose its own.
-- A workflow sees a cancellation as the failure `durable.Stopped.Cancelled`.
 - `durable_sqlite` checks a file once, when it opens it. Damage while a program runs may be noticed late or not at all.
-- Every activity needs the line `fn is_recorded() -> bool { false }`, and a missing `Recorded` layer is found at the start of the worker and not by the compiler.
-- A renamed workflow has no stable ID.
 
 ## Running the tests
 

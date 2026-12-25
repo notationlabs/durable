@@ -82,7 +82,6 @@ priv fn checked_call(s: std.meta.Schema, mut b: std.meta.Builder, op: std.meta.O
         call = generic_call(s, mut b, "durable.with_arg", [op.sig.params[i].ty], [call, value])?
     }
     let chosen = std.meta.local(mut b, "chosen")
-    let zero = std.meta.u64_lit(mut b, 0)
     let one = std.meta.u64_lit(mut b, 1)
     let outcomes = if is_unit { generic_call(s, mut b, "durable.unit_outcomes", [], [])? } else { generic_call(s, mut b, "durable.ok_outcomes", [ret], [])? }
     let result = if is_unit { std.meta.unit(mut b) } else { generic_call(s, mut b, "durable.sample_at", [ret], [chosen, one])? }
