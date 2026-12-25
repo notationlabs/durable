@@ -7,6 +7,10 @@ namespace branches_probe
 //
 // `jobs` makes a graph of data, where each node depends on the two before it in its column.
 // `graph` declares the same graph with `Step.graph`. `replay` delivers a finished `jobs` again.
+//
+// `./probe stress 5000` runs that many executions with nested branches, calls of random
+// length, other limits and writes that fail. Run it while the computer is busy. Each has to
+// end with the same result.
 
 const COLUMNS: u64 = 40
 
@@ -45,10 +49,75 @@ fn graph(count: u64) needs { durable.Step, durable.Branches } fails { durable.Wo
     }?
 }
 
-layer App: durable.Router needs { durable.Step, durable.Branches, std.tasks.Tasks } {
+/// Takes a time that differs between rounds.
+@derive(durable.Activity)
+shareable service Slow {
+    fn call(round: u64, key: str)
+}
+
+layer Slow.Sleeps: Slow needs { std.sys.Clock } {
+    fn call(round: u64, key: str) {
+        let mix = round * 7
+        for i in 0..key.len() { mix += key.byte(i).to_u64() * (i + round % 101 + 1) }
+        if mix % 3 > 0 { std.sys.Clock.sleep(std.time.nanos(mix % 13 * 20_000)) }
+    }
+}
+
+fn slow(round: u64, key: str) -> str needs { durable.Step, Slow } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.run(key) {
+        Slow.call(round, key)
+        key.clone()
+    }?
+}
+
+@derive(durable.Workflow)
+fn stress(round: u64) -> str needs { durable.Step, durable.Branches, Slow } fails { durable.AllBranchesFailed, durable.WorkflowCancelled, durable.Stopped } {
+    let (built, listed, _) = durable.Step.all3(
+        "mix",
+        { =>
+            durable.Step.graph("graph", .{ at_once: 1 + round % 3 }) { g =>
+                let a = g.node("a") { => slow(round, "a")? }?
+                let b = g.node("b") { => slow(round, "b")? }?
+                let c = g.after2("c", a, b) { x, y =>
+                    let made = durable.Step.all2("c-all", { => slow(round, "c1")? }, { => slow(round, "c2")? })?
+                    "$x$y${made.0}${made.1}"
+                }?
+                let d = g.after("d", a) { x => "$x${slow(round, "d")?}${slow(round, "d2")?}" }?
+                "${g.get(c)?} ${g.get(d)?}"
+            }?
+        },
+        { =>
+            let names: Vec<str> = ["n$i" for i in 0..9]
+            let all = durable.Step.all_of("list", names, .{ at_once: 1 + round % 5 }) { name => slow(round, name)? }?
+            std.text.join(all, "")
+        },
+        { => let _ = durable.Step.race2("race", { => slow(round, "r1")? }, { => slow(round, "r2")? })? },
+    )?
+    "$built $listed ${slow(round, "end")?}"
+}
+
+fn run_stress(rounds: u64) -> u64 needs { std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let wrong: u64 = 0
+    for round in 0..rounds {
+        let store = std.sync.Shared.new_mutex<durable.History>(if round % 2 == 0 { durable.History.new() } else { durable.History.dies_at(round % 31) })
+        defer std.sync.Shared.release_mutex(move store)
+        provide { durable.History.Store(store.share()), durable.Step.Live, durable.Branches.Limited(1 + round % 17), Slow.Sleeps, App } {
+            let played = durable.History.play(store, "stress", stress.params(round))
+            let ended = stress.result(played.outcome) ?? "no result"
+            if ended != "abc1c2 add2 n0n1n2n3n4n5n6n7n8 end" {
+                wrong += 1
+                std.sys.Stdio.eprintln("round $round: $ended")
+            }
+        }
+    }
+    wrong
+}
+
+layer App: durable.Router needs { Slow, durable.Step, durable.Branches, std.tasks.Tasks } {
     fn deliver(delivery: durable.Delivery) -> durable.RunOutcome fails { durable.LeaseLost, durable.Infrastructure } {
         match delivery.workflow_id {
             "all" => all.deliver(delivery)?,
+            "stress" => stress.deliver(delivery)?,
             "graph" => graph.deliver(delivery)?,
             _ => jobs.deliver(delivery)?,
         }
@@ -59,7 +128,7 @@ fn deliver_all(shape: str, count: u64) -> u64 needs { std.sys.Clock, std.sys.Std
     let store = std.sync.Shared.new_mutex<durable.History>(durable.History.new())
     defer std.sync.Shared.release_mutex(move store)
     let started = std.sys.Clock.now()
-    provide { durable.History.Store(store.share()), durable.Step.Live, durable.Branches.Live, App } {
+    provide { durable.History.Store(store.share()), durable.Step.Live, durable.Branches.Live, Slow.Sleeps, App } {
         for _ in 0..(if shape == "replay" { 2u64 } else { 1u64 }) {
             started = std.sys.Clock.now()
             let played = durable.History.play(store, shape, all.params(count))
@@ -73,6 +142,11 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Stdio } {
     let args = std.os.args()
     for i in 1..args.len() {
         let count = std.num.parse_u64(args[i]) ?? 0
+        if args[0] == "stress" {
+            let wrong = provide { std.tasks.PoolTasks } { run_stress(count) }
+            std.sys.Stdio.eprintln("$count executions, $wrong wrong")
+            return if wrong == 0 { 0 } else { 1 }
+        }
         let ms = provide { std.tasks.PoolTasks } { deliver_all(args[0], count) }
         std.sys.Stdio.eprintln("${args[0]}, $count branches: $ms ms")
     }
