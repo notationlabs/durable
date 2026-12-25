@@ -1,50 +1,43 @@
 namespace checkout
 
 test "every result of the three checks leads to an answer or a refusal" {
-    provide { durable.Checker, Warehouse.Checked, Fraud.Checked, Courier.Checked } {
+    provide { durable.Checker, durable.Branches.Live, Warehouse.Checked, Fraud.Checked, Courier.Checked } {
         durable.check(.{}, { => check_order.run("42") }, { _path, end =>
-            if end is .Failed(name) && name != "Refused" { .Some("failed with $name") } else { .None }
+            if end is .Failed(why) && end.failed_with<Checks, Refused>().is_none() { .Some("failed with $why") } else { .None }
         })
     }
 }
 
-priv fn stock_report(ships_refused: bool) -> str {
-    provide { durable.Checker, Warehouse.Checked, Courier.Checked } {
-        durable.explore(.{}, { => reserve_and_ship.run("42") }, { path, end =>
-            if !(end is .Done(_)) {
-                return .None
-            }
-            let refused = path.effects.any { e => e.outcome.record == "Refused:{}" }
-            if refused && Warehouse.reserve_count(path) > Warehouse.release_count(path) {
+// The docs warn about this workflow. The stock is only released if it was reserved before
+// the courier refused.
+test "the checker finds stock that is reserved while the order is refused" {
+    let text = provide { durable.Checker, durable.Branches.Live, Warehouse.Checked, Courier.Checked } {
+        durable.explore(.{ crashes: 0, cancels: false }, { => reserve_and_ship.run("42") }, { path, end =>
+            let refused = path.effects.any { e => e.outcome.failed }
+            if end is .Done(_) && refused && Warehouse.reserve_count(path) > Warehouse.release_count(path) {
                 .Some("kept stock for a refused order")
-            } else if ships_refused && refused {
-                .Some("refused")
             } else {
                 .None
             }
         })
     }.text()
-}
-
-// The docs warn about this workflow. The stock is only released if it was
-// reserved before the courier refused.
-test "the checker finds stock that is reserved while the order is refused" {
-    let text = stock_report(false)
-    assert text.starts_with("kept stock for a refused order\n")
-    assert text.contains("Warehouse.reserve \"42\"") && text.contains("Courier.ship \"42\" -> Refused:{}")
-    assert !text.contains("Warehouse.release")
+    assert text == """
+        kept stock for a refused order
+          Courier.ship "42" -> Refused
+          Warehouse.reserve "42" -> ok
+        """
 }
 
 test "the first quote wins, and the workflow goes on if both are refused" {
-    provide { durable.Checker, Courier.Checked } {
+    provide { durable.Checker, durable.Branches.Live, Courier.Checked } {
         durable.check(.{}, { => quote_with_fallback.run("42") }, { path, end =>
             let quotes = Courier.quote_count(path)
             if end is .Done(.None) && quotes > 0 {
                 .Some("ignored a quote")
             } else if end is .Done(.Some(_)) && quotes == 0 {
                 .Some("made up a quote")
-            } else if end is .Failed(name) {
-                .Some("failed with $name")
+            } else if end is .Failed(why) {
+                .Some("failed with $why")
             } else {
                 .None
             }
@@ -53,12 +46,12 @@ test "the first quote wins, and the workflow goes on if both are refused" {
 }
 
 priv fn pickup_story(picked_up: bool) -> str {
-    provide { durable.Checker, Courier.Checked, Warehouse.Checked } {
-        durable.explore(.{ crashes: 0 }, { => await_pickup.run("42") }, { path, end =>
+    provide { durable.Checker, durable.Branches.Live, Courier.Checked, Warehouse.Checked } {
+        durable.explore(.{ crashes: 0, cancels: false }, { => await_pickup.run("42") }, { path, end =>
             if end is .Done(done) && done && path.now > 30 * MINUTE {
                 .Some("picked up after the deadline")
-            } else if end is .Done(done) && done == picked_up {
-                .Some("${path.now / MINUTE} minutes, ${path.story.len()} events")
+            } else if end is .Done(done) && done == picked_up && path.effects.len() > 5 {
+                .Some("${path.now / MINUTE} minutes")
             } else {
                 .None
             }
@@ -66,13 +59,13 @@ priv fn pickup_story(picked_up: bool) -> str {
     }.text().lines()[0].clone()
 }
 
-test "a delay wins against a retry that waits" {
-    assert pickup_story(true) == "0 minutes, 1 events"
-    assert pickup_story(false).starts_with("30 minutes, ")
+test "the deadline ends a poll" {
+    assert pickup_story(true) == "5 minutes"
+    assert pickup_story(false) == "30 minutes"
 }
 
 test "a branch that catches its failure doesn't stop the others" {
-    provide { durable.Checker, Courier.Checked } {
+    provide { durable.Checker, durable.Branches.Live, Courier.Checked } {
         durable.check(.{}, { => quote_all.run("42") }, { path, end =>
             if end is .Done(quotes) && (quotes.len() != 2 || path.effects.len() < 2) {
                 .Some("ended without both quotes")

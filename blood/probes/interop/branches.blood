@@ -203,10 +203,11 @@ fn cleans(name: str, ms: u64) needs { durable.Step, World } fails { durable.Work
 fn cancels_branches(@durable.Workflow(id: "cancelsBranches") _p: ()) needs { durable.Step, durable.Branches, World } fails { durable.AllBranchesFailed, durable.WorkflowCancelled, durable.Stopped } {
     call("start")?
     try {
-        let _ = durable.Step.all2(
+        let _ = durable.Step.all3(
             "trip",
             { => cleans("hotel", 2_000)? },
             { => let _ = durable.Step.race2("travel", { => cleans("train", 3_000)? }, { => cleans("plane", 1_500)? })? },
+            { => call("letter")? },
         )?
         call("pay")?
     } catch {

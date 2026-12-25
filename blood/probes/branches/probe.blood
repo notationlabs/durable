@@ -1,54 +1,80 @@
 namespace branches_probe
 
-// How long a delivery takes when `all_of` has many branches whose calls do nothing.
-// The time is that of Durable alone.
+// How long a delivery takes with many branches whose calls do nothing. The time is that of
+// Durable alone.
 //
-//     blood build branches_probe.main -o probe && ./probe 400 800 1600 3200
+//     blood build branches_probe.main -o probe && ./probe all 400 800 1600 3200
+//
+// `jobs` makes a graph of data, where each node depends on the two before it in its column.
+// `graph` declares the same graph with `Step.graph`. `replay` delivers a finished `jobs` again.
 
-@derive(durable.Activity)
-priv shareable service Suppliers {
-    @durable.Activity(idempotent)
-    fn notify(item: u64) fails { durable.Stopped }
-    fn is_recorded() -> bool { false }
-}
+const COLUMNS: u64 = 40
 
-priv layer Suppliers.Idle: Suppliers {
-    fn notify(_item: u64) {}
+fn note(key: str) needs { durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.run_unit(key) { () }?
 }
 
 @derive(durable.Workflow)
-priv fn notify_all(count: u64) needs { Suppliers, durable.Step, durable.Branches } fails { durable.Stopped } {
+fn all(count: u64) needs { durable.Step, durable.Branches } fails { durable.WorkflowCancelled, durable.Stopped } {
     let items: Vec<u64> = [i for i in 0..count]
-    let _ = durable.Step.all_of(items) { item => Suppliers.notify(item)? }?
+    let _ = durable.Step.all_of("all", items) { item => note("n$item")? }?
 }
 
-priv layer App: durable.Router needs { Suppliers, durable.Step, durable.Branches, std.tasks.Tasks } {
+@derive(durable.Workflow)
+fn jobs(count: u64) needs { durable.Step, durable.Branches } fails { durable.WorkflowCancelled, durable.Stopped } {
+    let list: Vec<durable.Job> = []
+    for i in 0..count {
+        let after: Vec<str> = []
+        if i >= COLUMNS { after.push("n${i - COLUMNS}") }
+        if i >= 2 * COLUMNS { after.push("n${i - 2 * COLUMNS}") }
+        list.push(durable.Job { id: "n$i", after })
+    }
+    let _: Vec<()> = durable.Step.graph_of("jobs", list) { job, _inputs => note(job.id)? }?
+}
+
+@derive(durable.Workflow)
+fn graph(count: u64) needs { durable.Step, durable.Branches } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.graph("graph") { g =>
+        let nodes: Vec<durable.Node<()>> = []
+        for i in 0..count {
+            let after: Vec<durable.Node<()>> = []
+            if i >= COLUMNS { after.push(nodes[i - COLUMNS].clone()) }
+            if i >= 2 * COLUMNS { after.push(nodes[i - 2 * COLUMNS].clone()) }
+            nodes.push(g.after_all("n$i", after) { _ => note("n$i")? }?)
+        }
+    }?
+}
+
+layer App: durable.Router needs { durable.Step, durable.Branches, std.tasks.Tasks } {
     fn deliver(delivery: durable.Delivery) -> durable.RunOutcome fails { durable.LeaseLost, durable.Infrastructure } {
-        notify_all.deliver(delivery)?
+        match delivery.workflow_id {
+            "all" => all.deliver(delivery)?,
+            "graph" => graph.deliver(delivery)?,
+            _ => jobs.deliver(delivery)?,
+        }
     }
 }
 
-priv fn deliver_all(count: u64) -> bool needs { std.tasks.Tasks } {
+fn deliver_all(shape: str, count: u64) -> u64 needs { std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let store = std.sync.Shared.new_mutex<durable.History>(durable.History.new())
-    let played = provide {
-        durable.History.Store(store.share()),
-        durable.Step.Live,
-        durable.Branches.Live,
-        Suppliers.Idle,
-        Suppliers.Recorded,
-        App,
-    } { durable.History.play(store, "notify", notify_all.params(count)) }
-    std.sync.Shared.release_mutex(move store)
-    played.outcome is .Completed(_)
+    defer std.sync.Shared.release_mutex(move store)
+    let started = std.sys.Clock.now()
+    provide { durable.History.Store(store.share()), durable.Step.Live, durable.Branches.Live, App } {
+        for _ in 0..(if shape == "replay" { 2u64 } else { 1u64 }) {
+            started = std.sys.Clock.now()
+            let played = durable.History.play(store, shape, all.params(count))
+            if !(played.outcome is .Completed(_)) { std.sys.Stdio.eprintln("it failed") }
+        }
+    }
+    (std.sys.Clock.now() - started) / 1_000_000
 }
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Stdio } {
-    for arg in std.os.args() {
-        let count = std.num.parse_u64(arg) ?? 0
-        let started = std.sys.Clock.now()
-        let completed = provide { std.tasks.PoolTasks } { deliver_all(count) }
-        let ms = (std.sys.Clock.now() - started) / 1_000_000
-        std.sys.Stdio.eprintln("$count branches: $ms ms${if completed { "" } else { ", and it failed" }}")
+    let args = std.os.args()
+    for i in 1..args.len() {
+        let count = std.num.parse_u64(args[i]) ?? 0
+        let ms = provide { std.tasks.PoolTasks } { deliver_all(args[0], count) }
+        std.sys.Stdio.eprintln("${args[0]}, $count branches: $ms ms")
     }
     0
 }
