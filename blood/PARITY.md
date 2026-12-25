@@ -1,6 +1,6 @@
 # Parity with TypeScript
 
-Only the parts under "What is rebuilt" in [PLAN.md](PLAN.md#what-is-rebuilt) work now, which includes the sections on steps, effects, stores, children and cancellation. The other sections describe the design before the steps had keys.
+Only the parts under "What is rebuilt" in [PLAN.md](PLAN.md#what-is-rebuilt) work now, which includes the sections on steps, concurrency, effects, stores, children and cancellation. The other sections describe the design before the steps had keys.
 
 ## Steps
 
@@ -29,7 +29,7 @@ Only the parts under "What is rebuilt" in [PLAN.md](PLAN.md#what-is-rebuilt) wor
 | `NONDETERMINISTIC_REPLAY` | The same | Works. `clearDivergence` belongs to the runtime |
 | `PATCH_IN_COMBINATOR` | The same code, but it parks the execution | Works |
 | Step keys | The same keys | Works. An empty or repeated key fails the execution. There are no steps without a key |
-| The SQLite file | The same tables and records | Works in both directions for these steps, and for stores, effects and children. See `probes/interop` |
+| The SQLite file | The same tables and records | Works in both directions for these steps, and for stores, effects and children, also in branches. See `probes/interop` |
 | `handOverAfter` of the Cloudflare runtime | None | Missing. A delivery runs until the workflow waits or ends |
 
 ## Concurrency
