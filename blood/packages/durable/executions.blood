@@ -194,6 +194,8 @@ pub shareable service Executions {
     /// Lists executions in the order in which they were stored. New executions
     /// don't change the later pages. Pruned executions are left out.
     fn list(request: ListRequest) -> ExecutionPage fails { ListRequestError, Infrastructure }
+    /// Lists the tombstones of the executions that were pruned, in the same order.
+    fn list_pruned(request: PrunedRequest) -> PrunedPage fails { ListRequestError, Infrastructure }
     /// Makes a parked execution due again. Answers `.Some(false)` if it wasn't
     /// parked, and `.None` if there is no such execution.
     fn clear_divergence(execution_id: str) -> Option<bool> fails { Infrastructure }
