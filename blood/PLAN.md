@@ -153,7 +153,7 @@ These are the points for `all_of` with one call in each branch. The times are fr
 
 A test of a workflow with a list should use two or three items.
 
-Stores, effects and children in branches need more points, because each of them has more outcomes than a call. `fulfil` in `examples/fulfilment` has a race between a store and a delay, and then an `all` of a child and an effect with three attempts. FULFIL_POINTS
+Stores, effects and children in branches need more points, because each of them has more outcomes than a call. `fulfil` in `examples/fulfilment` has a race between a store and a delay, and then an `all` of a child and an effect with three attempts. It has 10,130 points without crashes and cancellations, 16,226 with cancellations, 65,626 with one crash, and 113,822 with both, which take about 10 seconds. The last number is above the default of `max_points`, so the test sets a higher limit.
 
 These defaults of `CheckOptions` limit the proof:
 
