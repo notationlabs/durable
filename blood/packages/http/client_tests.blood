@@ -8,7 +8,7 @@ priv struct Receipt {
     total: u64
 }
 
-@derive(std.Json, Eq, std.Show)
+@derive(durable.Failure, Eq, std.Show)
 priv struct Declined {
     code: str
     pence: u64
@@ -66,8 +66,8 @@ test "the client starts, reads, lists and cancels executions" {
             let order = durable.Trigger {
                 execution_id: .Some("order-42"),
                 workflow_id: "charge-order",
-                params: "{\"pence\":18446744073709551615}",
-                context: "{\"userId\":\"ada\"}",
+                params: durable.params_text("{\"pence\":18446744073709551615}"),
+                context: "[[\"userId\",\"ada\"]]",
                 idempotent: true,
             }
             assert client.trigger(order)? == durable.TriggerAck { execution_id: "order-42", existing: false }
@@ -126,20 +126,20 @@ test "wait_for_result reads the result, and raises each other outcome" {
             for id in ["pruned", "done", "failed", "parent"] {
                 client.trigger(.{ workflow_id: "w", execution_id: .Some(id.clone()) })?
             }
-            deliver("pruned", .Completed(""))?
+            deliver("pruned", .Completed(durable.UNDEFINED))?
             prune_ended()?
-            deliver("done", .Completed("{\"total\":9007199254740993}"))?
+            deliver("done", .Completed(durable.encode_value(Receipt { total: 9_007_199_254_740_993 })))?
             assert client.wait_for_result<Receipt>("done")? == Receipt { total: 9_007_199_254_740_993 }
 
-            let failure = durable.Failure { name: "Declined", value: "{\"code\":\"CARD_DECLINED\",\"pence\":1200}" }
+            let failure = durable.Failure.to_thrown(Declined { code: "CARD_DECLINED", pence: 1200 })
             deliver("failed", .Failed(failure))?
             let declined: Option<Declined> = try { client.wait_for_result<Receipt>("failed")?; .None } catch {
-                durable.NoResult.Failed(raised) => raised.decode<Declined>("Declined"),
+                durable.NoResult.Failed(raised) => durable.Failure.from_thrown<Declined>(raised),
                 _ => ?,
             }
             assert declined == .Some(Declined { code: "CARD_DECLINED", pence: 1200 })
 
-            let child = durable.Children.start_child(claim("parent")?, "0", .{ workflow_id: "w", params: "{}" })?
+            let child = start_child(claim("parent")?)?
             client.cancel("parent", .{ reason: .Some("late"), force: true })?
             let cancelled: Option<(Option<str>, Option<str>)> = try { client.wait_for_result<Receipt>(child)?; .None } catch {
                 durable.NoResult.Cancelled { reason, source } => .Some((reason.clone(), source.clone())),
@@ -208,6 +208,11 @@ test "a storage failure during a wait ends the wait, and the repeated request re
             }
         }
     }
+}
+
+priv fn start_child(parent: durable.Lease) -> str needs { durable.Children } fails { durable.LeaseLost, durable.Infrastructure } {
+    let started = durable.Children.start(parent, "start", .{ workflow_id: "w" })?
+    if started is .Child(id) { id.clone() } else { fail durable.Infrastructure { message: "no child" } }
 }
 
 priv fn fail_later(ms: i64) needs { Watch, std.sys.Clock } {

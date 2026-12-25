@@ -69,35 +69,22 @@ pub fn ExecutionState.is_expired(e: ExecutionState, retain: Retention, now: u64)
 }
 
 /// Turns an execution that has ended into its tombstone, which keeps the IDs, the
-/// status and the lease token.
+/// status, the times and the lease token.
 pub fn ExecutionState.prune(mut e: ExecutionState, now: u64) requires e.status.is_terminal() && e.pruned_at.is_none() {
     e.pruned_at = .Some(now)
     e.params = ""
     e.context = ""
-    e.result = .None
-    e.failure = .None
+    e.outcome = .None
+    e.due_at = .None
+    e.claimed_due_at = .None
+    e.lease_expires_at = .None
+    e.unacknowledged = 0
+    e.expired = 0
+    e.redeliver_at = .None
     e.workflow_version = .None
+    e.divergence = .None
     e.cancellation = .None
-    e.parent_id = .None
-    e.parent_position = .None
-    e.detached = false
-}
-
-/// What is left of an execution after its retention period. It is never deleted, so its
-/// ID can't be used again.
-@derive(Eq)
-pub struct Tombstone {
-    pub execution_id: str
-    pub workflow_id: str
-    /// Completed, failed or cancelled.
-    pub terminal_status: Status
-    pub pruned_at: u64
-}
-
-/// The execution has ended, and its outcome isn't kept any more.
-@derive(Eq)
-pub struct ExecutionPruned {
-    pub tombstone: Tombstone
+    e.parent = .None
 }
 
 /// Which tombstones to list.
@@ -127,8 +114,11 @@ pub struct FailedPrune {
 @derive(Eq)
 pub struct PruneResult {
     pub pruned: u64
-    /// The executions that couldn't be pruned. They haven't changed, and the next call
-    /// tries them again.
+    /// Executions that another process turned into tombstones and stopped before it had
+    /// deleted the rest. The TypeScript runtime does that in two writes.
+    pub cleaned: u64
+    /// The executions that couldn't be pruned or cleaned. They haven't changed, and the
+    /// next call tries them again.
     pub failed: Vec<FailedPrune>
 }
 
@@ -136,13 +126,14 @@ pub struct PruneResult {
 /// does this when it has the option `retain`. Call it yourself to choose the time.
 pub shareable service Pruning {
     /// Prunes up to `limit` executions, starting with the one that ended first. Several
-    /// processes can do this at once.
+    /// processes can do this at once, also together with the TypeScript runtime.
     ///
     /// Each execution is replaced with its tombstone, and its steps and waits are
-    /// deleted, in one write. Its children, its effects and shared stores stay.
+    /// deleted, in one write. Its children, its effects and shared stores stay. Then up
+    /// to `limit` tombstones are cleaned that another process hasn't finished, also
+    /// without a policy in `retain`.
     ///
-    /// An execution stays after its period while another one still needs it. That is the
-    /// case for one that waits for its end and hasn't recorded the outcome, and for a
-    /// parent that hasn't recorded that it started the execution.
+    /// An execution stays after its period while another one that hasn't ended waits for
+    /// its end and hasn't recorded the outcome.
     fn prune(retain: Retention, limit: u64) -> PruneResult fails { Infrastructure }
 }

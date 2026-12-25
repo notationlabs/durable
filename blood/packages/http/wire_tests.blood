@@ -1,28 +1,28 @@
 namespace durable_http
 
-priv fn wire(json: str) -> str {
-    to_wire(json) catch { BadWire { message } => "bad: $message" }
+/// The text that a server or a client goes on with, after it received `text`.
+priv fn wire(text: str) -> str {
+    try { checked(parse(text)?)? } catch { BadWire { message } => "bad: $message" }
 }
 
-priv fn blood(text: str) -> str {
-    try { from_wire(text)? ?? "undefined" } catch { BadWire { message } => "bad: $message" }
-}
-
-test "the wire format sorts keys as JavaScript does, and the last duplicate counts" {
+test "a body gets the form of a record: sorted keys, and the last duplicate counts" {
     assert wire("{ \"b\": 1, \"a\": [true, null, \"x\"] }") == "{\"a\":[true,null,\"x\"],\"b\":1}"
     assert wire("{\"a\":1,\"a\":2}") == "{\"a\":2}"
     assert wire("{\"\u{ff5e}\":1,\"\u{1f600}\":2,\"z\":3}") == "{\"z\":3,\"\u{1f600}\":2,\"\u{ff5e}\":1}"
 }
 
-test "numbers are written as JavaScript writes them" {
+test "numbers are read and written as JavaScript does" {
     for (text, want) in [
         ("1.0", "1"),
         ("-0", "0"),
         ("-0.0", "0"),
         ("1e3", "1000"),
         ("0.10", "0.1"),
+        ("0.1000000000000000055", "0.1"),
         ("-12.50", "-12.5"),
         ("123456789012345680000.0", "123456789012345680000"),
+        ("9007199254740991", "9007199254740991"),
+        ("9007199254740993", "9007199254740992"),
         ("1e21", "1e+21"),
         ("1.5e300", "1.5e+300"),
         ("0.000001", "0.000001"),
@@ -35,28 +35,23 @@ test "numbers are written as JavaScript writes them" {
     assert wire("1e400") == "bad: 1e400 is not a finite number"
 }
 
-test "an integer that JavaScript can't hold is a bigint on the wire" {
-    assert wire("9007199254740991") == "9007199254740991"
-    assert wire("9007199254740992") == "{\"$$type\":\"bigint\",\"value\":\"9007199254740992\"}"
-    assert wire("[-9223372036854775808]") == "[{\"$$type\":\"bigint\",\"value\":\"-9223372036854775808\"}]"
-    assert blood(wire("18446744073709551615")) == "18446744073709551615"
+test "tagged values stay as they are" {
+    for text in [
+        "{\"$$type\":\"undefined\"}",
+        "[{\"$$type\":\"bigint\",\"value\":\"-12\"}]",
+        "{\"at\":{\"$$type\":\"date\",\"value\":\"2026-10-29T12:00:00.123Z\"}}",
+        "{\"$$type\":\"set\",\"values\":[3,1,\"1\",{\"a\":1},{\"a\":1}]}",
+        "{\"$$type\":\"map\",\"entries\":[[{\"$$type\":\"undefined\"},1],[null,2]]}",
+        "{\"$$type\":\"object\",\"value\":{\"$$type\":\"date\",\"value\":1}}",
+        "{\"$$type\":\"error\",\"cause\":7,\"code\":\"C\",\"errors\":[1],\"fields\":{\"pence\":5},\"message\":\"m\",\"name\":\"E\",\"stack\":\"at x\"}",
+    ] {
+        assert wire(text) == text
+    }
 }
 
-test "an object with a $$type member survives the wire" {
-    let json = "{\"$$type\":\"date\",\"value\":1}"
-    assert wire(json) == "{\"$$type\":\"object\",\"value\":$json}"
-    assert blood(wire(json)) == json
-}
-
-test "tagged values become the nearest Blood values" {
-    assert blood("{\"$$type\":\"undefined\"}") == "undefined"
-    assert blood("{\"a\":{\"$$type\":\"undefined\"},\"b\":1}") == "{\"b\":1}"
-    assert blood("[{\"$$type\":\"undefined\"}]") == "[null]"
-    assert blood("{\"$$type\":\"bigint\",\"value\":\"-12\"}") == "-12"
-    assert blood("{\"$$type\":\"date\",\"value\":\"2026-10-29T12:00:00.123Z\"}") == "\"2026-10-29T12:00:00.123Z\""
-    assert blood("{\"$$type\":\"set\",\"values\":[3,1]}") == "[3,1]"
-    assert blood("{\"$$type\":\"map\",\"entries\":[[\"a\",1]]}") == "[[\"a\",1]]"
-    assert blood("{\"$$type\":\"error\",\"name\":\"E\",\"message\":\"m\"}") == "{\"message\":\"m\",\"name\":\"E\"}"
+test "tags that TypeScript would write in another way are written as it does" {
+    assert wire("{\"$$type\":\"object\",\"value\":{\"b\":1,\"a\":2}}") == "{\"a\":2,\"b\":1}"
+    assert wire("{\"name\":\"E\",\"message\":\"m\",\"fields\":{},\"$$type\":\"error\"}") == "{\"$$type\":\"error\",\"message\":\"m\",\"name\":\"E\"}"
 }
 
 test "an invalid tag is refused" {
@@ -66,14 +61,29 @@ test "an invalid tag is refused" {
         "{\"$$type\":7}",
         "{\"$$type\":\"undefined\",\"x\":1}",
         "{\"$$type\":\"bigint\",\"value\":\"01\"}",
+        "{\"$$type\":\"bigint\",\"value\":\"-0\"}",
         "{\"$$type\":\"bigint\",\"value\":12}",
         "{\"$$type\":\"bigint\"}",
         "{\"$$type\":\"date\",\"value\":\"2026-02-30T12:00:00.123Z\"}",
         "{\"$$type\":\"date\",\"value\":\"2026-10-29\"}",
+        "{\"$$type\":\"date\",\"value\":\"+275760-09-13T00:00:00.001Z\"}",
         "{\"$$type\":\"object\",\"value\":[]}",
         "{\"$$type\":\"set\",\"values\":{}}",
+        "{\"$$type\":\"set\",\"values\":[1,1.0]}",
+        "{\"$$type\":\"map\",\"entries\":[[1]]}",
+        "{\"$$type\":\"map\",\"entries\":[[\"a\",1],[\"a\",2]]}",
         "{\"$$type\":\"error\",\"name\":\"E\"}",
+        "{\"$$type\":\"error\",\"name\":\"E\",\"message\":\"m\",\"code\":7}",
+        "{\"$$type\":\"error\",\"name\":\"E\",\"message\":\"m\",\"fields\":[]}",
+        "{\"a\":[{\"$$type\":\"widget\"}]}",
     ] {
-        assert blood(text).starts_with("bad: ")
+        assert wire(text).starts_with("bad: ")
     }
+}
+
+test "the context is an object in a request, and pairs in the storage" {
+    let pairs = "[[\"$$type\",1],[\"user\",{\"$$type\":\"undefined\"}]]"
+    let object = "{\"$$type\":\"object\",\"value\":{\"$$type\":1,\"user\":{\"$$type\":\"undefined\"}}}"
+    assert object_json(parse(pairs)?)? == object
+    assert pairs_json(parse(object)?)? == pairs
 }

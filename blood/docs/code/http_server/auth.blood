@@ -14,9 +14,8 @@ pub layer RequireUser: durable_http.Trigger needs { durable_http.Trigger, Sessio
         let user = Sessions.user_of(req.bearer() ?? "")
             ?? return http.Response.error_json(401, "UNAUTHORIZED", "Sign in first")
 
-        event.context = "{}"
-        event.set_context("userId", user)
-        durable_http.Trigger.trigger(req, move event)?
+        event.context = "[]"
+        durable_http.Trigger.trigger(req, event.with_context("userId", user))?
     }
 }
 
@@ -35,7 +34,7 @@ pub layer OwnExecutionsOnly: durable_http.Observation needs { durable.Executions
         }
         if found is .Some(execution)
             && execution.details is .Some(details)
-            && details.text("userId") == .Some(user) {
+            && details.value<str>("userId") == .Some(user) {
             return .Allow
         }
         .Forbidden

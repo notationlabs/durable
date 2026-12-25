@@ -457,8 +457,6 @@ priv fn write_cancelled(state: std.sync.Shared<std.sync.Mutex<Replay>>, step: Op
     error
 }
 
-/// The `WorkflowCancelledError` of the TypeScript API. It has both fields, also if they are
-/// `undefined`.
 priv fn cancelled_thrown(request: Option<Cancellation>) -> Thrown {
     let reason: Option<str> = .None
     let source: Option<str> = .None
@@ -466,6 +464,12 @@ priv fn cancelled_thrown(request: Option<Cancellation>) -> Thrown {
         reason = c.reason.clone()
         source = c.source.clone()
     }
+    cancelled_error_of(reason, source)
+}
+
+/// The `WorkflowCancelledError` of the TypeScript API. It has both fields, also if they are
+/// `undefined`.
+pub fn cancelled_error_of(reason: Option<str>, source: Option<str>) -> Thrown {
     let message = if reason is .Some(why) { "Execution was cancelled: $why" } else { "Execution was cancelled" }
     let fields = "{\"reason\":${text_or_undefined(reason)},\"source\":${text_or_undefined(source)}}"
     let error = Thrown.new("WorkflowCancelledError", message)

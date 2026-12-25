@@ -1,14 +1,14 @@
 namespace retention
 
 @derive(durable.Workflow, durable.Child)
-pub fn ship_order(order: str) -> str needs { durable.Step } fails { durable.Stopped } {
-    durable.Step.delay(DAY)?
+pub fn ship_order(order: str) -> str needs { durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.delay("pack", DAY)?
     "track-$order"
 }
 
 @derive(durable.Workflow, durable.Child)
-pub fn charge_order(order: str) -> u64 needs { durable.Step } fails { durable.Stopped } {
-    durable.Step.delay(1_000)?
+pub fn charge_order(order: str) -> u64 needs { durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.delay("settle", 1_000)?
     order.len()
 }
 
@@ -16,9 +16,9 @@ pub fn charge_order(order: str) -> u64 needs { durable.Step } fails { durable.St
 @derive(durable.Workflow)
 pub fn track_order(
     shipment_id: str,
-) -> str needs { durable.Step, durable.Children } fails { durable.JoinError, durable.Stopped } {
-    ship_order.join(shipment_id) catch {
-        durable.JoinError.Pruned { .. } => "shipped long ago",
+) -> str needs { durable.Step, durable.Children } fails { durable.ChildError, durable.WorkflowCancelled, durable.Stopped } {
+    ship_order.join("shipment", shipment_id) catch {
+        durable.ChildError { code: .Pruned, .. } => "shipped long ago",
         _ => ?,
     }
 }

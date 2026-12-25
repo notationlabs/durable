@@ -39,7 +39,7 @@ priv fn canonical_with(text: str, has_tags: bool) -> Option<str> {
 
 priv fn write_canonical(mut out: str, value: std.json.Value, has_tags: bool) {
     match value {
-        .Number(number) => out.push(canonical_number(number.text)),
+        .Number(number) => out.push(if has_tags { recorded_number(number.text) } else { canonical_number(number.text) }),
         .List { items } => {
             out.push("[")
             for i in 0..items.len() {
@@ -124,6 +124,15 @@ priv fn canonical_number(text: str) -> str {
         return text.clone()
     }
     "{\"$$type\":\"bigint\",\"value\":\"$text\"}"
+}
+
+/// `text` in a value that is in the form of a record already. A `bigint` has a tag there, so
+/// an integer without one is a JavaScript number, whatever its size.
+priv fn recorded_number(text: str) -> str {
+    if text.contains(".") || text.contains("e") || text.contains("E") {
+        return js_number(text)
+    }
+    if text == "-0" { "0" } else { text.clone() }
 }
 
 /// A decimal number with its shortest digits, laid out as JavaScript does it. See
@@ -253,7 +262,7 @@ pub fn with_param<T: std.Json>(others: str, name: str, value: T) -> str {
 priv fn marked(tag: str, key: str, value: std.json.Value) -> std.json.Value {
     let object = std.json.object()
     object.push(MARK, .Str(tag.clone()))
-    object.push(key, value.clone())
+    object.push(key, value)
     std.json.ObjectBuilder.finish(move object)
 }
 
