@@ -2,9 +2,7 @@
 
 # External Store Access
 
-Code outside workflows, such as an HTTP handler, a webhook or an admin tool, can read and change [stores]{term} through the service `durable.Stores`. Every change wakes the workflows that [wait on the store](./waiting-on-state.md).
-
-This function puts a message in the inbox of a conversation:
+Code outside workflows – such as HTTP route handlers, webhook receivers, and admin tools – can read and update [stores]{term} through the service `durable.Stores`. Every change wakes the workflows that [wait on the store](./waiting-on-state.md).
 
 ```blood [post_message.blood]
 pub fn post_message(
@@ -23,34 +21,57 @@ pub fn post_message(
 }
 ```
 
-## Getting a handle
+## Accessing a store handle
 
-`durable.Stores.store<T>(id)` returns a handle for a type and an ID. The bundle `durable.Client` implements the service, over the same database as the workflows. The example server approves an expense in this way:
+`durable.Stores.store<T>(id)` returns a handle bound to a store type and ID. The bundle `durable.Client` implements `durable.Stores` over the database of your worker, so store commits and execution wakes share the same atomic write:
 
 ```blood [server/main.blood]
 provide { durable_sqlite.File(file, .{}), durable.Client } { approval.approve(id)? }
 ```
 
+Unlike the handles in a workflow, these handles take no step keys and record no steps:
+
 | Method | Behavior |
 | :--- | :--- |
-| `get()?` | Returns the state, the version and the instance |
-| `update { mut state => .. }?` | Changes the state, and returns the value of the closure |
-| `update_from(snapshot) { mut state => .. }?` | Changes the state only if nobody has changed it since the snapshot |
-| `delete_from(snapshot)?` | Deletes the store under the same condition |
+| `get()` | Returns the `state`, `version` and `instance` |
+| `update { mut state => .. }` | Applies the closure atomically and returns its value |
+| `update_from(snapshot) { mut state => .. }` | Applies the closure only if `instance` and `version` match the snapshot |
+| `delete_from(snapshot)` | Deletes the store only if `instance` and `version` match the snapshot |
 
-Reading or changing a missing store creates it at version `0`, as in a workflow.
+Just like inside workflows, reading or updating a missing store ID creates it from the starting state at version 0.
 
-These calls aren't steps, and Durable doesn't record them. A workflow therefore can't use `durable.Stores`, and the compiler refuses it. Workflows use `durable.StoreSteps`.
+A workflow cannot use `durable.Stores`, because its changes would run again on every replay. The compiler refuses it:
 
-## Making external changes safe to repeat
+```text [refused/stores_in_workflow.txt]
+a workflow can't use `durable.Stores`, because its calls aren't recorded
+```
 
-Durable can't recognise a repeated call from outside. An `update` that raises `durable.Infrastructure` may still have been saved, for example if the connection was lost afterwards.
+## Making external updates idempotent
 
-To make a change safe to repeat, look for it in the closure, as `post_message` does with the message. The closure can run more than once if other writers change the store at the same time, so it must not have other effects.
+Because external writes are not tied to a workflow [step key]{term}, Notation Durable cannot automatically deduplicate repeated external calls. In addition, an `update` that raises `durable.Infrastructure` may still have been saved – a connection drop or process error can occur after the store commit succeeded.
 
-## Conditional changes
+To make external writes safe to retry, check identifiers inside the closure itself, as `post_message` does above with the message. Closures must be deterministic and free of side effects, because concurrent writers may cause the closure to run again on a newer state before committing.
 
-Use `update_from` if your code reads the state, decides something, and must stop if somebody else has changed the store:
+## Refusing a change
+
+The closure can raise a failure of its own. The store then stays as it was:
+
+```blood [reopen.blood]
+pub struct AlreadyOpen {}
+
+pub fn reopen(conversation_id: str) needs { durable.Stores } fails { AlreadyOpen, durable.Infrastructure } {
+    durable.Stores.store<stores.Conversation>(conversation_id).update { mut state =>
+        if state.status == .Open {
+            fail AlreadyOpen {}
+        }
+        state.status = .Open
+    }?
+}
+```
+
+## Conditional updates and deletions
+
+Use `update_from` when external code reads state, makes a decision, and must abort if a concurrent writer modified the store before the write:
 
 ```blood [close_if_answered.blood]
 /// Returns `false` if there is an unread message, or if somebody else changed the
@@ -63,7 +84,7 @@ pub fn close_if_answered(conversation_id: str) -> bool needs { durable.Stores } 
         return false
     }
 
-    conversation.update_from(snapshot) { mut state => state.is_open = false } catch {
+    conversation.update_from(snapshot) { mut state => state.status = .Closed } catch {
         durable.StoreChanged { .. } => return false,
         _ => ?,
     }
@@ -71,30 +92,21 @@ pub fn close_if_answered(conversation_id: str) -> bool needs { durable.Stores } 
 }
 ```
 
-If another change came first, `update_from` raises `durable.StoreChanged`, and the store stays as it is.
+If another update arrived between your read and `update_from`, it raises `durable.StoreChanged` with the expected and actual instances and versions, leaving the store unchanged.
 
-## Raising a failure
+`delete_from(snapshot)` applies the same check for deletions.
 
-Outside a workflow, the closure can raise a failure of its own. The store then stays as it was:
+## Listing and deleting stores
 
-```blood [reopen.blood]
-pub struct AlreadyOpen {}
-
-pub fn reopen(conversation_id: str) needs { durable.Stores } fails { AlreadyOpen, durable.Infrastructure } {
-    durable.Stores.store<stores.Conversation>(conversation_id).update { mut state =>
-        if state.is_open {
-            fail AlreadyOpen {}
-        }
-        state.is_open = true
-    }?
-}
-```
-
-## Listing and deleting
+`durable.Stores` also provides two administrative functions:
 
 | Function | Behavior |
 | :--- | :--- |
-| `durable.Stores.list<T>()?` | Returns the IDs of all stores of this type, in ascending order |
-| `durable.Stores.delete<T>(id)?` | Deletes the store, whatever its state is |
+| `durable.Stores.list<T>()` | Returns all existing store IDs for the type sorted in ascending order |
+| `durable.Stores.delete<T>(id)` | Removes the store and its [waiters]{term} unconditionally |
 
-`delete` doesn't create a missing store.
+`delete` never creates a store. Calling it on a missing store does nothing. Use `delete_from` instead when deletion depends on the store still matching a prior snapshot.
+
+## Validation outside workflows
+
+The compiler checks that every change produces a valid state. If a stored state does not fit the type, for example after a deploy, the operation raises `durable.Infrastructure` and leaves the store unchanged.
