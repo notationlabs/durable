@@ -3,29 +3,29 @@ namespace durable
 // What a deploy that changes the params of a workflow does to its executions.
 
 @derive(Workflow)
-priv fn waits_a_day(order: str) -> str needs { Step } fails { Stopped } {
-    Step.delay(100)?
+fn waits_a_day(order: str) -> str needs { Step } fails { WorkflowCancelled, Stopped } {
+    Step.delay("wait", 100)?
     order.clone()
 }
 
 @derive(Workflow)
-priv fn takes_a_note(order: str, note: Option<str>) -> str needs { Step } fails { Stopped } {
-    Step.delay(100)?
+fn takes_a_note(order: str, note: Option<str>) -> str needs { Step } fails { WorkflowCancelled, Stopped } {
+    Step.delay("wait", 100)?
     "$order ${note ?? "without a note"}"
 }
 
 @derive(Workflow)
-priv fn takes_an_amount(order: str, pence: u64) -> str needs { Step } fails { Stopped } {
-    Step.delay(100)?
+fn takes_an_amount(order: str, pence: u64) -> str needs { Step } fails { WorkflowCancelled, Stopped } {
+    Step.delay("wait", 100)?
     "$order $pence"
 }
 
 /// It has no step, and doesn't list `Stopped`.
 @derive(Workflow)
-priv fn only_adds(a: u64, b: u64) -> u64 { a + b }
+fn only_adds(a: u64, b: u64) -> u64 { a + b }
 
 @derive(Copy)
-priv enum Code {
+enum Code {
     First
     WithNote
     WithAmount
@@ -33,7 +33,7 @@ priv enum Code {
 
 /// Delivers an execution of `waits_a_day` with other code. If it `has_begun`, the first
 /// code has recorded a step before.
-priv fn after_deploy(code: Code, has_begun: bool) -> RunOutcome fails { LeaseLost, Infrastructure } {
+fn after_deploy(code: Code, has_begun: bool) -> RunOutcome fails { LeaseLost, Infrastructure } {
     let h = std.sync.Shared.new_mutex<History>(History.new())
     defer std.sync.Shared.release_mutex(move h)
     provide { History.Store(h.share()), Step.Live } {
@@ -61,16 +61,16 @@ test "an execution in progress is parked when its params don't fit the new code"
 }
 
 test "an execution that was triggered with the wrong params fails" {
-    assert after_deploy(.WithAmount, false)? is .Failed(f) && f.name == "InvalidParams" && f.value.contains("pence")
+    assert after_deploy(.WithAmount, false)? is .Failed(e) && e.name == "InvalidParams" && e.field<str>("param") == .Some("pence")
     let h = std.sync.Shared.new_mutex<History>(History.new())
     defer std.sync.Shared.release_mutex(move h)
     provide { History.Store(h.share()), Step.Live } {
+        assert only_adds.deliver(delivery_of("adds", "{\"a\":1}"))? is .Failed(e) && e.name == "InvalidParams"
         assert only_adds.deliver(delivery_of("adds", only_adds.params(1, 2)))? == .Completed("3")
-        assert only_adds.deliver(delivery_of("adds", "{\"a\":1}"))? is .Failed(f) && f.name == "InvalidParams"
     }
 }
 
-priv fn deploy(code: Code) -> str {
+fn deploy(code: Code) -> str {
     provide { Checker } {
         upgrade(.{}, { => waits_a_day.run("42") }, { => match code {
             .First => waits_a_day.run("42"),

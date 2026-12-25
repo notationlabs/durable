@@ -30,7 +30,7 @@ priv layer Router.Scripted(script: view std.sync.Shared<std.sync.Mutex<Script>>)
             return unknown_workflow(delivery)
         }
         std.sys.Clock.sleep(std.time.millis(slow_ms))
-        let _ = Heap.write_step(delivery.lease, StepRecord { position: "1", kind: "call", request: "", attempt: 1, done: true, result: id.clone(), wake_at: .None })?
+        let _ = Heap.write_step(delivery.lease, StepRecord { key: "1", kind: .Some("run"), attempt: 0, done: true, response: result_response("1") }, 1)?
         .Completed("\"$id\"")
     }
 }
