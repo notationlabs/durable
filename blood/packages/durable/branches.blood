@@ -13,6 +13,19 @@ pub shareable service Branches {
     /// How many steps in branches a delivery runs at the same time, whatever the
     /// workflow asks for.
     fn at_once() -> u64
+
+    // For a platform without threads, where each call of a delivery runs in another copy of
+    // the program. drive.blood uses them.
+
+    /// Whether `send` makes the calls.
+    fn is_remote() -> bool { false }
+    /// Has another copy of the program make the call, and doesn't wait for it.
+    fn send(_errand: Errand) {}
+    /// Waits until a call that was sent is over.
+    fn next_landing() -> Landing { Landing { number: .None, ended: .Some(.Aborted("no call was sent")) } }
+    /// The call that this copy of the program is for.
+    fn errand() -> Option<Errand> { .None }
+    fn land(_landing: Landing) {}
 }
 
 pub layer Branches.Live: Branches {

@@ -143,6 +143,8 @@ pub enum Started {
     Child(str)
     /// The step has started another child, of this workflow.
     Mismatch(str)
+    /// The runtime doesn't accept the child, for this reason.
+    Refused(str)
 }
 
 pub enum JoinTarget {
@@ -314,6 +316,7 @@ priv fn start_target(step: OpenStep, child: ChildRequest) -> Result<str, ChildEr
             code: .StartMismatch,
             message: "Step \"${step.key}\" of execution \"${lease.execution_id}\" already started workflow \"$workflow_id\" with different parameters, workflow ID or detached option",
         }),
+        .Some(.Refused(message)) => .Err(ChildError { code: .InvalidStart, message: message.clone() }),
         .None => {
             Step.wrote(problem)?
             fail Stopped {}
