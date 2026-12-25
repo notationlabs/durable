@@ -151,11 +151,11 @@ The compiler can't see whether a service of your app is called inside a step. Th
 
 Blood has no attributes on functions, so the settings of a workflow go on its parameters:
 
-| Attribute | Where | Description |
-| :--- | :--- | :--- |
-| `@durable.Workflow(id: "sendInvoice")` | First parameter | The ID of the workflow. Without it, the ID is the name of the function with hyphens, such as `send-invoice` |
-| `@durable.Workflow(version: 3)` | First parameter | The [version](./replay-stability.md#workflow-versions) of the workflow. Without it, the version is 1 |
-| `@durable.Workflow(name: "invoiceId")` | Any parameter | The name of the param in the database and in HTTP requests. Without it, that is the name of the parameter |
+| Attribute | Description |
+| :--- | :--- |
+| `@durable.Workflow(id: "sendInvoice")` | On the first parameter. The ID of the workflow. Without it, the ID is the name of the function with hyphens, such as `send-invoice` |
+| `@durable.Workflow(version: 3)` | On the first parameter. The [version](./replay-stability.md#workflow-versions) of the workflow. Without it, the version is 1 |
+| `@durable.Workflow(name: "invoiceId")` | On any parameter. The name of the param in the database and in HTTP requests. Without it, that is the name of the parameter |
 
 A workflow without params has the parameter `_p: ()`, which can have the ID and the version. Durable doesn't store it.
 
