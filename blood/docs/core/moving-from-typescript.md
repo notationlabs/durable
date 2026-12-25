@@ -1,0 +1,185 @@
+# Moving from TypeScript
+
+You can rewrite a TypeScript workflow in Blood and deploy it while executions of the workflow are running. The Blood worker opens the same SQLite file, and continues each [execution]{term} after its last recorded step. There is nothing to migrate.
+
+This works because both languages store the same tables, step records and values. A [replay]{term} finds a step by its [step key]{term}, so the rewritten workflow has to use the same keys.
+
+## A workflow in both languages
+
+This workflow reserves stock, waits two days, and books a courier. If no courier takes the order, it releases the stock:
+
+::code-group
+
+```ts [place-order.ts]
+export const placeOrder = workflow<Params, { status: "shipped" | "cancelled" }>(
+  async function* (step, event) {
+    const { orderId, quantity } = event.params;
+
+    // Returns { holdId: string, expiresAt: Date, shelf?: string }
+    const hold = yield* step.run("reserve-stock", () =>
+      warehouse.reserve(orderId, quantity)
+    );
+
+    yield* step.delay("packing", 2 * DAY);
+
+    try {
+      yield* step.run("book-courier", () => courier.book(orderId));
+    } catch (err) {
+      if (!(err instanceof NoCourierError)) throw err;
+      yield* step.run("release-stock", () => warehouse.release(hold.holdId));
+      return { status: "cancelled" };
+    }
+
+    return { status: "shipped" };
+  }
+);
+```
+
+```blood [place_order.blood]
+@derive(durable.Workflow)
+pub fn place_order(
+    @durable.Workflow(id: "place-order", name: "orderId") order: str,
+    quantity: u64,
+) -> Placed needs { Warehouse, Courier, durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
+    let hold = durable.Step.run("reserve-stock") { Warehouse.reserve(order, quantity) }?
+
+    durable.Step.delay("packing", 2 * DAY)?
+
+    durable.Step.try_run_unit("book-courier", NoCourier.raise) { try Courier.book(order) } catch {
+        NoCourier { .. } => {
+            durable.Step.run_unit("release-stock") { Warehouse.release(hold.hold_id) }?
+            return Placed { status: .Cancelled }
+        },
+        _ => ?,
+    }
+
+    Placed { status: .Shipped }
+}
+```
+
+::
+
+Suppose that order 42 has reserved its stock in TypeScript, and waits in `packing` when you deploy the Blood worker. Two days later, the Blood worker replays the order. It reads the record of `reserve-stock`, does not call the warehouse again, and books the courier.
+
+## What has to stay the same
+
+| Part | TypeScript | Blood |
+| :--- | :--- | :--- |
+| Workflow ID | The key in `createWorkflowRouter` | `@durable.Workflow(id: "place-order")`. The default is the name of the function with hyphens |
+| [Workflow version](./replay-stability.md#workflow-versions) | `workflow({ version: 3 }, ..)` | `@durable.Workflow(version: 3)` |
+| Names of the params | The fields of `event.params` | `@durable.Workflow(name: "orderId")` |
+| Step keys, and the kind of each step | `step.run("reserve-stock", ..)` | `durable.Step.run("reserve-stock")` |
+| [Patch](./replay-stability.md#patches) IDs | `step.patched("send-receipt")` | `durable.Step.patched("send-receipt")` |
+| Names of errors | `error.name` | `@durable.Failure(name: "NoCourierError")` |
+| Names of stores | `defineStore("conversation", ..)` | `@durable.Store(name: "conversation")` |
+| Fields of results and states | `holdId` | `@std.Json(rename: "holdId")` |
+
+A rewrite follows the same rules as [any other deploy](./replay-stability.md). If a recorded step is missing in the new code, or its record does not fit the type, the execution is parked with a [divergence](./replay-stability.md#divergence). It continues when you have corrected the code and [cleared the divergence](./replay-stability.md#clearing-a-divergence).
+
+## Types
+
+These types read and write the values of `placeOrder`:
+
+```blood [place_order.blood (types)]
+@derive(Eq, std.Json, durable.Sample)
+pub struct Hold {
+    @std.Json(rename: "holdId")
+    pub hold_id: str
+    @std.Json(rename: "expiresAt")
+    pub expires_at: durable.Date
+    pub shelf: Option<str>
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Status {
+    Shipped
+    Cancelled
+}
+
+@derive(Eq, std.Json)
+pub struct Placed {
+    pub status: Status
+}
+
+@derive(Eq, durable.Failure, durable.Sample)
+@durable.Failure(name: "NoCourierError")
+pub struct NoCourier {
+    pub message: str
+    pub postcode: str
+}
+```
+
+- **`Date`, `Map`, `Set` and `bigint`** have [types of their own](./step-values.md#values-that-typescript-records), such as `durable.Date`.
+- **Optional fields** are an `Option`. Blood reads a missing field, `undefined` and `null` as `.None`, and writes `.None` as `null`. TypeScript code that compares with `undefined` sees this difference after a [rollback](#moving-back).
+- **A union of strings** is an enum with `@std.Json(rename_all: "lowercase")`.
+- **A union of objects**, such as `{ type: "paid", chargeId: string }`, has no matching enum, because Blood writes an enum with fields in another shape. Use a struct with the field `type` and an `Option` for each of the other fields.
+- **An error** is a type with `durable.Failure`. Blood compares the recorded name and reads the other fields. `durable.Thrown` accepts any error, such as a `TypeError`.
+
+## Steps in both languages
+
+| TypeScript | Blood |
+| :--- | :--- |
+| `step.run(key, fn)` | [`durable.Step.run`](./steps.md#durablesteprun), or `try_run` if the block can fail |
+| `throw new RetryableError(..)` | A [failure with a `durable.Retry`](./errors-and-retries.md) |
+| `step.delay`, `step.poll` | `durable.Step.delay`, `durable.Step.poll` |
+| `step.all(key, [a, b])` | [`durable.Step.all2`](./concurrent-steps.md#all) to `all4` |
+| `step.all(key, items.map(..))` | `durable.Step.all_of` |
+| `{ mode: "settle", concurrency: 5 }` | `.{ settles: true, at_once: 5 }` |
+| `step.race(key, [a, b])` | [`durable.Step.race2`](./concurrent-steps.md#race), `race3` or `race_of` |
+| `step.dag(key, ..)` | [`durable.Step.graph`](./step-graphs.md) or `graph_of` |
+| `step.call`, `step.start`, `step.join` | [`ship_order.call`, `ship_order.start`, `ship_order.join`](./child-workflows.md) |
+| `step.effect(key, { failsOn, .. })` | [`durable.Step.try_effect`](./external-effects.md). `Performed.Failed` replaces `failsOn` |
+| `step.store(Conversation, { id })` | [`durable.Step.store<Conversation>(id)`](./stores.md) |
+| `store.when(key, selector, { deadline })` | [`when`, `when_some`, `when_by` or `when_some_by`](./waiting-on-state.md) |
+
+A child can run in the other language than its parent. See [Children in another language](./child-workflows.md#children-in-another-language).
+
+## Deploying the rewrite
+
+If you have rewritten every workflow of the app:
+
+1. Test the rewrite with [`durable.check`](./testing.md), and with a copy of your database.
+2. Stop the TypeScript dispatcher.
+3. Start the [Blood worker](../environments/running-a-program.md) with the same database file. SQLite can only share the file between processes on the same computer.
+
+The app can still start executions and change stores from TypeScript. It writes to the same tables.
+
+### One workflow at a time
+
+A worker fails an execution if it does not have its workflow. When both workers use the same file, each of them therefore needs a filter with its own workflows:
+
+::code-group
+
+```blood [scoped.blood]
+/// The options of a worker that leaves the other workflows to TypeScript.
+pub fn only_moved() -> durable.DispatcherOptions {
+    durable.DispatcherOptions {
+        filter: durable.ClaimFilter { workflow_ids: .Some([place_order.id()]) },
+    }
+}
+```
+
+```ts [dispatcher.ts]
+export const dispatcher = new ExecutionDispatcher(runtime, {
+  invoker,
+  logger,
+  filter: { workflowIds: ["send-invoice", "sync-contact"] },
+});
+```
+
+::
+
+A workflow can also stay in both workers. The two versions can take turns on the same execution, because each [delivery]{term} has a [lease]{term}.
+
+### Moving back
+
+A TypeScript worker can continue the executions that Blood has started or continued. To undo the deploy, stop the Blood worker and start the TypeScript dispatcher again. If you have changed the workflow in Blood since, the TypeScript code needs the same change.
+
+## Current limits
+
+- **Cloudflare** – Durable for Blood only runs as a [native program](../environments/running-a-program.md) with a SQLite file, so an app on Cloudflare cannot move yet.
+- **Numbers** – A `durable.BigInt` has 64 bits. Times are whole milliseconds, so a delay with a fraction of a millisecond cannot move.
+- **Text** – Blood cannot read text with half of a surrogate pair, because a `str` is valid Unicode.
+- **Branches** – TypeScript enters the losing branches of a `race` again on a replay, and Blood does not. Do not rely on variables that a losing branch changes.
+- **Waiting on stores** – In Blood, every change of a store wakes the workflows that [wait for it](./waiting-on-state.md#wake-triggers). They look again, and continue to wait if their condition is not met.
