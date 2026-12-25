@@ -128,13 +128,14 @@ priv fn started_text(started: durable.Started) -> str {
     match started {
         .Child(id) => id.clone(),
         .Mismatch(_) => "mismatch",
+        .Refused(_) => "refused",
     }
 }
 
 /// Starts a child that wasn't there before, and answers with its ID.
 priv fn start_new(lease: durable.Lease, key: str, child: durable.ChildRequest) -> str needs { durable.Children } fails { Broken } {
     let id = start(lease, key, child)
-    if id == "mismatch" || id == "lost" || id == "failed" || id.is_empty() {
+    if id == "mismatch" || id == "refused" || id == "lost" || id == "failed" || id.is_empty() {
         fail Broken { detail: "the start of a child was answered with `$id`" }
     }
     id

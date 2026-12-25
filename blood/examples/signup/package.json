@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "mkdir -p build && blood build signup --target wasm32-unknown-unknown --emit cdylib -o build/signup.wasm",
+    "build": "mkdir -p build && blood build signup_worker --target wasm32-unknown-unknown --emit cdylib -o build/signup.wasm",
     "dev": "wrangler dev",
     "types": "wrangler types"
   },

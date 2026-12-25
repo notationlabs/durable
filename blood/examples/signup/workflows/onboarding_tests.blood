@@ -1,0 +1,29 @@
+namespace signup
+
+test "nobody gets tips without a welcome" {
+    provide { durable.Checker, Email.Checked } {
+        durable.check(.{}, { => onboarding.run("ada@example.com") }, { path, end =>
+            if end is .Done(_) && Email.send_count(path) < 2 { .Some("an email is missing") } else { .None }
+        })
+    }
+}
+
+/// The function `sendEmail`, which refuses one address.
+priv layer SendEmail: durable_cloudflare.Js {
+    fn call_text(name: str, input: str) -> str fails { durable.Thrown } {
+        assert name == "sendEmail"
+        if input.contains("nobody@") {
+            fail durable.Thrown.new("Error", "No such mailbox")
+        }
+        assert input == r#"{"to":"ada@example.com","subject":"Welcome"}"#
+        "null"
+    }
+}
+
+test "what sendEmail throws is an EmailFailed" {
+    provide { SendEmail, Email.Js } {
+        Email.send("ada@example.com", "Welcome")?
+        let refused = try Email.send("nobody@example.com", "Welcome")
+        assert refused is .Err(e) && e.message == "No such mailbox"
+    }
+}
