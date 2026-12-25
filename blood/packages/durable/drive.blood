@@ -28,6 +28,7 @@ pub fn drive(delivery: Delivery) -> Finished needs { Turns, Step, Branches, std.
     }
     let is_remote = Branches.is_remote()
     let at_once = std.num.max(Branches.at_once(), 1)
+    Step.allow_chaining(!is_remote && at_once > 1 && Step.can_chain())
     // A thread sends something when its call is recorded.
     let inbox: std.sync.Channel<bool> = std.sync.Channel.unbounded()
     let finished: Finished = .Stopped
@@ -54,6 +55,9 @@ pub fn drive(delivery: Delivery) -> Finished needs { Turns, Step, Branches, std.
                         Step.landed(Branches.next_landing())
                     } else {
                         let _ = inbox.recv() ?? false
+                        // Drain every other completion that has already landed so one main run
+                        // processes the whole wave.
+                        while inbox.try_recv().is_ok() {}
                     }
                 },
                 .Ends => break,
