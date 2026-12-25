@@ -8,7 +8,7 @@ namespace durable
 /// branches uses the layer from several threads, so each operation provides `Over`.
 /// The other layer uses the functions in schema.blood to change an execution in
 /// the same transaction as its own tables.
-pub layer Stored: Executions, Leases, Heap needs { durable_db.Connection, Clock, std.sys.Random } fails { Infrastructure } {
+pub layer Stored: Executions, Leases, Heap, Pruning needs { durable_db.Connection, Clock, std.sys.Random } fails { Infrastructure } {
     let _ready: bool = prepare_tables()?
 
     fn trigger(trigger: Trigger) -> TriggerAck fails { TriggerError, Infrastructure } {
@@ -22,6 +22,9 @@ pub layer Stored: Executions, Leases, Heap needs { durable_db.Connection, Clock,
     }
     fn list(request: ListRequest) -> ExecutionPage fails { ListRequestError, Infrastructure } {
         provide { durable_db.Over } { read_page(request)? }
+    }
+    fn list_pruned(request: PrunedRequest) -> PrunedPage fails { ListRequestError, Infrastructure } {
+        provide { durable_db.Over } { read_pruned_page(request)? }
     }
     fn clear_divergence(execution_id: str) -> Option<bool> fails { Infrastructure } {
         provide { durable_db.Over } { store_cleared(execution_id)? }
@@ -51,6 +54,10 @@ pub layer Stored: Executions, Leases, Heap needs { durable_db.Connection, Clock,
     }
     fn write_cancellation(lease: Lease, records: Vec<StepRecord>, workflow_version: u64) -> Vec<StepRecord> fails { LeaseLost, Infrastructure } {
         provide { durable_db.Over } { store_received(lease, records, workflow_version)? }
+    }
+
+    fn prune(retain: Retention, limit: u64) -> PruneResult fails { Infrastructure } {
+        provide { durable_db.Over } { prune_stored(retain, limit)? }
     }
 }
 
