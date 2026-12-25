@@ -304,7 +304,14 @@ export class Runtime {
   #send(errand: Errand) {
     // The call starts with the records of this moment. `progress` in the errand fits them.
     const steps = this.#steps();
-    const instance = this.#idle.pop() ?? new Instance(this.#module);
+    let instance: Instance;
+    try {
+      instance = this.#idle.pop() ?? new Instance(this.#module);
+    } catch (err) {
+      // There may be no memory for it. Without this, the main run would wait for its landing.
+      this.#crashed(err);
+      return false;
+    }
     let landing: string | undefined;
     const host = this.#host({
       errand: () => errand,
