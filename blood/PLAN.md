@@ -174,16 +174,10 @@ These parts are on the keys, tables and records of the TypeScript runtime:
 - stores, external effects and child workflows, with their layers for the checker, and the access to stores and effects from outside a workflow
 - `step.all`, `step.race` and `step.dag`, with their decisions, limits, nesting and cancellation, and the checker for them
 - stores, effects and children in branches
+- retention, also for a file that both runtimes prune
+- the HTTP routes and the client, also between the languages
 
-Retention, HTTP and the conformance package aren't. Their files are still there, but the `unloaded` list in a `package.blood` leaves them out of the build. To port a file, take it off that list. The paths in `unloaded` start at the root of the workspace.
-
-These parts are still switched off:
-
-- in `packages/durable`: `pruned`, `retention` and `retention_tests`
-- the packages `http` and `conformance`
-- the example `server`
-- the docs code `http_server`, `http_sdk` and `retention`
-- the probe `http`
+The conformance package isn't. The `unloaded` list in its `package.blood` leaves its files out of the build. To port a file, take it off that list. The paths in `unloaded` start at the root of the workspace.
 
 The pages in `docs` still describe the old API, and `docs/check.ts` and the examples in `docs/refused` fail.
 
@@ -277,6 +271,7 @@ These rules differ from TypeScript. An execution can still change language at ea
 - The workflows cover values of each kind, retries, polls, delays, a handled error, a patch, a cancellation at each point, a worker that dies with its lease, and eight ways in which new code doesn't fit.
 - `state.ts` and `state.blood` do the same for stores, effects and children. They also compare the rows of `stores`, `store_applied_steps`, `store_waiters`, `effects`, `effect_conflicts`, `effect_waiters`, `start_requests` and `join_waiters`. New IDs of executions and stores are random, so the test replaces them by their order.
 - A scene of `state.ts` says what happens before each delivery. A store can change from outside, an effect can be settled, an execution can be cancelled before or during a delivery, a target can be pruned, and a worker can die before or after its write.
+- `prunes` in a scene runs a real pruning pass of the language whose turn it is. `prunesHalf` is a TypeScript pass that stops between the tombstones and the cleanup. `looksAt` compares what the clients of both languages answer about a pruned execution. `lastly` has what happens when no execution is due any more.
 - A child in `state.ts` has an ID and a param that aren't those of its function in Blood. Give the workflows of new kinds of steps such names too.
 - `branches.blood` there has the workflows with branches. They cover `all`, `race` and `dag`, limits, retries and polls in branches, failures, `settle`, nesting, losing branches, repeated keys, a patch in a branch, dead workers, a cancellation at each point with cleanup over several deliveries, and ten changes of the code at four points each.
 - `state_branches.ts` and `state_branches.blood` have stores, effects and children in `all`, `race` and `dag`. The scenes cover waits that win, lose and are over together with a delay, a branch that wakes another one, a failure next to waits, two branches that wait for the same child or the same payment, waits in nested branches with cleanup in each of them, a cancellation before each delivery, and dead workers.
@@ -433,17 +428,16 @@ let dispatcher = durable.Dispatcher.new(.{
 - **The policy is an option of the dispatcher**, because the storage is a layer and has no constructor. `durable.Pruning.prune(retain, limit)` takes it too, for a job that prunes at a time of its own.
 - **A pruned execution is a typed failure.** `poll`, `cancel`, `wait` and `trigger_and_wait` raise `durable.ExecutionPruned`, which has the tombstone. TypeScript returns the tombstone from the first three. In Blood the compiler asks each caller to handle it, and an `Execution` always has params. The HTTP routes answer as in TypeScript.
 - **`Executions.list_pruned` lists the tombstones.** `list` never returns them, so its pages have only one type.
-- **An execution is pruned in one write**, with its steps and waits. TypeScript writes the tombstone first and deletes the rest later. So Blood has no tombstones with a pending cleanup, and `PruneResult` has no `cleaned`. An execution that can't be pruned is in `failed`, doesn't change, and is tried again.
-- **A child stays until its parent has recorded the start.** If a worker dies between the two, the next delivery repeats the start and has to find the child. TypeScript keeps the start requests of the parent for this. In Blood the link to the parent is in the child, and pruning deletes it. The start therefore registers a waiter with `started_topic`, which nothing wakes.
+- **An execution is pruned in one write**, with its steps, waits, start requests and receipts of store updates. TypeScript writes the tombstone first and deletes the rest later. The rows are the same after both. An execution that can't be pruned is in `failed`, doesn't change, and is tried again.
+- **Blood finishes the tombstones that TypeScript left.** `prune_cleanup_pending` marks them, and `prune_execution_stores` has the policy of the process that made the tombstone. `PruneResult.cleaned` counts them. An empty `Retention {}` only cleans, like a TypeScript runtime without `retain`.
+- **An execution is needed while another one that hasn't ended waits for its outcome** in `join_waiters`. The rule is the same as in TypeScript, because either language can prune the target.
+- **A child can be pruned before its parent has recorded the start.** `start_requests` keeps the request of the parent, so a repeated start finds the same child. The requests go when the parent is pruned.
 - **`Heap.read_steps` fails for a pruned execution.** With an empty answer, a worker that was away for a long time would take the execution for a new one, and repeat its calls. TypeScript answers with an empty history.
-- The waits for a store that `prune_own_stores` deletes stay registered. The executions wake, find a new store, and don't record their waits again.
-- **`waiters` also says which executions are needed.** A join registers its wait under its lease, and the wait goes when the join is recorded or the joiner ends. So an execution can be pruned if it has no waiters.
-- `bsqlite` refuses a correlated subquery that is nested, is part of an `OR`, or has a `||`, with `Error.Usage` or `Error.NotFound`. `sql` refuses `PRAGMA` and `EXPLAIN` in a query.
-- There are no receipts of store updates to delete. The step record is the receipt, and a store write checks the lease, so a late delivery can't change a store.
-- **`bsqlite` scans the whole table for an `UPDATE`, unless its condition is a rowid.** Storing the state of an execution took about 10 ms in a table with 4,000 executions, and more with each one that was added. `save_execution` now looks up the rowid first, and pruning 100 executions in a table of 2,200 went from 4.7 s to 0.2 s. Stores, waits and pruning do the same now, see [Speed](#speed).
+- The waits for a store that `prune_own_stores` deletes stay registered. The executions wake and find a new store.
+- **A pass reads all ended executions and all tombstones.** The indexes of TypeScript for them have a `WHERE`, and `bsqlite` doesn't use such an index. The pass can therefore get slow in a large file, and this hasn't been measured. A new index would change the tables that both runtimes share.
+- `bsqlite` refuses a correlated subquery that is nested, is part of an `OR`, or has a `||`, with `Error.Usage` or `Error.NotFound`. `sql` refuses `PRAGMA` and `EXPLAIN` in a query. An `UPDATE` or `DELETE` scans the whole table unless its condition is a rowid or the full key of a table `WITHOUT ROWID`, so pruning reads the keys first.
 - A tombstone has the same row as its execution. SQLite uses the freed pages again, but the file doesn't get smaller without `VACUUM`.
-- `Stored` also creates the table of the stores, because pruning can delete from it.
-- A file from an earlier version gets the new column when it is opened. All processes that share the file need the new version before one of them prunes. A child whose start wasn't recorded before the upgrade has no waiter, so it isn't kept for its parent.
+- The dispatcher prunes in a task of its own, every `prune_ms`. `Dispatcher.dispatch_due` doesn't prune, so a program without a running dispatcher calls `durable.Pruning.prune`.
 
 ### Speed
 
@@ -590,15 +584,15 @@ These differences from TypeScript come from the language:
 
 ### HTTP
 
-The package is `packages/http`. [`probes/http/interop.ts`](probes/http/interop.ts) runs the real TypeScript SDK against a Blood server, and the Blood client against the real TypeScript routes.
+The package is `packages/http`. [`probes/http/interop.ts`](probes/http/interop.ts) runs the real TypeScript SDK against a Blood server, and the Blood client against the real TypeScript routes. It also sends about 140 raw requests to both servers, valid and invalid ones, and compares the status, the content type and the body.
 
-The routes, status codes, error codes and privacy rules are the same in both languages. The languages differ in the values that they can represent:
+**Params, results and errors are sent as they are stored.** The records of the runtime already have the encoding of the TypeScript routes. The server checks a value from a request as TypeScript does, and stores its record. So a date, a map, a set, a bigint, an `undefined` or an error stays what it is when it goes from TypeScript to Blood and back. The typed values of `values.blood` read them in a workflow.
 
-- Blood JSON has no undefined value, bigint, date, map, set or error. Blood reads a tagged bigint as a number, a date as ISO text, a set as a list, and a map as a list of pairs. It leaves out undefined members. A value that goes from TypeScript to Blood and back returns in that simpler form.
-- A Blood integer beyond ±(2^53 − 1) is sent as a tagged bigint, because JavaScript would round it. A `u64` field can therefore arrive in TypeScript as a `number` or a `bigint`, depending on its value.
-- A Blood `None` is sent as `null`. A completed workflow that returns nothing is sent as undefined, as in TypeScript. The runtime stores an empty text for it, and `null` for a `None`.
-- A Blood failure is sent as a tagged error, so `registerErrorClass` works in the TypeScript client. The failure's name is also the message when it has no `message` field. A failure field called `name` replaces the error's name in TypeScript. Blood has no stack to send, and a TypeScript stack only reaches a Blood failure that has a `stack` field.
+- The probe found that an integer beyond 2^53 − 1 without a tag was stored as a bigint. It is now a JavaScript number of any size, which loses digits as in TypeScript.
+- It also found that Blood stored a thrown value that isn't an error in a way that TypeScript can't read. The outcome is now an `Error` with the value as its message, as in TypeScript.
 - Blood refuses JSON that is nested deeper than 128 levels, and replaces a lone surrogate in text with U+FFFD.
+- The context is sent as an object and stored as pairs. The Blood server sorts the pairs by name. TypeScript keeps the order of the request, and its own client sends them sorted.
+- The code of a malformed `/trigger` is the same in both languages, but the message can differ.
 
 The server differs from `createRoutes` in these ways:
 
@@ -613,7 +607,7 @@ The server differs from `createRoutes` in these ways:
 - A failed request is a `RequestError`, with a `status` if the server answered with an error. It is a struct and not an enum, because a `catch` arm can't take all variants of an enum at once.
 - `Client` keeps functions of its own next to that layer, because `durable.Executions` has no failures for a denial or a lost connection. In the layer they are `Infrastructure`.
 - `/list` with the status `pruned` has a request of its own for policies, `ListPruned`, because the runtime lists tombstones with another operation.
-- The params of an execution have to be an object in the runtime. A trigger without params gets `{}`, and the client always sends them. A trigger with a list or a number gets `400`.
+- A trigger without params stores `undefined`, and any other value is accepted, as in TypeScript.
 - Policies and storage calls run on the server's only thread, so a slow call delays all requests.
 - The server closes the connection after each wait that it held open. It refuses a body larger than 1 MiB with `413`, unless `ServerConfig` says otherwise.
 - The client takes a workflow ID as text, and params as JSON. A typed client can be built on the workflow router.
@@ -638,7 +632,7 @@ To add the cases of another area:
 
 All of the suites of TypeScript have cases here.
 
-The suite for retention has no cases for a pass that stops between a tombstone and its cleanup, because both are one write.
+The suite for retention has no cases for a pass that stops between a tombstone and its cleanup, because both are one write in Blood. `probes/interop/state.ts` tests a tombstone that TypeScript left.
 
 The suite found these mistakes in the runtime, which are fixed:
 

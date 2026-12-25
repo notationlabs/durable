@@ -27,9 +27,9 @@ priv fn add_optional_number(mut members: Vec<Member>, key: str, number: Option<u
     if number is .Some(n) { add(mut members, key, "$n") }
 }
 
-priv fn view_json(view: View) -> str fails { BadWire } {
+priv fn view_json(view: View) -> str {
     match view {
-        .Live(execution) => execution_json(execution)?,
+        .Live(execution) => execution_json(execution),
         .Pruned(tombstone) => {
             let m: Vec<Member> = []
             add_text(mut m, "status", "pruned")
@@ -42,7 +42,7 @@ priv fn view_json(view: View) -> str fails { BadWire } {
     }
 }
 
-priv fn execution_json(e: durable.Execution) -> str fails { BadWire } {
+priv fn execution_json(e: durable.Execution) -> str {
     let m: Vec<Member> = []
     add_text(mut m, "executionId", e.execution_id)
     add_text(mut m, "workflowId", e.workflow_id)
@@ -53,7 +53,7 @@ priv fn execution_json(e: durable.Execution) -> str fails { BadWire } {
     if e.parent is .Some(parent) {
         let p: Vec<Member> = []
         add_text(mut p, "executionId", parent.execution_id)
-        add_text(mut p, "stepKey", parent.position)
+        add_text(mut p, "stepKey", parent.step_key)
         add(mut p, "detached", std.json.encode(parent.detached))
         add(mut m, "parent", object(move p))
     }
@@ -69,14 +69,14 @@ priv fn execution_json(e: durable.Execution) -> str fails { BadWire } {
     if e.divergence is .Some(divergence) {
         let d: Vec<Member> = []
         add_text(mut d, "code", divergence.code)
-        add_optional_text(mut d, "stepKey", divergence.position)
+        add_optional_text(mut d, "stepKey", divergence.step_key)
         add_text(mut d, "message", divergence.message)
         add(mut d, "detectedAt", "${divergence.detected_at}")
         add(mut m, "divergence", object(move d))
     }
     match e.outcome {
-        .Some(.Completed(result)) => add(mut m, "result", result_json(result)?),
-        .Some(.Failed(failure)) => add(mut m, "error", failure_json(failure)?),
+        .Some(.Completed(result)) => add(mut m, "result", result),
+        .Some(.Failed(error)) => add(mut m, "error", error.encode()),
         .Some(.Cancelled { reason, source }) => {
             add_optional_text(mut m, "reason", reason)
             add_optional_text(mut m, "source", source)
@@ -86,62 +86,37 @@ priv fn execution_json(e: durable.Execution) -> str fails { BadWire } {
     object(move m)
 }
 
-/// `result` is empty for a workflow that returns nothing.
-priv fn result_json(result: str) -> str fails { BadWire } {
-    if result.is_empty() { "{\"$$type\":\"undefined\"}" } else { to_wire(result)? }
-}
-
 /// `{ status, execution }`, for an execution that isn't terminal.
-priv fn envelope_json(status: str, execution: durable.Execution) -> str fails { BadWire } {
+priv fn envelope_json(status: str, execution: durable.Execution) -> str {
     let m: Vec<Member> = []
     add_text(mut m, "status", status)
-    add(mut m, "execution", execution_json(execution)?)
+    add(mut m, "execution", execution_json(execution))
     object(move m)
 }
 
-/// The member that holds a failure whose value isn't an object, such as an enum.
-/// A Blood field can't have this name.
-priv const WHOLE_VALUE: str = "$$value"
-
-/// Writes a failure as a JavaScript error with the same name, so that a TypeScript
-/// client revives it as the class that is registered under that name. A failure
-/// without a `message` gets its name as the message.
-priv fn failure_json(failure: durable.Failure) -> str fails { BadWire } {
-    let value = parse(failure.value)?
-    let message = failure.name.clone()
-    let code: Option<str> = .None
-    let fields: Vec<Member> = []
-    if value is .Object { keys, values } {
-        for i in 0..keys.len() {
-            let text = values.get(i).as_str()
-            if keys.get(i) == "message" && text is .Some(t) && t != failure.name {
-                message = t.clone()
-            } else if keys.get(i) == "code" && text is .Some(t) {
-                code = .Some(t.clone())
-            } else {
-                add(mut fields, keys.get(i), wire_text(values.get(i))?)
-            }
-        }
-    } else {
-        add(mut fields, WHOLE_VALUE, wire_text(value)?)
+/// The text of a JSON object with its members as `[name, value]` pairs. The context of an
+/// execution is an object in a request, and pairs in the storage.
+priv fn pairs_json(object: std.json.Value) -> str fails { BadWire } {
+    let parts: Vec<str> = []
+    for m in checked_object(object)? {
+        parts.push(list([std.json.encode(m.key), m.json.clone()]))
     }
-    let m: Vec<Member> = []
-    add_text(mut m, "$$type", "error")
-    add_text(mut m, "name", failure.name)
-    add_text(mut m, "message", message)
-    add_optional_text(mut m, "code", code)
-    if fields.len() > 0 { add(mut m, "fields", tagged_if_ambiguous(move fields)) }
-    object(move m)
+    list(parts)
 }
 
-/// The error that TypeScript has for a cancelled execution.
-priv fn cancelled_failure(reason: Option<str>, source: Option<str>) -> durable.Failure {
-    let m: Vec<Member> = []
-    let why = if reason is .Some(r) { ": $r" } else { "" }
-    add_text(mut m, "message", "Execution was cancelled$why")
-    add_optional_text(mut m, "reason", reason)
-    add_optional_text(mut m, "source", source)
-    durable.Failure { name: "WorkflowCancelledError", value: object(move m) }
+/// The opposite of `pairs_json`.
+priv fn object_json(pairs: std.json.Value) -> str fails { BadWire } {
+    let .List { items } = pairs else { fail BadWire { message: "the context must be a list of [name, value] pairs" } }
+    let members: Vec<Member> = []
+    for i in 0..items.len() {
+        let pair = checked_items(items.get(i))?
+        let name = (items.get(i).at(0) ?? std.json.Value.Null).as_str()
+        if pair.len() != 2 || name.is_none() {
+            fail BadWire { message: "the context must be a list of [name, value] pairs" }
+        }
+        members.push(Member { key: name ?? "", json: pair[1].clone() })
+    }
+    tagged_if_ambiguous(move members)
 }
 
 // Reading
@@ -204,7 +179,7 @@ priv fn read_execution(value: std.json.Value) -> durable.Execution fails { Reque
     if value.get_view("parent") is .Some(parent) {
         execution.parent = .Some(durable.Parent {
             execution_id: text_in(parent, "executionId")?,
-            position: text_in(parent, "stepKey")?,
+            step_key: text_in(parent, "stepKey")?,
             detached: flag_in(parent, "detached")?,
         })
     }
@@ -220,7 +195,7 @@ priv fn read_execution(value: std.json.Value) -> durable.Execution fails { Reque
     if value.get_view("divergence") is .Some(divergence) {
         execution.divergence = .Some(durable.Divergence {
             code: text_in(divergence, "code")?,
-            position: optional_text_in(divergence, "stepKey"),
+            step_key: optional_text_in(divergence, "stepKey"),
             message: text_in(divergence, "message")?,
             detected_at: number_in(divergence, "detectedAt")?,
         })
@@ -233,11 +208,11 @@ priv fn read_outcome(value: std.json.Value, status: durable.Status) -> Option<du
         .Admitted | .Running | .Suspended => .None,
         .Completed => {
             let result = value.get_view("result") ?? fail missing("result")
-            .Some(.Completed(read_json(result)? ?? ""))
+            .Some(.Completed(read_value(result)?))
         },
         .Failed => {
             let error = value.get_view("error") ?? fail missing("error")
-            .Some(.Failed(read_failure(error)?))
+            .Some(.Failed(durable.Thrown.decode(read_value(error)?) ?? fail missing("error")))
         },
         .Cancelled => .Some(.Cancelled {
             reason: optional_text_in(value, "reason"),
@@ -246,37 +221,7 @@ priv fn read_outcome(value: std.json.Value, status: durable.Status) -> Option<du
     }
 }
 
-priv fn read_json(value: std.json.Value) -> Option<str> fails { RequestError } {
-    blood_text(value) catch { BadWire { message } => fail no_answer(message) }
-}
-
-/// Reads an error as a failure with the same name. It undoes `failure_json`. The
-/// error's `stack` is left out.
-priv fn read_failure(error: std.json.Value) -> durable.Failure fails { RequestError } {
-    if (error.get_view("$$type")) is .None {
-        return durable.Failure { name: "Error", value: read_json(error)? ?? "null" }
-    }
-    let name = text_in(error, "name")?
-    let message = text_in(error, "message")?
-    let m: Vec<Member> = []
-    if message != name { add_text(mut m, "message", message) }
-    add_optional_text(mut m, "code", optional_text_in(error, "code"))
-    for key in ["cause", "errors"] {
-        if error.get_view(key) is .Some(found) {
-            add(mut m, key, read_json(found)? ?? "null")
-        }
-    }
-    if error.get_view("fields") is .Some(found) {
-        let fields = read_json(found)? ?? "null"
-        let value = std.json.Value.parse(fields) catch { _ => fail missing("fields") }
-        if value.get_view(WHOLE_VALUE) is .Some(whole) {
-            return durable.Failure { name, value: whole.encode() }
-        }
-        if value is .Object { keys, values } {
-            for i in 0..keys.len() {
-                add(mut m, keys.get(i), values.get(i).encode())
-            }
-        }
-    }
-    durable.Failure { name, value: object(move m) }
+/// A value of the app, in the form of a record.
+priv fn read_value(value: std.json.Value) -> str fails { RequestError } {
+    checked(value) catch { BadWire { message } => fail no_answer("the response has an invalid value: $message") }
 }

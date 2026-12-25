@@ -46,7 +46,7 @@ test "an export is started, read and cancelled over HTTP" {
             assert wait_for_export(client, id) == "https://example.com/a.csv"
 
             let big = start_export(client, "big", "2026-11")?
-            let failure = durable.Failure { name: "QuotaExceeded", value: "{\"limit\":5}" }
+            let failure = durable.Failure.to_thrown(executions.QuotaExceeded { limit: 5 })
             end_export(big, .Failed(failure))?
             assert wait_for_export(client, big) == "You can export 5 reports a month"
 

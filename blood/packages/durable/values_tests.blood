@@ -61,3 +61,15 @@ test "JavaScript values that JSON doesn't have keep their type" {
     assert encode_value(tags) == "{\"$$type\":\"set\",\"values\":[\"x\"]}"
     assert decode_value<Values<str>>(encode_value(tags))? == tags
 }
+
+test "an integer without a tag in a record is a JavaScript number of any size" {
+    assert canonical_record("[9007199254740992,-0,1.50]") == .Some("[9007199254740992,0,1.5]")
+    assert canonical("[9007199254740992]") == .Some("[{\"$$type\":\"bigint\",\"value\":\"9007199254740992\"}]")
+}
+
+test "an outcome has an error, also if TypeScript code threw something else" {
+    for (thrown, message) in [("7", "7"), ("\"late\"", "late"), ("{\"a\":1}", "{\"a\":1}")] {
+        let text = outcome_text(.Failed(Thrown.decode(thrown)?))
+        assert text == "{\"error\":{\"$$type\":\"error\",\"message\":${std.json.encode(message)},\"name\":\"Error\"},\"status\":\"failed\"}"
+    }
+}

@@ -1,15 +1,15 @@
 namespace durable_http
 
 @derive(durable.Workflow)
-priv fn greet(name: str) -> str needs { durable.Step } fails { durable.Stopped } {
-    durable.Step.delay(0)?
-    let user = durable.Step.event().text("user") ?? "nobody"
+priv fn greet(name: str) -> str needs { durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.delay("begin", 0)?
+    let user = durable.Step.event().value<str>("user") ?? "nobody"
     "$user greets $name"
 }
 
 @derive(durable.Workflow)
-priv fn waits() needs { durable.Step } fails { durable.Stopped } {
-    durable.Step.delay(1_000_000)?
+priv fn waits() needs { durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.delay("wait", 1_000_000)?
 }
 
 @derive(durable.Workflow)
@@ -20,18 +20,6 @@ priv fn finds_none() -> Option<str> {
 @derive(durable.Workflow)
 priv fn returns_nothing() {}
 
-priv layer Workflows: durable.Router needs { durable.Step } {
-    fn deliver(delivery: durable.Delivery) -> durable.RunOutcome fails { durable.LeaseLost, durable.Infrastructure } {
-        match delivery.workflow_id {
-            "greet" => greet.deliver(delivery)?,
-            "waits" => waits.deliver(delivery)?,
-            "finds-none" => finds_none.deliver(delivery)?,
-            "returns-nothing" => returns_nothing.deliver(delivery)?,
-            _ => durable.unknown_workflow(delivery),
-        }
-    }
-}
-
 /// The status and the body of a response.
 priv fn answer(route: str, body: str) -> str needs { http.Exchange } {
     let server = http.TestServer.new() catch { e => return "$e" }
@@ -41,7 +29,7 @@ priv fn answer(route: str, body: str) -> str needs { http.Exchange } {
 
 /// Delivers what is due, over another connection to the file.
 priv fn work(file: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { durable.Infrastructure } {
-    provide { durable_sqlite.File(file, .{}), durable.Clock.System, durable.Stored, durable.Step.Live, Workflows } {
+    provide { durable_sqlite.File(file, .{}), durable.Clock.System, durable.Stored, durable.Step.Live, durable.Router.Empty, greet.Route, waits.Route, finds_none.Route, returns_nothing.Route } {
         durable.dispatch_due(.{})?
     }
 }

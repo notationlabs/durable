@@ -139,10 +139,10 @@ pub fn Client.wait_for_result<T: std.Json>(
 } {
     let execution = c.wait(execution_id, .None)? ?? fail UnknownExecution {}
     match execution.outcome {
-        .Some(.Completed(result)) => std.json.decode<T>(if result.is_empty() { "null" } else { result.clone() }) catch {
+        .Some(.Completed(result)) => durable.decode_value<T>(result) catch {
             bad => fail no_answer("the result has another type: ${bad.format()}"),
         },
-        .Some(.Failed(failure)) => fail durable.NoResult.Failed(failure.clone()),
+        .Some(.Failed(error)) => fail durable.NoResult.Failed(error.clone()),
         .Some(.Cancelled { reason, source }) => fail durable.NoResult.Cancelled { reason: reason.clone(), source: source.clone() },
         _ => fail missing("outcome"),
     }
@@ -224,8 +224,8 @@ priv fn trigger_json(request: durable.Trigger) -> str fails { BadWire } {
     let m: Vec<Member> = []
     add_text(mut m, "workflowId", request.workflow_id)
     add_optional_text(mut m, "executionId", request.execution_id)
-    add(mut m, "params", to_wire(request.params)?)
-    if request.context != "{}" { add(mut m, "context", to_wire(request.context)?) }
+    if request.params != durable.UNDEFINED { add(mut m, "params", checked(parse(request.params)?)?) }
+    if request.context != "[]" { add(mut m, "context", object_json(parse(request.context)?)?) }
     if request.idempotent { add(mut m, "idempotent", "true") }
     object(move m)
 }

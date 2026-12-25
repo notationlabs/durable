@@ -40,7 +40,7 @@ priv fn admit(id: str) needs { durable.Executions } fails { durable.TriggerError
         execution_id: .Some(id.clone()),
         workflow_id: "charge-order",
         params: "{\"orderId\":42}",
-        context: "{\"userId\":\"ada\",\"token\":\"secret\"}",
+        context: "[[\"userId\",\"ada\"],[\"token\",\"secret\"]]",
     })?
 }
 
@@ -62,7 +62,7 @@ priv fn prune_ended() needs { durable.Pruning } fails { durable.Infrastructure }
 }
 
 priv fn declined() -> durable.RunOutcome {
-    .Failed(durable.Failure { name: "Declined", value: "{\"code\":\"CARD_DECLINED\",\"pence\":1200}" })
+    .Failed(durable.Thrown { name: "Declined", message: "Declined", code: .Some("CARD_DECLINED"), fields: "{\"pence\":1200}" })
 }
 
 priv struct WatchState {
@@ -125,7 +125,7 @@ priv fn enter(mut s: WatchState, call: str) fails { durable.Infrastructure } {
 }
 
 /// The storage that programs use, in memory.
-pub bundle Storage = { durable_sqlite.Memory, durable.Clock.Manual, durable.Stored, Watched }
+pub bundle Storage = { durable_sqlite.Memory, durable.Clock.Manual, durable.Stored, durable.Children.Stored, Watched }
 
 priv const EXECUTION_ROUTES: [str; 3] = ["poll", "wait", "events"]
 
@@ -144,7 +144,7 @@ pub layer Observation.Owner: Observation needs { durable.Executions } {
         let user = req.bearer() ?? return .Unauthorized
         let id = request.execution_id() ?? return .Forbidden
         let found = durable.Executions.poll(id) catch { durable.ExecutionPruned { .. } => return .Forbidden, _ => ? }
-        if found is .Some(e) && e.details is .Some(d) && d.text("userId") == .Some(user) { .Allow } else { .Forbidden }
+        if found is .Some(e) && e.details is .Some(d) && d.value<str>("userId") == .Some(user) { .Allow } else { .Forbidden }
     }
 }
 
@@ -152,9 +152,8 @@ pub layer Observation.Owner: Observation needs { durable.Executions } {
 priv layer Trigger.RequireUser: Trigger needs { Trigger } {
     fn trigger(req: http.Request, move event: durable.Trigger) -> http.Response fails { durable.Infrastructure } {
         let user = req.bearer() ?? return error_response(401, "UNAUTHORIZED", "Sign in first")
-        event.context = "{}"
-        event.set_context("userId", user)
-        Trigger.trigger(req, move event)?.with_header("X-User", user)
+        event.context = "[]"
+        Trigger.trigger(req, event.with_context("userId", user))?.with_header("X-User", user)
     }
 }
 
@@ -201,14 +200,20 @@ test "/trigger refuses a body that isn't a trigger" {
 
 test "/trigger chooses an ID, and stores params and context" {
     provide { Quiet, Storage, Trigger.Admit, Observation.Open, Routes(RouteOptions {}) } {
-        let accepted = post("trigger", "{\"workflowId\":\"w\",\"params\":{\"big\":{\"$$type\":\"bigint\",\"value\":\"18446744073709551615\"}},\"context\":{\"user\":\"ada\"}}")
+        let accepted = post("trigger", "{\"workflowId\":\"w\",\"params\":{\"big\":{\"$$type\":\"bigint\",\"value\":\"18446744073709551615\"}},\"context\":{\"user\":\"ada\",\"at\":{\"$$type\":\"date\",\"value\":\"2026-10-29T12:00:00.000Z\"}}}")
         assert accepted.status == 202
         let id = accepted.text("executionId")
         assert id.len() == 36
         assert durable.Executions.poll(id)? is .Some(e)
             && e.details is .Some(d)
-            && d.params == "{\"big\":18446744073709551615}"
-            && d.text("user") == .Some("ada")
+            && d.params == "{\"big\":{\"$$type\":\"bigint\",\"value\":\"18446744073709551615\"}}"
+            && d.context == "[[\"at\",{\"$$type\":\"date\",\"value\":\"2026-10-29T12:00:00.000Z\"}],[\"user\",\"ada\"]]"
+            && d.value<str>("user") == .Some("ada")
+        // A trigger without params has `undefined`, and so does one that says so.
+        for body in ["{\"executionId\":\"none\",\"idempotent\":true,\"workflowId\":\"w\"}", "{\"executionId\":\"none\",\"idempotent\":true,\"params\":{\"$$type\":\"undefined\"},\"workflowId\":\"w\"}"] {
+            assert post("trigger", body).status < 300
+        }
+        assert durable.Executions.poll("none")? is .Some(e) && e.details is .Some(d) && d.params == durable.UNDEFINED && d.context == "[]"
     }
 }
 
@@ -223,10 +228,10 @@ test "/poll sends a view of each state, without params or context" {
             assert post("poll", "{\"executionId\":\"$status\"}").body
                 == "$start\"executionId\":\"$status\",\"status\":\"$status\",$end"
         }
-        deliver("completed", .Completed("{\"total\":1.0}"))?
+        deliver("completed", .Completed("{\"total\":1}"))?
         assert post("poll", "{\"executionId\":\"completed\"}").body
             == "$start\"executionId\":\"completed\",\"result\":{\"total\":1},\"status\":\"completed\",$end"
-        deliver("returns-nothing", .Completed(""))?
+        deliver("returns-nothing", .Completed(durable.UNDEFINED))?
         assert post("poll", "{\"executionId\":\"returns-nothing\"}").text("result") == "{\"$$type\":\"undefined\"}"
         deliver("failed", declined())?
         assert post("poll", "{\"executionId\":\"failed\"}").text("error")
@@ -287,7 +292,7 @@ test "/events sends the raw outcome, and doesn't hold an active execution" {
         assert cancelled.status == 500
         assert cancelled.text("name") == "WorkflowCancelledError"
         assert cancelled.text("message") == "Execution was cancelled: abandoned"
-        assert cancelled.text("fields") == "{\"reason\":\"abandoned\"}"
+        assert cancelled.text("fields") == "{\"reason\":\"abandoned\",\"source\":{\"$$type\":\"undefined\"}}"
         prune_ended()?
         assert post("events", body).error() == "410 EXECUTION_PRUNED"
     }
@@ -336,13 +341,13 @@ test "/clear-divergence clears a parked execution once" {
         durable.Clock.Control.advance(7)
         deliver("order-42", .Diverged(durable.Divergence {
             code: "NONDETERMINISTIC_REPLAY",
-            position: .Some("3"),
+            step_key: .Some("charge"),
             message: "Replay diverged",
             detected_at: 0,
         }))?
         let body = "{\"executionId\":\"order-42\"}"
         assert post("poll", body).text("divergence")
-            == "{\"code\":\"NONDETERMINISTIC_REPLAY\",\"detectedAt\":7,\"message\":\"Replay diverged\",\"stepKey\":\"3\"}"
+            == "{\"code\":\"NONDETERMINISTIC_REPLAY\",\"detectedAt\":7,\"message\":\"Replay diverged\",\"stepKey\":\"charge\"}"
         assert post("clear-divergence", body).body == "{\"status\":\"cleared\"}"
         assert post("clear-divergence", body).body == "{\"status\":\"not-diverged\"}"
     }
@@ -424,7 +429,7 @@ test "trigger middleware can refuse a request and replace the context" {
         assert post("trigger", body).error() == "401 UNAUTHORIZED"
         assert Watch.take_calls().len() == 0
         assert post_as("ada", "trigger", body).status == 202
-        assert durable.Executions.poll("a")? is .Some(e) && e.details is .Some(d) && d.context == "{\"userId\":\"ada\"}"
+        assert durable.Executions.poll("a")? is .Some(e) && e.details is .Some(d) && d.context == "[[\"userId\",\"ada\"]]"
         // It doesn't apply to the other routes.
         assert post("poll", "{\"executionId\":\"a\"}").status == 200
     }

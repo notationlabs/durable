@@ -13,6 +13,9 @@ namespace interop.state
 //     settle DB NOW ORDER PAID    settles a payment
 //     work DB MS                  delivers what is due for some time, next to a worker of
 //                                 TypeScript, with several calls at the same time
+//     prune DB NOW WORKFLOW COMPLETED FAILED CANCELLED STORES   prunes the executions of a
+//                                 workflow, with a period or `-` for each status
+//     look DB CALLS NOW ID WORKFLOW   notes what a client gets for an execution that is pruned
 
 /// Asks a delivery to stop after its first step.
 layer StopsIf(asks: bool): durable.Shutdown {
@@ -32,7 +35,7 @@ pub fn main() -> u8 {
 }
 
 fn run(args: Vec<str>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { durable.Infrastructure, durable.TriggerError, durable.ExecutionPruned } {
-    let is_delivery = args[0] == "deliver" || args[0] == "claim" || args[0] == "start" || args[0] == "late"
+    let is_delivery = args[0] == "deliver" || args[0] == "claim" || args[0] == "start" || args[0] == "late" || args[0] == "look"
     let now = std.num.parse_u64(args[if is_delivery { 3 } else { 2 }]) ?? fail durable.Infrastructure { message: "NOW has to be a number" }
     provide { durable_sqlite.File(args[1], .{}), interop.At(now), durable.Stored, durable.Stores.Stored, durable.EffectSteps.Stored, durable.Children.Stored } {
         match args[0] {
@@ -43,6 +46,12 @@ fn run(args: Vec<str>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.s
             "store" => change_store(args[3], args[4], args[5])?,
             "begin" => begin_payment(args[3], std.num.parse_u64(args[4]) ?? 0)?,
             "settle" => settle_payment(args[3], args[4])?,
+            "prune" => {
+                let policy = durable.RetentionPolicy { completed: period(args[4]), failed: period(args[5]), cancelled: period(args[6]), prune_own_stores: args[7] == "true" }
+                let result = durable.Pruning.prune(.{ workflows: [.{ workflow_id: args[3].clone(), policy }] }, 100)?
+                if !result.failed.is_empty() { fail durable.Infrastructure { message: result.failed[0].message.clone() } }
+            },
+            "look" => provide { interop.World.File(args[2]) } { let _ = interop.World.call(what_is_left(args[4], args[5])?) },
             _ => {
                 let filter = durable.ClaimFilter { execution_ids: .Some([args[4].clone()]) }
                 let claimed = durable.Leases.claim_due(.{ filter })?
@@ -81,6 +90,31 @@ fn work_for(path: str, ms: u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clo
             std.sys.Clock.sleep(std.time.millis(2))
         }
     }
+}
+
+fn period(text: str) -> Option<u64> { try std.num.parse_u64(text) }
+
+/// The text of `whatIsLeft` in state.ts.
+fn what_is_left(id: str, workflow: str) -> str needs { durable.Executions } fails { durable.Infrastructure } {
+    let poll = try { if durable.Executions.poll(id)? is .Some(e) { e.status.as_str() } else { "unknown" } } catch {
+        durable.ExecutionPruned { tombstone } => "${tombstone.workflow_id} ${tombstone.terminal_status.as_str()} at ${tombstone.pruned_at}",
+        _ => ?,
+    }
+    let cancel = try { if durable.Executions.cancel(id, .{ force: true })? is .Some(e) { e.status.as_str() } else { "unknown" } } catch {
+        durable.ExecutionPruned { .. } => "pruned",
+        _ => ?,
+    }
+    let trigger = durable.Trigger { workflow_id: workflow.clone() }
+    let cleared = durable.Executions.clear_divergence(id)? == .Some(true)
+    let (listed, pruned) = try {
+        (durable.Executions.list(.{})?.executions.len(), durable.Executions.list_pruned(.{})?.executions.len())
+    } catch { durable.ListRequestError { message } => fail durable.Infrastructure { message }, _ => ? }
+    "left of $id: $poll, $cancel, ${refusal(trigger.with_id(id))?}, ${refusal(trigger.once(id))?}, $cleared, $listed, $pruned"
+}
+
+fn refusal(trigger: durable.Trigger) -> str needs { durable.Executions } fails { durable.Infrastructure } {
+    let _ = durable.Executions.trigger(trigger) catch { durable.TriggerError { code, message } => return "${code.as_str()} $message", _ => ? }
+    "accepted"
 }
 
 fn deliver(calls: str, is_whole: bool, claimed: durable.Claimed) needs { std.tasks.Tasks, durable_db.Connection, durable.Clock, durable.Leases, durable.Heap, durable.EffectSteps, durable.Children, std.sys.Fs, std.sys.Random } fails { durable.Infrastructure } {
