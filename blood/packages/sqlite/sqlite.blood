@@ -15,7 +15,10 @@ pub struct Options {
 
 /// The only connection of a layer. A transaction holds it until it ends.
 priv linear struct Conn {
-    db: bsqlite.Database
+    /// Always has one database. It is in a list so that it stays on the heap. The
+    /// connection moves between tasks at each statement, and a `bsqlite.Database` is
+    /// large enough that copying it took longer than running the statement.
+    db: Vec<bsqlite.Database>
     /// The transaction that is open, or 0.
     tx: u64
     ready: Vec<Prepared>
@@ -111,7 +114,7 @@ priv fn reason_of(e: bsqlite.Error) -> str {
 priv fn open_pool(path: Option<str>, busy_ms: u64) -> Pool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let db = open_database(path, busy_ms)?
     let idle: std.sync.Channel<Option<Conn>> = std.sync.Channel.new(1)
-    put(idle, .Some(Conn { db: move db, tx: 0, ready: Vec.new_linear() }))
+    put(idle, .Some(new_conn(move db)))
     Pool {
         path: path.clone(),
         busy_ms,
@@ -137,8 +140,14 @@ priv fn close_pool(move pool: Pool) needs { std.sys.Fs } {
 
 priv fn close_conn(move conn: Conn) needs { std.sys.Fs } {
     let Conn { db, ready, .. } = move conn
-    finish_all(move ready, mut db)
-    bsqlite.Database.close(move db)
+    finish_all(move ready, mut db.items[0])
+    for one in move db { bsqlite.Database.close(move one) }
+}
+
+priv fn new_conn(move db: bsqlite.Database) -> Conn {
+    let kept: Vec<bsqlite.Database> = Vec.new_linear()
+    kept.push_linear(move db)
+    Conn { db: move kept, tx: 0, ready: Vec.new_linear() }
 }
 
 /// Opens the database, and waits while another process has it to itself. That
@@ -204,7 +213,7 @@ priv fn take_idle(pool: Pool) -> Conn needs { std.sys.Fs, std.sys.Clock } fails 
                 fail .Connection
             }
             match move (try open_database(pool.path, pool.busy_ms)) {
-                .Ok(db) => Conn { db: move db, tx: 0, ready: Vec.new_linear() },
+                .Ok(db) => new_conn(move db),
                 .Err(e) => {
                     give_back(pool, .None)
                     fail sql_error(e, .None)
@@ -280,10 +289,10 @@ priv fn give_back(pool: Pool, move slot: Option<Conn>) {
 /// Makes the connection available to the next user, after rolling back what the
 /// last one left open.
 priv fn put_idle(pool: Pool, move conn: Conn) needs { std.sys.Fs } {
-    if conn.db.is_in_transaction() && !conn.db.is_poisoned() {
-        let _ = try conn.db.exec("ROLLBACK")
+    if conn.db.items[0].is_in_transaction() && !conn.db.items[0].is_poisoned() {
+        let _ = try conn.db.items[0].exec("ROLLBACK")
     }
-    if conn.db.is_poisoned() || conn.db.is_in_transaction() {
+    if conn.db.items[0].is_poisoned() || conn.db.items[0].is_in_transaction() {
         close_conn(move conn)
         give_back(pool, .None)
         return
@@ -317,13 +326,13 @@ priv fn run_in_pool(
     match tx {
         .Auto => {
             let conn = take_idle(pool)?
-            let out = try run_prepared(mut conn.db, mut conn.ready, s, params, kind)
+            let out = try run_prepared(mut conn.db.items[0], mut conn.ready, s, params, kind)
             put_idle(pool, move conn)
             out?
         },
         .In(id) => {
             let conn = take_tx(pool, id)?
-            let out = try run_prepared(mut conn.db, mut conn.ready, s, params, kind)
+            let out = try run_prepared(mut conn.db.items[0], mut conn.ready, s, params, kind)
             put(pool.in_tx, move conn)
             out?
         },
@@ -366,7 +375,7 @@ priv fn rollback_in_pool(pool: Pool, tx: u64) needs { std.sys.Fs } fails { sql.E
 }
 
 priv fn exec_on(mut conn: Conn, s: str) needs { std.sys.Fs } fails { sql.Error } {
-    let _ = conn.db.exec(s) catch { e => fail sql_error(e, conn.db.last_constraint_kind()) }
+    let _ = conn.db.items[0].exec(s) catch { e => fail sql_error(e, conn.db.items[0].last_constraint_kind()) }
 }
 
 priv fn sql_error(e: bsqlite.Error, kind: Option<bsqlite.ConstraintKind>) -> sql.Error {
