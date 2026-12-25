@@ -101,6 +101,8 @@ test "the reminder is sent on day 11" {
 }
 ```
 
+Like a worker, `dispatch_due` renews the [lease]{term} of a delivery that takes long. It uses real time for that, and needs `std.tasks.Tasks`. `durable.TestWorker` provides it. A test without that bundle can provide `std.tasks.PoolTasks`.
+
 Call `dispatch_due` before you advance the clock. The first [delivery]{term} computes the wake time of the delay from the clock.
 
 Delays, retries, and the deadlines of waits all use this clock.

@@ -217,7 +217,7 @@ fn deliver_to_the_end(
 const MIXED: str = "completed \"ASLOW-BC AD 2 caught bad-2 END\""
 
 test "the same result comes out whichever call returns first" {
-    // The bugs in earlier versions only showed when many threads were busy.
+    // A result that depends on the order is rare, and only shows when many threads are busy.
     for round in 0..150 {
         let h = std.sync.Shared.new_mutex<History>(History.new())
         defer std.sync.Shared.release_mutex(move h)

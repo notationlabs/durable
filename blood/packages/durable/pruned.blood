@@ -17,7 +17,7 @@ priv fn joined_targets() -> sql.Query {
 @derive(sql.Row)
 priv struct EndedRow {
     execution_id: str
-    updated_at: u64
+    updated_at: StoredMs
 }
 
 /// The executions of `workflows` that have expired under `policy`.
@@ -53,7 +53,7 @@ priv fn expired_ids(retain: Retention, now: u64, limit: u64) -> Vec<str> needs {
     }
     let others = if named.is_empty() { sql"1 = 1" } else { sql"workflow_id NOT IN ${sql.list(named.view_of())}" }
     found.append_move(expired_under(retain.default, others, now, limit)?)
-    found.sort_by { a, b => if a.updated_at == b.updated_at { a.execution_id.cmp(b.execution_id) } else { a.updated_at.cmp(b.updated_at) } }
+    found.sort_by { a, b => if a.updated_at.ms == b.updated_at.ms { a.execution_id.cmp(b.execution_id) } else { a.updated_at.ms.cmp(b.updated_at.ms) } }
     let ids: Vec<str> = []
     for i in 0..std.num.min(limit, found.len()) {
         ids.push(found[i].execution_id.clone())
@@ -62,38 +62,63 @@ priv fn expired_ids(retain: Retention, now: u64, limit: u64) -> Vec<str> needs {
 }
 
 priv fn prune_stored(retain: Retention, limit: u64) -> PruneResult needs { sql.Db, Clock } fails { Infrastructure } {
-    let result = PruneResult { pruned: 0, cleaned: 0, failed: [] }
-    if limit == 0 {
-        return result
+    let failed: Vec<FailedPrune> = []
+    let most = std.num.min(limit, MAX_LIMIT)
+    let pruned = change_each(most, mut failed, { count => try expired_ids(retain, Clock.now(), count) }, { id => try prune_one(retain, id) })?
+    let cleaned = change_each(most, mut failed, { count => try unfinished_ids(count) }, { id => try finish_one(id) })?
+    PruneResult { pruned, cleaned, failed }
+}
+
+priv fn prune_one(retain: Retention, execution_id: str) -> bool needs { sql.Db, Clock } fails { sql.Error } {
+    sql.tx_write { tx => prune_in(tx, retain, execution_id)? }?
+}
+
+priv fn finish_one(execution_id: str) -> bool needs { sql.Db, Clock } fails { sql.Error } {
+    sql.tx_write { tx => finish_in(tx, execution_id)? }?
+}
+
+priv fn unfinished_ids(limit: u64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    [r.execution_id.clone() for r in sql"SELECT execution_id FROM executions WHERE prune_cleanup_pending = 1 LIMIT $limit".query_as<IdRow>()?]
+}
+
+/// Calls `change` for up to `limit` of the executions that `find` returns, and answers for how
+/// many it was `true`. `find` gets the number to look for.
+priv fn change_each(
+    limit: u64,
+    mut failed: Vec<FailedPrune>,
+    find: |u64| -> std.Result<Vec<str>, sql.Error>,
+    change: |str| -> std.Result<bool, sql.Error>,
+) -> u64 fails { Infrastructure } {
+    let changed: u64 = 0
+    let left = limit
+    let count = limit
+    let tried: Set<str> = Set.new()
+    while left > 0 {
+        let ids = match find(count) {
+            .Ok(ids) => ids,
+            .Err(e) => fail storage_failed(e),
+        }
+        for id in ids {
+            if left == 0 { break }
+            if !tried.insert(id.clone()) { continue }
+            match change(id) {
+                .Ok(true) => {
+                    changed += 1
+                    left -= 1
+                },
+                .Ok(false) => left -= 1,
+                .Err(e) => {
+                    failed.push(FailedPrune { execution_id: id.clone(), message: storage_failed(e).message })
+                    // An execution that can't be read is found each time, so it doesn't count.
+                    // Otherwise enough of them would keep all others from being pruned.
+                    if !(e is .Decode) { left -= 1 }
+                },
+            }
+        }
+        if ids.len() < count { break }
+        count = std.num.min(std.u64.saturating_mul(count, 2), MAX_LIMIT)
     }
-    // A larger number doesn't fit into a column.
-    let most = std.num.min(limit, std.i64.MAX.to_u64())
-    let expired = try { expired_ids(retain, Clock.now(), most)? } catch { e => fail storage_failed(e) }
-    for id in expired {
-        let pruned = try { sql.tx_write { tx => prune_in(tx, retain, id)? }? } catch {
-            e => {
-                result.failed.push(FailedPrune { execution_id: id.clone(), message: storage_failed(e).message })
-                false
-            },
-        }
-        if pruned {
-            result.pruned += 1
-        }
-    }
-    let pending = try { sql"SELECT execution_id FROM executions WHERE prune_cleanup_pending = 1 LIMIT $most".query_as<IdRow>()? } catch { e => fail storage_failed(e) }
-    for row in pending {
-        let id = row.execution_id.clone()
-        let cleaned = try { sql.tx_write { tx => finish_in(tx, id)? }? } catch {
-            e => {
-                result.failed.push(FailedPrune { execution_id: id.clone(), message: storage_failed(e).message })
-                false
-            },
-        }
-        if cleaned {
-            result.cleaned += 1
-        }
-    }
-    result
+    changed
 }
 
 /// Answers `false` if the execution was pruned by another process, or is needed since
@@ -198,7 +223,7 @@ priv struct TombstoneRow {
     execution_id: str
     workflow_id: str
     status: str
-    pruned_at: u64
+    pruned_at: StoredMs
     /// The rowid.
     sequence: u64
 }
@@ -209,18 +234,22 @@ priv fn read_pruned_page(request: PrunedRequest) -> PrunedPage needs { sql.Db } 
     if request.workflow_id is .Some(id) {
         filters.push(sql"workflow_id = $id")
     }
-    let rows = try {
-        sql"SELECT execution_id, workflow_id, status, pruned_at, rowid AS sequence FROM executions ${sql.where_all(filters.view_of())} ORDER BY rowid DESC LIMIT ${limit + 1}".query_as<TombstoneRow>()?
+    let page = try {
+        rows_of_page<TombstoneRow>(sql"execution_id, workflow_id, status, pruned_at, rowid AS sequence", sql.where_all(filters.view_of()), limit) { row => row.sequence }?
     } catch { e => fail storage_failed(e) }
     let executions: Vec<Tombstone> = []
-    for i in 0..std.num.min(limit, rows.len()) {
-        let row = rows[i]
+    let unreadable = page.unreadable.clone()
+    for row in page.rows {
+        let .Some(terminal_status) = Status.parse(row.status) else {
+            unreadable.push(row.execution_id.clone())
+            continue
+        }
         executions.push(Tombstone {
             execution_id: row.execution_id.clone(),
             workflow_id: row.workflow_id.clone(),
-            terminal_status: Status.parse(row.status) ?? fail storage_failed(sql.Error.Decode),
-            pruned_at: row.pruned_at,
+            terminal_status,
+            pruned_at: row.pruned_at.ms,
         })
     }
-    PrunedPage { executions, cursor: if rows.len() > limit { .Some("${rows[limit - 1].sequence}") } else { .None } }
+    PrunedPage { executions, cursor: page.cursor.clone(), unreadable }
 }

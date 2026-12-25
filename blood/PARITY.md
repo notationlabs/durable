@@ -2,7 +2,7 @@
 
 This page compares the port with each page of the TypeScript docs in `/docs`. A row that says "Works" has the same behaviour, unless it names a difference. Rows with "Different" or "Missing" are the gaps that are left.
 
-The largest gaps are the state of a native program on Cloudflare, worker processes, and errors that a TypeScript workflow can catch and a Blood workflow can't. [PLAN.md](PLAN.md#findings) has the reasons for the differences.
+The largest gaps are worker processes, and the state of a native program on Cloudflare. [PLAN.md](PLAN.md#findings) has the reasons for the differences.
 
 ## Steps
 
@@ -26,7 +26,7 @@ The largest gaps are the state of a native program on Cloudflare, worker process
 | The result or error that a caller receives | `sync_contact.result(outcome)?` | Works |
 | Custom errors with `registerErrorClass` | `fails`, and `@derive(durable.Failure)` | Works, with nothing to register. `@durable.Failure(name: "..")` sets the recorded name |
 | Durable values | Types with `std.Json` | Works. A type without it doesn't compile |
-| `INVALID_STEP_VALUE` | The same error for `NaN` and infinite numbers | Different. It fails the execution, and the workflow can't catch it. In params, and inside an `Option`, such a number becomes `null` without an error |
+| `INVALID_STEP_VALUE` | The failure `durable.InvalidValue` | Works. Inside an `Option`, a `NaN` or an infinite number becomes `null` without an error |
 | `bigint` | `durable.BigInt` | Different. It has the range of an `i64`. A `u64` or `i64` beyond 2^53 − 1 is stored as a `bigint` |
 | `undefined` and `null` | `Option<T>` | Different. Both read as `.None`, which is written as `null`. A trigger, child or effect that is repeated from the other language with `undefined` counts as another request |
 | `stack`, `cause` and `errors` of an error | A failure of Blood has none. A `durable.Thrown` keeps those that TypeScript recorded | Different |
@@ -101,7 +101,7 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 | `WorkflowStore.id` | `store.id()` | Works |
 | `listStores`, `deleteStore` | `durable.Stores.list<T>()`, `durable.Stores.delete<T>(id)` | Works |
 | `StoreValidationError`, and a schema with rules | The type of the state | Different. There is no check beyond the type. A stored state that doesn't fit parks the execution with the code `STORE_SCHEMA_CHANGED`, which only Blood has |
-| `INVALID_STEP_VALUE` for a state | The same error in a workflow, and `durable.Infrastructure` outside one | Works. The store doesn't change. A workflow can't catch it |
+| `INVALID_STEP_VALUE` for a state | `durable.InvalidValue` in a workflow, and `durable.Infrastructure` outside one | Works. The store doesn't change |
 | `Date`, `Map`, `Set` and `bigint` in a state | `durable.Date` and the other types in `values.blood` | Works |
 | `deleteExecutionData` | None | Not needed. `Pruning.prune` deletes the data in the write that makes the tombstone |
 
@@ -127,7 +127,7 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 | `MemoryRuntime` | The layers `durable_sqlite.Memory` and `durable.Stored` | Works. Threads can share it |
 | The runtime, `createLocalSdk`, the dispatcher and the worker file of a program | `durable.work`, with the bundles `durable.Worker`, `durable.Client` and `durable_host.Serving` | Works |
 | `createTestSdk` | The bundle `durable.TestWorker` | Different. No dispatcher starts, so the test calls `durable.dispatch_due`. The clock starts at 0 and moves only when the test moves it |
-| `ExecutionDispatcher` | `durable.work`, and `durable.dispatch_due` for tests | Works. It polls, and has no wakes |
+| `ExecutionDispatcher` | `durable.work`, and `durable.dispatch_due` for a single pass | Works. It polls, and has no wakes. Both renew leases |
 | `concurrency`, `pollInterval`, `leaseDuration`, `renewInterval`, `maxExpiredDeliveries`, `filter` | The same options in `DispatcherOptions` | Works. A filter with an empty list of workflows is refused. In TypeScript it claims nothing |
 | `dispatcher.stop()` | `durable.Shutdown`, which `durable_host.Signals` connects to SIGTERM and SIGINT | Works. It ends a delivery before its next call, and TypeScript waits for the whole delivery |
 | `abortGracePeriod` | None | Missing. After a lost lease, the slot stays busy until the running call returns. The delivery can then start another block before it notices. An effect checks the lease first. `stop_ms` is for a program that has to stop |

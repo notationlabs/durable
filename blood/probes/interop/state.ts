@@ -120,6 +120,12 @@ const Desk = defineStore(
   } as any
 ) as any;
 
+const Gauge = defineStore(
+  "gauge",
+  { "~standard": { version: 1, vendor: "interop", validate: (value: any) => ({ value }) } } as any,
+  { initial: () => ({ level: 1.5 }) } as any
+) as any;
+
 /** What a step that starts or joins an execution came to, as text. */
 async function* told(result: Steps): Steps {
   try {
@@ -183,6 +189,26 @@ const router = createWorkflowRouter({
       lost.updated, third.version, after.previousVersion, after.version, by, picked, kept.deleted, last.version,
       gone.deleted, made.version, again.version, again.state.label, again.state.inbox.length,
     ].join(" ");
+  }),
+  /** Each step has a value that can't be recorded. */
+  unrecordable: workflow(async function* (step: any): Steps {
+    const gauge = step.store(Gauge);
+    const refused = async function* (steps: Steps): Steps {
+      try {
+        yield* steps;
+        return "recorded";
+      } catch (err: any) {
+        if (err.name !== "WorkflowValueError") throw err;
+        return `${err.code} ${err.stepKey}`;
+      }
+    };
+    const said = [
+      yield* refused(gauge.update("set", (draft: any) => void (draft.level = NaN))),
+      yield* refused(gauge.select("read", (state: any) => state.level / 0)),
+      yield* refused(gauge.when("wait", () => -Infinity)),
+      yield* refused(gauge.take("take", () => NaN, (draft: any) => void (draft.level = 7))),
+    ];
+    return `${said.join(", ")}, ${(yield* gauge.get("get")).state.level}`;
   }),
   approval: workflow(async function* (step: any): Steps {
     const desk = step.store(Desk, { id: "7" });
@@ -442,6 +468,9 @@ async function deliver(language: Language, path: string, now: number, id: string
   });
 }
 
+/** Blood says why a value can't be recorded in other words. */
+const withoutWhy = (text: unknown) =>
+  typeof text === "string" ? text.replace(/(is not a durable value): (?:[^"\\]|\\.)*/g, "$1") : text;
 /** Only TypeScript records a stack. */
 const withoutStack = (text: unknown) =>
   typeof text === "string" ? text.replace(/,"stack":"(?:[^"\\]|\\.)*"/g, "") : text;
@@ -469,7 +498,7 @@ function read(path: string, inOrder: boolean): string[] {
       delete row.lease_duration;
       // Blood can't see which parts of a state a closure reads, so it waits for all of it.
       delete row.read_paths;
-      for (const key of Object.keys(row)) row[key] = withoutStack(row[key]);
+      for (const key of Object.keys(row)) row[key] = withoutWhy(withoutStack(row[key]));
       lines.push(`${table} ${JSON.stringify(row)}`);
     }
   }
@@ -604,6 +633,11 @@ const scenes: Scene[] = [
     around: n,
     ends: '\\"false 2 2 3 7 3 false 3 true 1 0 desk x 0\\"',
   })),
+  {
+    name: "values that can't be recorded",
+    starts: one("unrecordable"),
+    ends: "INVALID_STEP_VALUE set, INVALID_STEP_VALUE read, INVALID_STEP_VALUE wait, INVALID_STEP_VALUE take, 1.5",
+  },
   { name: "a wait for a store", starts: one("approval"), before: { 1: [approve] }, ends: '\\"ann\\"' },
   { name: "a store that has what is waited for", starts: one("approval"), before: { 0: [approve] }, ends: '\\"ann\\"' },
   {

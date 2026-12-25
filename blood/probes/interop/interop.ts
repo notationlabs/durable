@@ -358,6 +358,42 @@ const router = createWorkflowRouter({
   repeatsKey: workflow(async function* (step: any): AsyncGenerator<any, any, any> {
     yield* step.all("both", [step.run("a", () => void call("a")), step.run("a", () => void call("a"))]);
   }),
+  /** Each number has a fraction. Blood has whole milliseconds, and rounds them up. */
+  fractions: workflow(async function* (step: any): AsyncGenerator<any, any, any> {
+    yield* step.delay("settle", 2.5);
+    yield* step.run("reserve", () => {
+      if (call("reserve") < 3) throw new RetryableError("The shop is busy", { maxAttempts: 4, retryInterval: 337.5 });
+    });
+    yield* step.poll("wait", { maxAttempts: 5, retryInterval: 100.25 }, () => call("wait") >= 3);
+    yield* step.run("busy", () => {
+      call("busy");
+      throw new RetryableError("Still busy", { maxAttempts: 2, retryInterval: 0.5 });
+    });
+  }),
+  invalidStep: workflow(async function* (step: any): AsyncGenerator<any, any, any> {
+    let said = "";
+    try {
+      yield* step.run("mean", () => {
+        call("mean");
+        return { mean: NaN };
+      });
+    } catch (err: any) {
+      if (err.name !== "WorkflowValueError") throw err;
+      said = `${err.code} ${err.stepKey}`;
+    }
+    yield* step.run("say", () => void call(said));
+    return yield* step.run("most", () => {
+      call("most");
+      return [1, Infinity];
+    });
+  }),
+  invalidResult: workflow(async function* (step: any): AsyncGenerator<any, any, any> {
+    yield* step.run("only", () => void call("only"));
+    return NaN;
+  }),
+  cancelsItself: workflow(async function* (): AsyncGenerator<any, any, any> {
+    throw new WorkflowCancelledError({ reason: "own" });
+  }),
   shares: workflow(async function* (step: any): AsyncGenerator<any, any, any> {
     let who = "";
     for (let i = 0; i < 6; i++) {
@@ -440,16 +476,30 @@ type Rows = { execution: Record<string, unknown>; steps: Record<string, unknown>
 const withoutStack = (text: unknown) =>
   typeof text === "string" ? text.replace(/,"stack":"(?:[^"\\]|\\.)*"/g, "") : text;
 
+/** Blood says why a value can't be recorded in other words. */
+const withoutWhy = (text: unknown) =>
+  typeof text === "string" ? text.replace(/(is not a durable value): (?:[^"\\]|\\.)*/g, "$1") : text;
+
+/** Blood has whole milliseconds, and rounds up what TypeScript has recorded. */
+const inWholeMs = (value: unknown) =>
+  typeof value === "number"
+    ? Math.ceil(value)
+    : typeof value === "string"
+      ? value.replace(/"(retryInterval|wakeAt)":(\d+\.\d+)/g, (_, name, ms) => `"${name}":${Math.ceil(Number(ms))}`)
+      : value;
+
+const normal = (row: Record<string, unknown>) =>
+  Object.fromEntries(Object.entries(row).map(([key, value]) => [key, inWholeMs(withoutWhy(withoutStack(value)))]));
+
 function read(path: string): Rows {
   const db = createSqliteDb({ path });
-  const execution = db.query<any>("SELECT * FROM executions").get()!;
+  const execution = normal(db.query<any>("SELECT * FROM executions").get()!);
   // Only the claim of TypeScript stores these, for a dispatcher that restarts.
   delete execution.lease_duration;
-  execution.outcome = withoutStack(execution.outcome);
   const steps = db
     .query<any>("SELECT * FROM step_responses ORDER BY execution_id, step_key, step_attempt")
     .all()
-    .map((row: any) => ({ ...row, step_response: withoutStack(row.step_response) }));
+    .map(normal);
   const check = db.query<any>("PRAGMA integrity_check").get()!;
   if (Object.values(check)[0] !== "ok") throw new Error(`the file is damaged: ${JSON.stringify(check)}`);
   db.close();
@@ -474,7 +524,7 @@ async function play(workflowId: string, plan: Plan): Promise<{ rows: Rows; deliv
       const row = db.query<any>("SELECT next_claim_at FROM executions").get()!;
       db.close();
       if (row.next_claim_at === null) break;
-      now = Math.max(now, Number(row.next_claim_at));
+      now = Math.max(now, Math.ceil(Number(row.next_claim_at)));
       await (deliveries === plan.dies ? claim : deliver)(plan.language(deliveries), path, now);
       deliveries++;
     }
@@ -561,7 +611,7 @@ async function shareFile(workflowId: string) {
 
 /** Makes all comparisons, and returns how many of them are different. */
 export async function main(): Promise<number> {
-  for (const workflowId of ["placeOrder", "failsLate", "exhausts", "checks", "rejects", "settles", "races", "allFail", "deploys", "dagFails", "patchesBranch", "repeatsKey"]) {
+  for (const workflowId of ["placeOrder", "failsLate", "exhausts", "checks", "rejects", "settles", "races", "allFail", "deploys", "dagFails", "patchesBranch", "repeatsKey", "fractions", "invalidStep", "invalidResult", "cancelsItself"]) {
     if (!only || only === workflowId) await compareAll(workflowId, workflowId);
   }
   if (!only || only === "dies") {
@@ -574,6 +624,10 @@ export async function main(): Promise<number> {
   }
   if (!only || only === "cancels") {
     for (let n = 0; n < 4; n++) await compareAll(`cancels before delivery ${n}`, "cancels", { cancelBefore: n });
+  }
+  if (!only || only === "cancelsItself") {
+    // The workflow has no step that could receive the request.
+    await compareAll("cancelsItself, cancelled before it runs", "cancelsItself", { cancelBefore: 0 });
   }
   if (!only || only === "diverges") {
     for (const to of ["renamed", "other kind", "removed at the end", "throws", "repeats a key", "patched", "added", "added at the end"]) {

@@ -80,6 +80,7 @@ priv fn store_trigger(trigger: Trigger) -> TriggerAck needs { sql.Db, Clock, std
     if trigger.idempotent && trigger.execution_id.is_none() {
         fail TriggerError { code: .IdempotentTriggerRequiresId, message: "An idempotent trigger requires an execution_id" }
     }
+    if trigger.problem() is .Some(message) { fail TriggerError { code: .InvalidExecutionEvent, message } }
     let params = canonical_record(trigger.params) ?? return fail TriggerError { code: .InvalidExecutionEvent, message: "params must be a value as `encode_value` writes it" }
     let context = canonical_as(trigger.context, "[") ?? return fail TriggerError { code: .InvalidExecutionEvent, message: "context must be a list of [name, value] pairs" }
     let id = match trigger.execution_id {
@@ -112,6 +113,11 @@ priv fn store_trigger(trigger: Trigger) -> TriggerAck needs { sql.Db, Clock, std
 priv fn random_id() -> str needs { std.sys.Random } fails { Infrastructure } {
     let id = std.Uuid.v4() catch { _ => fail Infrastructure { message: "the system has no random bytes" } }
     "$id"
+}
+
+/// A column of the execution has a value that this version doesn't know.
+priv fn unreadable(execution_id: str) -> Infrastructure {
+    Infrastructure { message: "the row of execution \"$execution_id\" can't be read" }
 }
 
 priv fn seen_at(e: ExecutionState, now: u64) -> Execution {
@@ -149,7 +155,10 @@ priv fn tombstone_of(e: ExecutionState) -> Option<Tombstone> {
 priv fn read_execution(execution_id: str) -> Option<Execution> needs { sql.Db, Clock } fails { ExecutionPruned, Infrastructure } {
     let found = try {
         sql.tx { tx => load_execution(tx, execution_id)? }?
-    } catch { e => fail storage_failed(e) }
+    } catch {
+        sql.Error.Decode => fail unreadable(execution_id),
+        e => fail storage_failed(e),
+    }
     let .Some(e) = found else { return .None }
     if tombstone_of(e) is .Some(tombstone) {
         fail ExecutionPruned { tombstone: tombstone.clone() }
@@ -191,18 +200,71 @@ priv fn read_page(request: ListRequest) -> ExecutionPage needs { sql.Db, Clock }
     if request.diverged is .Some(diverged) {
         filters.push(if diverged { sql"divergence_code IS NOT NULL" } else { sql"divergence_code IS NULL" })
     }
-    let matching = sql.where_all(filters.view_of())
-    // One more than the limit shows whether there is another page.
-    let rows = try {
-        sql"SELECT ${row_columns()} FROM executions $matching ORDER BY rowid DESC LIMIT ${limit + 1}".query_as<ExecutionRow>()?
+    let page = try {
+        rows_of_page<ExecutionRow>(row_columns(), sql.where_all(filters.view_of()), limit) { row => row.sequence }?
     } catch { e => fail storage_failed(e) }
     let executions: Vec<Execution> = []
-    for i in 0..std.num.min(limit, rows.len()) {
-        let state = row_state(rows[i]) catch { e => fail storage_failed(e) }
-        executions.push(seen_at(state, now))
+    let unreadable = page.unreadable.clone()
+    for row in page.rows {
+        match try row_state(row) {
+            .Ok(state) => executions.push(seen_at(state, now)),
+            .Err(_) => unreadable.push(row.execution_id.clone()),
+        }
     }
-    let cursor: Option<str> = if rows.len() > limit { .Some("${rows[limit - 1].sequence}") } else { .None }
-    ExecutionPage { executions, cursor }
+    ExecutionPage { executions, cursor: page.cursor.clone(), unreadable }
+}
+
+priv struct PageRows<T> {
+    rows: Vec<T>
+    /// The IDs of the executions on the page whose rows can't be read.
+    unreadable: Vec<str>
+    cursor: Option<str>
+}
+
+@derive(sql.Row)
+priv struct PlaceRow {
+    execution_id: str
+    sequence: u64
+}
+
+/// A page of the executions that match, the newest first. `sequence_of` reads the rowid from
+/// a row.
+priv fn rows_of_page<T: sql.Row>(
+    columns: sql.Query,
+    matching: sql.Query,
+    limit: u64,
+    sequence_of: |T| -> u64,
+) -> PageRows<T> needs { sql.Db } fails { sql.Error } {
+    // One more than the limit shows whether there is another page.
+    let end = sql"FROM executions $matching ORDER BY rowid DESC LIMIT ${limit + 1}"
+    let found = try { sql"SELECT $columns $end".query_as<T>()? } catch {
+        sql.Error.Decode => return rows_one_by_one<T>(columns, end, limit)?,
+        e => fail e,
+    }
+    let cursor: Option<str> = .None
+    if found.len() > limit {
+        cursor = .Some("${sequence_of(found[limit - 1])}")
+        found.truncate(limit)
+    }
+    PageRows { rows: found, unreadable: [], cursor }
+}
+
+/// One bad value fails a whole query, so this reads each row with a query of its own.
+priv fn rows_one_by_one<T: sql.Row>(columns: sql.Query, end: sql.Query, limit: u64) -> PageRows<T> needs { sql.Db } fails { sql.Error } {
+    let places = sql"SELECT execution_id, rowid AS sequence $end".query_as<PlaceRow>()?
+    let page = PageRows<T> { rows: [], unreadable: [], cursor: .None }
+    for i in 0..std.num.min(limit, places.len()) {
+        let row = try { sql"SELECT $columns FROM executions WHERE rowid = ${places[i].sequence}".query_opt<T>()? } catch {
+            sql.Error.Decode => {
+                page.unreadable.push(places[i].execution_id.clone())
+                continue
+            },
+            e => fail e,
+        }
+        if row is .Some(_) { page.rows.append_move([row ?? continue]) }
+    }
+    if places.len() > limit { page.cursor = .Some("${places[limit - 1].sequence}") }
+    page
 }
 
 priv fn store_cleared(execution_id: str) -> Option<bool> needs { sql.Db, Clock } fails { Infrastructure } {
@@ -241,6 +303,7 @@ priv fn store_cancellation(execution_id: str, options: CancelOptions) -> Option<
         }?
     } catch {
         ExecutionPruned { tombstone } => fail ExecutionPruned { tombstone },
+        sql.Error.Decode => fail unreadable(execution_id),
         e => fail storage_failed(e),
     }
 }
@@ -250,7 +313,8 @@ priv fn one_of(ids: Vec<str>) -> sql.Query {
     if ids.is_empty() { sql"IN (NULL)" } else { sql"IN ${sql.list(ids.view_of())}" }
 }
 
-priv fn due_executions(request: ClaimRequest, now: u64) -> sql.Query {
+/// The `columns` of up to `limit` executions that are due.
+priv fn due_executions(request: ClaimRequest, columns: sql.Query, now: u64, limit: u64) -> sql.Query {
     let filters: Vec<sql.Query> = [sql"next_claim_at <= $now"]
     // `bsqlite` only stops at the limit if it doesn't have to sort. The index has the
     // executions of the same time in the order of their IDs.
@@ -262,46 +326,111 @@ priv fn due_executions(request: ClaimRequest, now: u64) -> sql.Query {
     if request.filter.workflow_ids is .Some(ids) {
         filters.push(sql"workflow_id ${one_of(ids)}")
     }
-    sql"SELECT execution_id FROM executions ${sql.where_all(filters.view_of())} ORDER BY $order LIMIT ${request.limit}"
+    sql"SELECT $columns FROM executions ${sql.where_all(filters.view_of())} ORDER BY $order LIMIT $limit"
 }
 
 priv fn store_claims(request: ClaimRequest) -> Claimed needs { sql.Db, Clock } fails { Infrastructure } {
     try {
         // An idle dispatcher asks all the time, so look before taking the lock that
         // every writer needs.
-        if due_executions(request, Clock.now()).query_as<IdRow>()?.is_empty() {
-            return Claimed { deliveries: [], exhausted: [] }
+        let seen = first_due(request)?
+        if !seen.is_readable {
+            return Claimed { deliveries: [], exhausted: [], unreadable: seen.unreadable.clone() }
         }
         sql.tx_write { tx => claim_in(tx, request)? }?
     } catch { e => fail storage_failed(e) }
 }
 
+priv struct FirstDue {
+    /// Whether an execution is due whose row can be read.
+    is_readable: bool
+    /// The executions that are due before it.
+    unreadable: Vec<str>
+}
+
+/// An execution whose row can't be read stays due. If that counted as something to claim, an
+/// idle dispatcher would take the write lock each time.
+priv fn first_due(request: ClaimRequest) -> FirstDue needs { sql.Db, Clock } fails { sql.Error } {
+    let now = Clock.now()
+    let unreadable: Vec<str> = []
+    if request.limit == 0 {
+        return FirstDue { is_readable: false, unreadable }
+    }
+    let limit: u64 = 1
+    loop {
+        let due = due_executions(request, sql"execution_id", now, limit).query_as<IdRow>()?
+        for i in unreadable.len()..due.len() {
+            let id = due[i].execution_id.clone()
+            let _ = sql.tx { tx => load_execution(tx, id)? } catch {
+                sql.Error.Decode => {
+                    unreadable.push(id)
+                    continue
+                },
+                e => fail e,
+            }
+            // Another process can have pruned or claimed it since.
+            return FirstDue { is_readable: true, unreadable }
+        }
+        if due.len() < limit {
+            return FirstDue { is_readable: false, unreadable }
+        }
+        limit = std.u64.saturating_mul(limit, 4)
+    }
+}
+
+/// The largest number that a `LIMIT` can have.
+priv const MAX_LIMIT: u64 = 9_223_372_036_854_775_807
+
 priv fn claim_in(tx: sql.Tx, request: ClaimRequest) -> Claimed needs { sql.Db, Clock } fails { sql.Error } {
     // The clock is read under the write lock. Otherwise a claim that waited for the
     // lock would issue a lease that is already partly over.
     let now = Clock.now()
-    let deliveries: Vec<Delivery> = []
-    let exhausted: Vec<Exhausted> = []
-    for due in tx.query_as<IdRow>(due_executions(request, now))? {
-        let e = load_execution(tx, due.execution_id)? ?? continue
-        match e.claim(now, request.lease_ms, request.max_expired_deliveries) {
-            .Leased(lease) => {
-                save_execution(tx, e)?
-                deliveries.push(Delivery {
-                    workflow_id: e.workflow_id.clone(),
-                    lease: lease.clone(),
-                    params: e.params.clone(),
-                    context: e.context.clone(),
-                    cancellation: e.cancellation.clone(),
-                })
-            },
-            .Exhausted { deliveries: count } => {
-                save_ended(tx, e, now)?
-                exhausted.push(Exhausted { execution_id: e.execution_id.clone(), deliveries: count })
-            },
+    let claimed = Claimed { deliveries: [], exhausted: [] }
+    // Executions whose rows can't be read stay due, so each query finds them again. Then the
+    // next query has to return more, until it finds others behind them.
+    let limit = std.num.min(request.limit, MAX_LIMIT)
+    let wanted = limit
+    let seen: Set<str> = Set.new()
+    while wanted > 0 {
+        let due = tx.query_as<IdRow>(due_executions(request, sql"execution_id", now, limit))?
+        for row in due {
+            if wanted == 0 { break }
+            if !seen.insert(row.execution_id.clone()) { continue }
+            let found = load_execution(tx, row.execution_id) catch {
+                sql.Error.Decode => {
+                    claimed.unreadable.push(row.execution_id.clone())
+                    continue
+                },
+                e => fail e,
+            }
+            let e = found ?? continue
+            claim_execution(tx, e, request, now, mut claimed)?
+            wanted -= 1
         }
+        if due.len() < limit { break }
+        limit = std.num.min(std.u64.saturating_mul(limit, 2), MAX_LIMIT)
     }
-    Claimed { deliveries, exhausted }
+    claimed
+}
+
+priv fn claim_execution(tx: sql.Tx, found: ExecutionState, request: ClaimRequest, now: u64, mut claimed: Claimed) needs { sql.Db } fails { sql.Error } {
+    let e = found.clone()
+    match e.claim(now, request.lease_ms, request.max_expired_deliveries) {
+        .Leased(lease) => {
+            save_execution(tx, e)?
+            claimed.deliveries.push(Delivery {
+                workflow_id: e.workflow_id.clone(),
+                lease: lease.clone(),
+                params: e.params.clone(),
+                context: e.context.clone(),
+                cancellation: e.cancellation.clone(),
+            })
+        },
+        .Exhausted { deliveries: count } => {
+            save_ended(tx, e, now)?
+            claimed.exhausted.push(Exhausted { execution_id: e.execution_id.clone(), deliveries: count })
+        },
+    }
 }
 
 priv fn store_renewal(lease: Lease, lease_ms: u64) -> Lease needs { sql.Db, Clock } fails { LeaseLost, Infrastructure } {

@@ -21,7 +21,7 @@ namespace durable
 pub fn Step.run<T: std.Json>(key: str, block: () -> T) -> T needs { Step } fails { WorkflowCancelled, Stopped } {
     match Step.begin("run", key)? {
         .Recorded(response) => recorded_value<T>(key, response)?,
-        .Open(step) => settle_value(step, block())?,
+        .Open(step) => never_failed(settle_value<T, NoFailure>(step, block())?)?,
     }
 }
 
@@ -47,8 +47,8 @@ pub fn Step.run_unit(key: str, block: () -> ()) needs { Step } fails { WorkflowC
 /// back into a failure, and [[durable.Failure]] writes it. A block has one type of failure,
 /// so use an enum if there are several.
 ///
-/// A failure with a [[durable.Retry]] is recorded only as the last attempt. Until then the
-/// delivery ends, and the step runs again after the interval.
+/// A failure with a [[durable.Retry]] becomes the result of the step only at the last
+/// attempt. Until then the delivery ends, and the step runs again after the interval.
 pub fn Step.try_run<T: std.Json, F: Failure>(
     key: str,
     raise: (move F) -> () fails E,
@@ -58,7 +58,10 @@ pub fn Step.try_run<T: std.Json, F: Failure>(
         .Recorded(.Error { error, .. }) => recorded_failure<F>(key, error)?,
         .Recorded(response) => return recorded_value<T>(key, response)?,
         .Open(step) => match move block() {
-            .Ok(value) => return settle_value(step, value)?,
+            .Ok(value) => match move settle_value<T, F>(step, value)? {
+                .Ok(recorded) => return move recorded,
+                .Err(failure) => move failure,
+            },
             .Err(failure) => settle_failure(step, failure)?,
         },
     }
@@ -163,19 +166,21 @@ pub fn Step.delay(key: str, ms: u64) needs { Step } fails { WorkflowCancelled, S
 }
 
 /// Records the value, and returns what a replay reads, so that the first delivery can't see
-/// something else.
-priv fn settle_value<T: std.Json>(step: OpenStep, value: T) -> T needs { Step } fails { Stopped } {
-    let text = recordable(step.key, "Step \"${step.key}\" result", value)?
+/// something else. A value that a record can't have is recorded as an error.
+priv fn settle_value<T: std.Json, F: Failure>(step: OpenStep, value: T) -> Result<T, F> needs { Step } fails { Stopped } {
+    let text = encode_value(value)
+    if problem_in(text) is .Some(why) {
+        return .Err(settle_invalid<F>(step, "Step \"${step.key}\" result", why)?)
+    }
     Step.settle(step, result_response(text))?
-    recorded_value<T>(step.key, .Result(text))?
+    .Ok(recorded_value<T>(step.key, .Result(text))?)
 }
 
-/// The text of `value` in a record. If it can't be read back, the execution fails before
-/// anything is recorded, because the function of the workflow can't catch this.
-priv fn recordable<T: std.Json>(key: str, label: str, value: T) -> str needs { Step } fails { Stopped } {
-    if durable_text(value) is .Some(text) { return text.clone() }
-    Step.break_off(value_error(key, label))?
-    fail Stopped {}
+/// Records that a step has a value that a record can't have. `what` names the value.
+priv fn settle_invalid<F: Failure>(step: OpenStep, what: str, why: str) -> F needs { Step } fails { Stopped } {
+    let error = invalid_value(step.key, what, why).encode()
+    Step.settle(step, error_response(error, .None, .None))?
+    recorded_failure<F>(step.key, error)?
 }
 
 /// Records the failure, and returns what a replay reads. If the step is retried, the
@@ -186,6 +191,18 @@ priv fn settle_failure<F: Failure>(step: OpenStep, failure: F) -> F needs { Step
     if retry is .Some(policy) && policy.max_attempts > step.attempt + 1 {
         let wake_at = Deadline.After(policy.interval_ms).time(Step.now())
         Step.hold(step, error_response(error, retry, .Some(wake_at)), .Some(wake_at))?
+    }
+    settle_error<F>(step, error, retry)?
+}
+
+/// Records the last failure of a step. A field that a record can't have was left out. If the
+/// failure can't be read without it, the step has an invalid value instead, because a replay
+/// would find a record that doesn't fit the code.
+priv fn settle_error<F: Failure>(step: OpenStep, error: str, retry: Option<Retry>) -> F needs { Step } fails { Stopped } {
+    let thrown = Thrown.decode(error) ?? Thrown.new("", "")
+    let readable: Option<F> = Failure.from_thrown(thrown)
+    if readable.is_none() {
+        return settle_invalid<F>(step, "Step \"${step.key}\" failure", "a field of ${thrown.name} can't be recorded")?
     }
     Step.settle(step, error_response(error, retry, .None))?
     recorded_failure<F>(step.key, error)?
@@ -201,7 +218,10 @@ priv fn recorded_value<T: std.Json>(key: str, response: Response) -> T needs { S
 priv fn recorded_ok(key: str, response: Response) needs { Step } fails { Stopped } {
     match response {
         .Result { .. } => (),
-        .Error { error, .. } => unfit(key, "it failed with ${shortened(error)}, which its block can't raise")?,
+        .Error { error, .. } => {
+            fail_if_invalid(error)?
+            unfit(key, "it failed with ${shortened(error)}, which its block can't raise")?
+        },
         _ => unfit(key, "it has no result")?,
     }
 }
@@ -210,8 +230,19 @@ priv fn recorded_failure<F: Failure>(key: str, error: str) -> F needs { Step } f
     let found: Option<F> = Failure.from_thrown(Thrown.decode(error) ?? Thrown.new("", ""))
     match move found {
         .Some(failure) => move failure,
-        .None => unfit<F>(key, "it failed with ${shortened(error)}, which its block can't raise")?,
+        .None => {
+            fail_if_invalid(error)?
+            unfit<F>(key, "it failed with ${shortened(error)}, which its block can't raise")?
+        },
     }
+}
+
+/// An invalid value isn't a sign of a changed workflow, so it fails the execution if the code
+/// can't catch it. If a workflow in TypeScript has caught it and gone on, the execution is
+/// parked, because steps are recorded that the code doesn't reach.
+priv fn fail_if_invalid(error: str) needs { Step } fails { Stopped } {
+    let thrown = Thrown.decode(error) ?? Thrown.new("", "")
+    if is_invalid_value(thrown) { Step.break_off(thrown)? }
 }
 
 /// Parks the execution, because the record of a step doesn't fit the code.

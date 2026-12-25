@@ -72,6 +72,7 @@ priv layer QueueWorkflows: Router needs { Step, StoreSteps } {
 priv bundle StoreWorker = {
     std.sys.Clock.Fixed,
     std.sys.Random.Live,
+    std.tasks.PoolTasks,
     std.Log.Null,
     durable_sqlite.Memory,
     Clock.Manual,
