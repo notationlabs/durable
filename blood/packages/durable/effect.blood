@@ -1,247 +1,344 @@
 namespace durable
 
-// Operations that must not happen twice, such as a payment. The author declares
-// one on a service with `@durable.Activity(effect: ..)`, and the generated layers
-// call the functions in this file.
+// Operations of another system that must not happen twice, such as a payment. The order of
+// the calls is that of `executeEffectCall` in packages/sdk/src/internal/effect-call.ts.
 
-/// The lookup of an effect raises it when the operation wasn't made. That means
-/// that the other system accepted none, runs none, and can't complete one later.
-/// Raise `OutcomeUnknown` if any of this is in doubt, because Durable makes the
-/// operation again after `NotMade`.
-@derive(Copy, Eq, std.Json, Sample)
-pub struct NotMade {}
-
-/// Nobody can say whether an operation was made. A workflow gets it when an
-/// effect has used up its `attempts`. The real layer of a service can raise it
-/// too, for example after a timeout, and can leave the fields empty.
-@derive(Eq, std.Json, Sample)
-pub struct OutcomeUnknown {
-    pub effect_id: str = ""
-    pub attempts: u64 = 0
+/// An operation of another system, for [[durable.Step.effect]].
+pub struct EffectRequest<I> {
+    /// Names the operation in every execution, and in the other system. Build it from
+    /// values that don't change, such as the account, the action and the order.
+    pub effect_id: str
+    /// Names what is done, such as `charge-v1`.
+    pub operation: str
+    /// The arguments, as a struct. The same effect ID with another operation or input is
+    /// refused.
+    pub input: I
+    /// How long to wait before the next attempt, if nobody knows how the last one ended.
+    pub retry_in_ms: u64
+    /// After this many attempts without an answer, the step raises an
+    /// [[durable.EffectError]]. With `.None` it goes on until there is one.
+    pub max_attempts: Option<u64> = .None
 }
 
-/// The effect ID was used before, for another operation or with other arguments.
-/// Nothing was called.
-@derive(Eq, std.Json, Sample)
-pub struct RequestMismatch {
-    pub effect_id: str
+/// How an attempt to make the operation ended. `F` is a failure which proves that the
+/// operation wasn't made and never will be, such as a declined card.
+@derive(Eq)
+pub enum Performed<T, F> {
+    Settled(T)
+    Failed(F)
+    /// The operation may have been made, as after a timeout.
+    Unknown
+}
+
+/// What the other system knows about an effect ID.
+@derive(Eq)
+pub enum Found<T, F> {
+    Settled(T)
+    Failed(F)
+    /// The other system accepted no such operation, runs none, and can't complete one
+    /// later. Durable makes the operation again after this answer, so use `Unknown` if any
+    /// of it is in doubt.
+    NotFound
+    Unknown
+}
+
+@derive(Copy, Eq)
+pub enum EffectErrorCode {
+    InvalidRequest
+    /// The effect ID was used before, with another operation or input. Nothing was called.
+    RequestMismatch
+    /// The effect used up its `max_attempts`. The operation may have been made.
+    OutcomeUnknown
+}
+
+pub fn EffectErrorCode.as_str(code: EffectErrorCode) -> str {
+    match code {
+        .InvalidRequest => "INVALID_EFFECT_REQUEST",
+        .RequestMismatch => "EFFECT_REQUEST_MISMATCH",
+        .OutcomeUnknown => "EFFECT_OUTCOME_UNKNOWN",
+    }
+}
+
+pub fn EffectErrorCode.parse(text: str) -> Option<EffectErrorCode> {
+    match text {
+        "INVALID_EFFECT_REQUEST" => .Some(.InvalidRequest),
+        "EFFECT_REQUEST_MISMATCH" => .Some(.RequestMismatch),
+        "EFFECT_OUTCOME_UNKNOWN" => .Some(.OutcomeUnknown),
+        _ => .None,
+    }
+}
+
+/// An effect has no outcome. It is the `WorkflowEffectError` of TypeScript.
+@derive(Eq)
+pub struct EffectError {
+    pub code: EffectErrorCode
     pub message: str
 }
 
-/// A result that arrived after the effect had a different one.
-@derive(Eq, std.Json)
-pub struct EffectConflict {
-    pub outcome: str
-    pub reported_at: u64
+priv const EFFECT_ERROR: str = "WorkflowEffectError"
+
+impl Failure for EffectError {
+    fn to_thrown(e: EffectError) -> Thrown { thrown_code(Thrown.new(EFFECT_ERROR, e.message), .Some(e.code.as_str())) }
+    fn from_thrown(thrown: Thrown) -> Option<EffectError> {
+        if thrown.name != EFFECT_ERROR { return .None }
+        let code = EffectErrorCode.parse(code_or_empty(thrown)) ?? return .None
+        .Some(EffectError { code, message: thrown.message.clone() })
+    }
+    fn retry(_e: EffectError) -> Option<Retry> { .None }
 }
 
-/// What Durable knows about an effect ID. It is never deleted.
+/// A recorded outcome. The texts are in the form of a record.
 @derive(Eq, std.Json)
-pub struct EffectRecord {
+pub enum EffectOutcome {
+    Settled(str)
+    Failed(str)
+}
+
+/// A request as it is stored.
+@derive(Eq, std.Json)
+pub struct StoredRequest {
     pub effect_id: str
     pub operation: str
-    /// The arguments, as a JSON object with sorted keys.
     pub input: str
-    /// `ok:` or the name of the failure and `:`, and then the value as JSON.
-    /// `.None` while the result isn't known.
-    pub outcome: Option<str> = .None
-    pub conflicts: Vec<EffectConflict> = []
 }
 
 pub enum EffectBegun {
     /// The effect ID wasn't used before.
     New
-    /// An earlier attempt didn't record a result.
+    /// An earlier attempt didn't record an outcome.
     Pending
-    /// The recorded outcome, which is permanent.
-    Ended(str)
+    /// The outcome, which is permanent.
+    Ended(EffectOutcome)
     Mismatch
 }
 
-/// The records of effects, which all executions share.
-///
-/// A worker that lost its lease can still call these operations. That is safe,
-/// because each of them can be repeated.
-pub shareable service Effects {
+/// The effects as a step uses them. A workflow that calls `Step.effect` lists it in `needs`.
+pub shareable service EffectSteps {
     /// Records a pending effect, or answers with what an earlier one has become.
-    ///
-    /// `input` is a JSON object. Equal inputs match, also if their keys are in another
-    /// order. Neither the ID nor the operation can be empty.
-    fn begin_effect(effect_id: str, operation: str, input: str) -> EffectBegun fails { Infrastructure }
-    /// Records the outcome, and wakes the executions that watch the effect. The
-    /// first outcome stays, and is returned.
-    fn settle_effect(effect_id: str, outcome: str) -> str fails { Infrastructure }
-    /// Wakes the execution when the effect has an outcome, until the step at
-    /// `position` is done.
-    fn watch_effect(effect_id: str, execution_id: str, position: str) fails { Infrastructure }
-    /// For operators, who have to look at conflicts and at unknown outcomes.
-    fn read_effect(effect_id: str) -> Option<EffectRecord> fails { Infrastructure }
+    fn begin(request: StoredRequest) -> EffectBegun fails { Infrastructure }
+    /// Comes before each call of the other system, so that a worker that has lost its lease
+    /// makes none. `is_limited` says whether the attempts are.
+    fn before_call(lease: Lease, effect_id: str, is_limited: bool) fails { LeaseLost, Infrastructure }
+    /// Records the outcome, and wakes the executions that watch the effect. The first
+    /// outcome stays, and is returned.
+    fn settle(request: StoredRequest, outcome: EffectOutcome) -> EffectOutcome fails { Infrastructure }
+    /// Wakes the execution when the effect has an outcome, until the step has a result.
+    fn watch(effect_id: str, execution_id: str, step_key: str) fails { Infrastructure }
 }
 
-/// The answer to a request for an effect that is recorded already.
-pub fn EffectRecord.begin_again(e: EffectRecord, operation: str, input: str) -> EffectBegun {
-    if e.operation != operation || e.input != input {
-        return .Mismatch
+/// Makes an operation of another system that must not happen twice. `lookup` asks the other
+/// system whether it was made, and `perform` makes it. Both get the effect ID, which
+/// `perform` sends as the idempotency key.
+///
+/// ```blood
+/// let request = durable.EffectRequest {
+///     effect_id: "acme:charge:order-$order",
+///     operation: "charge-v1",
+///     input: Charge { pence },
+///     retry_in_ms: 60_000,
+/// }
+/// let charge = durable.Step.effect("charge", request, { id => Payments.find_charge(id) }, { id => Payments.charge(id, order, pence) })?
+/// ```
+///
+/// A new effect is performed. After an attempt whose outcome isn't recorded, for example
+/// because the worker died, the next one starts with `lookup`, and performs the operation
+/// again only if that answers `NotFound`.
+///
+/// An outcome is permanent. Each step with this effect ID gets it, in every execution, and
+/// calls nothing.
+///
+/// If the operation can fail for certain, use [[durable.Step.try_effect]].
+pub fn Step.effect<T: std.Json, I: std.Json>(
+    key: str,
+    request: EffectRequest<I>,
+    lookup: str -> Found<T, NoFailure>,
+    perform: str -> Performed<T, NoFailure>,
+) -> T needs { EffectSteps, Step } fails { EffectError, WorkflowCancelled, Stopped } {
+    let result = effect_result<I, NoFailure>(key, request, { id => found_text(lookup(id)) }, { id => performed_text(perform(id)) })?
+    recorded_value<T>(key, .Result(never_failed(move result)?))?
+}
+
+/// Like [[durable.Step.effect]], for an operation that can fail for certain. The failure is
+/// permanent too, so a new attempt needs a new effect ID.
+///
+/// ```blood
+/// let charge = durable.Step.try_effect("charge", request, Declined.raise, { id => Payments.find_charge(id) }, { id => Payments.charge(id, order, pence) }) catch {
+///     Declined { .. } => return .Declined,
+///     durable.EffectError { .. } => return .NeedsReview,
+///     _ => ?,
+/// }
+/// ```
+pub fn Step.try_effect<T: std.Json, I: std.Json, F: Failure>(
+    key: str,
+    request: EffectRequest<I>,
+    raise: (move F) -> () fails E,
+    lookup: str -> Found<T, F>,
+    perform: str -> Performed<T, F>,
+) -> T needs { EffectSteps, Step } fails { EffectError, WorkflowCancelled, Stopped, E } {
+    let result = effect_result<I, F>(key, request, { id => found_text(lookup(id)) }, { id => performed_text(perform(id)) })?
+    recorded_value<T>(key, .Result(raise_failure(key, raise, move result)?))?
+}
+
+/// Like [[durable.Step.effect]], for an operation without a result.
+pub fn Step.effect_unit<I: std.Json>(
+    key: str,
+    request: EffectRequest<I>,
+    lookup: str -> Found<(), NoFailure>,
+    perform: str -> Performed<(), NoFailure>,
+) needs { EffectSteps, Step } fails { EffectError, WorkflowCancelled, Stopped } {
+    let result = effect_result<I, NoFailure>(key, request, { id => found_unit(lookup(id)) }, { id => performed_unit(perform(id)) })?
+    let _ = never_failed(move result)?
+}
+
+/// Like [[durable.Step.try_effect]], for an operation without a result.
+pub fn Step.try_effect_unit<I: std.Json, F: Failure>(
+    key: str,
+    request: EffectRequest<I>,
+    raise: (move F) -> () fails E,
+    lookup: str -> Found<(), F>,
+    perform: str -> Performed<(), F>,
+) needs { EffectSteps, Step } fails { EffectError, WorkflowCancelled, Stopped, E } {
+    let result = effect_result<I, F>(key, request, { id => found_unit(lookup(id)) }, { id => performed_unit(perform(id)) })?
+    let _ = raise_failure(key, raise, move result)?
+}
+
+priv fn found_text<T: std.Json, F>(move found: Found<T, F>) -> Found<str, F> {
+    match move found {
+        .Settled(value) => .Settled(encode_value(value)),
+        .Failed(failure) => .Failed(move failure),
+        .NotFound => .NotFound,
+        .Unknown => .Unknown,
     }
-    if e.outcome is .Some(outcome) { .Ended(outcome.clone()) } else { .Pending }
 }
 
-pub enum Settling {
-    First
-    /// The effect has an equal outcome, or both are failures.
-    Repeated
-    Conflicting
-}
-
-/// Keeps the first outcome, and reports each different one once.
-pub fn EffectRecord.settle(mut e: EffectRecord, outcome: str, now: u64) -> Settling {
-    let .Some(first) = e.outcome.clone() else {
-        e.outcome = .Some(outcome.clone())
-        return .First
+priv fn performed_text<T: std.Json, F>(move performed: Performed<T, F>) -> Performed<str, F> {
+    match move performed {
+        .Settled(value) => .Settled(encode_value(value)),
+        .Failed(failure) => .Failed(move failure),
+        .Unknown => .Unknown,
     }
-    let both_failed = !failed_as(first, "ok") && !failed_as(outcome, "ok")
-    if both_failed || is_same_outcome(first, outcome) {
-        return .Repeated
+}
+
+priv fn found_unit<F>(move found: Found<(), F>) -> Found<str, F> {
+    match move found {
+        .Settled(_) => .Settled(UNDEFINED),
+        .Failed(failure) => .Failed(move failure),
+        .NotFound => .NotFound,
+        .Unknown => .Unknown,
     }
-    for c in e.conflicts {
-        if is_same_outcome(c.outcome, outcome) {
-            return .Conflicting
-        }
+}
+
+priv fn performed_unit<F>(move performed: Performed<(), F>) -> Performed<str, F> {
+    match move performed {
+        .Settled(_) => .Settled(UNDEFINED),
+        .Failed(failure) => .Failed(move failure),
+        .Unknown => .Unknown,
     }
-    e.conflicts.push(EffectConflict { outcome: outcome.clone(), reported_at: now })
-    .Conflicting
 }
 
-/// Whether two outcomes have equal values. The text can differ, because a `Map` keeps
-/// its keys in the order in which they were added.
-priv fn is_same_outcome(a: str, b: str) -> bool {
-    a == b || comparable_outcome(a) == comparable_outcome(b)
+/// What is wrong with the request, in the words of TypeScript.
+priv fn invalid_effect(request: StoredRequest, max_attempts: Option<u64>) -> Option<str> {
+    if request.effect_id.is_empty() { return .Some("effectId must be a non-empty string") }
+    if request.operation.is_empty() { return .Some("operation must be a non-empty string") }
+    let is_tag = request.input.starts_with("{\"$$type\":") && !request.input.starts_with("{\"$$type\":\"object\"")
+    if is_tag || !request.input.starts_with("{") { return .Some("input must be a plain object") }
+    if max_attempts is .Some(0) { return .Some("maxAttempts must be a positive integer") }
+    .None
 }
 
-priv fn comparable_outcome(outcome: str) -> str {
-    let (name, value) = split_record(outcome)
-    "$name:${canonical_json(value) ?? value}"
-}
-
-/// Stands for the outcome of an attempt that says nothing for certain. It is never
-/// recorded.
-priv const UNKNOWN: str = "?"
-
-pub fn unknown_outcome() -> str { UNKNOWN }
-
-/// `id` and one more part. Text is added as it is, and other values as JSON.
-pub fn with_id_part<T: std.Json>(id: str, part: T) -> str {
-    let json = std.json.encode(part)
-    let text = if json.starts_with("\"") { std.json.decode<str>(json) ?? json } else { json }
-    "$id$text"
-}
-
-/// What to do about an effect in this delivery.
-priv enum Stage {
-    /// The step has this record.
-    Replayed(str)
-    /// The outcome is known, but not recorded for the step.
-    Known(str)
-    Look
-    Perform
-}
-
-/// A step that has reached its effect.
-pub struct ReachedEffect {
-    priv effect_id: str
-    priv step: Option<OpenStep> = .None
-    priv stage: Stage
-}
-
-/// Begins the step, and asks what is known about the effect. Ends the delivery if
-/// the next attempt isn't due.
-pub fn reach_effect(call: str, effect_id: str, operation: str, input: str) -> ReachedEffect needs { Step, Effects } fails { Stopped } {
-    // The ID is part of the request. A deploy that changes it would otherwise make
-    // an unfinished payment again under another ID.
-    let step = match Step.begin("effect", "$call as $effect_id")? {
-        .Settled(record) => return ReachedEffect { effect_id: effect_id.clone(), stage: .Replayed(record.clone()) },
+priv fn effect_result<I: std.Json, F: Failure>(
+    key: str,
+    request: EffectRequest<I>,
+    lookup: str -> Found<str, F>,
+    perform: str -> Performed<str, F>,
+) -> Result<str, F> needs { EffectSteps, Step } fails { EffectError, WorkflowCancelled, Stopped } {
+    let step = match Step.begin("effect", key)? {
+        .Recorded(.Error { error, .. }) => return .Err(effect_failure<F>(key, error)?),
+        .Recorded(response) => {
+            recorded_ok(key, response)?
+            return .Ok(if response is .Result(value) { value.clone() } else { "" })
+        },
         .Open(step) => step.clone(),
     }
-    // While it waits for the next attempt, it only looks whether another execution
-    // has settled the effect. Otherwise a call can follow, which takes time.
-    if step.is_due() {
-        Step.before_call(step)?
+    let stored = StoredRequest {
+        effect_id: request.effect_id.clone(),
+        operation: request.operation.clone(),
+        input: encode_value(request.input),
     }
-    let begun = try { Effects.begin_effect(effect_id, operation, canonical_object(input) ?? input)? } catch {
-        Infrastructure { message } => {
-            Step.abort(message)?
-            fail Stopped.Waiting
-        },
+    if invalid_effect(stored, request.max_attempts) is .Some(why) {
+        fail settle_refusal(step, EffectError { code: .InvalidRequest, message: "step.effect \"$key\": $why" })?
     }
-    let stage: Stage = match begun {
-        .New => {
-            Step.note_begun(step)
-            .Perform
-        },
-        .Ended(outcome) => .Known(outcome.clone()),
-        .Mismatch => .Known(failed_record("RequestMismatch", RequestMismatch {
-            effect_id: effect_id.clone(),
-            message: "\"$effect_id\" is recorded for another operation than `$call`, or with other arguments",
-        })),
+    match expect_storage(try EffectSteps.begin(stored))? {
+        .Ended(outcome) => return settle_outcome<F>(step, outcome)?,
+        .Mismatch => fail settle_refusal(step, EffectError { code: .RequestMismatch, message: "Effect \"${stored.effect_id}\" was begun with a different operation or input" })?,
+        .New => (),
         .Pending => {
-            if !step.is_due() {
-                Step.suspend(step.wake_at)?
+            if recorded_deadline(step) is .Some(due) && Step.now() < due {
+                Step.suspend(.Some(due))?
             }
-            // The checker runs a delivery again for each answer.
-            if Step.has_begun(step) { .Perform } else { .Look }
+            before_call(step, stored.effect_id, request.max_attempts)?
+            match move lookup(stored.effect_id) {
+                .Settled(value) => return settle_effect<F>(step, stored, .Settled(value))?,
+                .Failed(failure) => return settle_effect<F>(step, stored, .Failed(failure.to_thrown().encode()))?,
+                .Unknown => return hold_effect(step, stored.effect_id, request.retry_in_ms, request.max_attempts)?,
+                .NotFound => (),
+            }
         },
     }
-    ReachedEffect { effect_id: effect_id.clone(), step: .Some(step), stage: move stage }
-}
-
-/// Whether to call the lookup.
-pub fn has_to_look(reached: ReachedEffect) -> bool { reached.stage is .Look }
-
-/// Whether to make the operation, after a lookup that answered `found`.
-pub fn has_to_perform(reached: ReachedEffect, found: str) -> bool {
-    match reached.stage {
-        .Perform => true,
-        .Look => failed_as(found, "NotMade"),
-        _ => false,
+    before_call(step, stored.effect_id, request.max_attempts)?
+    match move perform(stored.effect_id) {
+        .Settled(value) => settle_effect<F>(step, stored, .Settled(value))?,
+        .Failed(failure) => settle_effect<F>(step, stored, .Failed(failure.to_thrown().encode()))?,
+        .Unknown => hold_effect(step, stored.effect_id, request.retry_in_ms, request.max_attempts)?,
     }
 }
 
-/// How many attempts of the step are recorded.
-pub fn earlier_attempts(reached: ReachedEffect) -> u64 {
-    if reached.step is .Some(step) { step.attempt } else { 0 }
+priv fn before_call(step: OpenStep, effect_id: str, max_attempts: Option<u64>) needs { EffectSteps, Step } fails { Stopped } {
+    let write = Step.prepare(step, false, "")?
+    try { EffectSteps.before_call(write.lease, effect_id, max_attempts.is_some())? } catch {
+        LeaseLost {} => Step.wrote(.Some(.Lost))?,
+        Infrastructure { message } => Step.wrote(.Some(.Aborted(message)))?,
+    }
 }
 
-/// Records how the attempt ended, and returns the record of the step. Ends the
-/// delivery if the outcome isn't known and there are attempts left. An `attempts`
-/// of 0 is no limit.
-pub fn end_effect(reached: ReachedEffect, found: str, interval: u64, attempts: u64) -> str needs { Step, Effects } fails { Stopped } {
-    if reached.stage is .Replayed(record) {
-        return record.clone()
+/// The recorded failure of an effect step, or it raises the one of Durable.
+priv fn effect_failure<F: Failure>(key: str, error: str) -> F needs { Step } fails { EffectError, Stopped } {
+    let own: Option<EffectError> = Failure.from_thrown(Thrown.decode(error) ?? Thrown.new("", ""))
+    match move own {
+        .Some(failure) => fail move failure,
+        .None => recorded_failure<F>(key, error)?,
     }
-    let .Some(step) = reached.step else { return found.clone() }
-    let record = if reached.stage is .Known(outcome) {
-        outcome.clone()
-    } else if found == UNKNOWN {
-        if attempts == 0 || step.attempt + 1 < attempts {
-            watch_and_wait(reached.effect_id, step, interval)?
-        }
-        failed_record("OutcomeUnknown", OutcomeUnknown { effect_id: reached.effect_id.clone(), attempts: step.attempt + 1 })
-    } else {
-        try { Effects.settle_effect(reached.effect_id, found)? } catch {
-            Infrastructure { message } => {
-                Step.abort(message)?
-                fail Stopped.Waiting
-            },
-        }
-    }
-    Step.settle(step, record)?
-    record
 }
 
-/// Always ends the delivery.
-priv fn watch_and_wait(effect_id: str, step: OpenStep, interval: u64) needs { Step, Effects } fails { Stopped } {
-    try { Effects.watch_effect(effect_id, Step.event().execution_id, step.position)? } catch {
-        Infrastructure { message } => Step.abort(message)?,
+priv fn settle_effect<F: Failure>(step: OpenStep, request: StoredRequest, outcome: EffectOutcome) -> Result<str, F> needs { EffectSteps, Step } fails { EffectError, Stopped } {
+    let stands = expect_storage(try EffectSteps.settle(request, outcome))?
+    settle_outcome<F>(step, stands)?
+}
+
+/// Records the outcome of the effect for the step. A failure keeps its text, because it can
+/// have a stack from TypeScript.
+priv fn settle_outcome<F: Failure>(step: OpenStep, outcome: EffectOutcome) -> Result<str, F> needs { Step } fails { EffectError, Stopped } {
+    match outcome {
+        .Settled(value) => {
+            Step.settle(step, result_response(value))?
+            .Ok(value.clone())
+        },
+        .Failed(error) => {
+            Step.settle(step, error_response(error, .None, .None))?
+            .Err(effect_failure<F>(step.key, error)?)
+        },
     }
-    Step.hold(step, "", .After(interval))?
+}
+
+/// Ends an attempt that has no answer.
+priv fn hold_effect<F: Failure>(step: OpenStep, effect_id: str, retry_in_ms: u64, max_attempts: Option<u64>) -> Result<str, F> needs { EffectSteps, Step } fails { EffectError, Stopped } {
+    let attempts = step.attempt + 1
+    if max_attempts is .Some(most) && attempts >= most {
+        let counted = if attempts == 1 { "1 attempt" } else { "$attempts attempts" }
+        fail settle_refusal(step, EffectError { code: .OutcomeUnknown, message: "The outcome of effect \"$effect_id\" is still unknown after $counted" })?
+    }
+    expect_storage(try EffectSteps.watch(effect_id, Step.event().execution_id, step.key))?
+    let wake_at = Deadline.After(retry_in_ms).time(Step.now())
+    Step.hold(step, effect_wait_response(wake_at), .Some(wake_at))?
+    fail Stopped {}
 }

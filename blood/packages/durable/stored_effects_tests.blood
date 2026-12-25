@@ -1,0 +1,116 @@
+namespace durable
+
+// Effects in SQLite. examples/charge has the tests of the steps, and probes/interop
+// compares the rows with those of TypeScript.
+
+priv const REQUEST: StoredRequest = StoredRequest { effect_id: "e", operation: "charge", input: "{}" }
+
+priv fn effect_now(id: str) -> EffectRecord needs { Effects } fails { Infrastructure } {
+    Effects.read(id)? ?? fail Infrastructure { message: "no effect" }
+}
+
+/// Triggers an execution, and leaves its step `pay` to wait for the effect.
+priv fn waiting_for(effect_id: str, execution_id: str) needs { Executions, Leases, Heap, EffectSteps } fails { Infrastructure, TriggerError, LeaseLost } {
+    let _ = Executions.trigger(Trigger { workflow_id: "pay", execution_id: .Some(execution_id.clone()) })?
+    let lease = Leases.claim_due(ClaimRequest { lease_ms: 1_000 })?.deliveries[0].lease.clone()
+    EffectSteps.watch(effect_id, execution_id, "pay")?
+    let _ = Heap.write_step(lease, StepRecord { key: "pay", kind: .Some("effect"), attempt: 0, done: false, response: effect_wait_response(60_000) }, 1)?
+    Leases.acknowledge(lease, .Suspended(.None))?
+}
+
+priv fn due_ids() -> Vec<str> needs { Leases } fails { Infrastructure } {
+    [d.lease.execution_id.clone() for d in Leases.claim_due(ClaimRequest { limit: 9, lease_ms: 1_000 })?.deliveries]
+}
+
+test "an effect is pending until it is settled, and then keeps its outcome" {
+    provide { durable_sqlite.Memory, TestWorker } {
+        assert EffectSteps.begin(REQUEST)? is .New
+        assert EffectSteps.begin(REQUEST)? is .Pending
+        assert effect_now("e")? == EffectRecord { request: REQUEST, outcome: .None, conflicts: [] }
+        assert EffectSteps.settle(REQUEST, .Settled("1"))? == EffectOutcome.Settled("1")
+        assert EffectSteps.begin(REQUEST)? is .Ended(.Settled("1"))
+        assert EffectSteps.settle(REQUEST, .Settled("1"))? == EffectOutcome.Settled("1")
+        assert effect_now("e")?.conflicts.is_empty()
+        assert Effects.read("other")?.is_none()
+    }
+}
+
+test "another operation or input is a mismatch, and changes nothing" {
+    provide { durable_sqlite.Memory, TestWorker } {
+        let _ = EffectSteps.begin(REQUEST)?
+        assert EffectSteps.begin(StoredRequest { operation: "refund", ..REQUEST })? is .Mismatch
+        assert EffectSteps.begin(StoredRequest { input: "{\"n\":2}", ..REQUEST })? is .Mismatch
+        assert EffectSteps.begin(REQUEST)? is .Pending
+        let refused = try EffectSteps.settle(StoredRequest { operation: "refund", ..REQUEST }, .Settled("1"))
+        assert refused.is_err()
+        assert effect_now("e")?.outcome.is_none()
+    }
+}
+
+test "the first outcome stays, and each other one is reported once" {
+    provide { durable_sqlite.Memory, TestWorker } {
+        let _ = EffectSteps.begin(REQUEST)?
+        let first: EffectOutcome = .Settled("1")
+        let _ = EffectSteps.settle(REQUEST, first)?
+        Clock.Control.set(7)
+        assert EffectSteps.settle(REQUEST, .Settled("2"))? == first
+        assert EffectSteps.settle(REQUEST, .Settled("2"))? == first
+        assert EffectSteps.settle(REQUEST, .Failed("{}"))? == first
+        assert effect_now("e")? == EffectRecord {
+            request: REQUEST,
+            outcome: .Some(first.clone()),
+            conflicts: [
+                EffectConflict { outcome: first.clone(), conflicting: .Settled("2"), reported_at: 7 },
+                EffectConflict { outcome: first.clone(), conflicting: .Failed("{}"), reported_at: 7 },
+            ],
+        }
+    }
+}
+
+test "a second failure doesn't conflict with the first one" {
+    provide { durable_sqlite.Memory, TestWorker } {
+        let _ = EffectSteps.begin(REQUEST)?
+        let first: EffectOutcome = .Failed("{\"code\":1}")
+        let _ = EffectSteps.settle(REQUEST, first)?
+        assert EffectSteps.settle(REQUEST, .Failed("{\"code\":2}"))? == first
+        assert effect_now("e")?.conflicts.is_empty()
+        assert EffectSteps.settle(REQUEST, .Settled("1"))? == first
+        assert effect_now("e")?.conflicts.len() == 1
+    }
+}
+
+test "a settlement wakes the executions that watch the effect, and a late watch wakes at once" {
+    provide { durable_sqlite.Memory, TestWorker } {
+        let other = StoredRequest { effect_id: "other", ..REQUEST }
+        let _ = EffectSteps.begin(REQUEST)?
+        let _ = EffectSteps.begin(other)?
+        waiting_for("e", "a")?
+        waiting_for("e", "b")?
+        waiting_for("other", "c")?
+        assert due_ids()?.is_empty()
+        let _ = EffectSteps.settle(REQUEST, .Settled("1"))?
+        assert due_ids()? == ["a", "b"]
+        waiting_for("e", "d")?
+        assert due_ids()? == ["d"]
+    }
+}
+
+test "an effect that was never begun can't be settled or watched" {
+    provide { durable_sqlite.Memory, TestWorker } {
+        let settled = try EffectSteps.settle(REQUEST, .Settled("1"))
+        let watched = try EffectSteps.watch("e", "a", "pay")
+        assert settled.is_err() && watched.is_err()
+    }
+}
+
+test "a worker that lost its lease makes no call" {
+    provide { durable_sqlite.Memory, TestWorker } {
+        let _ = Executions.trigger(Trigger { workflow_id: "pay", execution_id: .Some("x") })?
+        let lease = Leases.claim_due(ClaimRequest { lease_ms: 1_000 })?.deliveries[0].lease.clone()
+        EffectSteps.before_call(lease, "e", false)?
+        Clock.Control.advance(1_000)
+        let _ = Leases.claim_due(ClaimRequest { lease_ms: 1_000 })?
+        let refused = try { EffectSteps.before_call(lease, "e", false)?; false } catch { LeaseLost {} => true, _ => ? }
+        assert refused
+    }
+}

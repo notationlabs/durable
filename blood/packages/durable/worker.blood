@@ -6,6 +6,7 @@ pub bundle Worker = {
     Clock.System,
     Stored,
     StoreSteps.Stored,
+    EffectSteps.Stored,
     Step.Live,
     Step.HandsOver,
     Log.Live,
@@ -14,7 +15,7 @@ pub bundle Worker = {
 
 /// What a program needs besides a database to start and observe executions, and to use the
 /// stores of the workflows.
-pub bundle Client = { Clock.System, Stored, Stores.Stored }
+pub bundle Client = { Clock.System, Stored, Stores.Stored, Effects.Stored }
 
 /// `Worker` for tests. It has a clock that `Clock.Control` moves, and works together with
 /// `durable_sqlite.Memory` and `dispatch_due`. A workflow that logs also needs a layer for
@@ -26,7 +27,9 @@ pub bundle TestWorker = {
     Clock.Manual,
     Stored,
     Stores.Stored,
+    Effects.Stored,
     StoreSteps.Stored,
+    EffectSteps.Stored,
     Step.Live,
     Router.Empty,
 }

@@ -143,7 +143,7 @@ pub struct WorkflowAttrs {
 }
 
 /// The services of Durable that a workflow can't use, because their calls aren't recorded.
-priv const OUTSIDE_SERVICES: [str; 5] = ["durable.Clock", "durable.Executions", "durable.Heap", "durable.Leases", "durable.Stores"]
+priv const OUTSIDE_SERVICES: [str; 6] = ["durable.Clock", "durable.Effects", "durable.Executions", "durable.Heap", "durable.Leases", "durable.Stores"]
 
 pub fn derive_workflow(s: std.meta.Schema) -> std.meta.DerivePlan {
     try { workflow_items(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }

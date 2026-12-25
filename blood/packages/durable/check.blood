@@ -19,6 +19,11 @@ pub struct Outcome {
     /// Whether a repeated idempotent call has this outcome again. A failure that
     /// is retried can turn into something else.
     pub is_final: bool = true
+    /// How many times the call takes effect with this outcome, unless it failed.
+    pub times: u64 = 1
+    /// The worker loses its lease before the call, and makes it after another worker has
+    /// the execution.
+    pub overtakes: bool = false
 }
 
 pub fn unit_outcomes() -> Vec<Outcome> { [Outcome { name: "ok" }] }
@@ -48,6 +53,9 @@ pub struct Question {
     /// Asks what has happened in the meantime. It isn't a call, so it doesn't count as an
     /// effect, and an outcome without a name isn't told in the story.
     pub looks: bool = false
+    /// For each outcome, the state outside the steps that stays if the worker dies then. A
+    /// question without it leaves what the last record left.
+    pub leaves: Vec<World> = []
 }
 
 /// What the checker has chosen for a call of the block that is running.
@@ -291,11 +299,11 @@ pub struct Path {
     pub world: World = World {}
 }
 
-/// How many times `op` has succeeded outside.
+/// How many times `op` has taken effect outside.
 pub fn count(path: Path, op: str) -> u64 {
     let n: u64 = 0
     for e in path.effects {
-        if !e.outcome.failed && (e.call == op || e.call.starts_with("$op ")) { n += 1 }
+        if !e.outcome.failed && (e.call == op || e.call.starts_with("$op ")) { n += e.outcome.times }
     }
     n
 }
@@ -306,6 +314,8 @@ pub struct CheckOptions {
     /// Whether to cancel the execution as well, before each step of each path. A
     /// rule about the end of an execution then has to look at `End.Cancelled` too.
     pub cancels: bool = true
+    /// Whether a worker can lose its lease and still make the operation of an effect.
+    pub overtakes: bool = true
     /// The longest path to try, in calls, waits and crashes.
     pub max_calls: u64 = 100
     pub max_points: u64 = 100_000
@@ -353,6 +363,8 @@ priv struct Point {
     priv upgraded: bool = false
     /// See `Worlds.take_wake`.
     priv is_woken: bool = false
+    /// What stays outside the steps if the worker dies in the block that is running.
+    priv left: Option<World> = .None
 }
 
 /// The parts of a point that decide what can follow, and what a rule can see.
@@ -424,6 +436,7 @@ priv fn Point.next_delivery(p: Point) -> Point {
     out.answers = []
     out.in_block = []
     out.is_woken = false
+    out.left = .None
     out
 }
 
@@ -473,7 +486,12 @@ priv fn Point.after_call(p: Point, q: Question) -> Vec<Point> {
         next.unrecorded = next.unrecorded.filter { e => e.call != q.call }
         next.in_block.push(effect)
         next.answers.push(Answer { call: q.call.clone(), index: i })
-        next.path.story.push("${q.call} -> ${q.outcomes[i].name}")
+        if q.outcomes[i].overtakes {
+            next.path.story.push("the worker loses its lease before ${q.call}")
+        } else {
+            next.path.story.push("${q.call} -> ${q.outcomes[i].name}")
+        }
+        next.left = q.leaves.get_cloned(i)
         out.push(next)
     }
     out
@@ -494,6 +512,9 @@ priv fn Point.after_look(p: Point, q: Question) -> Vec<Point> {
 priv fn Point.died(p: Point) -> Point {
     let out = p.next_delivery()
     for e in p.in_block { out.unrecorded.push(e.clone()) }
+    if p.left is .Some(world) { out.path.world = world.clone() }
+    let is_overtaken = p.in_block.any({ e => e.outcome.overtakes })
+    if is_overtaken { return out }
     out.crashes += 1
     let last = out.path.story.len() - 1
     out.path.story[last] = "${out.path.story[last]}, then the worker dies"
@@ -588,6 +609,10 @@ priv fn walk<R>(
         }
         if seen.asked is .Some(question) {
             for next in after.after_call(question) {
+                if !next.in_block.is_empty() && next.in_block[next.in_block.len() - 1].outcome.overtakes {
+                    if options.overtakes { frontier.add_both(next.died()) }
+                    continue
+                }
                 frontier.add(next)
                 if !question.looks && next.crashes < options.crashes { frontier.add_both(next.died()) }
             }
@@ -613,9 +638,10 @@ priv fn walk<R>(
     if frontier.is_bounded { .Bounded { points } } else { .Proved { points } }
 }
 
-/// Whether a step waits for something else than time.
+/// Whether a step waits for something else than time. A wake of an effect comes from another
+/// execution, and only brings the next lookup forward.
 priv fn waits_outside(state: Lasting) -> bool {
-    state.records.any({ r => !r.done && (Response.parse(r.response) ?? .Other("")) is .Wait(_) })
+    state.records.any({ r => !r.done && r.kind != .Some("effect") && (Response.parse(r.response) ?? .Other("")) is .Wait(_) })
 }
 
 /// A mistake that no workflow may make.
