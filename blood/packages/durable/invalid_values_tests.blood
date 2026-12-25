@@ -243,3 +243,8 @@ test "a workflow that raises the cancellation itself is cancelled only if somebo
         assert outcome_now("not")?.contains("Execution was cancelled: own")
     }
 }
+
+test "a delay that TypeScript recorded without a time is over" {
+    assert Response.parse("{\"type\":\"step-delay\",\"wakeAt\":null}")? is .Delay { wake_at, passed } && wake_at == 0 && !passed
+    assert Response.parse("{\"type\":\"step-delay\",\"wakeAt\":12.5}")? is .Delay { wake_at, .. } && wake_at == 13
+}
