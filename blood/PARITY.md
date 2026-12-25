@@ -1,6 +1,6 @@
 # Parity with TypeScript
 
-Only the parts under "What is rebuilt" in [PLAN.md](PLAN.md#what-is-rebuilt) work now, which includes the sections on steps, effects, stores, children and cancellation. The other sections describe the design before the steps had keys.
+Only the parts under "What is rebuilt" in [PLAN.md](PLAN.md#what-is-rebuilt) work now, which includes the sections on steps, effects, stores, children, cancellation, the runtime and HTTP. The sections on branches and conformance describe the design before the steps had keys.
 
 ## Steps
 
@@ -122,7 +122,7 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 | `retain` with `default` and `workflows` | `DispatcherOptions.retain`, a `durable.Retention` | Works |
 | `pruneExecutionStores` | `prune_own_stores` | Works |
 | `pruneInterval` | `DispatcherOptions.prune_ms` | Works |
-| `runtime.prune({ limit })` | `durable.Pruning.prune(retain, limit)` | Works. It prunes each execution in one write, so there is no `cleaned` |
+| `runtime.prune({ limit })` | `durable.Pruning.prune(retain, limit)` | Works. `cleaned` counts the tombstones that a TypeScript process left unfinished |
 | The pruned view from `poll`, `wait`, `cancel` | The failure `durable.ExecutionPruned`, with the tombstone | Works |
 | `ExecutionPrunedError` | `durable.ExecutionPruned` | Works |
 | `list({ status: "pruned" })` | `durable.Executions.list_pruned(..)` | Works |
@@ -164,12 +164,12 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 | TypeScript | Blood | Status |
 |---|---|---|
 | `createRoutes` | `durable_http.serve`, or the layer `durable_http.Routes` | Works, over any layer for `durable.Executions` |
-| `/trigger`, `/poll`, `/wait`, `/list`, `/cancel`, `/clear-divergence` | The same routes, bodies and codes | Works, also between the languages |
+| `/trigger`, `/poll`, `/wait`, `/list`, `/cancel`, `/clear-divergence` | The same routes, bodies and codes | Works, also between the languages. The probe compares about 140 requests with both servers |
 | `/events` (deprecated) | The same route | Works for ended executions. Answers `503` for an active one |
 | `createMiddleware` | A layer that wraps `durable_http.Trigger` | Works |
 | `observationMiddleware` | A layer for `durable_http.Observation` | Works, and the compiler asks for one |
 | `invoker` option, to end waits early | None | Missing. A wait ends within `poll_interval` |
-| `createHttpSdkFactory` | `durable_http.Client` | Works, with JSON params and a text workflow ID |
+| `createHttpSdkFactory` | `durable_http.Client` | Works, with params as a record and a text workflow ID |
 | `waitForResult` | `Client.wait_for_result<T>` | Works |
 | Helpers that take `ExecutionObserver` or `ExecutionControl` | Functions that need `durable.Executions`, with the layer `durable_http.Remote` | Works. The failures of a request become `Infrastructure` |
 | `HttpRouteError`, `ExecutionAdmissionError`, `ExecutionListRequestError` | `RequestError`, `durable.TriggerError`, `durable.ListRequestError` | Works |
