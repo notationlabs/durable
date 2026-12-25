@@ -1,0 +1,120 @@
+namespace interop.state
+
+// The same workflows and stores as in state.ts.
+
+@derive(Eq, std.Json)
+struct Desk {
+    label: str
+    approved: bool
+    by: Option<str>
+    inbox: Vec<str>
+    @std.Json(rename: "openedAt")
+    opened_at: durable.Date
+    totals: durable.Entries<str, durable.BigInt>
+    seen: durable.Values<str>
+}
+
+impl durable.Store for Desk {
+    fn store_name() -> str { "desk" }
+    fn initial(id: str) -> Desk {
+        Desk {
+            label: "desk $id",
+            approved: false,
+            by: .None,
+            inbox: [],
+            opened_at: durable.Date { ms: 951_782_400_123 },
+            totals: durable.Entries { entries: [] },
+            seen: durable.Values { values: [] },
+        }
+    }
+}
+
+@derive(Eq, durable.Failure)
+@durable.Failure(name: "OverdrawnError")
+struct Overdrawn {
+    message: str = "Not enough money"
+    by: u64
+}
+
+/// What code outside the workflows does to a store.
+fn change_store(what: str, id: str, arg: str) needs { durable.Stores } fails { durable.Infrastructure } {
+    let desk = durable.Stores.store<Desk>(id)
+    match what {
+        "approve" => desk.update { mut d =>
+            d.approved = true
+            d.by = .Some(arg.clone())
+        }?,
+        "push" => desk.update { mut d => d.inbox.push(arg.clone()) }?,
+        _ => durable.Stores.delete<Desk>(id)?,
+    }
+}
+
+fn shift(mut d: Desk) -> Option<str> { (try d.inbox.remove(0)).ok() }
+
+@derive(durable.Workflow)
+fn tour(_p: ()) -> str needs { durable.Step, durable.StoreSteps } fails { durable.StoreChanged, durable.WorkflowCancelled, durable.Stopped } {
+    let desk = durable.Step.own_store<Desk>()
+    let first = desk.get("first")?
+    desk.update("fill") { mut d =>
+        d.inbox.push("a")
+        d.inbox.push("é\"")
+        d.totals.entries.push(("paper", durable.BigInt { value: 9_007_199_254_740_993 }))
+        d.seen.values.push("x")
+        d.opened_at = durable.Date { ms: 0 }
+    }?
+    let lost = try { let _ = desk.update_from("lost", first) { mut d => d.inbox.push("lost") }?; true } catch { durable.StoreChanged { .. } => false, _ => ? }
+    let second = desk.get("second")?
+    let third = desk.update_from("third", second) { mut d => d.inbox.push("b") }?
+    let after = desk.update_and_get("same") { mut _d => {} }?
+    let by = try { let _ = desk.try_update("refused", Overdrawn.raise) { mut d =>
+        d.inbox.clear()
+        .Err(Overdrawn { by: 7 })
+    }?; 0 } catch { Overdrawn { by, .. } => by, _ => ? }
+    let picked = desk.select("picked") { d => d.inbox.len() }?
+    let kept = try { desk.delete_from("keep", second)?; true } catch { durable.StoreChanged { .. } => false, _ => ? }
+    let last = desk.get("last")?
+    desk.delete_from("delete", last)?
+    let made = durable.Step.store<Desk>("shared").update_and_get("make") { mut d => d.approved = true }?
+    let again = desk.get("again")?
+    "$lost ${third.version} ${after.previous_version} ${after.version} $by $picked $kept ${last.version} true ${made.version} ${again.version} ${again.state.label} ${again.state.inbox.len()}"
+}
+
+@derive(durable.Workflow)
+fn approval(_p: ()) -> str needs { durable.Step, durable.StoreSteps, interop.World } fails { durable.WorkflowCancelled, durable.Stopped } {
+    let desk = durable.Step.store<Desk>("7")
+    desk.when("approved") { d => d.approved }?
+    let by = desk.when_some("by") { d => d.by.clone() }?
+    durable.Step.run_unit("tell") { let _ = interop.World.call("tell $by") }?
+    by
+}
+
+@derive(durable.Workflow)
+fn timed(deadline: u64) -> str needs { durable.Step, durable.StoreSteps } fails { durable.WorkflowCancelled, durable.Stopped } {
+    let seen = durable.Step.store<Desk>("7").when_some_by("seen", .At(deadline)) { d => d.inbox.get_cloned(1) }?
+    durable.Step.delay("pause", 10)?
+    seen ?? "late"
+}
+
+@derive(durable.Workflow)
+fn takes(_p: ()) -> str needs { durable.Step, durable.StoreSteps } fails { durable.WorkflowCancelled, durable.Stopped } {
+    let desk = durable.Step.store<Desk>("7")
+    let got = ""
+    for i in 0..2 { got.push(desk.take("take-$i") { mut d => shift(mut d) }?) }
+    got
+}
+
+@derive(durable.Workflow)
+fn cancelled(_p: ()) needs { durable.Step, durable.StoreSteps } fails { durable.WorkflowCancelled, durable.Stopped } {
+    let desk = durable.Step.store<Desk>("7")
+    try {
+        desk.update("open") { mut d => d.inbox.push("open") }?
+        desk.when("approved") { d => d.approved }?
+        let _ = desk.take("take") { mut d => d.inbox.get_cloned(1) }?
+    } catch {
+        durable.WorkflowCancelled { reason, source } => {
+            desk.update("close") { mut d => d.by = .Some("nobody") }?
+            fail durable.WorkflowCancelled { reason, source }
+        },
+        _ => ?,
+    }
+}
