@@ -1,8 +1,0 @@
-Package {
-    name: "wasm_probe"
-    deps: [Dep { name: "durable", caps: [.Clock] }, Dep { name: "contact", caps: [.Clock] }]
-    ffi: Ffi {
-        symbols: ["host_upsert", "play"]
-        common: Link { ld_flags: ["--allow-undefined"] }
-    }
-}

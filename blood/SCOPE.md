@@ -274,12 +274,13 @@ Code that does not compile cannot be a test in Blood. `bun docs/check.ts refused
 - Executions are pruned after their retention period, by several processes at once, and stay as long as another execution needs them.
 - The runtime passes the conformance suites on a file and in memory, and the suites find planted mistakes.
 - A workflow can change between a TypeScript worker and a Blood worker at each step. `probes/interop` compares the records.
+- The same works on Cloudflare in `workerd`, with the TypeScript dispatcher and Blood as WebAssembly. `probes/cloudflare` tests it.
 
 **Not tested:** any storage except SQLite.
 
 ## Plan
 
-[PLAN.md](PLAN.md) lists the areas of work and what each one found. [PARITY.md](PARITY.md) compares each part with TypeScript. A runtime for Cloudflare is left.
+[PLAN.md](PLAN.md) lists the areas of work and what each one found. [PARITY.md](PARITY.md) compares each part with TypeScript. A native program that keeps its state on Cloudflare is left.
 
 ## Open questions
 

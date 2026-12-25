@@ -28,9 +28,9 @@ import {
 } from "../../../packages/sdk/src/index";
 import { createSqliteDb } from "../../../packages/sqlite-runtime/src/bun";
 import { SqliteRuntime } from "../../../packages/sqlite-runtime/src/index";
+import { binary, bloodRouter, only } from "./side";
 import { branchScenes, branchWorkflows } from "./state_branches";
 
-const [binary, only] = process.argv.slice(2);
 const quiet = { info() {}, warn() {}, debug() {}, error: () => {} } as any;
 type Language = "ts" | "blood";
 const START = 1_700_000_000_000;
@@ -308,6 +308,9 @@ const router = createWorkflowRouter({
   }),
 } as any);
 
+// The rows depend on which branch is first at a store, so only one runs at a time.
+const wasm = bloodRouter?.({ call, change: () => "" }, 1);
+
 function blood(...args: string[]) {
   const done = spawnSync(binary!, args, { encoding: "utf8" });
   if (done.status !== 0) throw new Error(`blood ${args.join(" ")}: status ${done.status} ${done.stderr}`);
@@ -326,7 +329,7 @@ async function withTypescript<T>(path: string, now: number, body: (runtime: any)
 type Start = { workflowId: string; id: string; params?: Record<string, unknown> };
 
 async function trigger(language: Language, path: string, start: Start, now = START) {
-  if (language === "blood") return blood("trigger", path, String(now), start.workflowId, start.id, start.params ? JSON.stringify(start.params) : '{"$type":"undefined"}');
+  if (language === "blood" && binary) return blood("trigger", path, String(now), start.workflowId, start.id, start.params ? JSON.stringify(start.params) : '{"$type":"undefined"}');
   await withTypescript(path, now, (runtime) =>
     createLocalSdk<any>(runtime as Runtime).trigger({ workflowId: start.workflowId, params: start.params, executionId: start.id } as any)
   );
@@ -372,21 +375,21 @@ type Happening =
   | { cancelsLate: true }
   /** The worker takes the lease and dies, and the lease has to expire. */
   | { dies: true }
-  /** Like `dies`, after the step has changed its own tables. Blood has one write for both. */
+  /** Like `dies`, after the step has changed its own tables. The native Blood has one write for both. */
   | { losesRecord: true }
   /** The worker comes this much later. */
   | { passes: number };
 
 async function happen(language: Language, path: string, now: number, what: Happening) {
   if ("store" in what) {
-    if (language === "blood") return blood("store", path, String(now), what.store, what.id, what.arg ?? "");
+    if (language === "blood" && binary) return blood("store", path, String(now), what.store, what.id, what.arg ?? "");
     return withTypescript(path, now, (runtime) => outside[what.store]!(runtime, what.id, what.arg ?? ""));
   }
   if ("starts" in what) return trigger(language, path, what.starts, now);
   if ("prunes" in what || "prunesHalf" in what) {
     const { completed, failed, cancelled, pruneExecutionStores } = what;
     const workflowId = "prunes" in what ? what.prunes : what.prunesHalf;
-    if (language === "blood" && "prunes" in what) {
+    if (language === "blood" && binary && "prunes" in what) {
       const periods = [completed, failed, cancelled].map((period) => String(period ?? "-"));
       return blood("prune", path, String(now), workflowId, ...periods, String(pruneExecutionStores ?? false));
     }
@@ -403,23 +406,23 @@ async function happen(language: Language, path: string, now: number, what: Happe
     );
   }
   if ("looksAt" in what) {
-    if (language === "blood") return blood("look", path, callsPath, String(now), what.looksAt, what.workflowId);
+    if (language === "blood" && binary) return blood("look", path, callsPath, String(now), what.looksAt, what.workflowId);
     return withTypescript(path, now, async (runtime) => void call(await whatIsLeft(runtime, what.looksAt, what.workflowId)));
   }
   if ("begins" in what) {
-    if (language === "blood") return blood("begin", path, String(now), what.begins, String(what.amount));
+    if (language === "blood" && binary) return blood("begin", path, String(now), what.begins, String(what.amount));
     return withTypescript(path, now, (runtime) =>
       runtime.effects.begin({ effectId: `pay-${what.begins}`, operation: PAY, input: { amount: what.amount }, executionId: "x", stepKey: "pay" })
     );
   }
   if ("settles" in what) {
-    if (language === "blood") return blood("settle", path, String(now), what.settles, what.paid);
+    if (language === "blood" && binary) return blood("settle", path, String(now), what.settles, what.paid);
     return withTypescript(path, now, (runtime) =>
       runtime.effects.settle({ effectId: `pay-${what.settles}`, operation: PAY, status: "settled", result: receipt(what.paid) })
     );
   }
   if ("cancel" in what) {
-    if (language === "blood") return blood("cancel", path, String(now), what.cancel, String(what.force ?? false));
+    if (language === "blood" && binary) return blood("cancel", path, String(now), what.cancel, String(what.force ?? false));
     return withTypescript(path, now, (runtime) => runtime.executions.cancel({ executionId: what.cancel, reason: "stop", force: what.force }));
   }
 }
@@ -428,7 +431,7 @@ async function deliver(language: Language, path: string, now: number, id: string
   const how = happenings.some((what) => "dies" in what) ? "dies" : happenings.some((what) => "losesRecord" in what) ? "losesRecord" : "runs";
   const child = happenings.flatMap((what) => ("startsAndDies" in what ? [what.startsAndDies] : []))[0];
   const late = happenings.flatMap((what) => ("cancelsLate" in what ? [what] : []))[0];
-  if (language === "blood") {
+  if (language === "blood" && binary) {
     if (child) return blood("start", path, callsPath, String(now), id, child.stepKey, child.workflowId, child.how);
     if (late) return blood("late", path, callsPath, String(now), id);
     return blood(how === "runs" ? "deliver" : "claim", path, callsPath, String(now), id, String(whole));
@@ -448,7 +451,8 @@ async function deliver(language: Language, path: string, now: number, id: string
         throw new Error("the worker died");
       };
     }
-    const runner = new WorkflowRunner(runtime as Runtime, { router: router as any, logger: quiet });
+    const workflows = language === "blood" ? wasm : router;
+    const runner = new WorkflowRunner(runtime as Runtime, { router: workflows as any, logger: quiet });
     try {
       const outcome = await runner.run({ workflowId, executionId, params, context }, {
         lease,
@@ -928,7 +932,12 @@ async function shareFile(count: number) {
   if (!ok) console.log([...new Set(results)].join("\n"));
 }
 
-for (const scene of [...scenes, ...branchScenes(START)]) await compareAll(scene);
-await shareFile(100);
-console.log(`${runs} runs compared, ${failures} different`);
-process.exit(failures === 0 ? 0 : 1);
+/** Makes all comparisons, and returns how many of them are different. */
+export async function main(): Promise<number> {
+  for (const scene of [...scenes, ...branchScenes(START)]) await compareAll(scene);
+  if (binary) await shareFile(100);
+  console.log(`${runs} runs compared, ${failures} different`);
+  return failures;
+}
+
+if (import.meta.main) process.exit((await main()) === 0 ? 0 : 1);

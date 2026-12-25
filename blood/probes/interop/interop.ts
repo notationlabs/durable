@@ -24,8 +24,8 @@ import {
 } from "../../../packages/sdk/src/index";
 import { createSqliteDb } from "../../../packages/sqlite-runtime/src/bun";
 import { SqliteRuntime } from "../../../packages/sqlite-runtime/src/index";
+import { binary, bloodRouter, only } from "./side";
 
-const [binary, only] = process.argv.slice(2);
 const quiet = { info() {}, warn() {}, debug() {}, error: console.error } as any;
 type Language = "ts" | "blood";
 const START = 1_700_000_000_000;
@@ -412,6 +412,8 @@ const router = createWorkflowRouter({
   }),
 } as any);
 
+const wasm = bloodRouter?.({ call, change: () => (existsSync(`${callsPath}.change`) ? readFileSync(`${callsPath}.change`, "utf8") : "") }, 6);
+
 function blood(...args: string[]) {
   const done = spawnSync(binary!, args, { encoding: "utf8" });
   if (done.status !== 0) throw new Error(`blood ${args.join(" ")}: status ${done.status} ${done.stderr}`);
@@ -428,7 +430,7 @@ async function withTypescript<T>(path: string, now: number, body: (runtime: Sqli
 }
 
 async function trigger(language: Language, path: string, workflowId: string) {
-  if (language === "blood") return blood("trigger", path, String(START), workflowId, "x");
+  if (language === "blood" && binary) return blood("trigger", path, String(START), workflowId, "x");
   const params = workflowId === "placeOrder" ? { customerId: "c-1", itemCount: 2, gift: null } : undefined;
   const context = workflowId === "placeOrder" ? { trace: "t-1" } : undefined;
   await withTypescript(path, START, async (runtime) => {
@@ -437,23 +439,23 @@ async function trigger(language: Language, path: string, workflowId: string) {
 }
 
 async function cancel(language: Language, path: string, now: number) {
-  if (language === "blood") return blood("cancel", path, String(now), "x");
+  if (language === "blood" && binary) return blood("cancel", path, String(now), "x");
   await withTypescript(path, now, (runtime) => runtime.executions.cancel({ executionId: "x", reason: "no longer needed" }));
 }
 
 /** Takes the lease of an execution and dies, so that the lease has to expire. */
 async function claim(language: Language, path: string, now: number) {
-  if (language === "blood") return blood("claim", path, callsPath, String(now));
+  if (language === "blood" && binary) return blood("claim", path, callsPath, String(now));
   await withTypescript(path, now, (runtime) => runtime.executions.claimDue({ limit: 1, duration: 30_000 }));
 }
 
 async function deliver(language: Language, path: string, now: number) {
-  if (language === "blood") return blood("deliver", path, callsPath, String(now));
-  await withTypescript(path, now, (runtime) => deliverDue(runtime, now));
+  if (language === "blood" && binary) return blood("deliver", path, callsPath, String(now));
+  await withTypescript(path, now, (runtime) => deliverDue(runtime, now, language === "blood" ? wasm : router));
 }
 
-async function deliverDue(runtime: SqliteRuntime, now: number) {
-  const runner = new WorkflowRunner(runtime as unknown as Runtime, { router: router as any, logger: quiet });
+async function deliverDue(runtime: SqliteRuntime, now: number, workflows: any = router) {
+  const runner = new WorkflowRunner(runtime as unknown as Runtime, { router: workflows, logger: quiet });
   for (const lease of await runtime.executions.claimDue({ limit: 1, duration: 30_000 })) {
     const record = (await runtime.executions.get(lease.executionId)) as any;
     const { workflowId, executionId, params, context, cancellation } = record;
@@ -607,40 +609,45 @@ async function shareFile(workflowId: string) {
   if (!ok) console.log(results.join(" "));
 }
 
-for (const workflowId of ["placeOrder", "failsLate", "exhausts", "checks", "rejects", "settles", "races", "allFail", "deploys", "dagFails", "patchesBranch", "repeatsKey", "fractions", "invalidStep", "invalidResult", "cancelsItself"]) {
-  if (!only || only === workflowId) await compareAll(workflowId, workflowId);
-}
-if (!only || only === "dies") {
-  for (const n of [0, 3, 8]) await compareAll(`placeOrder, whose worker dies in delivery ${n}`, "placeOrder", { dies: n });
-  // Without delivery 3 of `rejects`. The delay `slow-1` is over then, and TypeScript still starts
-  // `slow-2` before it decides the race, but Blood doesn't.
-  for (const [workflowId, at] of [["checks", [0, 3, 6]], ["rejects", [0, 1, 6]]] as const) {
-    for (const n of at) await compareAll(`${workflowId}, whose worker dies in delivery ${n}`, workflowId, { dies: n });
+/** Makes all comparisons, and returns how many of them are different. */
+export async function main(): Promise<number> {
+  for (const workflowId of ["placeOrder", "failsLate", "exhausts", "checks", "rejects", "settles", "races", "allFail", "deploys", "dagFails", "patchesBranch", "repeatsKey", "fractions", "invalidStep", "invalidResult", "cancelsItself"]) {
+    if (!only || only === workflowId) await compareAll(workflowId, workflowId);
   }
-}
-if (!only || only === "cancels") {
-  for (let n = 0; n < 4; n++) await compareAll(`cancels before delivery ${n}`, "cancels", { cancelBefore: n });
-}
-if (!only || only === "cancelsItself") {
-  // The workflow has no step that could receive the request.
-  await compareAll("cancelsItself, cancelled before it runs", "cancelsItself", { cancelBefore: 0 });
-}
-if (!only || only === "diverges") {
-  for (const to of ["renamed", "other kind", "removed at the end", "throws", "repeats a key", "patched", "added", "added at the end"]) {
-    for (const before of [1, 2]) await compareAll(`${to} before delivery ${before}`, "diverges", { change: { before, to } });
+  if (!only || only === "dies") {
+    for (const n of [0, 3, 8]) await compareAll(`placeOrder, whose worker dies in delivery ${n}`, "placeOrder", { dies: n });
+    // Without delivery 3 of `rejects`. The delay `slow-1` is over then, and TypeScript still starts
+    // `slow-2` before it decides the race, but Blood doesn't.
+    for (const [workflowId, at] of [["checks", [0, 3, 6]], ["rejects", [0, 1, 6]]] as const) {
+      for (const n of at) await compareAll(`${workflowId}, whose worker dies in delivery ${n}`, workflowId, { dies: n });
+    }
   }
-}
-for (const workflowId of ["cancelsBranches", "cancelsDag"]) {
-  if (only && only !== workflowId) continue;
-  for (let n = 0; n < 8; n++) await compareAll(`${workflowId} before delivery ${n}`, workflowId, { cancelBefore: n });
-}
-if (!only || only === "changesBranches") {
-  for (const to of ["", "shorter branch", "longer branch", "more branches", "less branches", "all to race", "renamed", "fixed", "goes on", "moved", "removed"]) {
-    for (const before of [3, 6, 9, 11]) await compareAll(`${to || "same code"} before delivery ${before}`, "changesBranches", { change: { before, to } });
+  if (!only || only === "cancels") {
+    for (let n = 0; n < 4; n++) await compareAll(`cancels before delivery ${n}`, "cancels", { cancelBefore: n });
   }
+  if (!only || only === "cancelsItself") {
+    // The workflow has no step that could receive the request.
+    await compareAll("cancelsItself, cancelled before it runs", "cancelsItself", { cancelBefore: 0 });
+  }
+  if (!only || only === "diverges") {
+    for (const to of ["renamed", "other kind", "removed at the end", "throws", "repeats a key", "patched", "added", "added at the end"]) {
+      for (const before of [1, 2]) await compareAll(`${to} before delivery ${before}`, "diverges", { change: { before, to } });
+    }
+  }
+  for (const workflowId of ["cancelsBranches", "cancelsDag"]) {
+    if (only && only !== workflowId) continue;
+    for (let n = 0; n < 8; n++) await compareAll(`${workflowId} before delivery ${n}`, workflowId, { cancelBefore: n });
+  }
+  if (!only || only === "changesBranches") {
+    for (const to of ["", "shorter branch", "longer branch", "more branches", "less branches", "all to race", "renamed", "fixed", "goes on", "moved", "removed"]) {
+      for (const before of [3, 6, 9, 11]) await compareAll(`${to || "same code"} before delivery ${before}`, "changesBranches", { change: { before, to } });
+    }
+  }
+  for (const workflowId of ["shares", "sharesBranches"]) {
+    if (binary && (!only || only === workflowId)) await shareFile(workflowId);
+  }
+  console.log(`${runs} runs compared, ${failures} different`);
+  return failures;
 }
-for (const workflowId of ["shares", "sharesBranches"]) {
-  if (!only || only === workflowId) await shareFile(workflowId);
-}
-console.log(`${runs} runs compared, ${failures} different`);
-process.exit(failures === 0 ? 0 : 1);
+
+if (import.meta.main) process.exit((await main()) === 0 ? 0 : 1);

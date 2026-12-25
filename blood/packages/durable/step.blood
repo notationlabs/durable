@@ -28,6 +28,7 @@ pub const NONDETERMINISTIC_REPLAY: str = "NONDETERMINISTIC_REPLAY"
 pub const STEP_SCHEMA_CHANGED: str = "STEP_SCHEMA_CHANGED"
 
 /// Why a delivery ended.
+@derive(std.Json)
 pub enum Ending {
     /// The workflow returned, or raised a failure of its own.
     Ran
@@ -148,6 +149,9 @@ pub shareable service Step {
     /// Begins a run of the workflow. With the number of a call, the run makes that call and
     /// stops.
     fn begin_run(call: Option<u64>)
+    /// Whether the workflow has to run again, with `begin_run(.None)`, before the run makes
+    /// its call. Only a program that didn't make the runs before the call needs it.
+    fn is_rehearsing() -> bool
     /// Ends a run that makes a call.
     fn end_call()
     /// What the delivery does next, after a run without a call. At most `at_once` calls run
@@ -165,6 +169,10 @@ pub shareable service Step {
     fn progress() -> Progress
     /// Continues a delivery that had got to `progress`.
     fn resume(progress: Progress)
+    /// What the call of `errand` did, after `end_call`.
+    fn landing(errand: Errand) -> Landing
+    /// Takes in what a call did in another copy of the program.
+    fn landed(landing: Landing)
 }
 
 /// The state of a delivery.
@@ -209,6 +217,8 @@ struct Replay {
     priv has_news: bool = false
     /// Whether the last run found nothing new to record.
     priv is_settled: bool = false
+    /// The call that comes after the rehearsal. Until then, runs only replay.
+    priv rehearses: Option<u64> = .None
 
     priv run: Run = Run {}
     /// The task that `run` belongs to, and the runs of the other tasks.
@@ -345,7 +355,9 @@ fn Replay.assert_consumed(mut r: Replay, now: u64, key: str) fails { Stopped } {
     }
 }
 
-fn Replay.begin(mut r: Replay, now: u64, kind: str, key: str) -> Next fails { Stopped } {
+fn Replay.begin(mut r: Replay, time: u64, kind: str, key: str) -> Next fails { Stopped } {
+    // A delay that ends during a rehearsal hadn't ended when the call was wanted.
+    let now = if r.rehearses.is_some() { 0 } else { time }
     if key.is_empty() {
         r.assert_running()?
         r.end(plain_error("A step requires a non-empty key"))?
@@ -384,6 +396,9 @@ fn Replay.begin(mut r: Replay, now: u64, kind: str, key: str) -> Next fails { St
     if r.run.top() == 0 {
         r.assert_consumed(now, key)?
     } else if r.is_closed() {
+        r.wait(.Stopped)?
+    }
+    if r.rehearses.is_some() && r.run.top() == 0 {
         r.wait(.Stopped)?
     }
     if r.is_requested {
@@ -786,12 +801,16 @@ pub layer Step.Live: Step needs { Heap, Clock } {
         std.sync.Shared.with_mutex(state) { mut r =>
             r.focus()
             r.run = Run {}
-            if call is .Some(number) {
+            if r.rehearse(call) is .Some(number) {
                 r.run.call = r.flying.find_index({ c => c.number == number }).map { move i => r.flying[i].clone() }
             } else {
                 r.has_news = false
             }
         }
+    }
+
+    fn is_rehearsing() -> bool {
+        std.sync.Shared.with_mutex(state) { mut r => r.rehearses.is_some() }
     }
 
     fn end_call() {
@@ -855,6 +874,20 @@ pub layer Step.Live: Step needs { Heap, Clock } {
         std.sync.Shared.with_mutex(state) { mut r =>
             r.focus()
             r.resume(progress)
+        }
+    }
+
+    fn landing(errand: Errand) -> Landing {
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.landing(errand)
+        }
+    }
+
+    fn landed(landing: Landing) {
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.landed(landing)
         }
     }
 }

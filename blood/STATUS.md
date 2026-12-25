@@ -1,6 +1,6 @@
 # Status
 
-The port has every area of [PLAN.md](PLAN.md#work) except Cloudflare, which is being worked on. It's on the local branch `blood`, and nothing has been pushed. [PARITY.md](PARITY.md) lists each difference from the TypeScript docs. Delete this file when the port is finished.
+The port has every area of [PLAN.md](PLAN.md#work). It's on the local branch `blood`, and nothing has been pushed. [PARITY.md](PARITY.md) lists each difference from the TypeScript docs. Delete this file when the port is finished.
 
 ## Before `blood` is merged into `main`
 
@@ -10,6 +10,7 @@ The port has every area of [PLAN.md](PLAN.md#work) except Cloudflare, which is b
 
 - A program that provides `durable_host.Serving` and never serves ignores SIGTERM. Only the docs warn about it.
 - A step that is saved while another process writes blocks the program's reads, because there is one connection.
+- `packages/cloudflare` is only tested in `workerd` on a local computer. Nobody has deployed it.
 - The commits limit the speed. Saving several steps in one commit would help most.
 - An execution that can't be read stays due, so each claim reads it again.
 
