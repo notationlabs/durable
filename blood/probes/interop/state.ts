@@ -7,7 +7,8 @@
  *   (cd blood && blood build interop.state.main -o /tmp/interop-state)
  *   bun blood/probes/interop/state.ts /tmp/interop-state [TEXT IN A NAME]
  *
- * The workflows are also in state.blood.
+ * The workflows are also in state.blood. Those with branches are in state_branches.ts and
+ * state_branches.blood.
  */
 import { spawnSync } from "node:child_process";
 import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -27,6 +28,7 @@ import {
 } from "../../../packages/sdk/src/index";
 import { createSqliteDb } from "../../../packages/sqlite-runtime/src/bun";
 import { SqliteRuntime } from "../../../packages/sqlite-runtime/src/index";
+import { branchScenes, branchWorkflows } from "./state_branches";
 
 const [binary, only] = process.argv.slice(2);
 const quiet = { info() {}, warn() {}, debug() {}, error: () => {} } as any;
@@ -69,6 +71,36 @@ function bank(what: string, order: string, script: string): string {
   call(`${what} ${order}`);
   return script[n - 1] ?? "u";
 }
+/** Pays an order, and tells how it went. */
+async function* payment(step: any, key: string, order: string, script: string, limit?: number, amount = 5): Steps {
+  try {
+    const paid = yield* step.effect(key, {
+      effectId: order && `pay-${order}`,
+      operation: PAY,
+      input: { amount },
+      retryIn: 1_000,
+      maxAttempts: limit,
+      lookup: async () => {
+        const answer = bank("find", order, script);
+        if (answer === "s") return { status: "settled", result: receipt(order) };
+        if (answer === "f") return { status: "failed", error: new CardDeclinedError("no funds") };
+        return { status: answer === "n" ? "not-found" : "unknown" };
+      },
+      perform: async () => {
+        const answer = bank("charge", order, script);
+        if (answer === "d") throw new CardDeclinedError("no funds");
+        if (answer !== "o") throw new Error("timeout");
+        return receipt(order);
+      },
+      failsOn: (err: unknown) => err instanceof CardDeclinedError,
+    });
+    return `${paid.id} ${paid.paidAt.getTime()}`;
+  } catch (err) {
+    if (err instanceof CardDeclinedError) return `declined ${err.reason}`;
+    if (err instanceof WorkflowEffectError) return `${err.code} ${err.message}`;
+    throw err;
+  }
+}
 const receipt = (order: string) => ({ id: `ch-${order}`, paidAt: new Date(951_782_400_123) });
 const PAY = "pay-v1";
 
@@ -96,6 +128,7 @@ async function* told(result: Steps): Steps {
     const done = got?.status === "completed" ? got.result : got;
     return done === undefined ? "nothing" : `${done.how} ${done.at.getTime()}`;
   } catch (err) {
+    if (err instanceof OverdrawnError) return `overdrawn by ${err.by}`;
     if (err instanceof WorkflowStartError) return `${err.code} ${err.message}`;
     if (!(err instanceof WorkflowJoinError)) throw err;
     if (err.cause instanceof OverdrawnError) return `overdrawn by ${err.cause.by}`;
@@ -115,6 +148,7 @@ const outside: Record<string, (runtime: any, id: string, arg: string) => Promise
 };
 
 const router = createWorkflowRouter({
+  ...branchWorkflows({ call, Desk, payment, told, Overdrawn: OverdrawnError }),
   tour: workflow(async function* (step: any): Steps {
     const desk = step.store(Desk);
     const first = yield* desk.get("first");
@@ -184,34 +218,7 @@ const router = createWorkflowRouter({
   }),
   pay: workflow(async function* (step: any, event: any): Steps {
     const { order, amount, script, limit } = event.params;
-    let said: string;
-    try {
-      const paid = yield* step.effect("pay", {
-        effectId: order && `pay-${order}`,
-        operation: PAY,
-        input: { amount },
-        retryIn: 1_000,
-        maxAttempts: limit,
-        lookup: async () => {
-          const answer = bank("find", order, script);
-          if (answer === "s") return { status: "settled", result: receipt(order) };
-          if (answer === "f") return { status: "failed", error: new CardDeclinedError("no funds") };
-          return { status: answer === "n" ? "not-found" : "unknown" };
-        },
-        perform: async () => {
-          const answer = bank("charge", order, script);
-          if (answer === "d") throw new CardDeclinedError("no funds");
-          if (answer !== "o") throw new Error("timeout");
-          return receipt(order);
-        },
-        failsOn: (err: unknown) => err instanceof CardDeclinedError,
-      });
-      said = `${paid.id} ${paid.paidAt.getTime()}`;
-    } catch (err) {
-      if (err instanceof CardDeclinedError) said = `declined ${err.reason}`;
-      else if (err instanceof WorkflowEffectError) said = `${err.code} ${err.message}`;
-      else throw err;
-    }
+    const said = yield* payment(step, "pay", order, script, limit, amount);
     yield* step.effect("tell", {
       effectId: `tell-${order}-${amount}`,
       operation: "tell",
@@ -316,7 +323,9 @@ type Happening =
   /** The worker takes the lease and dies, and the lease has to expire. */
   | { dies: true }
   /** Like `dies`, after the step has changed its own tables. Blood has one write for both. */
-  | { losesRecord: true };
+  | { losesRecord: true }
+  /** The worker comes this much later. */
+  | { passes: number };
 
 async function happen(language: Language, path: string, now: number, what: Happening) {
   if ("store" in what) {
@@ -346,14 +355,14 @@ async function happen(language: Language, path: string, now: number, what: Happe
   }
 }
 
-async function deliver(language: Language, path: string, now: number, id: string, happenings: Happening[]) {
+async function deliver(language: Language, path: string, now: number, id: string, happenings: Happening[], whole: boolean) {
   const how = happenings.some((what) => "dies" in what) ? "dies" : happenings.some((what) => "losesRecord" in what) ? "losesRecord" : "runs";
   const child = happenings.flatMap((what) => ("startsAndDies" in what ? [what.startsAndDies] : []))[0];
   const late = happenings.flatMap((what) => ("cancelsLate" in what ? [what] : []))[0];
   if (language === "blood") {
     if (child) return blood("start", path, callsPath, String(now), id, child.stepKey, child.workflowId, child.how);
     if (late) return blood("late", path, callsPath, String(now), id);
-    return blood(how === "runs" ? "deliver" : "claim", path, callsPath, String(now), id);
+    return blood(how === "runs" ? "deliver" : "claim", path, callsPath, String(now), id, String(whole));
   }
   await withTypescript(path, now, async (runtime) => {
     const [lease] = await runtime.executions.claimDue({ limit: 1, duration: 30_000, filter: { executionIds: [id] } });
@@ -376,7 +385,7 @@ async function deliver(language: Language, path: string, now: number, id: string
         lease,
         signal: new AbortController().signal,
         // It has passed, so the delivery runs one step.
-        deadline: now,
+        ...(whole ? {} : { deadline: now }),
         ...(cancellation ? { cancellation } : {}),
       });
       await runtime.executions.acknowledge({ lease, outcome });
@@ -404,7 +413,7 @@ const TABLES: [table: string, order: string][] = [
 ];
 
 /** All rows as text. Each random ID has a number, in the order in which they appear. */
-function read(path: string): string[] {
+function read(path: string, inOrder: boolean): string[] {
   const db = createSqliteDb({ path });
   const lines: string[] = [];
   for (const [table, order] of TABLES) {
@@ -420,7 +429,9 @@ function read(path: string): string[] {
   const check = db.query<any>("PRAGMA integrity_check").get()!;
   if (Object.values(check)[0] !== "ok") throw new Error(`the file is damaged: ${JSON.stringify(check)}`);
   db.close();
-  lines.push(`calls: ${readFileSync(callsPath, "utf8").split("\n").join(" ")}`);
+  const calls = readFileSync(callsPath, "utf8").split("\n");
+  // Branches make their calls in any order.
+  lines.push(`calls: ${(inOrder ? calls : calls.sort()).join(" ")}`);
   const ids = new Map<string, string>();
   return lines.map((line) =>
     line.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, (id) => {
@@ -439,6 +450,11 @@ type Scene = {
   ends: string;
   /** Changes the language only next to this delivery. A long scene takes too long otherwise. */
   around?: number;
+  /**
+   * A delivery runs all the steps it can, and not just one. An execution with several waits in
+   * branches needs that, because each look at a wait is a step.
+   */
+  whole?: boolean;
 };
 
 type Plan = { first: Language; language: (delivery: number) => Language };
@@ -456,6 +472,7 @@ async function play(scene: Scene, plan: Plan): Promise<{ lines: string[]; delive
       const language = plan.language(deliveries);
       const happenings = scene.before?.[deliveries] ?? [];
       for (const what of happenings) await happen(language, path, now, what);
+      for (const what of happenings) if ("passes" in what) now += what.passes;
       const db = createSqliteDb({ path });
       const due = db
         .query<any>("SELECT execution_id, next_claim_at FROM executions WHERE next_claim_at IS NOT NULL ORDER BY next_claim_at, rowid LIMIT 1")
@@ -463,9 +480,9 @@ async function play(scene: Scene, plan: Plan): Promise<{ lines: string[]; delive
       db.close();
       if (!due) break;
       now = Math.max(now, Number(due.next_claim_at));
-      await deliver(language, path, now, due.execution_id, happenings);
+      await deliver(language, path, now, due.execution_id, happenings, scene.whole ?? false);
     }
-    return { lines: read(path), deliveries };
+    return { lines: read(path, !scene.whole), deliveries };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -680,6 +697,6 @@ const scenes: Scene[] = [
     ends: "cancelled",
   })),
 ];
-for (const scene of scenes) await compareAll(scene);
+for (const scene of [...scenes, ...branchScenes(START)]) await compareAll(scene);
 console.log(`${runs} runs compared, ${failures} different`);
 process.exit(failures === 0 ? 0 : 1);
