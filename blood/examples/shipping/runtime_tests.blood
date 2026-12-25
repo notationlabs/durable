@@ -27,6 +27,7 @@ priv layer Courier.Fake(world: view std.sync.Shared<std.sync.Mutex<World>>): Cou
 priv layer Orders.Fake(world: view std.sync.Shared<std.sync.Mutex<World>>): Orders {
     fn cancel(order: str) { std.sync.Shared.with_mutex(world) { mut w => w.calls.push("cancel $order") } }
     fn send_receipt(order: str) { std.sync.Shared.with_mutex(world) { mut w => w.calls.push("receipt $order") } }
+    fn write_audit_entry(order: str) { std.sync.Shared.with_mutex(world) { mut w => w.calls.push("audit $order") } }
     fn send_delay_notice(order: str) { std.sync.Shared.with_mutex(world) { mut w => w.calls.push("notice $order") } }
 }
 
@@ -173,7 +174,7 @@ test "a failure of a child has its own type in the parent" {
 test "a parent can work while its child runs" {
     let ran = provide { Quiet } { run_for(60_000, "place-order-with-receipt", "7", false, .None) }
     assert ran.executions == ["place-order-with-receipt \"label-7\"", "audit-order {\"$$type\":\"undefined\"}", "ship-order \"label-7\""]
-    assert ran.calls.len() == 4 && ran.calls.contains("receipt 7")
+    assert ran.calls.len() == 4 && ran.calls.contains("receipt 7") && ran.calls.contains("audit 7")
 }
 
 test "an execution can't wait for itself" {
@@ -191,7 +192,7 @@ test "a cancellation reaches the child, and lets the parent clean up over severa
     let ran = provide { Quiet } { run_for(10_000, "cleans-up", "7", false, .Some(event)) }
     assert ran.executions == ["cleans-up cancelled rain -", "ship-order cancelled rain x", "audit-order {\"$$type\":\"undefined\"}"]
     // The parent doesn't wait for the child that its cleanup starts.
-    assert ran.calls == ["buy 7", "cancel 7", "receipt after rain"]
+    assert ran.calls == ["buy 7", "cancel 7", "audit after rain"]
 }
 
 test "a detached child goes on when its parent is cancelled" {
