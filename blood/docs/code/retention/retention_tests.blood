@@ -8,6 +8,7 @@ priv fn ship(order_id: str) needs {
     durable.Leases,
     durable.Router,
     durable.Clock.Control,
+    std.tasks.Tasks,
     std.Log,
 } fails { durable.TriggerError, durable.Infrastructure } {
     let _ = durable.Executions.trigger(ship_order.trigger("42").with_id(order_id))?

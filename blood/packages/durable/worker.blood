@@ -23,6 +23,7 @@ pub bundle Client = { Clock.System, Stored, Stores.Stored, Effects.Stored }
 /// `Log`, such as `Log.Silent`.
 pub bundle TestWorker = {
     std.sys.Clock.Fixed,
+    std.tasks.PoolTasks,
     std.Log.Null,
     Random.Sequence,
     Clock.Manual,

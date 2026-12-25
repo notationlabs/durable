@@ -240,6 +240,7 @@ priv fn performed_unit<F>(move performed: Performed<(), F>) -> Performed<str, F>
 priv fn invalid_effect(request: StoredRequest, max_attempts: Option<u64>) -> Option<str> {
     if request.effect_id.is_empty() { return .Some("effectId must be a non-empty string") }
     if request.operation.is_empty() { return .Some("operation must be a non-empty string") }
+    if problem_in(request.input) is .Some(why) { return .Some("input: $why") }
     let is_tag = request.input.starts_with("{\"$$type\":") && !request.input.starts_with("{\"$$type\":\"object\"")
     if is_tag || !request.input.starts_with("{") { return .Some("input must be a plain object") }
     if max_attempts is .Some(0) { return .Some("maxAttempts must be a positive integer") }
@@ -313,6 +314,11 @@ priv fn effect_failure<F: Failure>(key: str, error: str) -> F needs { Step } fai
 }
 
 priv fn settle_effect<F: Failure>(step: OpenStep, request: StoredRequest, outcome: EffectOutcome) -> Result<str, F> needs { EffectSteps, Step } fails { EffectError, Stopped } {
+    // The operation was made, so the effect stays pending. The execution is delivered again,
+    // and `lookup` finds the result once the code has a type for it that fits.
+    if outcome is .Settled(value) && problem_in(value) is .Some(why) {
+        Step.wrote(.Some(.Aborted("Effect \"${request.effect_id}\" result is not a durable value: $why")))?
+    }
     let stands = expect_storage(try EffectSteps.settle(request, outcome))?
     settle_outcome<F>(step, stands)?
 }

@@ -7,6 +7,7 @@ Package {
     ]
     test_caps: [.Env, .Fs, .Scheduler]
     test_deps: [
+        Dep { name: "durable_db", caps: [.Clock] }
         Dep { name: "durable_sqlite", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
     ]

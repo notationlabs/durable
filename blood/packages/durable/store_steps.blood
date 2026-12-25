@@ -76,7 +76,7 @@ pub enum Deadline {
 pub fn Deadline.time(d: Deadline, now: u64) -> u64 {
     match d {
         .At(at) => std.num.min(at, MAX_SAFE),
-        .After(ms) => if ms >= MAX_SAFE || now + ms > MAX_SAFE { MAX_SAFE } else { now + ms },
+        .After(ms) => ms_after(now, ms),
     }
 }
 
@@ -138,8 +138,14 @@ priv fn read_or_create<T: Store + std.Json>(key: StoreKey, to_change: bool = fal
     let initial: T = Store.initial(key.id)
     let instance = expect_storage(try StoreSteps.new_instance())?
     let first = StoredState { state: encode_value(initial), instance, version: 0, is_missing: true }
+    if problem_in(first.state) is .Some(why) {
+        Step.break_off(invalid_value(Step.open_key() ?? "", state_name(key), why))?
+    }
     if to_change { first } else { expect_storage(try StoreSteps.create(key, first))? }
 }
+
+/// As TypeScript names the state in an error.
+priv fn state_name(key: StoreKey) -> str { "Store state for \"${key.name}\"" }
 
 priv fn read_receipt(key: StoreKey, step: OpenStep) -> Option<str> needs { StoreSteps, Step } fails { Stopped } {
     expect_storage(try StoreSteps.receipt(key, Step.event().execution_id, step.key))?
@@ -189,9 +195,7 @@ priv fn recorded_text<F: Failure>(key: str, response: Response) -> Result<str, F
 
 /// Records the failure of a closure. TypeScript doesn't retry these steps either.
 priv fn settle_refusal<F: Failure>(step: OpenStep, failure: F) -> F needs { Step } fails { Stopped } {
-    let error = failure.to_thrown().encode()
-    Step.settle(step, error_response(error, .None, .None))?
-    recorded_failure<F>(step.key, error)?
+    settle_error<F>(step, failure.to_thrown().encode(), .None)?
 }
 
 /// The field `name` of a recorded result.
@@ -253,7 +257,7 @@ priv fn WorkflowStore.select_result<T: Store + std.Json, R: std.Json, F: Failure
         .Open(step) => {
             let state = fit_state<T>(s.key, step, read_or_create<T>(s.key)?.state)?
             match move pick(state) {
-                .Ok(value) => .Ok(settle_value(step, value)?),
+                .Ok(value) => settle_value<R, F>(step, value)?,
                 .Err(failure) => .Err(settle_refusal(step, failure)?),
             }
         },
@@ -321,6 +325,7 @@ priv fn WorkflowStore.update_result<T: Store + std.Json, F: Failure>(
                 .Err(failure) => return .Err(settle_refusal(step, failure)?),
             }
             let next = encode_value(state)
+            if problem_in(next) is .Some(why) { return .Err(settle_invalid<F>(step, state_name(s.key), why)?) }
             let result = "{\"previousVersion\":${seen.version},\"state\":$next,\"version\":${seen.version + 1}}"
             if write_with_step(step, true, result_response(result), s.key, seen, .Replace(next), .Some(result.clone()))? {
                 break result
@@ -387,6 +392,7 @@ priv fn WorkflowStore.update_from_result<T: Store + std.Json, F: Failure>(
                 .Err(failure) => return .Err(settle_refusal(step, failure)?),
             }
             let next = encode_value(state)
+            if problem_in(next) is .Some(why) { return .Err(settle_invalid<F>(step, state_name(s.key), why)?) }
             let result = "{\"previousVersion\":${seen.version},\"state\":$next,\"updated\":true,\"version\":${seen.version + 1}}"
             if write_with_step(step, true, result_response(result), s.key, seen, .Replace(next), .Some(result.clone()))? {
                 break result
@@ -528,7 +534,7 @@ priv fn WorkflowStore.when_result<T: Store + std.Json, R: std.Json, F: Failure>(
     loop {
         let seen = read_or_create<T>(s.key)?
         match move pick(fit_state<T>(s.key, step, seen.state)?) {
-            .Ok(.Some(value)) => return .Ok(settle_value(step, value)?),
+            .Ok(.Some(value)) => return settle_value<R, F>(step, value)?,
             .Ok(.None) => (),
             .Err(failure) => return .Err(settle_refusal(step, failure)?),
         }
@@ -557,6 +563,7 @@ priv fn WorkflowStore.timed_when_result<T: Store + std.Json, R: std.Json, F: Fai
         match move pick(fit_state<T>(s.key, step, seen.state)?) {
             .Ok(.Some(value)) => {
                 let result = "{\"status\":\"matched\",\"value\":${encode_value(value)}}"
+                if problem_in(result) is .Some(why) { return .Err(settle_invalid<F>(step, "Step \"$key\" result", why)?) }
                 Step.settle(step, result_response(result))?
                 return .Ok(recorded_match<R>(key, result)?)
             },
@@ -645,8 +652,11 @@ priv fn WorkflowStore.take_result<T: Store + std.Json, R: std.Json, F: Failure>(
         }
         if claimed is .Some(value) {
             let selected = encode_value(value)
+            let next = encode_value(state)
+            if problem_in(selected) is .Some(why) { return .Err(settle_invalid<F>(step, "Store take selection for \"${s.key.name}\"", why)?) }
+            if problem_in(next) is .Some(why) { return .Err(settle_invalid<F>(step, state_name(s.key), why)?) }
             let receipt = "{\"instanceId\":${std.json.encode(seen.instance)},\"matched\":true,\"selected\":$selected,\"version\":${seen.version + 1}}"
-            if write_with_step(step, true, result_response(selected), s.key, seen, .Replace(encode_value(state)), .Some(receipt))? {
+            if write_with_step(step, true, result_response(selected), s.key, seen, .Replace(next), .Some(receipt))? {
                 return .Ok(recorded_value<R>(key, .Result(selected))?)
             }
             continue

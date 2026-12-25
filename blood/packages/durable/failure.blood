@@ -21,6 +21,11 @@ pub struct Retry {
     pub interval_ms: u64
 }
 
+/// The policy with numbers that TypeScript has too. A larger one would be a `bigint` there.
+fn Retry.in_range(r: Retry) -> Retry {
+    Retry { max_attempts: std.num.min(r.max_attempts, MAX_SAFE), interval_ms: std.num.min(r.interval_ms, MAX_SAFE) }
+}
+
 /// A failure that a step or a workflow can record. `@derive(durable.Failure)` implements
 /// it for a struct, and for an enum whose variants are the different failures.
 ///
@@ -160,13 +165,18 @@ pub fn thrown_code(move t: Thrown, code: Option<str>) -> Thrown {
     move t
 }
 
+/// A field with a value that a record can't have is left out, as in TypeScript.
 pub fn thrown_field<T: std.Json>(move t: Thrown, name: str, value: T) -> Thrown {
+    if problem_in(encode_value(value)).is_some() {
+        return move t
+    }
     t.fields = with_param(t.fields, name, value)
     move t
 }
 
 pub fn thrown_retry(move t: Thrown, retry: Retry) -> Thrown {
-    thrown_field(thrown_field(move t, "maxAttempts", retry.max_attempts), "retryInterval", retry.interval_ms)
+    let policy = retry.in_range()
+    thrown_field(thrown_field(move t, "maxAttempts", policy.max_attempts), "retryInterval", policy.interval_ms)
 }
 
 pub fn is_thrown(t: Thrown, name: str) -> bool { t.name == name }
@@ -186,8 +196,9 @@ pub fn field_of<T: std.Json>(t: Thrown, name: str) -> T fails { std.json.Bad } {
     found?.decode<T>()?
 }
 
+/// TypeScript allows an interval with a fraction, and any finite number for both.
 pub fn retry_of(t: Thrown) -> Retry fails { std.json.Bad } {
-    Retry { max_attempts: field_of<u64>(t, "maxAttempts")?, interval_ms: field_of<u64>(t, "retryInterval")? }
+    Retry { max_attempts: whole_ms(field_of<f64>(t, "maxAttempts")?), interval_ms: whole_ms(field_of<f64>(t, "retryInterval")?) }
 }
 
 pub fn thrown_as(t: Thrown) -> Thrown { t.clone() }

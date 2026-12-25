@@ -73,7 +73,7 @@ priv struct EffectConflictRow {
     result: str
     conflicting_status: str
     conflicting_result: str
-    reported_at: u64
+    reported_at: StoredMs
 }
 
 priv fn outcome_from(status: str, result: str) -> EffectOutcome fails { sql.Error } {
@@ -100,7 +100,7 @@ priv fn load_effect(tx: sql.Tx, effect_id: str) -> Option<EffectRecord> needs { 
         conflicts.push(EffectConflict {
             outcome: outcome_from(c.status, c.result)?,
             conflicting: outcome_from(c.conflicting_status, c.conflicting_result)?,
-            reported_at: c.reported_at,
+            reported_at: c.reported_at.ms,
         })
     }
     let outcome: Option<EffectOutcome> = if row.status == "pending" { .None } else { .Some(outcome_from(row.status, row.result ?? fail sql.Error.Decode)?) }
@@ -152,6 +152,9 @@ priv struct Settlement {
 priv fn store_settlement(request: StoredRequest, outcome: EffectOutcome) -> Settlement needs { sql.Db, Clock } fails { Infrastructure } {
     let id = request.effect_id.clone()
     let (status, result) = (outcome.status(), outcome.text())
+    if problem_in(result) is .Some(why) {
+        fail Infrastructure { message: "Invalid effect settlement: $why" }
+    }
     try {
         sql.tx_write { tx =>
             let e = load_effect(tx, id)? ?? fail Infrastructure { message: "Effect \"$id\" does not exist: begin it first" }
