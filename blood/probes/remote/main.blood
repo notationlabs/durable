@@ -1,0 +1,67 @@
+namespace remote_probe
+
+// Speaks the protocol of `packages/cloudflare/src/runtime-protocol.ts` over a WebSocket.
+// probes/cloudflare/test.mjs starts the object and runs this program.
+
+@derive(std.Json)
+priv struct Call {
+    type: str = "call"
+    id: str
+    client: str
+    method: str
+    args: str
+}
+
+/// Sends a call, and returns the message that answers it.
+priv fn call(mut socket: http.WsConn, client: str, method: str, args: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { http.WsConnError } {
+    let message = Call { id: "probe-$client.$method", client: client.clone(), method: method.clone(), args: args.clone() }
+    socket.send_text(std.json.encode(message), soon())?
+    loop {
+        let text = next_text(mut socket)?
+        if text.is_empty() || text.contains(message.id) { return text }
+    }
+}
+
+priv fn next_text(mut socket: http.WsConn) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { http.WsConnError } {
+    loop {
+        match socket.next_event(soon())? {
+            .Some(.Message(.Text(text))) => return text.clone(),
+            .Some(.Closed(_)) => return "",
+            .None => return "",
+            _ => (),
+        }
+    }
+}
+
+priv fn soon() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + 5_000_000_000 }
+
+priv fn talk(mut socket: http.WsConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { http.WsConnError } {
+    let seat = r#"{"definition":{"name":"seats"},"id":"7"}"#
+    std.sys.Stdio.eprintln(next_text(mut socket)?)
+    std.sys.Stdio.eprintln(call(mut socket, "stores", "insertStore", r#"[{"definition":{"name":"seats"},"id":"7","snapshot":{"instanceId":"i","state":{"free":3},"version":0}}]"#)?)
+    std.sys.Stdio.eprintln(call(mut socket, "stores", "readStore", "[$seat]")?)
+    std.sys.Stdio.eprintln(call(mut socket, "executions", "claimDue", r#"[{"duration":30000,"limit":1}]"#)?)
+    let started = std.sys.Clock.now()
+    for _ in 0..200 { let _ = call(mut socket, "stores", "readStore", "[$seat]")? }
+    std.sys.Stdio.eprintln("${(std.sys.Clock.now() - started) / 200_000} µs for each call")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.LiteralLookup } {
+        let args = std.os.args()
+        let headers: Vec<(str, str)> = [("authorization", "Bearer ${args[1]}")]
+        let socket = http.WsConn.connect(args[0], headers, .None, .{ allow_insecure: true, allow_private_ips: true }) catch {
+            e => {
+                std.sys.Stdio.eprintln("no connection: $e")
+                return 1
+            },
+        }
+        let talked = try talk(mut socket)
+        http.WsConn.close(move socket, http.WsClose.normal(), 1_000)
+        if talked is .Err(e) {
+            std.sys.Stdio.eprintln("the connection broke: $e")
+            return 1
+        }
+        0
+    }
+}
