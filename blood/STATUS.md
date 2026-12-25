@@ -17,7 +17,7 @@ Work paused on 2026-12-24, after the fixes for the second review were merged int
 - `DispatcherOptions` multiplies some times without a check, such as `stop_ms`. From reading, a very large value ends the process.
 - A program that provides `durable_host.Serving` and never serves ignores SIGTERM. Only the docs warn about it.
 - A step that is saved while another process writes blocks the program's reads, because there is one connection.
-- Cloudflare doesn't work yet. The probe is in `worktrees/durable-wasm-probe`.
+- Cloudflare doesn't work yet. On Blood 0.0.22 a program with a mutex builds for `wasm32-unknown-unknown` and runs in Node, so the `pthread_self` refusal that stopped the probe may be gone. The probe in `worktrees/durable-wasm-probe` uses the old API. The next step is to rewrite it for steps with keys and build it again.
 - The commits limit the speed. Saving several steps in one commit would help most.
 
 `PARITY.md` lists what TypeScript has and Blood doesn't.
