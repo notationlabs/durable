@@ -37,6 +37,10 @@ priv linear struct Conn {
     /// Tasks whose `BEGIN IMMEDIATE` work is staged in the currently open SQLite
     /// transaction, waiting for the single `COMMIT` to finish.
     committers: Vec<std.sync.Sink<Result<(), sql.Error>>>
+    /// Whether the currently open SQLite transaction is a `BEGIN IMMEDIATE` eligible for
+    /// group commit. Read-only (`DEFERRED`/`ReadOnly`) and `EXCLUSIVE` transactions never
+    /// join or hand off a group commit.
+    is_immediate: bool
     /// Whether the active logical transaction is wrapped in `SAVEPOINT _gc`.
     in_savepoint: bool
 }
@@ -173,7 +177,7 @@ priv fn close_conn(move conn: Conn) needs { std.sys.Fs } {
 priv fn new_conn(move db: bsqlite.Database) -> Conn {
     let kept: Vec<bsqlite.Database> = Vec.new_linear()
     kept.push_linear(move db)
-    Conn { db: move kept, tx: 0, ready: Vec.new_linear(), by_text: Map.new(), tick: 0, committers: Vec.new_linear(), in_savepoint: false }
+    Conn { db: move kept, tx: 0, ready: Vec.new_linear(), by_text: Map.new(), tick: 0, committers: Vec.new_linear(), is_immediate: false, in_savepoint: false }
 }
 
 /// Opens the database, and waits while another process has it to itself. That
@@ -347,6 +351,7 @@ priv fn put_idle(pool: Pool, move conn: Conn) needs { std.sys.Fs } {
         let pending = std.mem.replace(mut conn.committers, Vec.new_linear())
         finish_committers(move pending, .Err(.Transaction))
     }
+    conn.is_immediate = false
     conn.in_savepoint = false
     if conn.db.items[0].is_in_transaction() && !conn.db.items[0].is_poisoned() {
         let _ = try conn.db.items[0].exec("ROLLBACK")
@@ -374,7 +379,7 @@ priv linear enum CommitHandoff {
 /// SQLite transaction. Allocates a wakeup channel only when a handoff actually occurs.
 priv fn try_handoff_commit(pool: Pool, move conn: Conn) -> CommitHandoff {
     let current = move conn
-    if current.db.items[0].is_poisoned() || !current.db.items[0].is_in_transaction() || current.committers.len_linear() + 1 >= MAX_GROUP {
+    if !current.is_immediate || current.db.items[0].is_poisoned() || !current.db.items[0].is_in_transaction() || current.committers.len_linear() + 1 >= MAX_GROUP {
         return CommitHandoff.Flush(move current)
     }
     pool.line.with { mut line =>
@@ -547,6 +552,7 @@ priv fn begin_in_pool(pool: Pool, mode: sql.TxMode) -> u64 needs { std.sys.Fs, s
             }
             fail e
         }
+        conn.is_immediate = true
         conn.in_savepoint = true
     } else {
         let stmt = match mode {
@@ -559,6 +565,7 @@ priv fn begin_in_pool(pool: Pool, mode: sql.TxMode) -> u64 needs { std.sys.Fs, s
             put_idle(pool, move conn)
             fail e
         }
+        conn.is_immediate = mode is .Immediate
         conn.in_savepoint = false
     }
     let id = std.sync.Atomic.fetch_add(pool.next_tx, 1, std.sync.Ordering.Relaxed)
