@@ -36,17 +36,17 @@ Only the parts under "What is rebuilt" in [PLAN.md](PLAN.md#what-is-rebuilt) wor
 
 | TypeScript | Blood | Status |
 |---|---|---|
-| `step.all(key, [..])` | `durable.Step.all2(..)?`, `all3` and `all4` return a tuple | Works. The calls of branches are made at the same time, on threads |
-| `step.all` over a list | `durable.Step.all_of(items) { item => .. }?` | Works |
-| `{ concurrency: 5 }` | The last argument of `all2` to `all4`, `all_of(items, 5) { .. }` and `graph(5) { .. }` | Works |
-| `{ mode: "settle" }` | A branch that catches its failure and returns an `Option` or an enum | Works. See `quote_all` in `examples/checkout` |
-| `step.race(key, [..])` | `durable.Step.race2(..)?` and `race3` return an enum with a variant for each branch | Works |
-| `step.race` over a list | `durable.Step.race_of(items) { item => .. }?` returns the index and the value | Works |
-| `WorkflowRaceError`, `ALL_BRANCHES_FAILED` | `durable.AllBranchesFailed` | Works, but without the errors of the branches |
-| `step.dag` with `node(id, deps, run)` | `durable.Step.graph() { g => .. }?` with `g.node`, `g.after`, `g.after2` and `g.after_all` | Works. Nodes have positions and no IDs |
+| `step.all(key, [..])` | `durable.Step.all2(key, ..)?`, `all3` and `all4` return a tuple | Works. The calls of branches are made at the same time, on threads |
+| `step.all` over a list | `durable.Step.all_of(key, items) { item => .. }?` | Works |
+| `{ concurrency: 5 }` | `.{ at_once: 5 }` before the closure, also for graphs, and as the last argument of `all2` to `all4` | Works |
+| `{ mode: "settle" }` | `.{ settles: true }`, with branches that return a `Result` or another value for a failure | Works. See `quote_all` in `examples/checkout` |
+| `step.race(key, [..])` | `durable.Step.race2(key, ..)?` and `race3` return an enum with a variant for each branch | Works |
+| `step.race` over a list | `durable.Step.race_of(key, items) { item => .. }?` returns the index and the value | Works |
+| `WorkflowRaceError`, `ALL_BRANCHES_FAILED` | `durable.AllBranchesFailed`, with `errors` | Works. An error that no step recorded has no details |
+| `step.dag` with `node(id, deps, run)` | `durable.Step.graph(key) { g => .. }?` with `g.node(id)`, `g.after(id, dep)`, `g.after2` and `g.after_all`, or `graph_of` for nodes that are data | Works |
 | A wait wins against an elapsed delay | The same | Works for each kind of step |
 | Abandoned branches | The same | Works. Their waits are removed when the step is decided |
-| Unique step keys in branches | Positions such as `3.0.1` | Not needed |
+| Unique step keys in branches | The same | Works |
 
 A workflow with branches lists `durable.Branches` in `needs`, and its services are `shareable`. `examples/fulfilment` uses a store, a child, an effect and a cancellation in branches.
 
@@ -95,7 +95,7 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 | TypeScript | Blood | Status |
 |---|---|---|
 | No equivalent | A layer for `durable.Outside` says what changes the stores, and `durable.check` tries it at every point | Works |
-| No equivalent | `durable.check` with branches tries each order in which calls can return | Works. See `lost_calls` and `merge_orders` in `CheckOptions` for its limits |
+| No equivalent | `durable.check` with branches tries each order in which calls can return | Works. See `merge_orders` in `CheckOptions` for its limits |
 | No equivalent | `durable.check` tries every path | Works for each kind of step, also in branches, and for cancellations |
 | No equivalent | `durable.upgrade` tries a deploy at every point | Works for the same steps, and for changed params |
 
