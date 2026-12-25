@@ -23,10 +23,11 @@ So a Blood worker opens the SQLite file of the TypeScript runtime, and goes on w
 
 The proof is a test with the real TypeScript packages. It stops an execution after each of its steps, goes on in the other language, and compares the end, the records and the calls that were made with those of an execution that stayed in one language. It does this in both directions.
 
-The author writes a step like this. The exact form can change if Blood requires it, but the key and the block stay at the call:
+The author writes a step like this. A block that can fail needs `try_run`, for the reason in [The steps](#the-steps):
 
 ```blood
-let id = durable.Step.run("create-contact") { Crm.create(email)? }?
+let price = durable.Step.run("load-price") { Prices.current(item) }?
+let id = durable.Step.try_run("create-contact", CrmFailure.raise) { try Crm.create(email) }?
 ```
 
 A cancellation is a failure with a type of its own, `durable.WorkflowCancelled`, which a workflow can catch and fail with again. It isn't a variant of `durable.Stopped`, which is the signal that a workflow waits and must never be caught.
@@ -35,9 +36,9 @@ What the port did well stays: outside work only through services in `needs`, `du
 
 ## Decisions
 
-Decisions 3, 4 and 6 were overruled by the rule above, and were removed. Their numbers are kept. Decision 1 stands, except that the call of an activity is wrapped in a step with a key. Findings about positions describe the old design.
+Decisions 3, 4 and 6 were overruled by the rule above, and were removed. Their numbers are kept. Only the areas under [What is rebuilt](#what-is-rebuilt) are on keys. The findings about the other areas describe the old design.
 
-1. **Activities are services.** `@derive(durable.Activity)` is the equivalent of `step.run`. There is no inline step that takes a closure, because its body could use the clock or the network without the workflow's `needs` showing it as an activity.
+1. **Outside work goes through a service in `needs`**, and is called in the block of a step. A workflow can't use the clock or the network of the host.
 2. **Everything else that TypeScript has on `step` is on a service called `durable.Step`** or is a free function in `durable`, such as `durable.Step.delay(ms)`. A workflow that uses it lists it in `needs`.
 3. Overruled.
 4. Overruled.
@@ -98,27 +99,23 @@ An area is done when:
 
 ## Adding a kind of step
 
-`packages/durable/delay.blood` is the shortest example, and `check_tests.blood` has a step that waits for a message until a deadline. A kind of step is a function with `needs { Step }`. Name it `Step.<name>` and put it in a file of its own. Blood allows this for functions in any file of the package, and they can be generic.
+`Step.delay` in `packages/durable/steps.blood` is the shortest example. A kind of step is a function with `needs { Step } fails { WorkflowCancelled, Stopped }`. Name it `Step.<name>` and put it in a file of its own. It needs no change to the engine in `step.blood`.
 
-1. Call `Step.begin(kind, request)?`. If it returns `.Settled(result)`, return that result.
-2. For `.Open(step)`, do the work. `step.position` identifies the step in the execution. `step.state` and `step.wake_at` are what the last attempt recorded.
-3. If the result has to be stored together with a change of your own tables, call `Step.attempt(..)?`, store its lease and record in your transaction with `write_step`, and then call `Step.stored(..)?`. `store_steps.blood` does this. Otherwise call `Step.settle(step, result)?` to record the result. To wait, call `Step.hold(step, state, wake)?`, which records an attempt and ends the delivery. If a recorded wait isn't over, call `Step.suspend(step.wake_at)?`, which records nothing.
-4. If the runtime fails, call `Step.abort(message)?`. The delivery then has no outcome.
+1. Call `Step.begin(kind, key)?`. `kind` is the text that TypeScript stores in `step_kind`. If it returns `.Recorded(response)`, return the result in it.
+2. For `.Open(step)`, do the work. `step.attempt` is the number of the next attempt, and `step.unfinished` is the latest record, which has the deadline of a wait.
+3. Call `Step.settle(step, response)?` to record the result. To wait, call `Step.hold(step, response, wake_at)?`, which records an attempt and ends the delivery. If a recorded wait isn't over, call `Step.suspend(wake_at)?`, which records nothing.
+4. The responses are in `response.blood`. A new one needs a variant in `Response` and a function that writes its text exactly as TypeScript does.
 
-`Step.begin` also raises a cancellation, so a kind of step needs no code for it. A step that writes to tables of its own gets the lease from `Step.lease()`, and calls `Step.lose()?` if another worker has the execution.
+- `Step.begin` raises the cancellation, checks the key and compares the kind, so a kind of step needs no code for them.
+- If a record doesn't fit the code, call `Step.diverge(code, key, message)?`, which parks the execution. `unfit` in `steps.blood` does this for a value.
+- A step that writes to tables of its own in the same transaction as its record isn't possible yet. The parts are there: `write_step` in `schema.blood` runs in the transaction of the caller, and `before_write` and `after_write` in `step.blood` are what has to happen around it. Stores, effects and children need them as operations of `Step`.
+- `write_step` removes the waiters of the step when it is done. TypeScript has a table for each kind of wait, and `schema.blood` creates all of them.
 
-Put what the step needs from outside in a service. The runtime has a layer for it, and the checker has another one:
-
-- The checker's layer calls `durable.ask(Question { .. })?` with every way in which the service can answer. The checker continues once for each of them.
-- `takes_effect: true` also makes the checker try a worker that dies after the call and before the record.
-- The checker cancels the execution at the start, after each record and after each crash. If a combinator receives the cancellation, it also tries a worker that dies before every branch has its record.
-- A delivery that waits with `Wake.Never` is made again after it has recorded something, because something else can wake it. So is one that changed the `World`, because a branch can change what another one waits for.
-- A question about a wait has `looks: true`. An elapsed delay in another branch then lets the wait answer first.
-- `Checker.Trial` has a clock. When a delivery waits, the checker moves the clock to the end of the wait.
-- A layer that has a state of its own keeps it as text in the service `World`. The checker goes back to the right state on each path, and gives it to the rules in `path.world`.
-- Add the layer to the bundle `durable.Checker` if every test needs it.
+The checker needs nothing for a step that depends only on its own record. A step that looks at something outside needs a layer for the checker. The layer asks `ask_call(call, idempotent, outcomes)`, which returns the number of the outcome. The state of such a layer, for example of a store, has to go into `Point` in `check.blood`, so that the checker can go back to it.
 
 ### Steps in branches
+
+This section and the next one are about the old engine, and are here for the slice that ports the branches. The comment on `Replay` in `step.blood` says which state each branch will need.
 
 `branches.blood` has the combinators. A new kind of step works in a branch without changes to them, because `Stopped` ends only the branch there. Its steps have positions below the step of the combinator, such as `3.0.1`. These rules apply:
 
@@ -168,12 +165,80 @@ These defaults of `CheckOptions` limit the proof:
 
 ## Findings
 
+### What is rebuilt
+
+These parts are on the keys, tables and records of the TypeScript runtime:
+
+- `run`, `poll`, `delay`, retries, versions, patches and divergence
+- the dispatcher, triggers, leases, outcomes, listing, and the hand-over after `SIGTERM`
+- the checker for these steps
+- the delivery of a cancellation outside branches, and `Executions.cancel` with its effect on children
+
+Stores, effects, children, branches, graphs and retention aren't. Their files are still in `packages/durable`, but the `unloaded` list in `package.blood` leaves them out of the build. To port a file, take it off that list. The packages, examples and docs code that depend on them have `unloaded: ["<folder>/*"]`, and stay members of the workspace so that `package.lock` remains valid. The paths in `unloaded` start at the root of the workspace.
+
+The pages in `docs` still describe the old API, and `docs/check.ts` and the examples in `docs/refused` fail.
+
+### The steps
+
+```blood
+@derive(durable.Workflow)
+pub fn onboarding(
+    @durable.Workflow(id: "onboardCustomer", version: 2, name: "customerEmail") email: str,
+) -> str needs { durable.Step, Crm } fails { CrmFailure, durable.WorkflowCancelled, durable.Stopped } {
+    let id = durable.Step.try_run("create-contact", CrmFailure.raise) { try Crm.create(email) }?
+    durable.Step.delay("settle-in", 86_400_000)?
+    durable.Step.run_unit("log") { Crm.log(id) }?
+    id
+}
+```
+
+- **The block returns its failure as a `Result`, and the type of the failure encodes it.** `try` makes the `Result`. `@derive(durable.Failure)` writes the encoding, and `CrmFailure.raise`, which turns the value back into a failure. So `try_run` can record exactly what the block returned or failed with, also if the block changed the result or handled a failure.
+- A generic function in Blood 0.0.22 can pass on the failures of a closure, but can't see their type. This is why the block can't simply use `?`, and why `try_run` needs the argument `raise`.
+- We didn't choose a `try_run` that returns the `Result` to the workflow. The compiler accepts a `Result<(), F>` that nobody looks at, so a forgotten `?` would lose a failure.
+- A block has one type of failure. Use an enum for several. A variant with only a `durable.Thrown` stands for all other errors, such as those that TypeScript recorded.
+- `run_unit` and `try_run_unit` are for a block that returns nothing. A package can't implement `std.Json` for `()`, so the generic functions don't accept it.
+- **Services are plain services.** The `Recorded` layer and `is_recorded` are gone. `@derive(durable.Activity)` now only writes what the checker needs.
+- **The policy of a retry is a field of the failure**, of the type `durable.Retry`. Each `fail` can have its own policy, as with `RetryableError`.
+- **The ID and the version are attributes of the first parameter**, because Blood refuses an attribute on a function. A workflow without params has the parameter `_p: ()`, which isn't stored. `name` sets the name of a stored param.
+- **`Stopped` and `WorkflowCancelled` are separate failures.** Each step lists both. A workflow may catch only `WorkflowCancelled`.
+
+### Differences from TypeScript in the steps
+
+- `Option.None` is recorded as `null`. TypeScript code that compares with `undefined` sees the difference. Blood reads both as `.None`.
+- Text with half of a surrogate pair can't be read, because a `str` in Blood is valid Unicode.
+- Times and intervals are whole milliseconds. An execution row or a delay with a fraction of a millisecond isn't handled.
+- An error that Blood recorded has no `stack`. One from TypeScript keeps its text, with the stack, when Blood writes it again.
+- `PARAMS_SCHEMA_CHANGED` is a divergence code that only Blood has. TypeScript doesn't check the stored params.
+- A recorded value that doesn't fit its type parks the execution with `STEP_SCHEMA_CHANGED`. TypeScript does this only for a step with a `schema`.
+- Two failures of a workflow with the same recorded name can't be told apart by `<fn>.result`. It raises the first one that fits, in the order of their paths.
+- The compiler doesn't see a service call outside a block, which each replay would repeat. `durable.check` reports it. In production nothing does.
+- Blood doesn't write `lease_duration`, which TypeScript uses only when its own dispatcher restarts.
+- `Executions.cancel` with children scans the table, because `bsqlite` doesn't use an index that has a `WHERE`.
+
+### The test across languages
+
+`probes/interop` has the same workflows in both languages and works with the real packages of the TypeScript runtime. Each delivery runs one step and hands the execution over. The test compares TypeScript alone with Blood alone, with both in turns, and with a switch after each delivery, in both directions. It compares the row of the execution, the step records byte for byte, and the calls that were made. The only differences that it ignores are `lease_duration` and the `stack` of an error.
+
+- The workflows cover values of each kind, retries, polls, delays, a handled error, a patch, a cancellation at each point, a worker that dies with its lease, and eight ways in which new code doesn't fit.
+- Then a worker of each language runs on the same file at the same time.
+- It found that `WorkflowCancelledError` stores `reason` and `source` also when they are `undefined`.
+- Add a workflow there for each kind of step that you port. The file `interop.ts` says how to run it.
+- Not tested across languages: a TypeScript step with a `schema`, and a file that an old release of the TypeScript runtime made. `stored_tests.blood` opens a table without the later columns.
+
+### The checker on keys
+
+- The checker runs the workflow until a call in a block has no answer. The call then returns its first sample, and the storage of the checker refuses the next record. So the engine has no code for the checker. Blood runs the rest of that block, so a loop in a block that waits for another answer can run forever.
+- The answers for a block are kept until its step is recorded. A step with several calls is therefore checked for each combination of their outcomes, and for a worker that dies between them.
+- A failure with a `durable.Retry` isn't final, so an idempotent call can turn out differently when it is repeated.
+- The sample of a failure keeps the default of a field with the type `durable.Retry`, so the checker follows the policy of the author. Other fields get an example value.
+- The derives can't check a call outside a block, so `Step.open_key()` tells the checker layer whether a block is running.
+
+### Blood
+
 - A clone of a generic value counts as a borrow of it, so generic code that returns owned values has to move them.
 - Blood cannot pass the same closure to a call twice, or keep a closure in a field or a local.
 - A `catch` arm cannot bind a whole failure and also check its type. `failure_patterns` in `build.blood` works around this in generated code.
-- An attribute can't be written on a function, or twice on the same operation, and its numbers can't contain `_`. This is why the version of a workflow is a call, and why an operation has only one retry policy.
 - A derive on a workflow only sees the name of a service in `needs`. It can't tell whether the service is an activity, so a service of the app that reads the clock is still accepted.
-- A record has only the short name of a failure, as in `Lost:{}`. The derives therefore refuse a function or an operation that can raise two failures with the same short name, such as `app.Lost` and `shipping.Lost`. All of them list failures with `recorded_failures`.
 - A closure that is passed on by a recursive function gets slower with each level, because the compiler wraps it again each time. `run_range` in `branches.blood` keeps the recursion shallow for this reason.
 - A closure type can only forward `fails E`, so a function can't catch a particular failure of a closure. The runtime calls workflows through the service `Router` for this reason.
 - `durable.Sample` for a `Vec` tries an empty list, each sample alone, and all samples together. A loop is therefore only tested with several items if the type of the item has several samples.
@@ -185,19 +250,20 @@ These defaults of `CheckOptions` limit the proof:
 - A generic helper that calls a closure inside the closure of `with_mutex` can make the check take many minutes or be refused. The layer `Step.Live` repeats `r.focus()` for this reason.
 - Blood has no functions with any number of type arguments, so there are `all2`, `all3` and `all4`, and `all_of` for a list.
 
-These differences from TypeScript come from positions and typed calls:
+- A `type` alias without a rule, and a function that takes two `mut` borrows of the same builder in nested calls, are refused. Bind the inner call with `let`.
+- `$name` in a text is replaced by the value, and `$$` is a dollar sign. A key such as the one of the result has to be written with four.
+- A `Result` with a unit value that nobody uses compiles without a warning.
+- `bsqlite` reads the whole table for an `UPDATE` or `DELETE`, unless its condition is the rowid or the primary key of a `WITHOUT ROWID` table.
 
-- A changed argument of a finished call diverges. In TypeScript only the key counts.
-- Finished steps that change places diverge. In TypeScript each step finds its record by its key.
+Other differences from TypeScript, the last ones from the old engine:
+
 - A deploy can add a param of the type `Option`, which is then `.None` in the executions that are in progress. If the stored params don't fit in another way, an execution that has begun is parked with the code `PARAMS_SCHEMA_CHANGED`. One without steps fails with `InvalidParams`, because it was triggered with the wrong params. `durable.upgrade` reports both. It gives the params of the old workflow to the new one, and not the arguments in the closure.
 - A new duration for a delay doesn't affect a wait that has begun. This is the same as in TypeScript.
-- A retry that isn't due waits, even if the execution is delivered early after a crash. TypeScript makes the call at once outside a combinator.
 - A race raises `AllBranchesFailed` without the failures of the branches, because generic code can't read them. A branch can catch its own failure and return it. The compiler also asks the workflow to handle the failures of the branches, although a race never ends with one.
 - `all` has no `settle` mode. A branch that catches its failure and returns an `Option` or an enum does the same, with types.
 - Durable runs a workflow with branches again after each result, and not only once per delivery. Code outside steps, such as a log line, runs more often than in TypeScript.
 - A variable that is set in a branch of a race, or in a node of a graph that didn't return, isn't set after the step. In `all` it is, up to the step where the branch stopped, as in TypeScript.
 - When calls wait for a place under `at_once`, earlier branches go first. In TypeScript the call that has waited longest goes first.
-- The runtime doesn't get a step record for the result of a workflow. TypeScript has one, so that a crash before the acknowledgement can't change the result. The runtime should store the outcome in one write.
 
 ### Effects
 
@@ -232,7 +298,7 @@ These differences from TypeScript come from the service:
 How another area changes an execution together with its own tables:
 
 - Functions in `schema.blood` that take a `sql.Tx` run in the caller's transaction. Open it with `sql.tx_write`, and call them next to your own statements. Call `write_step` or `load_held` first, because they check the lease.
-- `add_waiter(tx, topic, execution_id, position)` registers a wait, and `wake_waiters(tx, topic, now)` wakes everything that waits for the topic. Choose a topic such as `store:<id>`. The topic `ended_topic(id)` is woken when an execution ends. TypeScript has a table for each kind of waiter instead.
+- In the old engine, `add_waiter(tx, topic, execution_id, position)` registers a wait, and `wake_waiters(tx, topic, now)` wakes everything that waits for the topic. Choose a topic such as `store:<id>`. The topic `ended_topic(id)` is woken when an execution ends. TypeScript has a table for each kind of waiter instead.
 - Register the wait in the same transaction that looks at what it waits for. The lease model shows that a wake is lost otherwise.
 - `prepare_tables_from` creates the tables of an area.
 
@@ -242,7 +308,6 @@ These differences from TypeScript come from the runtime:
 - A delivery that lost its lease stops at its next step record, and not at once. The call that it is making isn't interrupted.
 - There are no worker processes. A trap in a workflow ends the whole process, and the executions are delivered again when their leases expire.
 - The dispatcher always polls every 10 ms, and has no wakes within a process.
-- The cursor of a list stays valid after `VACUUM`, because the order of admission has a column of its own.
 - Pages of a list have no filter for a parent.
 
 ### The worker and its API
@@ -251,7 +316,7 @@ A program with a worker looks like this. `docs/core/quickstart.md` has the whole
 
 ```blood
 fn serve(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Serving } fails { durable.Infrastructure } {
-    provide { durable.Worker, Email.Printed, Email.Recorded, onboarding.Route } {
+    provide { durable.Worker, Email.Printed, onboarding.Route } {
         worker.run()?
     }
 }
@@ -261,16 +326,6 @@ provide { durable_host.Serving, durable_sqlite.File(FILE, .{}) } {
 }
 ```
 
-**A missing `Recorded` layer is found when the program runs, and not when it compiles.**
-
-- Generated code can't provide `Email.Recorded`. A derive on the workflow only sees the name `app.Email`. In 0.0.19 a plan can name a service, a local or an emitted layer, but not the layer of another service. We tried a member call, a field, a `ProvideItem.Service` and a local with the layer's name, and each was refused (`unsupported construct: provide`, `plan unbound local`).
-- The type of a service is the same with and without `Recorded`, so the compiler can't see the difference either.
-- So each activity declares `fn is_recorded() -> bool { false }`, and `Recorded` and `Checked` answer `true`. The workflow asks before its first line. `durable.work` and `dispatch_due` ask before they claim anything, and fail with the name of the missing layer. A derive can't add an operation to a service, so the author has to write the line. The derive refuses a service without it.
-- A layer of the app that implements `is_recorded` with `true` isn't found.
-- A service without `is_recorded` doesn't compile in a workflow. This closes the gap that a workflow could use the app's own service for the clock. The derive has a list of Durable's own services that a workflow can use, `STEP_SERVICES`. Add a new one there.
-- One layer can't implement two activities any more, because Blood refuses a layer whose services have an operation with the same name. Write a layer for each service.
-- A service that isn't an activity, and declares `is_recorded` itself, is accepted by the compiler. It is refused when the worker starts if it answers `false`.
-
 **The layers of a thread have to be in a named function.** Blood refuses to provide `durable_sqlite.File` in the closure that runs on another thread (`cannot provide layer inside a parallel task closure`). A bundle can stand in `needs`, which keeps this function short. `durable_host.Live` is such a bundle.
 
 - `durable_host` is a package of its own, so that packages with only workflows don't have to grant `durable` access to processes, files and threads.
@@ -279,17 +334,16 @@ provide { durable_host.Serving, durable_sqlite.File(FILE, .{}) } {
 
 **A worker that has to stop hands its executions over.** `durable.Shutdown` says when.
 
-- `Step.HandsOver` suspends the execution before its next call, and makes it due at once. The call in progress is recorded first. An execution that is handed over doesn't wait for a lease or for the delay of a released delivery.
+- `Step.HandsOver` suspends the execution before its next step without a record, after the delivery has run at least one, and makes it due at once. The step in progress is recorded first. An execution that is handed over doesn't wait for a lease or for the delay of a released delivery.
 - A workflow with a long part without calls, such as many updates of a store, isn't interrupted. It ends its delivery, or `stop_ms` passes.
 - A thread can't be stopped from outside. After `stop_ms` the worker therefore releases the leases that are left and calls `exit(1)`. The call in progress may be made twice, as after a crash.
 - On Linux the signals have to be watched before other threads start. A program therefore provides `durable_host.Signals` in `main`, outside `durable.work`.
 - The layer `Signals` keeps the signals from ending the program, and only `durable.work` and `durable_http.serve` react to them. So it isn't in `durable_host.Live`, but in the bundle `durable_host.Serving`. A worker with only `Live` doesn't compile, because nothing provides `durable.Shutdown`. The opposite mistake, a tool that provides `Serving` and never serves, isn't found.
 - The signals were tested on macOS only, with `examples/worker/stop.sh` and `examples/server/check.sh`.
 
-**The router is a chain of layers for the same service.** Each `<fn>.Route` answers for its own workflow and calls the `Router` below it. A duplicate ID and a missing `Recorded` are found through the same chain. A router that the app writes with a `match` still works. It doesn't report a missing `Recorded` at the start, but its workflows end their deliveries with an error before they make a call.
+**The router is a chain of layers for the same service.** Each `<fn>.Route` answers for its own workflow and calls the `Router` below it. A duplicate ID is found through the same chain. A router that the app writes with a `match` still works.
 
-- The ID in a route is always the name of the function with hyphens. `Router.Renamed(old, new)` delivers the executions of a renamed function. It doesn't help parents, joins, idempotent triggers and filters, which compare the stored ID.
-- An ID that the author chooses would solve this. Blood 0.0.19 has no place to write it, because it refuses an attribute on a function (`not_built_yet`). An attribute on a parameter works, but a workflow can have no parameters, and `durable.Child` wouldn't see it.
+- The ID is the name of the function with hyphens, or the attribute `id`. `Router.Renamed(old, new)` delivers executions with another ID too. It doesn't help parents, joins, idempotent triggers and filters, which compare the stored ID.
 - `trigger_and_wait` of a workflow has no failure for each reason, only `durable.NotCompleted` with a message. Otherwise each caller would list five failures. `durable.trigger_and_wait` still has them.
 
 ### Retention
@@ -350,23 +404,23 @@ let dispatcher = durable.Dispatcher.new(.{
 
 ### Cancellation
 
-A workflow sees a cancellation as `durable.Stopped.Cancelled`. `Stopped` is an enum now, and its other variant is `Stopped.Waiting`, which a workflow still never catches.
+A workflow sees a cancellation as the failure `durable.WorkflowCancelled`, which has the reason and the source. It can catch it, clean up, and raise it again:
 
 ```blood
 Payments.received(booking) catch {
-    durable.Stopped.Cancelled => {
-        Venue.release(booking)?
-        fail durable.Stopped.Cancelled
+    durable.WorkflowCancelled { reason, source } => {
+        durable.Step.run_unit("release") { Venue.release(booking) }?
+        fail durable.WorkflowCancelled { reason, source }
     },
     _ => ?,
 }
 ```
 
-- We also considered a failure of its own, `durable.Cancelled`. Every operation, step and workflow would then list two failures of Durable in `fails`, and it would tell the reader nothing, because every step can be cancelled. We also considered a function that takes the work and the cleanup as closures. A closure can't be kept, and a workflow couldn't use the same cleanup for a business failure.
+- We also considered a function that takes the work and the cleanup as closures. A closure can't be kept, and a workflow couldn't use the same cleanup for a business failure.
 - **A cancellation goes past the handlers of other failures.** `_ => ?` passes it on without a word, and the compiler can't help. The checker cancels at every point by default, so a rule finds this if it also looks at `End.Cancelled`. `end.is_over()` is true for every way to end.
 - **It can also arrive in the cleanup after another failure.** If the release after `NotPaid` is the next step, that step is cancelled and the seats are kept. The same is true in TypeScript. The cancellation has to be caught around everything, as in `examples/seats`.
-- **The cancelled step may have made its call.** If the worker died before the record, the workflow gets `Stopped.Cancelled` and no result. The cleanup then has to work without the result. The checker tries this too.
-- The step that receives the cancellation gets a record with `cancelled`, in the same transaction that sets `delivered_at`. Replay raises it there again, so the cleanup steps are ordinary steps.
+- **The cancelled step may have made its call.** If the worker died before the record, the workflow gets `WorkflowCancelled` and no result. The cleanup then has to work without the result. The checker tries this too.
+- The step that receives the cancellation gets a record of the type `step-cancelled`, in the same transaction that sets `delivered_at`. Replay raises it there again, so the cleanup steps are ordinary steps.
 - `Step.cancellation()` returns the reason and the source, and is `.None` until the workflow has received the cancellation.
 - A patch isn't cancelled, and neither is a delay whose time has passed. The cancellation goes to the next step.
 - The checker doesn't try a forced cancellation, because no workflow code runs after it.
@@ -375,7 +429,7 @@ Payments.received(booking) catch {
 
 A cancellation in branches follows the TypeScript docs:
 
-- Each branch that isn't finished receives the cancellation at its own next step. When all of them have ended, the combinator raises `Stopped.Cancelled`, whatever the branches returned or raised. A combinator that was decided before replays as usual, and the step after it receives the cancellation.
+- Each branch that isn't finished receives the cancellation at its own next step. When all of them have ended, the combinator raises `WorkflowCancelled`, whatever the branches returned or raised. A combinator that was decided before replays as usual, and the step after it receives the cancellation.
 - **The first branch also marks the outermost combinator**, with an attempt that has `cancelled` and isn't `done`. `delivered_at` is set only once, so after a crash the mark is what tells the next delivery to cancel the other branches.
 - The decision of the combinator is recorded as `Cancelled`. A replay raises the cancellation and runs the branches again, so that the code after it can use the variables that they set.
 - A graph starts no node after a dependency that received the cancellation, also if the dependency caught it and returned.

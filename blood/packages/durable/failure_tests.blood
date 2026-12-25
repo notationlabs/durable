@@ -44,7 +44,7 @@ test "raise raises the failure" {
     let got = try { CrmFailure.raise(CrmFailure.InvalidContact { field: "a", code: "b" })?
         "nothing" } catch {
         CrmFailure.InvalidContact { field, .. } => field,
-        _ => "another",
+        _ => ?,
     }
     assert got == "a"
 }
