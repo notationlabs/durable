@@ -191,3 +191,45 @@ test "a deploy that changes a branch is found" {
         assert text.starts_with("the new code doesn't fit the recorded steps: ")
     }
 }
+
+/// Has another step with branches after a race that raised its failure.
+@derive(Workflow)
+fn releases_both(_p: ()) needs { Step, Branches, Bank } fails { WorkflowCancelled, Stopped } {
+    try {
+        let _ = Step.race2("hold", { => hold("a")? }, { => hold("b")? })?
+    } catch {
+        AllBranchesFailed { .. } => {
+            let _ = Step.all2("release", { => release("a")? }, { => release("b")? })?
+        },
+        Refused {} => (),
+        _ => ?,
+    }
+}
+
+test "a step with branches can follow a race that failed" {
+    provide { Checker, Branches.Live, Bank.Checked } {
+        let report = explore(.{ crashes: 0, cancels: false }, { => releases_both.run(()) }, { _path, _end => .None })
+        assert report is .Proved { .. }
+    }
+}
+
+/// Cleans up in branches after a cancellation that a step with branches raised.
+@derive(Workflow)
+fn releases_after_cancel(_p: ()) needs { Step, Branches, Bank } fails { WorkflowCancelled, Stopped } {
+    try {
+        let _ = Step.all2("wait", { => Step.delay("long", 1_000)? }, { => Step.delay("longer", 2_000)? })?
+    } catch {
+        WorkflowCancelled { reason, source } => {
+            let _ = Step.all2("release", { => release("a")? }, { => release("b")? })?
+            fail WorkflowCancelled { reason, source }
+        },
+        _ => ?,
+    }
+}
+
+test "a step with branches can follow a cancellation in another one" {
+    provide { Checker, Branches.Live, Bank.Checked } {
+        let report = explore(.{ crashes: 0 }, { => releases_after_cancel.run(()) }, { _path, _end => .None })
+        assert report is .Proved { .. }
+    }
+}

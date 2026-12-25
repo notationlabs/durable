@@ -1,0 +1,13 @@
+/// The workflows of ../interop as WebAssembly, for test.ts.
+Package {
+    name: "cloudflare_probe"
+    deps: [
+        Dep { name: "durable", caps: [.Clock] }
+        Dep { name: "durable_cloudflare", caps: [.Clock], allow_ffi: true }
+        Dep { name: "interop", caps: [.Clock, .Env, .Fs, .Stdio, .Random, .Scheduler, .Process, .Net] }
+    ]
+    ffi: Ffi {
+        symbols: ["durable_deliver"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+}

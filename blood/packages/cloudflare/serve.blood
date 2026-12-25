@@ -3,6 +3,7 @@ namespace durable_cloudflare
 /// What a function that calls [[durable_cloudflare.serve]] provides besides the services and
 /// the workflows of the app.
 pub bundle Worker = {
+    Host,
     Clock,
     Heap,
     StoreSteps,
@@ -53,7 +54,7 @@ priv struct Answer {
 ///
 /// ```blood
 /// @export("durable_deliver")
-/// pub fn deliver() needs { durable_cloudflare.Host } {
+/// pub fn deliver() {
 ///     provide { durable_cloudflare.Worker, Email.Js, onboarding.Route } {
 ///         durable_cloudflare.serve()
 ///     }
