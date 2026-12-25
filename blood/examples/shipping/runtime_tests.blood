@@ -9,13 +9,13 @@ priv struct World {
 }
 
 priv layer Courier.Fake(world: view std.sync.Shared<std.sync.Mutex<World>>): Courier {
-    fn buy_label(order: str) -> str fails { Refused, durable.Stopped } {
+    fn buy_label(order: str) -> str fails { Refused } {
         std.sync.Shared.with_mutex(world) { mut w => w.calls.push("buy $order") }
         if order == "refused" { fail Refused {} }
         "label-$order"
     }
 
-    fn collect(label: str) fails { Lost, durable.Stopped } {
+    fn collect(label: str) fails { Lost } {
         let loses = std.sync.Shared.with_mutex(world) { mut w =>
             w.calls.push("collect $label")
             w.loses
@@ -33,14 +33,13 @@ priv layer Orders.Fake(world: view std.sync.Shared<std.sync.Mutex<World>>): Orde
 /// Ships an order, and takes back what it did when it is cancelled. The cleanup
 /// waits, and starts a child.
 @derive(durable.Workflow)
-priv fn cleans_up(order: str) -> str needs { Orders, durable.Step, durable.Children } fails { Lost, Refused, durable.JoinError, durable.Stopped } {
-    ship_order.call(order) catch {
-        durable.Stopped.Cancelled => {
-            let why = if durable.Step.cancellation() is .Some(c) { c.reason.clone() ?? "" } else { "" }
-            durable.Step.delay(1_000)?
-            audit_order.start("after $why")?
-            Orders.cancel(order)?
-            fail durable.Stopped.Cancelled
+priv fn cleans_up(order: str) -> str needs { Orders, durable.Step, durable.Children } fails { Lost, Refused, durable.ChildError, durable.WorkflowCancelled, durable.Stopped } {
+    ship_order.call("ship", order) catch {
+        durable.WorkflowCancelled { reason, source } => {
+            durable.Step.delay("wait", 1_000)?
+            let _ = audit_order.start("audit", "after ${reason ?? ""}")?
+            durable.Step.run_unit("cancel") { Orders.cancel(order) }?
+            fail durable.WorkflowCancelled { reason, source }
         },
         _ => ?,
     }
@@ -48,9 +47,9 @@ priv fn cleans_up(order: str) -> str needs { Orders, durable.Step, durable.Child
 
 /// Goes on after a cancellation.
 @derive(durable.Workflow)
-priv fn shrugs() -> str needs { durable.Step } fails { durable.Stopped } {
-    durable.Step.delay(1_000) catch {
-        durable.Stopped.Cancelled => return "anyway",
+priv fn shrugs() -> str needs { durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.delay("wait", 1_000) catch {
+        durable.WorkflowCancelled { .. } => return "anyway",
         _ => ?,
     }
     "on time"
@@ -58,31 +57,14 @@ priv fn shrugs() -> str needs { durable.Step } fails { durable.Stopped } {
 
 /// Takes the execution "other" for a shipment.
 @derive(durable.Workflow)
-priv fn joins_other() -> str needs { durable.Step, durable.Children } fails { Lost, Refused, durable.JoinError, durable.Stopped } {
-    ship_order.join("other")?
+priv fn joins_other() -> str needs { durable.Step, durable.Children } fails { Lost, Refused, durable.ChildError, durable.WorkflowCancelled, durable.Stopped } {
+    ship_order.join("ship", "other")?
 }
 
 @derive(durable.Workflow)
-priv fn joins_itself() -> str needs { durable.Step, durable.Children } fails { Lost, Refused, durable.JoinError, durable.Stopped } {
+priv fn joins_itself() -> str needs { durable.Step, durable.Children } fails { Lost, Refused, durable.ChildError, durable.WorkflowCancelled, durable.Stopped } {
     let id = durable.Step.event().execution_id
-    ship_order.join(id)?
-}
-
-priv layer Workflows: durable.Router needs { Courier, Orders, durable.Step, durable.Children } {
-    fn deliver(delivery: durable.Delivery) -> durable.RunOutcome fails { durable.LeaseLost, durable.Infrastructure } {
-        match delivery.workflow_id {
-            "ship-order" => ship_order.deliver(delivery)?,
-            "audit-order" => audit_order.deliver(delivery)?,
-            "place-order" => place_order.deliver(delivery)?,
-            "with-receipt" => place_order_with_receipt.deliver(delivery)?,
-            "with-deadline" => place_order_with_deadline.deliver(delivery)?,
-            "cleans-up" => cleans_up.deliver(delivery)?,
-            "shrugs" => shrugs.deliver(delivery)?,
-            "joins-other" => joins_other.deliver(delivery)?,
-            "joins-itself" => joins_itself.deliver(delivery)?,
-            _ => durable.unknown_workflow(delivery),
-        }
-    }
+    ship_order.join("ship", id)?
 }
 
 /// What happens to the execution "x" while it runs.
@@ -117,12 +99,20 @@ priv fn run_for(
             durable_sqlite.Memory,
             durable.Clock.Manual,
             durable.Stored,
+            durable.Children.Stored,
             durable.Step.Live,
+            durable.Router.Empty,
             Courier.Fake(world),
-            Courier.Recorded,
             Orders.Fake(world),
-            Orders.Recorded,
-            Workflows,
+            ship_order.Route,
+            audit_order.Route,
+            place_order.Route,
+            place_order_with_receipt.Route,
+            place_order_with_deadline.Route,
+            cleans_up.Route,
+            shrugs.Route,
+            joins_other.Route,
+            joins_itself.Route,
         } {
             let _ = durable.Executions.trigger(durable.Trigger {
                 workflow_id: workflow_id.clone(),
@@ -147,7 +137,7 @@ priv fn run_for(
             for e in durable.Executions.list(.{})?.executions {
                 out.push(match e.outcome {
                     .Some(.Completed(result)) => "${e.workflow_id} $result",
-                    .Some(.Failed(f)) => "${e.workflow_id} ${f.name} ${f.value}",
+                    .Some(.Failed(f)) => "${e.workflow_id} $f",
                     .Some(.Cancelled { reason, source }) => "${e.workflow_id} cancelled ${reason ?? "-"} ${source ?? "-"}",
                     _ => "${e.workflow_id} ${e.status.as_str()}",
                 })
@@ -174,39 +164,39 @@ test "a parent gets the result of its child" {
 
 test "a failure of a child has its own type in the parent" {
     let ran = provide { Quiet } { run_for(60_000, "place-order", "7", true, .None) }
-    assert ran.executions == ["place-order null", "ship-order Lost {}"]
+    assert ran.executions == ["place-order null", "ship-order Lost"]
     assert ran.calls == ["buy 7", "collect label-7", "cancel 7"]
-    let raised = provide { Quiet } { run_for(60_000, "with-deadline", "refused", false, .None) }
-    assert raised.executions == ["with-deadline Refused {}", "ship-order Refused {}"]
+    let raised = provide { Quiet } { run_for(60_000, "place-order-with-deadline", "refused", false, .None) }
+    assert raised.executions == ["place-order-with-deadline Refused", "ship-order Refused"]
 }
 
 test "a parent can work while its child runs" {
-    let ran = provide { Quiet } { run_for(60_000, "with-receipt", "7", false, .None) }
-    assert ran.executions == ["with-receipt \"label-7\"", "audit-order ", "ship-order \"label-7\""]
+    let ran = provide { Quiet } { run_for(60_000, "place-order-with-receipt", "7", false, .None) }
+    assert ran.executions == ["place-order-with-receipt \"label-7\"", "audit-order {\"$$type\":\"undefined\"}", "ship-order \"label-7\""]
     assert ran.calls.len() == 4 && ran.calls.contains("receipt 7")
 }
 
 test "an execution can't wait for itself" {
     let ran = provide { Quiet } { run_for(0, "joins-itself", "7", false, .None) }
-    assert ran.executions.len() == 1 && ran.executions[0].contains("JoinError") && ran.executions[0].contains("Itself")
+    assert ran.executions.len() == 1 && ran.executions[0].contains("cannot join itself")
 }
 
-test "a typed join doesn't take the result of another workflow" {
+test "a join takes the result of any workflow that fits" {
     let ran = provide { Quiet } { run_for(60_000, "joins-other", "7", false, .None) }
-    assert ran.executions == ["joins-other JoinError {\"NotFound\":{\"execution_id\":\"other\"}}", "shrugs \"on time\""]
+    assert ran.executions == ["joins-other \"on time\"", "shrugs \"on time\""]
 }
 
 test "a cancellation reaches the child, and lets the parent clean up over several deliveries" {
     let event = Event { at: 5_000, options: .{ reason: .Some("rain") } }
     let ran = provide { Quiet } { run_for(10_000, "cleans-up", "7", false, .Some(event)) }
-    assert ran.executions == ["cleans-up cancelled rain -", "ship-order cancelled rain x", "audit-order "]
+    assert ran.executions == ["cleans-up cancelled rain -", "ship-order cancelled rain x", "audit-order {\"$$type\":\"undefined\"}"]
     // The parent doesn't wait for the child that its cleanup starts.
     assert ran.calls == ["buy 7", "cancel 7", "receipt after rain"]
 }
 
 test "a detached child goes on when its parent is cancelled" {
-    let ran = provide { Quiet } { run_for(60_000, "with-receipt", "7", false, .Some(Event { at: 5_000 })) }
-    assert ran.executions == ["with-receipt cancelled - -", "audit-order ", "ship-order cancelled - x"]
+    let ran = provide { Quiet } { run_for(60_000, "place-order-with-receipt", "7", false, .Some(Event { at: 5_000 })) }
+    assert ran.executions == ["place-order-with-receipt cancelled - -", "audit-order {\"$$type\":\"undefined\"}", "ship-order cancelled - x"]
 }
 
 test "a forced cancellation runs no cleanup" {

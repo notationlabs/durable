@@ -447,15 +447,16 @@ priv fn route(
     }
 }
 
-/// The text of the stored params, from the params of the generated function.
-priv fn params_object(s: std.meta.Schema, mut b: std.meta.Builder, shape: Shape) -> std.meta.Expr fails { std.meta.Refused } {
+/// The text of the stored params, from the params of the generated function, which has
+/// `skip` others before them.
+priv fn params_object(s: std.meta.Schema, mut b: std.meta.Builder, shape: Shape, skip: u64 = 0) -> std.meta.Expr fails { std.meta.Refused } {
     if shape.params.is_empty() {
         return generic_call(s, mut b, "durable.no_params", [], [])?
     }
     let object = std.meta.str_lit(mut b, "{}")
     for p in shape.params {
         let name = std.meta.str_lit(mut b, p.stored_as)
-        let value = std.meta.param(mut b, p.index.to_u32())
+        let value = std.meta.param(mut b, (p.index + skip).to_u32())
         object = generic_call(s, mut b, "durable.with_param", [p.ty], [object, name, value])?
     }
     generic_call(s, mut b, "durable.params_text", [], [object])?
