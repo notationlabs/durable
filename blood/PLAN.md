@@ -179,7 +179,7 @@ These parts are on the keys, tables and records of the TypeScript runtime:
 
 The conformance package isn't. The `unloaded` list in its `package.blood` leaves its files out of the build. To port a file, take it off that list. The paths in `unloaded` start at the root of the workspace.
 
-The pages in `docs` still describe the old API, and `docs/check.ts` and the examples in `docs/refused` fail.
+The pages in `docs` describe the current API. `docs/check.ts` compares their code with `docs/code` and `examples`. `docs/code/moving_from_typescript/move.ts` moves executions between a TypeScript worker and a Blood worker while they wait.
 
 ### The steps
 
