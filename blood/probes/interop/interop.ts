@@ -140,6 +140,221 @@ const router = createWorkflowRouter({
     }
     yield* run("c");
   }),
+  checks: workflow(async function* (step: any): AsyncGenerator<any, any, any> {
+    const [stock, score, notes] = yield* step.all("checks", [
+      step.run("stock", () => call("stock") > 0),
+      (async function* () {
+        yield* step.delay("settle", 500);
+        const score = yield* step.run("score", () => {
+          if (call("score") < 3) throw new RetryableError("The shop is busy", { maxAttempts: 4, retryInterval: 1_000 });
+          return 7;
+        });
+        yield* step.run("score-again", () => void call("score-again"));
+        return score;
+      })(),
+      step.all("notes", ["a", "b", "c"].map((item) => step.run(`note-${item}`, () => `${item}${call(`note-${item}`)}`)), { concurrency: 2 }),
+    ]);
+    yield* step.run("after", () => void call("after"));
+    return `${stock} ${score} ${notes.join("")}`;
+  }),
+  rejects: workflow(async function* (step: any): AsyncGenerator<any, any, any> {
+    let reserved = false;
+    let shipped = "shipped";
+    try {
+      yield* step.all("ship", [
+        (async function* () {
+          yield* step.run("reserve", () => void call("reserve"));
+          reserved = true;
+          yield* step.run("pack", () => void call("pack"));
+          yield* step.delay("dry", 5_000);
+          yield* step.run("load", () => void call("load"));
+        })(),
+        (async function* () {
+          yield* step.delay("truck", 50);
+          yield* step.run("truck-ship", () => {
+            call("truck-ship");
+            throw new OutOfStockError("No truck", "truck");
+          });
+        })(),
+        step.race("slow", [step.delay("slow-1", 9_000), step.delay("slow-2", 8_000)]),
+      ]);
+    } catch (err) {
+      if (!(err instanceof OutOfStockError)) throw err;
+      shipped = err.message;
+    }
+    if (reserved) yield* step.run("release", () => void call("release"));
+    return shipped;
+  }),
+  settles: workflow(async function* (step: any): AsyncGenerator<any, any, any> {
+    const settled = yield* step.all("quotes", ["dhl", "ups", "post"].map((carrier) =>
+      step.run(`quote-${carrier}`, () => {
+        call(`quote-${carrier}`);
+        if (carrier === "ups") throw new OutOfStockError("No quote", carrier);
+        return carrier.length;
+      })
+    ), { mode: "settle" });
+    return settled.map((r: any) => (r.status === "fulfilled" ? r.value : r.error.message)).join(" ");
+  }),
+  races: workflow(async function* (step: any): AsyncGenerator<any, any, any> {
+    const answer = yield* step.race("answer", [
+      (async function* () {
+        yield* step.run("ask", () => void call("ask"));
+        yield* step.poll("wait-for-answer", { maxAttempts: 10, retryInterval: 400 }, () => call("wait-for-answer") > 9);
+        return "answered";
+      })(),
+      (async function* () {
+        yield* step.delay("too-late", 1_000);
+        yield* step.run("give-up", () => void call("give-up"));
+        return "too late";
+      })(),
+      step.delay("way-too-late", 100_000),
+    ]);
+    const second = yield* step.race("second", [step.delay("long", 700), step.run("quick", () => call("quick"))]);
+    return `${answer.index} ${answer.value} ${second.index}`;
+  }),
+  allFail: workflow(async function* (step: any): AsyncGenerator<any, any, any> {
+    const fails = (key: string) => step.run(key, () => {
+      call(key);
+      throw new OutOfStockError(`No ${key}`, key);
+    });
+    try {
+      yield* step.race("first", [fails("a"), fails("b")]);
+    } catch (err: any) {
+      yield* step.run("note", () => `${err.name} ${err.message} ${err.errors.length}`);
+    }
+    yield* step.race("last", [step.all("pair", [fails("c"), step.delay("wait", 60)]), fails("d")]);
+  }),
+  deploys: workflow(async function* (step: any): AsyncGenerator<any, any, any> {
+    const make = (name: string) => step.run(`create-${name}`, () => `${name}${call(`create-${name}`)}`);
+    return yield* step.dag("deploy", (node: any) => {
+      const queue = node("queue", () => make("queue"));
+      const table = node("table", async function* () {
+        const name = yield* make("table");
+        yield* step.delay("warm-up", 300);
+        return name;
+      });
+      const fn = node("fn", [queue, table], ([q, t]: string[]) => make(`fn-${q}-${t}`));
+      node("alarm", [queue], async function* ([q]: string[]) {
+        const checked = yield* step.dag("alarm-parts", (part: any) => {
+          const topic = part("topic", () => make(`topic-${q}`));
+          return part("rule", [topic], ([t]: string[]) => make(`rule-${t}`));
+        });
+        return checked;
+      });
+      return node("api", [fn], ([f]: string[]) => make(`api-${f}`));
+    });
+  }),
+  dagFails: workflow(async function* (step: any): AsyncGenerator<any, any, any> {
+    const run = (key: string) => step.run(key, () => key + call(key));
+    yield* step.dag("graph", (node: any) => {
+      const a = node("a", () => run("a"));
+      node("b", async function* () {
+        yield* run("b");
+        yield* step.delay("b-wait", 10_000);
+      });
+      const c = node("c", [a], async function* () {
+        yield* step.delay("c-wait", 100);
+        yield* step.run("c", () => {
+          call("c");
+          throw new OutOfStockError("No c", "c");
+        });
+      });
+      const d = node("d", [c], () => run("d"));
+      return node("e", [a, d], () => run("e"));
+    });
+  }),
+  cancelsBranches: workflow(async function* (step: any): AsyncGenerator<any, any, any> {
+    const cleans = async function* (name: string, ms: number): AsyncGenerator<any, any, any> {
+      try {
+        yield* step.run(name, () => void call(name));
+        yield* step.delay(`${name}-wait`, ms);
+        return name;
+      } catch (err) {
+        if (!(err instanceof WorkflowCancelledError)) throw err;
+        yield* step.run(`${name}-undo`, () => void call(`${name}-undo`));
+        yield* step.delay(`${name}-undo-wait`, 20);
+        yield* step.run(`${name}-undo-2`, () => void call(`${name}-undo-2`));
+        throw err;
+      }
+    };
+    yield* step.run("start", () => void call("start"));
+    try {
+      yield* step.all("trip", [
+        cleans("hotel", 2_000),
+        step.race("travel", [cleans("train", 3_000), cleans("plane", 1_500)]),
+        // Every branch is a generator, so that TypeScript gets to their steps in their order.
+        (async function* () {
+          yield* step.run("letter", () => void call("letter"));
+        })(),
+      ]);
+      yield* step.run("pay", () => void call("pay"));
+    } catch (err) {
+      if (err instanceof WorkflowCancelledError) yield* step.run("refund", () => void call(`refund ${err.reason}`));
+      throw err;
+    }
+  }),
+  cancelsDag: workflow(async function* (step: any): AsyncGenerator<any, any, any> {
+    yield* step.dag("graph", (node: any) => {
+      const a = node("a", async function* () {
+        try {
+          yield* step.run("a", () => void call("a"));
+          yield* step.delay("a-wait", 500);
+        } catch (err) {
+          yield* step.run("a-undo", () => void call("a-undo"));
+        }
+      });
+      const b = node("b", async function* () {
+        yield* step.run("b", () => void call("b"));
+      });
+      const c = node("c", [b], async function* () {
+        yield* step.run("c", () => void call("c"));
+        yield* step.delay("c-wait", 400);
+      });
+      return node("d", [a, c], () => step.run("d", () => void call("d")));
+    });
+  }),
+  changesBranches: workflow(async function* (step: any): AsyncGenerator<any, any, any> {
+    const change = existsSync(`${callsPath}.change`) ? readFileSync(`${callsPath}.change`, "utf8") : "";
+    const run = (key: string) => step.run(key, () => void call(key));
+    const wait = async function* (key: string): AsyncGenerator<any, any, any> {
+      yield* run(key);
+      yield* step.delay(`${key}-wait`, 100);
+      if (change !== "shorter branch" || key !== "a") yield* run(`${key}-2`);
+      if (change === "longer branch" && key === "a") yield* run("a-3");
+    };
+    const second = async function* (): AsyncGenerator<any, any, any> {
+      yield* run("c");
+      yield* step.delay("c-wait", 50);
+      yield* step.run("c-fail", () => {
+        call("c-fail");
+        if (change !== "fixed") throw new OutOfStockError("No c", "c");
+      });
+      if (change === "goes on") yield* run("c-more");
+    };
+    const branches = [wait("a"), wait("b")];
+    if (change === "more branches") branches.push(wait("n"));
+    if (change === "less branches") branches.pop();
+    if (change === "all to race") yield* step.race("both", branches);
+    else if (change === "renamed") yield* step.all("both-2", branches);
+    else yield* step.all("both", branches);
+    try {
+      yield* step.all("fails", change === "moved" ? [run("d"), second()] : [second(), ...(change === "removed" ? [] : [run("d")])]);
+    } catch (err) {
+      if (!(err instanceof OutOfStockError)) throw err;
+    }
+    yield* run("end");
+  }),
+  patchesBranch: workflow(async function* (step: any): AsyncGenerator<any, any, any> {
+    yield* step.run("first", () => void call("first"));
+    yield* step.all("both", [
+      (async function* () {
+        if (yield* step.patched("p")) yield* step.run("a", () => void call("a"));
+      })(),
+    ]);
+  }),
+  repeatsKey: workflow(async function* (step: any): AsyncGenerator<any, any, any> {
+    yield* step.all("both", [step.run("a", () => void call("a")), step.run("a", () => void call("a"))]);
+  }),
   shares: workflow(async function* (step: any): AsyncGenerator<any, any, any> {
     let who = "";
     for (let i = 0; i < 6; i++) {
@@ -264,7 +479,8 @@ function compare(what: string, expected: Rows, got: Rows) {
   const lines = (rows: Rows) => [
     ...Object.entries(rows.execution).map(([k, v]) => `${k} = ${v}`),
     ...rows.steps.map((step) => JSON.stringify(step)),
-    `calls: ${rows.calls.split("\n").join(" ")}`,
+    // Branches make their calls in any order.
+    `calls: ${rows.calls.split("\n").sort().join(" ")}`,
   ];
   const [a, b] = [lines(expected), lines(got)];
   const missing = a.filter((line) => !b.includes(line));
@@ -330,7 +546,7 @@ async function shareFile() {
   if (!ok) console.log(results.join(" "));
 }
 
-for (const workflowId of ["placeOrder", "failsLate", "exhausts"]) {
+for (const workflowId of ["placeOrder", "failsLate", "exhausts", "checks", "rejects", "settles", "races", "allFail", "deploys", "dagFails", "patchesBranch", "repeatsKey"]) {
   if (!only || only === workflowId) await compareAll(workflowId, workflowId);
 }
 if (!only || only === "dies") {
@@ -342,6 +558,15 @@ if (!only || only === "cancels") {
 if (!only || only === "diverges") {
   for (const to of ["renamed", "other kind", "removed at the end", "throws", "repeats a key", "patched", "added", "added at the end"]) {
     for (const before of [1, 2]) await compareAll(`${to} before delivery ${before}`, "diverges", { change: { before, to } });
+  }
+}
+for (const workflowId of ["cancelsBranches", "cancelsDag"]) {
+  if (only && only !== workflowId) continue;
+  for (let n = 0; n < 8; n++) await compareAll(`${workflowId} before delivery ${n}`, workflowId, { cancelBefore: n });
+}
+if (!only || only === "changesBranches") {
+  for (const to of ["", "shorter branch", "longer branch", "more branches", "less branches", "all to race", "renamed", "fixed", "goes on", "moved", "removed"]) {
+    for (const before of [3, 6, 9, 11]) await compareAll(`${to || "same code"} before delivery ${before}`, "changesBranches", { change: { before, to } });
   }
 }
 if (!only || only === "shares") await shareFile();
