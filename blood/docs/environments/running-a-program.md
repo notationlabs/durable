@@ -2,37 +2,41 @@
 
 # Running a Program
 
-A program with Durable for Blood is one native executable. It has no worker processes. This page is the equivalent of [Bun/Node Execution](../../../docs/environments/bun-and-node.md).
+A program with Durable for Blood is one native executable. It runs your workflows on several threads, and can serve HTTP routes at the same time.
 
-## Threads instead of processes
+Pair it with [Local SQLite](./local-sqlite.md) on a single machine.
 
-`durable.work` runs workflow code on several threads of the same process:
+## The worker
 
-| | TypeScript | Blood |
-| :--- | :--- | :--- |
-| A [delivery]{term} runs in | A new worker process | A thread of the worker |
-| Deliveries at the same time | `concurrency`, `10` by default | `concurrency`, `10` by default |
-| A workflow that crashes | Ends its worker | Ends the whole program |
-| Memory and caches | Are lost after each delivery | Stay in the layers of the thread |
-
-Each thread calls a function of yours, which provides the layers and calls `worker.run()`:
+`durable.work` starts the threads of the worker. The threads claim executions that are due, and run a [delivery]{term} for each of them. Each thread calls a function of yours, which provides its layers and calls `worker.run()`:
 
 ```blood [main.blood]
 /// Runs workflows on one thread.
 priv fn work(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Serving } fails { durable.Infrastructure } {
-    provide { durable.Worker, Email.Printed, approval.Email.Recorded, approval.expense.Route } {
+    provide { durable.Worker, Email.Printed, approval.expense.Route } {
         worker.run()?
     }
 }
 ```
 
 - `durable.Worker` is a bundle with everything that Durable needs to run workflows.
-- `Email.Printed` implements the activity, and `approval.Email.Recorded` records its results.
+- `Email.Printed` is this app's implementation of a service that the workflow uses.
 - `approval.expense.Route` adds the workflow. A program with more workflows has a `Route` for each of them.
 
-There is one thread more than `concurrency`, because one of them renews the [leases]{term="lease"}. With [`retain`](../core/retention.md) there is another one, which prunes.
+The worker checks these layers when it starts. If two workflows have the same ID, or the database cannot be opened, `durable.work` raises `durable.Infrastructure`.
 
-The worker checks these layers when it starts. If a layer `Recorded` is missing, two workflows have the same ID, or the database can't be opened, `durable.work` raises `durable.Infrastructure`.
+These are the options of `durable.work` that you use most:
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `concurrency` | 10 | How many deliveries run at the same time |
+| `lease_ms` | 30,000 | How long a [lease]{term} lasts without a renewal |
+| `max_expired_deliveries` | No limit | How many deliveries in a row can end in a [crash](#traps) before the execution fails |
+| `stop_ms` | 20,000 | How long a step can go on after the program [has to stop](#graceful-shutdown) |
+| `filter` | All executions | Which executions to run. See [Local SQLite](./local-sqlite.md#scoping-work-with-filter) |
+| `retain` | None | How long to keep executions. See [Execution Retention](../core/retention.md) |
+
+The worker has one more thread than `concurrency`, which renews the leases. With `retain`, it has another one, which prunes.
 
 ## A server
 
@@ -47,7 +51,7 @@ provide { durable_host.Signals, durable_sqlite.File(args[0], .{}) } {
 }
 ```
 
-The threads of the worker and the server share the database connection. `listen` provides the routes:
+The worker and the server share the database connection. `listen` provides the routes:
 
 ```blood [main.blood]
 /// Serves the routes until the program has to stop.
@@ -58,17 +62,17 @@ priv fn listen(port: u16) needs { durable_db.Connection, durable_host.Serving } 
 }
 ```
 
-`main` provides `durable_host.Live` around this, and `std.sys.SystemEnv` to read its arguments. These layers of `durable_host` connect a program to the computer:
+The package `durable_host` connects a program to the computer:
 
 | Layer | What it does |
 | :--- | :--- |
 | `durable_host.Live` | A bundle with the threads, files, network and clock of the computer. It prints log events on stderr |
-| `durable_host.Signals` | Lets SIGTERM and Ctrl-C [stop](#stopping-a-program) the worker and the server |
+| `durable_host.Signals` | Lets `SIGTERM` and Ctrl-C [stop](#graceful-shutdown) the worker and the server |
 | `durable_host.Serving` | A bundle with both |
 
-This program provides `Signals` only where it serves, because it also has the command `approve`, which ends by itself. A program that only serves provides `Serving` in `main`, as the [Quickstart](../core/quickstart.md) does.
+A program with a worker or a server provides `durable_host.Serving` in `main`, as the [Quickstart](../core/quickstart.md) does. The example server has a command that only changes a store and ends by itself. It therefore provides `Live` in `main`, and `Signals` only where it serves.
 
-Build it, and start it with a file and a port:
+Build the example from the folder `blood` of the repository, and start it with a file and a port:
 
 ```sh [Terminal]
 blood build server.main -o /tmp/server
@@ -77,43 +81,33 @@ blood build server.main -o /tmp/server
 
 ## Several processes
 
-You can start the program several times with the same file. You can also separate the parts. A program without a worker can start executions, and another one without routes can run them. See [Local SQLite](./local-sqlite.md#sharing-the-file-between-processes).
+You can start the program several times with the same file. You can also separate the parts. A program without a worker can start executions, and another one without routes can run them. See [Local SQLite](./local-sqlite.md#sharing-one-sqlite-file-across-processes).
 
 ## Traps
 
-A trap, such as an index outside a list, ends the whole program with everything that runs in it. The other deliveries in the program end too, and Durable runs them again later. In TypeScript, only the worker of that delivery ends.
+A trap, such as an index outside a list, ends the whole program with every delivery that runs in it. Workflows do not run in processes of their own, so the other deliveries end too. Durable delivers all of these executions again later.
 
-A workflow that always traps can therefore end the program again after each restart. Set `max_expired_deliveries` in the options of `durable.work`, so that such an execution fails with `DeliveryLimitError`:
+A workflow that always traps can therefore end the program again after each restart. Set `max_expired_deliveries`, so that such an execution fails with `DeliveryLimitError`:
 
-- Every delivery that a restart interrupts counts too, so don't choose a low limit.
+- Every delivery that a restart interrupts counts too, so do not choose a low limit.
 - A finished step sets the count back to zero.
 
-An operation that never returns keeps its thread for ever. Durable can't stop it, so set a timeout in the layer that makes the call.
+An operation that never returns keeps its thread for ever. Durable cannot stop it, so set a timeout in the layer that makes the call.
 
-## Stopping a program
+## Graceful shutdown
 
-`SIGTERM` and Ctrl-C stop the program in an orderly way:
+`SIGTERM` and Ctrl-C stop the program in this order:
 
-1. The worker starts no new deliveries and stops pruning. The HTTP server accepts no new requests.
-2. A call that is running continues, and Durable records its result. The worker goes on renewing the lease.
-3. The delivery ends before its next call. The execution is due again at once, so another process can take it over without waiting for a lease.
+1. The worker claims no new executions. The HTTP server accepts no new requests, and answers open requests to `/wait` with `timed-out`.
+2. A step that is running finishes, and Durable records its result.
+3. The delivery ends before its next step. The execution is due again at once, so another process can take it over without waiting for a lease.
 4. `durable.work` and `durable_http.serve` return, and `main` ends.
 
-If a call takes longer than `stop_ms`, which is 20 seconds by default, the worker releases its lease and ends the program with the exit status 1. Another process then makes the call again. Set `stop_ms` below the time that your system waits before it kills a program. A second signal ends the program at once.
+If a step takes longer than `stop_ms`, the worker releases its lease and ends the program with the exit status 1. Another process then runs the step again. Set `stop_ms` below the time that your system waits before it kills a program. A second signal ends the program at once.
 
-The server answers open requests to `/wait` with `timed-out` before it stops, so a [client](../core/http-server.md#long-waits) can ask another process.
+A worker without a layer for `durable.Shutdown`, such as `durable_host.Signals`, does not compile:
 
-In TypeScript, you call `dispatcher.stop()` in a signal handler of your own. It waits for the whole delivery, and not only for the call.
-
-The worker also stops if its scope is cancelled, for example because another branch of `race` has ended. It then lets the running deliveries finish.
-
-### Which bundle to provide
-
-`durable_host.Signals` keeps SIGTERM and Ctrl-C from ending the program, so that the worker and the server can stop in an orderly way. A program that calls neither `durable.work` nor `durable_http.serve` provides `durable_host.Live`, and the signals end it at once as usual. An example is a job that calls `durable.dispatch_due`, or a tool that starts an execution and waits for it.
-
-`durable.Shutdown` is the service that tells the worker and the server to stop, and `Signals` is a layer for it. The compiler therefore refuses a worker with only `Live`:
-
-::dont[The worker can't be told to stop]
+::dont[The worker cannot be told to stop]
 
 ```blood [refused/no_signals.blood]
 fn work(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Live } fails { durable.Infrastructure } {
@@ -129,20 +123,20 @@ layer `durable.Step.HandsOver` needs `durable.Shutdown`, which nothing provides 
 
 ::
 
-To stop for another reason, write a layer for `durable.Shutdown`. `durable.Shutdown.Never` is a layer for programs that nothing has to stop, such as a test.
+Do not provide `durable_host.Signals` in a program that calls neither `durable.work` nor `durable_http.serve`. The program would then ignore the first `SIGTERM`.
 
 ### After a crash
 
-A crash, a trap or `SIGKILL` leaves the leases behind. The following happens:
+If a program crashes or is killed before it has stopped:
 
-1. The leases of the program expire. This takes up to 30 seconds, or `lease_ms` if you set it.
-2. Another process or the restarted program takes the executions over, after a delay of at least one second.
+1. Its leases are no longer renewed, and expire. This takes up to 30 seconds, or `lease_ms` if you set it.
+2. Another process, or the restarted program, claims the executions after a delay of at least one second.
 3. Each execution replays its recorded steps, and runs the interrupted step again.
 
-An interrupted step may already have called an external system. Use an [external effect](../core/external-effects.md) if that call must not happen twice.
+Because an interrupted step may have already called an external API before the crash, use an [external effect](../core/external-effects.md) if that call must not happen twice.
 
-## Deploying a new version
+## Rolling upgrades
 
-A suspended execution continues with the code that is deployed when it wakes. Use [versions and patches](../core/replay-stability.md) for changes, and `durable.upgrade` to check them.
+A suspended execution continues with the code that is deployed when it wakes. Use [versions and patches](../core/replay-stability.md) for changes, and `durable.upgrade` to [check them](../core/replay-stability.md#checking-a-deploy).
 
 If old and new processes run at the same time, an execution can go to either of them.
