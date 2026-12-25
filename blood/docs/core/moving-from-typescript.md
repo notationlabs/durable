@@ -178,7 +178,7 @@ A TypeScript worker can continue the executions that Blood has started or contin
 
 ## Current limits
 
-- **Cloudflare** – Durable for Blood only runs as a [native program](../environments/running-a-program.md) with a SQLite file, so an app on Cloudflare cannot move yet.
+- **Cloudflare** – The dispatcher on Cloudflare stays in TypeScript. [Cloudflare Execution](../environments/cloudflare-execution.md) explains how it runs workflows in Blood. A native program cannot use the state of `RuntimeObject` yet.
 - **Numbers** – A `durable.BigInt` has 64 bits. Times are whole milliseconds, so a delay with a fraction of a millisecond cannot move.
 - **Text** – Blood cannot read text with half of a surrogate pair, because a `str` is valid Unicode.
 - **Branches** – TypeScript enters the losing branches of a `race` again on a replay, and Blood does not. Do not rely on variables that a losing branch changes.
