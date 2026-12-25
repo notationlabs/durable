@@ -22,15 +22,18 @@ priv linear struct Conn {
     /// The transaction that is open, or 0.
     tx: u64
     ready: Vec<Prepared>
+    /// Maps statement SQL text to its slot in `ready`.
+    by_text: Map<str, u64>
+    tick: u64
 }
 
 /// The connection while no transaction is open, and who waits for it. A channel for all
 /// of them has no order, so a task could wait forever while others use the connection
 /// again and again.
 priv linear struct Line {
-    /// Has the connection if nobody uses it. It has `.None` after a fault closed the
-    /// connection, and the next use opens another.
-    idle: std.sync.Channel<Option<Conn>>
+    /// Length 1 when nobody uses the connection (holding `.Some(conn)`, or `.None` after
+    /// a fault closed it); empty while a task holds it.
+    idle: Vec<Option<Conn>>
     /// The longest wait is first.
     waiting: Vec<Turn>
     next_turn: u64
@@ -113,8 +116,8 @@ priv fn reason_of(e: bsqlite.Error) -> str {
 
 priv fn open_pool(path: Option<str>, busy_ms: u64) -> Pool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let db = open_database(path, busy_ms)?
-    let idle: std.sync.Channel<Option<Conn>> = std.sync.Channel.new(1)
-    put(idle, .Some(new_conn(move db)))
+    let idle: Vec<Option<Conn>> = Vec.new_linear()
+    idle.push_linear(.Some(new_conn(move db)))
     Pool {
         path: path.clone(),
         busy_ms,
@@ -129,7 +132,7 @@ priv fn close_pool(move pool: Pool) needs { std.sys.Fs } {
     let Pool { line, in_tx, .. } = move pool
     let Line { idle, waiting, .. } = std.sync.Mutex.into_inner(move line)
     for turn in move waiting { leave(move turn) }
-    for slot in move std.sync.Channel.into_vec<Option<Conn>>(move idle) {
+    for slot in move idle {
         match move slot {
             .Some(conn) => close_conn(move conn),
             .None => (),
@@ -147,7 +150,7 @@ priv fn close_conn(move conn: Conn) needs { std.sys.Fs } {
 priv fn new_conn(move db: bsqlite.Database) -> Conn {
     let kept: Vec<bsqlite.Database> = Vec.new_linear()
     kept.push_linear(move db)
-    Conn { db: move kept, tx: 0, ready: Vec.new_linear() }
+    Conn { db: move kept, tx: 0, ready: Vec.new_linear(), by_text: Map.new(), tick: 0 }
 }
 
 /// Opens the database, and waits while another process has it to itself. That
@@ -223,32 +226,47 @@ priv fn take_idle(pool: Pool) -> Conn needs { std.sys.Fs, std.sys.Clock } fails 
     }
 }
 
+priv linear enum WaitOutcome {
+    Got(Option<Conn>)
+    Queued { id: u64, hand: std.sync.Channel<Option<Conn>> }
+}
+
 /// The connection when it is this task's turn, or `.None` if that takes too long.
 priv fn wait_in_line(pool: Pool) -> Option<Option<Conn>> {
-    let hand: std.sync.Channel<Option<Conn>> = std.sync.Channel.new(1)
-    let id = pool.line.with { mut line =>
-        line.next_turn += 1
-        match move std.sync.Channel.try_recv(line.idle) {
-            .Ok(slot) => put(hand, move slot),
-            .Err(_) => line.waiting.push_linear(Turn { id: line.next_turn, hand: std.sync.Channel.sink(hand) }),
+    // Fast path: take the idle connection without allocating a channel.
+    let outcome: WaitOutcome = pool.line.with { mut line =>
+        if line.waiting.is_empty() && !line.idle.is_empty_linear() {
+            match move (try line.idle.pop_linear()) {
+                .Ok(slot) => return WaitOutcome.Got(move slot),
+                .Err(_) => (),
+            }
         }
-        line.next_turn
+        line.next_turn += 1
+        let hand: std.sync.Channel<Option<Conn>> = std.sync.Channel.new(1)
+        let id = line.next_turn
+        line.waiting.push_linear(Turn { id, hand: std.sync.Channel.sink(hand) })
+        WaitOutcome.Queued { id, hand: move hand }
     }
-    let got = std.sync.Channel.recv_timeout(hand, durable.nanos_of(pool.busy_ms))
-    if got is .Err(_) {
-        pool.line.with { mut line => leave_line(mut line, id) }
-    }
-    // The connection can have come between the end of the wait and the end of the turn.
-    let slots = std.sync.Channel.into_vec<Option<Conn>>(move hand)
-    match move got {
-        .Ok(slot) => {
-            for other in move slots { give_back(pool, move other) }
-            .Some(move slot)
-        },
-        .Err(_) => {
-            let late = slots.try_pop()
-            for other in move slots { give_back(pool, move other) }
-            move late
+    match move outcome {
+        .Got(slot) => .Some(move slot),
+        .Queued { id, hand } => {
+            let got = std.sync.Channel.recv_timeout(hand, durable.nanos_of(pool.busy_ms))
+            if got is .Err(_) {
+                pool.line.with { mut line => leave_line(mut line, id) }
+            }
+            // The connection can have come between the end of the wait and the end of the turn.
+            let slots = std.sync.Channel.into_vec<Option<Conn>>(move hand)
+            match move got {
+                .Ok(slot) => {
+                    for other in move slots { give_back(pool, move other) }
+                    .Some(move slot)
+                },
+                .Err(_) => {
+                    let late = slots.try_pop()
+                    for other in move slots { give_back(pool, move other) }
+                    move late
+                },
+            }
         },
     }
 }
@@ -271,17 +289,30 @@ priv fn leave(move turn: Turn) {
 /// Passes the connection to the task that has waited longest.
 priv fn give_back(pool: Pool, move slot: Option<Conn>) {
     pool.line.with { mut line =>
-        match move line.waiting.try_remove(0) {
-            .None => put(line.idle, move slot),
-            .Some(turn) => {
-                let Turn { hand, .. } = move turn
-                // The hand is empty and open until its task has left the line.
-                match move std.sync.Sink.send(hand, move slot) {
-                    .Ok(_) => (),
-                    .Err(refused) => put_again(line.idle, move refused),
-                }
-                std.sync.Sink.release(move hand)
-            },
+        let current = move slot
+        loop {
+            match move line.waiting.try_remove(0) {
+                .None => {
+                    line.idle.push_linear(move current)
+                    return
+                },
+                .Some(turn) => {
+                    let Turn { hand, .. } = move turn
+                    match move std.sync.Sink.send(hand, move current) {
+                        .Ok(_) => {
+                            std.sync.Sink.release(move hand)
+                            return
+                        },
+                        .Err(refused) => {
+                            std.sync.Sink.release(move hand)
+                            current = match move refused {
+                                .Full { item } => move item,
+                                .Closed { item } => move item,
+                            }
+                        },
+                    }
+                },
+            }
         }
     }
 }
@@ -326,13 +357,13 @@ priv fn run_in_pool(
     match tx {
         .Auto => {
             let conn = take_idle(pool)?
-            let out = try run_prepared(mut conn.db.items[0], mut conn.ready, s, params, kind)
+            let out = try run_prepared(mut conn.db.items[0], mut conn.ready, mut conn.by_text, mut conn.tick, s, params, kind)
             put_idle(pool, move conn)
             out?
         },
         .In(id) => {
             let conn = take_tx(pool, id)?
-            let out = try run_prepared(mut conn.db.items[0], mut conn.ready, s, params, kind)
+            let out = try run_prepared(mut conn.db.items[0], mut conn.ready, mut conn.by_text, mut conn.tick, s, params, kind)
             put(pool.in_tx, move conn)
             out?
         },
@@ -348,11 +379,12 @@ priv fn script_in_pool(pool: Pool, s: str) needs { std.sys.Fs, std.sys.Clock } f
 
 priv fn begin_in_pool(pool: Pool, mode: sql.TxMode) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let conn = take_idle(pool)?
-    let began = try exec_on(mut conn, match mode {
+    let stmt = match mode {
         .Deferred | .ReadOnly => "BEGIN DEFERRED",
         .Immediate => "BEGIN IMMEDIATE",
         .Exclusive => "BEGIN EXCLUSIVE",
-    })
+    }
+    let began = try run_prepared(mut conn.db.items[0], mut conn.ready, mut conn.by_text, mut conn.tick, stmt, [], .Exec)
     if began is .Err(e) {
         put_idle(pool, move conn)
         fail e
@@ -365,9 +397,9 @@ priv fn begin_in_pool(pool: Pool, mode: sql.TxMode) -> u64 needs { std.sys.Fs, s
 
 priv fn commit_in_pool(pool: Pool, tx: u64) needs { std.sys.Fs } fails { sql.Error } {
     let conn = take_tx(pool, tx)?
-    let out = try exec_on(mut conn, "COMMIT")
+    let out = try run_prepared(mut conn.db.items[0], mut conn.ready, mut conn.by_text, mut conn.tick, "COMMIT", [], .Exec)
     put_idle(pool, move conn)
-    out?
+    let _ = out?
 }
 
 priv fn rollback_in_pool(pool: Pool, tx: u64) needs { std.sys.Fs } fails { sql.Error } {

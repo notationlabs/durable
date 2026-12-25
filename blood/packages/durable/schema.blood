@@ -36,6 +36,8 @@ prune_cleanup_pending INTEGER NOT NULL DEFAULT 0
 prune_execution_stores INTEGER NOT NULL DEFAULT 0
 """
 
+/// The initial tables from the first version of the TypeScript runtime, kept so tests
+/// can verify that `prepare_tables` migrates an older database.
 priv const TABLES: str = """
     CREATE TABLE IF NOT EXISTS executions (
         execution_id TEXT PRIMARY KEY,
@@ -133,6 +135,124 @@ priv const TABLES: str = """
     );
     """
 
+/// All tables with every current column, so a new database needs no `ALTER TABLE`.
+priv const FULL_TABLES: str = """
+    CREATE TABLE IF NOT EXISTS executions (
+        execution_id TEXT PRIMARY KEY,
+        workflow_id TEXT NOT NULL,
+        params TEXT NOT NULL,
+        context TEXT NOT NULL,
+        status TEXT NOT NULL,
+        outcome TEXT,
+        admitted_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        due_at INTEGER,
+        claimed_due_at INTEGER,
+        lease_token INTEGER NOT NULL DEFAULT 0,
+        lease_expires_at INTEGER,
+        unacknowledged_delivery_count INTEGER NOT NULL DEFAULT 0,
+        redeliver_at INTEGER,
+        next_claim_at INTEGER,
+        parent_execution_id TEXT,
+        parent_step_key TEXT,
+        expired_delivery_count INTEGER NOT NULL DEFAULT 0,
+        parent_detached INTEGER NOT NULL DEFAULT 0,
+        cancellation_reason TEXT,
+        cancellation_source TEXT,
+        cancellation_forced INTEGER,
+        cancellation_requested_at INTEGER,
+        cancellation_delivered_at INTEGER,
+        begun_lease_token INTEGER,
+        lease_slot INTEGER,
+        lease_duration INTEGER,
+        workflow_version INTEGER,
+        divergence_code TEXT,
+        divergence_step_key TEXT,
+        divergence_message TEXT,
+        divergence_detected_at INTEGER,
+        pruned_at INTEGER,
+        prune_cleanup_pending INTEGER NOT NULL DEFAULT 0,
+        prune_execution_stores INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS step_responses (
+        execution_id TEXT NOT NULL,
+        step_key TEXT NOT NULL,
+        step_attempt INTEGER NOT NULL,
+        step_done BOOL NOT NULL,
+        step_response TEXT NOT NULL,
+        step_kind TEXT,
+        PRIMARY KEY (execution_id, step_key, step_attempt)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS start_requests (
+        caller_execution_id TEXT NOT NULL,
+        step_key TEXT NOT NULL,
+        workflow_id TEXT NOT NULL,
+        params TEXT,
+        execution_id TEXT NOT NULL,
+        detached INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (caller_execution_id, step_key)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS join_waiters (
+        target_execution_id TEXT NOT NULL,
+        execution_id TEXT NOT NULL,
+        step_key TEXT NOT NULL,
+        PRIMARY KEY (target_execution_id, execution_id, step_key)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS idx_join_waiters_step ON join_waiters(execution_id, step_key);
+    CREATE TABLE IF NOT EXISTS effect_waiters (
+        effect_id TEXT NOT NULL,
+        execution_id TEXT NOT NULL,
+        step_key TEXT NOT NULL,
+        PRIMARY KEY (effect_id, execution_id, step_key)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS idx_effect_waiters_step ON effect_waiters(execution_id, step_key);
+    CREATE TABLE IF NOT EXISTS store_waiters (
+        workflow_id TEXT NOT NULL,
+        execution_id TEXT NOT NULL,
+        step_key TEXT NOT NULL,
+        store_name TEXT NOT NULL,
+        store_id TEXT NOT NULL,
+        since_version INTEGER NOT NULL,
+        read_paths TEXT NOT NULL,
+        PRIMARY KEY (store_name, store_id, execution_id, step_key)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS idx_store_waiters_step ON store_waiters(execution_id, step_key);
+    CREATE TABLE IF NOT EXISTS stores (
+        instance_id TEXT PRIMARY KEY,
+        store_name TEXT NOT NULL,
+        store_id TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        UNIQUE (store_name, store_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_stores_store_id ON stores(store_id);
+    CREATE TABLE IF NOT EXISTS store_applied_steps (
+        store_name TEXT NOT NULL,
+        store_id TEXT NOT NULL,
+        execution_id TEXT NOT NULL,
+        step_key TEXT NOT NULL,
+        result TEXT NOT NULL,
+        PRIMARY KEY (store_name, store_id, execution_id, step_key)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS idx_store_applied_steps_execution ON store_applied_steps(execution_id);
+    CREATE TABLE IF NOT EXISTS effects (
+        effect_id TEXT PRIMARY KEY,
+        operation TEXT NOT NULL,
+        input TEXT NOT NULL,
+        status TEXT NOT NULL,
+        result TEXT
+    );
+    CREATE TABLE IF NOT EXISTS effect_conflicts (
+        effect_id TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'settled',
+        result TEXT NOT NULL,
+        conflicting_status TEXT NOT NULL DEFAULT 'settled',
+        conflicting_result TEXT NOT NULL,
+        reported_at INTEGER NOT NULL,
+        PRIMARY KEY (effect_id, conflicting_result)
+    );
+    """
+
 /// These come after the added columns. The last one is only for `bsqlite`.
 priv const INDEXES: str = """
     CREATE INDEX IF NOT EXISTS idx_executions_next_claim_at ON executions(next_claim_at) WHERE next_claim_at IS NOT NULL;
@@ -145,32 +265,94 @@ priv const INDEXES: str = """
     CREATE INDEX IF NOT EXISTS idx_blood_executions_claim ON executions(next_claim_at, execution_id);
     """
 
+@derive(sql.Row)
+priv struct SchemaRow {
+    name: str
+    sql: Option<str>
+}
+
+priv const EXPECTED_TABLES: [str; 10] = [
+    "executions", "step_responses", "start_requests", "join_waiters", "effect_waiters",
+    "store_waiters", "stores", "store_applied_steps", "effects", "effect_conflicts",
+]
+
+priv const EXPECTED_INDEXES: [str; 13] = [
+    "idx_join_waiters_step", "idx_effect_waiters_step", "idx_store_waiters_step",
+    "idx_stores_store_id", "idx_store_applied_steps_execution",
+    "idx_executions_next_claim_at", "idx_executions_workflow_id", "idx_executions_status",
+    "idx_executions_parent", "idx_executions_diverged", "idx_executions_unpruned_terminal",
+    "idx_executions_prune_cleanup_pending", "idx_blood_executions_claim",
+]
+
 /// Creates the tables that are missing, and the columns that a file from an earlier version
 /// of the TypeScript runtime doesn't have. Several processes can do this at once.
 pub fn prepare_tables() -> bool needs { durable_db.Connection } fails { Infrastructure } {
-    let _ = prepare_tables_from(TABLES)?
-    provide { durable_db.Over } {
-        try {
-            for line in ADDED_COLUMNS.trim().lines() { add_column("executions", line)? }
-            add_column("step_responses", "step_kind TEXT")?
-            add_column("start_requests", "detached INTEGER NOT NULL DEFAULT 0")?
-            add_column("effect_conflicts", "status TEXT NOT NULL DEFAULT 'settled'")?
-            add_column("effect_conflicts", "conflicting_status TEXT NOT NULL DEFAULT 'settled'")?
-        } catch { e => fail storage_failed(e) }
+    let rows = provide { durable_db.Over } {
+        try { sql"SELECT name, sql FROM sqlite_schema WHERE type IN ('table', 'index')".query_as<SchemaRow>()? } catch { e => fail storage_failed(e) }
     }
-    prepare_tables_from(INDEXES)?
+    if rows.is_empty() {
+        return prepare_tables_from("$FULL_TABLES $INDEXES")?
+    }
+    let defs: Map<str, str> = Map.new()
+    for row in rows {
+        defs.insert(row.name.clone(), row.sql.clone() ?? "")
+    }
+    let missing_table = false
+    for name in EXPECTED_TABLES {
+        if !defs.contains(name) { missing_table = true }
+    }
+    let missing_index = false
+    for name in EXPECTED_INDEXES {
+        if !defs.contains(name) { missing_index = true }
+    }
+    let alters = missing_columns(defs)
+    if !missing_table && !missing_index && alters.is_empty() {
+        return true
+    }
+    if missing_table {
+        let _ = prepare_tables_from(FULL_TABLES)?
+    }
+    if !alters.is_empty() {
+        provide { durable_db.Over } {
+            try { add_missing_columns()? } catch { e => fail storage_failed(e) }
+        }
+    }
+    if missing_index {
+        let _ = prepare_tables_from(INDEXES)?
+    }
+    true
 }
 
-/// Adds a column if the table doesn't have it. `column` starts with its name.
-priv fn add_column(table: str, column: str) needs { sql.Db } fails { sql.Error } {
-    let name = column.split(" ")[0].clone()
-    let missing = sql"SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = $table AND instr(sql, $name) = 0"
-    if missing.scalar<i64>()? == 0 {
-        return
+priv fn missing_columns(defs: Map<str, str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if defs.lookup("executions") is .Some(def) {
+        for line in ADDED_COLUMNS.trim().lines() {
+            let name = line.split(" ")[0].clone()
+            if !def.contains(name) { out.push(("executions", line.clone())) }
+        }
     }
+    if defs.lookup("step_responses") is .Some(def) && !def.contains("step_kind") {
+        out.push(("step_responses", "step_kind TEXT"))
+    }
+    if defs.lookup("start_requests") is .Some(def) && !def.contains("detached") {
+        out.push(("start_requests", "detached INTEGER NOT NULL DEFAULT 0"))
+    }
+    if defs.lookup("effect_conflicts") is .Some(def) {
+        if !def.contains("status") { out.push(("effect_conflicts", "status TEXT NOT NULL DEFAULT 'settled'")) }
+        if !def.contains("conflicting_status") { out.push(("effect_conflicts", "conflicting_status TEXT NOT NULL DEFAULT 'settled'")) }
+    }
+    out
+}
+
+/// Re-checks under the write lock and adds any missing columns in one transaction.
+priv fn add_missing_columns() needs { sql.Db } fails { sql.Error } {
     sql.tx_write { tx =>
-        // Another process can have added it since.
-        if tx.scalar<i64>(missing)? > 0 {
+        let rows = tx.query_as<SchemaRow>(sql"SELECT name, sql FROM sqlite_schema WHERE type = 'table'")?
+        let defs: Map<str, str> = Map.new()
+        for row in rows {
+            defs.insert(row.name.clone(), row.sql.clone() ?? "")
+        }
+        for (table, column) in missing_columns(defs) {
             let _ = tx.exec(sql"ALTER TABLE ${sql.unsafe_raw(table)} ADD COLUMN ${sql.unsafe_raw(column)}")?
         }
     }?

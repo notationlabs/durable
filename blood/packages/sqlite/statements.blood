@@ -13,29 +13,31 @@ priv const MOST_STATEMENTS: u64 = 64
 priv linear struct Prepared {
     text: str
     statement: bsqlite.Statement
+    columns: Vec<str>
+    last_used: u64
 }
 
-/// Runs one statement and returns its rows, or the number of rows that it changed. The
-/// statement that was used last is at the end of `ready`.
+/// Runs one statement and returns its rows, or the number of rows that it changed.
+/// Statements stay in place inside `ready`, indexed by `by_text`, so a cache hit never
+/// moves a `bsqlite.Statement`.
 priv fn run_prepared(
     mut db: bsqlite.Database,
     mut ready: Vec<Prepared>,
+    mut by_text: Map<str, u64>,
+    mut tick: u64,
     text: str,
     params: [sql.Val],
     kind: sql.BatchKind,
 ) -> sql.BatchOut needs { std.sys.Fs } fails { sql.Error } {
-    let p = take_prepared(mut db, mut ready, text)?
-    let out = try step_all(mut p.statement, mut db, params, kind)
+    tick += 1
+    let idx = find_or_prepare(mut db, mut ready, mut by_text, tick, text)?
+    ready.items[idx].last_used = tick
+    let out = try step_all(mut ready.items[idx].statement, mut ready.items[idx].columns, mut db, params, kind)
     let constraint = db.last_constraint_kind()
     // A statement that failed raises its failure again when it is reset.
-    let reset = try p.statement.reset(mut db)
+    let reset = try ready.items[idx].statement.reset(mut db)
     if out.is_err() || reset.is_err() {
-        finish(move p, mut db)
-    } else {
-        ready.push_linear(move p)
-        if ready.len_linear() > MOST_STATEMENTS && move (try ready.remove(0)) is .Ok(oldest) {
-            finish(move oldest, mut db)
-        }
+        evict_at(mut db, mut ready, mut by_text, idx)
     }
     let rows = match move out {
         .Ok(rows) => move rows,
@@ -47,20 +49,49 @@ priv fn run_prepared(
     rows
 }
 
-priv fn take_prepared(mut db: bsqlite.Database, mut ready: Vec<Prepared>, text: str) -> Prepared needs { std.sys.Fs } fails { sql.Error } {
-    for i in 0..ready.len_linear() {
-        if ready.view_linear()[i].text == text {
-            match move (try ready.remove(i)) {
-                .Ok(p) => return move p,
-                .Err(_) => break,
+priv fn find_or_prepare(
+    mut db: bsqlite.Database,
+    mut ready: Vec<Prepared>,
+    mut by_text: Map<str, u64>,
+    tick: u64,
+    text: str,
+) -> u64 needs { std.sys.Fs } fails { sql.Error } {
+    if by_text.lookup(text) is .Some(idx) {
+        return idx
+    }
+    if ready.len_linear() >= MOST_STATEMENTS {
+        let oldest: u64 = 0
+        for i in 1..ready.len_linear() {
+            if ready.view_linear()[i].last_used < ready.view_linear()[oldest].last_used {
+                oldest = i
             }
         }
+        evict_at(mut db, mut ready, mut by_text, oldest)
     }
-    Prepared { text: text.clone(), statement: db.prepare(text) catch { e => fail sql_error(e, .None) } }
+    let st = db.prepare(text) catch { e => fail sql_error(e, .None) }
+    let idx = ready.len_linear()
+    ready.push_linear(Prepared { text: text.clone(), statement: move st, columns: [], last_used: tick })
+    by_text.insert(text.clone(), idx)
+    idx
+}
+
+priv fn evict_at(mut db: bsqlite.Database, mut ready: Vec<Prepared>, mut by_text: Map<str, u64>, idx: u64) needs { std.sys.Fs } {
+    let last = ready.len_linear() - 1
+    let removed_text = ready.view_linear()[idx].text.clone()
+    let _ = by_text.remove(removed_text)
+    if idx != last {
+        let moved_text = ready.view_linear()[last].text.clone()
+        by_text.insert(moved_text, idx)
+    }
+    match move (try ready.swap_remove(idx)) {
+        .Ok(p) => finish(move p, mut db),
+        .Err(_) => (),
+    }
 }
 
 priv fn step_all(
     mut st: bsqlite.Statement,
+    mut cached_columns: Vec<str>,
     mut db: bsqlite.Database,
     params: [sql.Val],
     kind: sql.BatchKind,
@@ -75,19 +106,22 @@ priv fn step_all(
         while st.step(mut db)? is .Row {}
         return .Exec { changes: db.changes() }
     }
-    let columns: Vec<str> = []
-    for c in 0..st.column_count() {
-        columns.push(text_of(st.column_name(c)?)?)
+    let ncol = st.column_count()
+    if cached_columns.len() != ncol.to_u64() {
+        cached_columns.clear()
+        for c in 0..ncol {
+            cached_columns.push(text_of(st.column_name(c)?)?)
+        }
     }
     let items: Vec<sql.Record> = []
     while st.step(mut db)? is .Row {
-        let vals: Vec<sql.Val> = Vec.with_capacity(columns.len())
-        for c in 0..st.column_count() {
+        let vals: Vec<sql.Val> = Vec.with_capacity(ncol.to_u64())
+        for c in 0..ncol {
             vals.push(from_sqlite(st.column(c)?)?)
         }
         items.push(sql.Record { vals: move vals })
     }
-    .Rows { rows: sql.Rows { columns: move columns, items: move items } }
+    .Rows { rows: sql.Rows { columns: cached_columns.clone(), items: move items } }
 }
 
 priv fn finish(move p: Prepared, mut db: bsqlite.Database) needs { std.sys.Fs } {
