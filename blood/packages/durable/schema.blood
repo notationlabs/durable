@@ -524,6 +524,17 @@ pub fn save_execution_at(tx: sql.Tx, rowid: u64, e: ExecutionState) needs { sql.
     let _ = tx.exec(sql"UPDATE executions SET status = ${e.status.as_str()}, outcome = ${e.outcome}, updated_at = ${e.updated_at}, due_at = ${e.due_at}, claimed_due_at = ${e.claimed_due_at}, lease_token = ${e.lease_token}, lease_expires_at = ${e.lease_expires_at}, unacknowledged_delivery_count = ${e.unacknowledged}, expired_delivery_count = ${e.expired}, redeliver_at = ${e.redeliver_at}, next_claim_at = ${e.next_claim_at()}, workflow_version = ${e.workflow_version}, cancellation_reason = ${x.reason}, cancellation_source = ${x.source}, cancellation_forced = ${x.forced}, cancellation_requested_at = ${x.requested_at}, cancellation_delivered_at = ${x.delivered_at}, divergence_code = ${x.code}, divergence_step_key = ${x.step_key}, divergence_message = ${x.message}, divergence_detected_at = ${x.detected_at} WHERE rowid = $rowid")?
 }
 
+/// Writes an execution whose `cancellation` and `divergence` columns were not cleared.
+/// Skips `cancellation_*` and `divergence_*` (avoiding `idx_executions_divergence` writes)
+/// when both remain `.None`.
+pub fn save_outcome_at(tx: sql.Tx, rowid: u64, e: ExecutionState) needs { sql.Db } fails { sql.Error } {
+    if e.cancellation.is_none() && e.divergence.is_none() {
+        let _ = tx.exec(sql"UPDATE executions SET status = ${e.status.as_str()}, outcome = ${e.outcome}, updated_at = ${e.updated_at}, due_at = ${e.due_at}, claimed_due_at = ${e.claimed_due_at}, lease_token = ${e.lease_token}, lease_expires_at = ${e.lease_expires_at}, unacknowledged_delivery_count = ${e.unacknowledged}, expired_delivery_count = ${e.expired}, redeliver_at = ${e.redeliver_at}, next_claim_at = ${e.next_claim_at()}, workflow_version = ${e.workflow_version} WHERE rowid = $rowid")?
+        return
+    }
+    save_execution_at(tx, rowid, e)?
+}
+
 /// Writes only the columns that `ExecutionState.claim` changes for a leased execution,
 /// avoiding unnecessary index writes on `status`, `workflow_id`, and `divergence_code`.
 pub fn save_claimed_at(tx: sql.Tx, rowid: u64, e: ExecutionState) needs { sql.Db } fails { sql.Error } {
@@ -731,7 +742,7 @@ pub fn wake_execution(tx: sql.Tx, execution_id: str, at: u64, now: u64) -> bool 
     if !e.wake(at, now) {
         return false
     }
-    save_execution_at(tx, rowid, e)?
+    let _ = tx.exec(sql"UPDATE executions SET due_at = ${e.due_at}, updated_at = ${e.updated_at}, next_claim_at = ${e.next_claim_at()} WHERE rowid = $rowid")?
     true
 }
 
@@ -752,7 +763,7 @@ pub fn save_ended(tx: sql.Tx, e: ExecutionState, now: u64) needs { sql.Db } fail
 }
 
 pub fn save_ended_at(tx: sql.Tx, rowid: u64, e: ExecutionState, now: u64) needs { sql.Db } fails { sql.Error } {
-    save_execution_at(tx, rowid, e)?
+    save_outcome_at(tx, rowid, e)?
     announce_end(tx, e.execution_id, now)?
 }
 

@@ -83,7 +83,11 @@ priv fn store_trigger(trigger: Trigger) -> TriggerAck needs { sql.Db, Clock, std
     }
     if trigger.problem() is .Some(message) { fail TriggerError { code: .InvalidExecutionEvent, message } }
     let params = canonical_record(trigger.params) ?? return fail TriggerError { code: .InvalidExecutionEvent, message: "params must be a value as `encode_value` writes it" }
-    let context = canonical_as(trigger.context, "[") ?? return fail TriggerError { code: .InvalidExecutionEvent, message: "context must be a list of [name, value] pairs" }
+    let context = if trigger.context == "[]" {
+        "[]"
+    } else {
+        canonical_as(trigger.context, "[") ?? return fail TriggerError { code: .InvalidExecutionEvent, message: "context must be a list of [name, value] pairs" }
+    }
     let id = match trigger.execution_id {
         .Some(id) => id.clone(),
         .None => random_id()?,
@@ -499,7 +503,7 @@ priv fn store_release(lease: Lease) needs { sql.Db, Clock } fails { LeaseLost, I
         sql.tx_write { tx =>
             let (rowid, e) = load_held_with_rowid(tx, lease)?
             e.release(lease, Clock.now())?
-            save_execution_at(tx, rowid, e)?
+            save_outcome_at(tx, rowid, e)?
         }?
     } catch {
         LeaseLost {} => fail LeaseLost {},
@@ -516,7 +520,7 @@ priv fn store_outcome(lease: Lease, outcome: RunOutcome) needs { sql.Db, Clock }
             if e.status.is_terminal() {
                 save_ended_at(tx, rowid, e, now)?
             } else {
-                save_execution_at(tx, rowid, e)?
+                save_outcome_at(tx, rowid, e)?
             }
         }?
     } catch {
