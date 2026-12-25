@@ -15,6 +15,5 @@ Package {
             "durable_take"
             "durable_task"
         ]
-        common: Link { ld_flags: ["--allow-undefined"] }
     }
 }

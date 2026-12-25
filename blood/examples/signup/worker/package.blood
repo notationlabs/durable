@@ -1,0 +1,13 @@
+/// The module for the Worker. It is only built for WebAssembly.
+Package {
+    name: "signup_worker"
+    deps: [
+        Dep { name: "durable", caps: [.Clock] }
+        Dep { name: "durable_cloudflare", caps: [.Clock], allow_ffi: true }
+        Dep { name: "signup", caps: [.Clock], allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["durable_deliver"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+}

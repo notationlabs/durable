@@ -1,12 +1,8 @@
-/// Workflows in Blood on Cloudflare Workers.
+/// The workflow. It has a package of its own, because its tests are native programs.
 Package {
     name: "signup"
     deps: [
         Dep { name: "durable", caps: [.Clock] }
         Dep { name: "durable_cloudflare", caps: [.Clock], allow_ffi: true }
     ]
-    ffi: Ffi {
-        symbols: ["durable_deliver"]
-        common: Link { ld_flags: ["--allow-undefined"] }
-    }
 }

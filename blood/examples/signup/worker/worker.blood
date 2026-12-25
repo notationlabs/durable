@@ -1,9 +1,9 @@
-namespace signup
+namespace signup_worker
 
 /// The Worker calls it for each delivery.
 @export("durable_deliver")
 pub fn deliver() {
-    provide { durable_cloudflare.Worker, Email.Js, onboarding.Route } {
+    provide { durable_cloudflare.Worker, signup.Email.Js, signup.onboarding.Route } {
         durable_cloudflare.serve()
     }
 }
