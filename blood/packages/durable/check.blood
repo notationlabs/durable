@@ -526,19 +526,22 @@ priv fn Point.later(p: Point) -> Vec<Point> {
 }
 
 /// The points after a main run, while calls are being made. Any of them can be the next to
-/// return. A call that a decision came before may also not have begun.
+/// return. A call that a decision came before may also not have begun. If all of them are like
+/// that, their order doesn't matter, so they return in one order.
 priv fn Point.returns(p: Point) -> Vec<Point> {
     let out: Vec<Point> = []
     for call in p.progress.flying {
         let next = p.clone()
         next.call = .Some(call.clone())
         out.push(next)
+        let are_all_late = p.progress.flying.all { c => c.is_abandoned }
         if call.is_abandoned {
             let stopped = p.clone()
             stopped.progress.flying = p.progress.flying.filter { c => c.key != call.key }
             stopped.path.story.push("step \"${call.key}\" doesn't begin")
             out.push(stopped)
         }
+        if are_all_late { break }
     }
     out
 }

@@ -296,3 +296,16 @@ fn patches_branch(@durable.Workflow(id: "patchesBranch") _p: ()) needs { durable
 fn repeats_key(@durable.Workflow(id: "repeatsKey") _p: ()) needs { durable.Step, durable.Branches, World } fails { durable.WorkflowCancelled, durable.Stopped } {
     let _ = durable.Step.all2("both", { => call("a")? }, { => call("a")? })?
 }
+
+/// Workers of both languages run it at the same time. Each step says who ran it.
+@derive(durable.Workflow)
+fn shares_branches(@durable.Workflow(id: "sharesBranches") _p: ()) -> str needs { durable.Step, durable.Branches } fails { durable.AllBranchesFailed, durable.WorkflowCancelled, durable.Stopped } {
+    let numbers: Vec<u64> = [0, 1, 2]
+    let parts = durable.Step.all_of("both", numbers) { n =>
+        let who = durable.Step.run<str>("before-$n") { "b" }?
+        let _ = durable.Step.race2("race-$n", { => durable.Step.delay("pause-$n", 10 + 5 * n)? }, { => durable.Step.delay("never-$n", 1_000_000)? })?
+        who.push(durable.Step.run<str>("after-$n") { "b" }?)
+        who
+    }?
+    std.text.join(parts, "")
+}
