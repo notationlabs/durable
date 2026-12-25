@@ -14,3 +14,14 @@ test "each value is the same after a replay" {
         })
     }
 }
+
+test "a product without reviews has no rating" {
+    provide { durable_sqlite.Memory, durable.TestWorker, rate_product.Route } {
+        for (id, stars, reviews) in [("rated", 9.0f64, 2.0f64), ("new", 0.0f64, 0.0f64)] {
+            let _ = durable.Executions.trigger(rate_product.trigger(stars, reviews).with_id(id))?
+        }
+        let _ = durable.dispatch_due(.{})?
+        assert durable.Executions.poll("rated")? is .Some(e) && e.outcome == .Some(.Completed("\"4.5 stars\""))
+        assert durable.Executions.poll("new")? is .Some(e) && e.outcome == .Some(.Completed("\"No reviews yet\""))
+    }
+}

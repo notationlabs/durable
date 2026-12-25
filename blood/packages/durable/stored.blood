@@ -361,7 +361,7 @@ priv fn first_due(request: ClaimRequest) -> FirstDue needs { sql.Db, Clock } fai
         let due = due_executions(request, sql"execution_id", now, limit).query_as<IdRow>()?
         for i in unreadable.len()..due.len() {
             let id = due[i].execution_id.clone()
-            let found = sql.tx { tx => load_execution(tx, id)? } catch {
+            let _ = sql.tx { tx => load_execution(tx, id)? } catch {
                 sql.Error.Decode => {
                     unreadable.push(id)
                     continue

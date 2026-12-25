@@ -79,6 +79,27 @@ fn tour(_p: ()) -> str needs { durable.Step, durable.StoreSteps } fails { durabl
     "$lost ${third.version} ${after.previous_version} ${after.version} $by $picked $kept ${last.version} true ${made.version} ${again.version} ${again.state.label} ${again.state.inbox.len()}"
 }
 
+@derive(durable.Store, std.Json, Eq)
+@durable.Store(name: "gauge")
+struct Gauge { level: f64 = 1.5 }
+
+/// Each step has a value that can't be recorded.
+@derive(durable.Workflow)
+fn unrecordable(_p: ()) -> str needs { durable.Step, durable.StoreSteps } fails { durable.WorkflowCancelled, durable.Stopped } {
+    let gauge = durable.Step.own_store<Gauge>()
+    let set = try { let _ = gauge.try_update("set", durable.InvalidValue.raise) { mut g =>
+        g.level = std.f64.NAN
+        .Ok(())
+    }?; "recorded" } catch { durable.InvalidValue { code, step_key, .. } => "$code $step_key", _ => ? }
+    let read = try { let _ = gauge.try_select("read", durable.InvalidValue.raise) { g => .Ok(g.level / 0.0) }?; "recorded" } catch { durable.InvalidValue { code, step_key, .. } => "$code $step_key", _ => ? }
+    let wait = try { let _ = gauge.try_when_some("wait", durable.InvalidValue.raise) { _ => .Ok(Option<f64>.Some(-std.f64.INFINITY)) }?; "recorded" } catch { durable.InvalidValue { code, step_key, .. } => "$code $step_key", _ => ? }
+    let take = try { let _ = gauge.try_take("take", durable.InvalidValue.raise) { mut g =>
+        g.level = 7.0
+        .Ok(Option<f64>.Some(std.f64.NAN))
+    }?; "recorded" } catch { durable.InvalidValue { code, step_key, .. } => "$code $step_key", _ => ? }
+    "$set, $read, $wait, $take, ${gauge.get("get")?.state.level}"
+}
+
 @derive(durable.Workflow)
 fn approval(_p: ()) -> str needs { durable.Step, durable.StoreSteps, interop.World } fails { durable.WorkflowCancelled, durable.Stopped } {
     let desk = durable.Step.store<Desk>("7")

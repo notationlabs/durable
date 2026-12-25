@@ -205,8 +205,7 @@ fn invalid_result(@durable.Workflow(id: "invalidResult") _p: ()) -> f64 needs { 
 }
 
 @derive(durable.Workflow)
-fn cancels_itself(@durable.Workflow(id: "cancelsItself") _p: ()) needs { durable.Step, World } fails { durable.WorkflowCancelled, durable.Stopped } {
-    durable.Step.run_unit("only") { let _ = World.call("only") }?
+fn cancels_itself(@durable.Workflow(id: "cancelsItself") _p: ()) needs { durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
     fail durable.WorkflowCancelled { reason: .Some("own"), source: .None }
 }
 
