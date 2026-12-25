@@ -458,3 +458,23 @@ test "the options are checked, and base_path comes before every route" {
         assert post("list", "{}").status == 404
     }
 }
+
+priv fn break_row(id: str) needs { durable_db.Connection } fails { sql.Error } {
+    provide { durable_db.Over } { let _ = sql"UPDATE executions SET due_at = 'soon' WHERE execution_id = $id".exec()? }
+}
+
+test "/list names the executions that can't be read" {
+    provide { Quiet, Storage, Trigger.Admit, Observation.Open, Routes(RouteOptions {}) } {
+        for id in ["good", "bad"] { admit(id)? }
+        break_row("bad")?
+        assert post("list", "{}").body
+            == "{\"executions\":[{\"admittedAt\":0,\"executionId\":\"good\",\"status\":\"admitted\",\"updatedAt\":0,\"workflowId\":\"charge-order\"}],\"unreadable\":[\"bad\"]}"
+    }
+}
+
+test "the client rounds up a time with a fraction" {
+    let sent = "{\"status\":\"admitted\",\"executionId\":\"a\",\"workflowId\":\"w\",\"admittedAt\":0.5,\"updatedAt\":7,\"cancellation\":{\"forced\":false,\"requestedAt\":1.25,\"deliveredAt\":2.5}}"
+    let execution = read_execution(std.json.Value.parse(sent)?)?
+    assert execution.admitted_at == 1 && execution.updated_at == 7
+    assert execution.cancellation is .Some(c) && c.requested_at == 2 && c.delivered_at == .Some(3)
+}

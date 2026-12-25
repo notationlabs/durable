@@ -109,11 +109,11 @@ priv fn shown(e: durable.Execution) -> str {
     let outcome = match e.outcome {
         .None => "none",
         .Some(.Completed(result)) => "completed $result",
-        .Some(.Failed(failure)) => "failed ${failure.name} ${failure.value}",
+        .Some(.Failed(error)) => "failed ${error.encode()}",
         .Some(.Cancelled { reason, source }) => "cancelled because of ${reason ?? "nothing"} by ${source ?? "itself"}",
         .Some(_) => "other",
     }
-    let parent = if e.parent is .Some(p) { "${p.execution_id} at ${p.position}, detached ${p.detached}" } else { "none" }
+    let parent = if e.parent is .Some(p) { "${p.execution_id} at ${p.step_key}, detached ${p.detached}" } else { "none" }
     let cancellation = if e.cancellation is .Some(c) { std.json.encode(c) } else { "none" }
     let version = if e.workflow_version is .Some(v) { "$v" } else { "none" }
     let divergence = if e.divergence is .Some(d) { std.json.encode(d) } else { "none" }
@@ -201,10 +201,10 @@ priv fn settle(lease: durable.Lease, outcome: durable.RunOutcome) needs { durabl
 
 priv fn suspend(lease: durable.Lease) needs { durable.Leases } fails { Broken } { settle(lease, .Suspended(.None))? }
 
-priv fn boom() -> durable.RunOutcome { .Failed(durable.Failure { name: "Boom", value: "{}" }) }
+priv fn boom() -> durable.RunOutcome { .Failed(durable.Thrown.new("Error", "boom")) }
 
-priv fn diverged(code: str, position: Option<str>) -> durable.RunOutcome {
-    .Diverged(durable.Divergence { code: code.clone(), position: position.clone(), message: "Replay diverged", detected_at: 0 })
+priv fn diverged(code: str, step_key: Option<str>) -> durable.RunOutcome {
+    .Diverged(durable.Divergence { code: code.clone(), step_key: step_key.clone(), message: "Replay diverged", detected_at: 0 })
 }
 
 /// The lease as it is after the renewal, or `.None` if it was lost.
@@ -228,44 +228,56 @@ priv fn give_back(lease: durable.Lease) needs { durable.Leases } fails { Broken 
     expect(release(lease)?, "the holder of a lease lost it when it released it")?
 }
 
-priv fn step(position: str, result: str) -> durable.StepRecord {
+/// A step that is done. `value` is in the form of a record.
+priv fn step(key: str, value: str) -> durable.StepRecord {
     durable.StepRecord {
-        position: position.clone(),
-        kind: "call",
-        request: "Shop.buy",
+        key: key.clone(),
+        kind: .Some("run"),
         attempt: 1,
         done: true,
-        result: result.clone(),
-        wake_at: .None,
+        response: durable.result_response(value),
     }
 }
 
+/// The version of the workflows in the cases, if a case isn't about versions.
+priv const VERSION: u64 = 1
+
 /// The stored record, or `.None` if the lease was lost.
-priv fn write(lease: durable.Lease, record: durable.StepRecord) -> Option<durable.StepRecord> needs { durable.Heap } fails { Broken } {
-    try { .Some(durable.Heap.write_step(lease, record)?) } catch {
+priv fn write(lease: durable.Lease, record: durable.StepRecord, workflow_version: u64 = VERSION) -> Option<durable.StepRecord> needs { durable.Heap } fails { Broken } {
+    try { .Some(durable.Heap.write_step(lease, record, workflow_version)?) } catch {
         durable.LeaseLost {} => .None,
         durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
     }
 }
 
 /// Writes a record and checks that `want` is stored.
-priv fn expect_written(lease: durable.Lease, record: durable.StepRecord, want: durable.StepRecord) needs { durable.Heap } fails { Broken } {
-    let stored = write(lease, record)? ?? fail Broken { detail: "the holder of a lease lost it when it wrote a step" }
+priv fn expect_written(lease: durable.Lease, record: durable.StepRecord, want: durable.StepRecord, workflow_version: u64 = VERSION) needs { durable.Heap } fails { Broken } {
+    let stored = write(lease, record, workflow_version)? ?? fail Broken { detail: "the holder of a lease lost it when it wrote a step" }
     expect_text(std.json.encode(stored), std.json.encode(want), "the answer to the write of a step")?
 }
 
-priv fn store(lease: durable.Lease, record: durable.StepRecord) needs { durable.Heap } fails { Broken } {
-    expect_written(lease, record, record)?
+priv fn store(lease: durable.Lease, record: durable.StepRecord, workflow_version: u64 = VERSION) needs { durable.Heap } fails { Broken } {
+    expect_written(lease, record, record, workflow_version)?
 }
 
+/// Stores the decision of a step with branches, and ends what the steps `held` wait for.
+priv fn decide(lease: durable.Lease, record: durable.StepRecord, held: Vec<str>) needs { durable.Heap } fails { Broken } {
+    let stored = durable.Heap.write_decision(lease, record, VERSION, held) catch {
+        durable.LeaseLost {} => fail Broken { detail: "the holder of a lease lost it when it wrote a decision" },
+        durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
+    }
+    expect_text(std.json.encode(stored), std.json.encode(record), "the answer to the write of a decision")?
+}
+
+/// `want` is in the order of the keys.
 priv fn expect_steps(id: str, want: Vec<durable.StepRecord>) needs { durable.Heap } fails { Broken } {
     let got = durable.Heap.read_steps(id) catch { e => fail failed(e) }
-    expect_text(records_text(got), records_text(want), "the steps of `$id`")?
+    expect_text(records_text(got.steps), records_text(want), "the steps of `$id`")?
 }
 
 priv fn expect_steps_on_peer(id: str, want: Vec<durable.StepRecord>) needs { Peer } fails { Broken } {
     let got = Peer.read_steps(id) catch { e => fail failed(e) }
-    expect_text(records_text(got), records_text(want), "the steps of `$id` for the peer")?
+    expect_text(records_text(got.steps), records_text(want), "the steps of `$id` for the peer")?
 }
 
 priv fn records_text(records: Vec<durable.StepRecord>) -> str {
@@ -274,7 +286,7 @@ priv fn records_text(records: Vec<durable.StepRecord>) -> str {
 
 /// Checks that the storage refuses every write that needs the lease.
 priv fn expect_lost(lease: durable.Lease) needs { durable.Leases, durable.Heap } fails { Broken } {
-    expect(write(lease, step("lost", "stale"))?.is_none(), "a step was stored with a lease that had ended")?
+    expect(write(lease, step("lost", "\"stale\""))?.is_none(), "a step was stored with a lease that had ended")?
     expect(renew(lease)?.is_none(), "a lease that had ended was renewed")?
     expect(!release(lease)?, "a lease that had ended was released")?
     for outcome in [durable.RunOutcome.Completed("\"stale\""), boom(), .Suspended(.Some(0)), diverged("NONDETERMINISTIC_REPLAY", .None)] {
@@ -376,8 +388,8 @@ priv fn expect_fault<T>(result: Result<T, durable.Infrastructure>, what: str) fa
 }
 
 /// A step that waits, before it has a result.
-priv fn waiting_step(position: str) -> durable.StepRecord {
-    durable.StepRecord { attempt: 0, done: false, ..step(position, "") }
+priv fn waiting_step(key: str) -> durable.StepRecord {
+    durable.StepRecord { attempt: 0, done: false, response: durable.store_wait_response(.None), ..step(key, "") }
 }
 
 /// Delivers a suspended execution, which records the result of a step and suspends.

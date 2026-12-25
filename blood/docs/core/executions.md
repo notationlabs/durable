@@ -239,6 +239,8 @@ pub fn list_exports() -> Vec<durable.Execution> needs { durable.Executions } fai
 
 A limit of 0 or a malformed cursor raises `durable.ListRequestError`.
 
+If the database has a row that Blood cannot read, for example because it was changed by hand, the page leaves it out and has its execution ID in `unreadable`. `list_pruned` does the same. A worker logs an error with the ID of such an execution, and continues with the other executions.
+
 ## Cancelling executions
 
 `durable.Executions.cancel(execution_id, options)` records a cancellation request on an execution and its [non-detached]{term="detached child"} descendants, then returns immediately without waiting for workflow code to stop. See [Cancellation](./cancellation.md) for what it returns, and for how workflows run cleanup steps.

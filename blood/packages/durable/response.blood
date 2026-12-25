@@ -22,15 +22,23 @@ pub enum Response {
     Other { type_name: str }
 }
 
+priv const REJECTED: str = "{\"$$type\":\"error\",\"code\":\"STEP_SCHEMA_INVALID\",\"message\":\"The schema of the step rejected its value on the first run\",\"name\":\"WorkflowValueError\"}"
+
 pub fn Response.parse(text: str) -> Response fails { std.json.Bad } {
     let record = std.json.Cursor.new(std.bytes.of_str(text))
     let type_name = record.field("type")?.as_str()?
+    // The schema of a TypeScript step refused this value, so the step raises an error.
+    if type_name == "step-result" && record.str_or("schema", "")? == "rejected" {
+        return .Error { error: REJECTED, wake_at: .None }
+    }
     match type_name {
         "step-result" | "workflow-result" => .Result(raw_text(record.field("result")?)?),
         "step-error" => .Error { error: raw_text(record.field("err")?)?, wake_at: wake_time(record)? },
         "step-cancelled" => .Cancelled(raw_text(record.field("err")?)?),
         "step-delay" => .Delay {
-            wake_at: wake_time(record)? ?? fail bad_value("wakeAt"),
+            // TypeScript records `null` for a delay of `NaN` or `Infinity`, and reads it as a
+            // time that has passed.
+            wake_at: wake_time(record)? ?? 0,
             passed: record.bool_or("passed", false)?,
         },
         "store-wait" | "join-wait" | "effect-wait" => .Wait(wake_time(record)?),
@@ -44,11 +52,9 @@ priv fn raw_text(value: std.json.Cursor) -> str fails { std.json.Bad } {
     std.bytes.to_str(bytes) catch { std.Malformed { .. } => fail bad_value("text") }
 }
 
-/// The time can have a fraction in TypeScript. It is rounded up, so that a delivery at
-/// that time isn't too early.
 priv fn wake_time(record: std.json.Cursor) -> Option<u64> fails { std.json.Bad } {
     let at = record.opt_f64("wakeAt")? ?? return .None
-    .Some(std.f64.ceil(std.num.max(at, 0.0)).to_u64())
+    .Some(whole_ms(at))
 }
 
 pub fn result_response(value: str) -> str { "{\"result\":$value,\"type\":\"step-result\"}" }
@@ -59,7 +65,7 @@ pub fn workflow_response(value: str) -> str { "{\"result\":$value,\"type\":\"wor
 priv const NO_RETRY: Retry = Retry { max_attempts: 1, interval_ms: 60_000 }
 
 pub fn error_response(error: str, retry: Option<Retry>, wake_at: Option<u64>) -> str {
-    let policy = retry ?? NO_RETRY
+    let policy = (retry ?? NO_RETRY).in_range()
     let wake = if wake_at is .Some(at) { ",\"wakeAt\":$at" } else { "" }
     "{\"backOffStrategy\":\"decay\",\"err\":$error,\"maxAttempts\":${policy.max_attempts},\"retryInterval\":${policy.interval_ms},\"type\":\"step-error\"$wake}"
 }

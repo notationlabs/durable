@@ -315,3 +315,12 @@ test "a workflow runs over the tables, and its caller gets the result" {
         assert e.workflow_version == .Some(2)
     }
 }
+
+@derive(Eq, std.Json, Store)
+struct Currency {
+    value: f64 = 1.0
+}
+
+test "a step's store has the ID that it was opened with" {
+    assert Step.store<Currency>("eur-usd").id() == "eur-usd"
+}

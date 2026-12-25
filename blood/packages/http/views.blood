@@ -131,8 +131,7 @@ priv fn text_in(value: std.json.Value, key: str) -> str fails { RequestError } {
 }
 
 priv fn number_in(value: std.json.Value, key: str) -> u64 fails { RequestError } {
-    let found = value.get_view(key) ?? fail missing(key)
-    found.as_u64() ?? fail missing(key)
+    optional_number_in(value, key) ?? fail missing(key)
 }
 
 priv fn flag_in(value: std.json.Value, key: str) -> bool fails { RequestError } {
@@ -145,9 +144,11 @@ priv fn optional_text_in(value: std.json.Value, key: str) -> Option<str> {
     found.as_str()
 }
 
+// A server in TypeScript can send a time with a fraction.
 priv fn optional_number_in(value: std.json.Value, key: str) -> Option<u64> {
     let found = value.get_view(key) ?? return .None
-    found.as_u64()
+    let number = found.as_f64() ?? return .None
+    .Some(durable.whole_ms(number))
 }
 
 priv fn read_view(value: std.json.Value) -> View fails { RequestError } {

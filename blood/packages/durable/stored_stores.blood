@@ -186,7 +186,7 @@ priv fn differs_at(old: std.json.Value, new: std.json.Value, path: std.json.Valu
     old.encode() != new.encode()
 }
 
-/// An object with a key `$$type` of its own is stored as a tag with the object in it.
+/// An object with a key `$type` of its own is stored as a tag with the object in it.
 priv fn fields_of(value: std.json.Value) -> std.json.Value {
     if value.get_view("$$type") is .Some(tag) && (tag.as_str() ?? "") == "object" {
         return value.get("value") ?? value.clone()
@@ -204,6 +204,9 @@ priv fn delete_store(tx: sql.Tx, key: StoreKey, found: StoreRow, now: u64) needs
 }
 
 priv fn write_store(key: StoreKey, seen: StoredState, change: StoreChange) -> bool needs { sql.Db, Clock } fails { Infrastructure } {
+    if change is .Replace { state } && problem_in(state) is .Some(why) {
+        fail Infrastructure { message: "${state_name(key)} is not a durable value: $why" }
+    }
     try { sql.tx_write { tx => change_store(tx, key, seen, change, Clock.now())? }? } catch { e => fail storage_failed(e) }
 }
 
