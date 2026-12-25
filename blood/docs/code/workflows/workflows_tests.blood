@@ -23,9 +23,7 @@ test "a trigger gets a typed result, and the workflow gets the context" {
         durable.TestWorker,
         Lines(lines.share()),
         Invoices.Fake,
-        Invoices.Recorded,
         Mailer.Fake,
-        Mailer.Recorded,
         send_invoice.Route,
         send_reminder.Route,
     } {
@@ -41,27 +39,8 @@ test "a trigger gets a typed result, and the workflow gets the context" {
         assert std.sync.Shared.with_mutex(lines) { mut l => l.clone() } == ["Sent invoice inv-42"]
 
         let missing = durable.Executions.poll(lost.execution_id)? ?? fail durable.Infrastructure { message: "gone" }
-        assert missing.outcome is .Some(.Failed(f)) && f.name == "UnknownWorkflow"
-            && f.value == "{\"message\":\"No workflow registered for \\\"missing\\\"\"}"
+        assert missing.outcome is .Some(.Failed(e)) && e.message == "No workflow registered for \"missing\""
     }
-}
-
-/// Counts the emails that are really sent.
-priv layer Mailer.Counted(move sent: std.sync.Shared<std.sync.Mutex<u64>>): Mailer {
-    fn send(_to: str, _attachment: str) { std.sync.Shared.with_mutex(sent) { mut n => n += 1 } }
-}
-
-test "without the layer Recorded, no email is sent" {
-    let sent = std.sync.Shared.new_mutex<u64>(0)
-    defer std.sync.Shared.release_mutex(move sent)
-    provide { durable_sqlite.Memory, durable.TestWorker, Mailer.Counted(sent.share()), send_reminder.Route } {
-        let _ = remind("ada@example.com", "user-7")?
-        let refused = try durable.dispatch_due(.{})
-        assert refused is .Err(e) && e.message == """
-            The calls of `workflows.Mailer` aren't recorded, so a replay would repeat them. Provide `workflows.Mailer.Recorded` next to your own layer
-            """
-    }
-    assert std.sync.Shared.with_mutex(sent) { mut n => n } == 0
 }
 
 test "an execution that was stored under an old ID still runs" {
@@ -69,7 +48,6 @@ test "an execution that was stored under an old ID still runs" {
         durable_sqlite.Memory,
         durable.TestWorker,
         Mailer.Fake,
-        Mailer.Recorded,
         send_reminder.Route,
         durable.Router.Renamed("remind", send_reminder.id()),
     } {

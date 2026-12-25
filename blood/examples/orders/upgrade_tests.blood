@@ -5,54 +5,55 @@ namespace orders
 @derive(durable.Workflow)
 priv fn books_first(
     order: str,
-) -> str needs { Payments, Courier } fails { Declined, Lost, durable.Stopped } {
-    let parcel = Courier.book(order)?
-    Payments.charge(order, 1200)?
+) -> str needs { durable.Step, Payments, Courier } fails { Declined, Lost, durable.WorkflowCancelled, durable.Stopped } {
+    let parcel = durable.Step.try_run("book-courier", Lost.raise) { try Courier.book(order) }?
+    let _ = durable.Step.try_run("charge", Declined.raise) { try Payments.charge(order, 1200) }?
     parcel
 }
 
 @derive(durable.Workflow)
-priv fn costs_more(
+priv fn renames_step(
     order: str,
-) -> str needs { Payments, Courier } fails { Declined, Cancelled, durable.Stopped } {
-    let charge = Payments.charge(order, 1500)?
-    Courier.book(order) catch {
+) -> str needs { durable.Step, Payments, Courier } fails { Declined, Refunded, durable.WorkflowCancelled, durable.Stopped } {
+    let charge = durable.Step.try_run("charge-card", Declined.raise) { try Payments.charge(order, 1200) }?
+    durable.Step.try_run("book-courier", Lost.raise) { try Courier.book(order) } catch {
         Lost {} => {
-            Payments.refund(charge)?
-            fail Cancelled {}
+            durable.Step.run_unit("refund") { Payments.refund(charge) }?
+            fail Refunded {}
         },
         _ => ?,
     }
 }
 
-/// Tries the courier again before it refunds.
+/// Tries the courier again before it refunds. The patch leaves out the orders whose refund
+/// is recorded.
 @derive(durable.Workflow)
 priv fn tries_again(
     order: str,
-) -> str needs { Payments, Courier } fails { Declined, Cancelled, durable.Stopped } {
-    let charge = Payments.charge(order, 1200)?
-    for _ in 0..2 {
-        return Courier.book(order) catch {
+) -> str needs { durable.Step, Payments, Courier } fails { Declined, Refunded, durable.WorkflowCancelled, durable.Stopped } {
+    let charge = durable.Step.try_run("charge", Declined.raise) { try Payments.charge(order, 1200) }?
+    for key in ["book-courier", "book-again"] {
+        if key == "book-again" && !durable.Step.patched("try-again")? { break }
+        return durable.Step.try_run(key, Lost.raise) { try Courier.book(order) } catch {
             Lost {} => continue,
             _ => ?,
         }
     }
-    Payments.refund(charge)?
-    fail Cancelled {}
+    durable.Step.run_unit("refund") { Payments.refund(charge) }?
+    fail Refunded {}
 }
 
 @derive(durable.Activity)
 priv service Mail {
-    fn receipt(order: str) fails { durable.Stopped }
-    fn is_recorded() -> bool { false }
+    fn receipt(order: str)
 }
 
 @derive(durable.Workflow)
 priv fn sends_receipt(
     order: str,
-) -> str needs { Payments, Courier, Mail } fails { Declined, Cancelled, durable.Stopped } {
+) -> str needs { durable.Step, Payments, Courier, Mail } fails { Declined, Refunded, durable.WorkflowCancelled, durable.Stopped } {
     let parcel = place_order(order)?
-    Mail.receipt(order)?
+    durable.Step.run_unit("receipt") { Mail.receipt(order) }?
     parcel
 }
 
@@ -66,7 +67,7 @@ priv fn upgrade_rule(path: durable.Path, end: durable.End<str>) -> Option<str> {
 
 priv enum NewCode {
     BooksFirst
-    CostsMore
+    RenamesStep
     TriesAgain
     SendsReceipt
 }
@@ -75,26 +76,32 @@ priv fn upgrade_to(code: NewCode) -> str {
     provide { durable.Checker, Payments.Checked, Courier.Checked, Mail.Checked } {
         durable.upgrade(.{}, { => place_order.run("42") }, { => match code {
             .BooksFirst => books_first.run("42"),
-            .CostsMore => costs_more.run("42"),
+            .RenamesStep => renames_step.run("42"),
             .TriesAgain => tries_again.run("42"),
             .SendsReceipt => sends_receipt.run("42"),
         } }, { path, end => upgrade_rule(path, end) })
     }.text()
 }
 
-test "calls in another order don't fit the orders in progress" {
-    assert upgrade_to(.BooksFirst).starts_with("the new code doesn't fit the journal\n  Payments.charge")
+test "steps in another order don't fit the orders in progress" {
+    assert upgrade_to(.BooksFirst).starts_with("the new code doesn't fit the recorded steps: ")
 }
 
-test "a changed argument doesn't fit the orders in progress" {
-    assert upgrade_to(.CostsMore).starts_with("the new code doesn't fit the journal\n  Payments.charge")
+test "a renamed step doesn't fit the orders in progress" {
+    assert upgrade_to(.RenamesStep).starts_with("the new code doesn't fit the recorded steps: ")
 }
 
 test "a retry before the refund can send a refunded order" {
-    let text = upgrade_to(.TriesAgain)
-    assert text.starts_with("sent a refunded order")
+    assert upgrade_to(.TriesAgain) == """
+        sent a refunded order
+          Payments.charge "42" 1200 -> "example"
+          Courier.book "42" -> Lost
+          Payments.refund "example" -> ok, then the worker dies
+          the new code is deployed
+          Courier.book "42" -> "example"
+        """
 }
 
-test "a call after the last one fits the orders in progress" {
+test "a step after the last one fits the orders in progress" {
     assert upgrade_to(.SendsReceipt).starts_with("proved")
 }

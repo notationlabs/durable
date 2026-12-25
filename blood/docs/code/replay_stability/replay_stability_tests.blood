@@ -37,8 +37,6 @@ test "a diverged order is found, and runs again after its divergence is cleared"
         durable.Step.Live,
         Shelves,
         Till,
-        stability.Warehouse.Recorded,
-        stability.Payments.Recorded,
     } {
         let _ = durable.Executions.trigger(durable.Trigger {
             workflow_id: "place-order",

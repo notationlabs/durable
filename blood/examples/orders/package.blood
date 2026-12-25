@@ -1,5 +1,4 @@
 Package {
     name: "orders"
     deps: [Dep { name: "durable", caps: [.Clock] }]
-    unloaded: ["examples/orders/*"]
 }
