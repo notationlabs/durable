@@ -431,18 +431,24 @@ priv fn write_cancelled(state: std.sync.Shared<std.sync.Mutex<Replay>>, step: Op
     error
 }
 
-/// The `WorkflowCancelledError` of the TypeScript API.
+/// The `WorkflowCancelledError` of the TypeScript API. It has both fields, also if they are
+/// `undefined`.
 priv fn cancelled_thrown(request: Option<Cancellation>) -> Thrown {
-    let reason: Option<str> = if request is .Some(c) { c.reason.clone() } else { .None }
+    let reason: Option<str> = .None
+    let source: Option<str> = .None
+    if request is .Some(c) {
+        reason = c.reason.clone()
+        source = c.source.clone()
+    }
     let message = if reason is .Some(why) { "Execution was cancelled: $why" } else { "Execution was cancelled" }
+    let fields = "{\"reason\":${text_or_undefined(reason)},\"source\":${text_or_undefined(source)}}"
     let error = Thrown.new("WorkflowCancelledError", message)
-    if reason is .Some(why) {
-        error = thrown_field(move error, "reason", why)
-    }
-    if request is .Some(c) && c.source is .Some(source) {
-        error = thrown_field(move error, "source", source)
-    }
+    error.record = .Some("{\"$$type\":\"error\",\"fields\":$fields,\"message\":${std.json.encode(message)},\"name\":\"WorkflowCancelledError\"}")
     error
+}
+
+priv fn text_or_undefined(text: Option<str>) -> str {
+    if text is .Some(t) { std.json.encode(t) } else { UNDEFINED }
 }
 
 priv fn cancelled_error(text: str) -> WorkflowCancelled {
