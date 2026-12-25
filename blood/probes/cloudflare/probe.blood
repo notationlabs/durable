@@ -48,6 +48,17 @@ pub fn deliver() {
         interop.state.nested.Route,
         interop.state.news.Route,
         interop.state.pairs.Route,
+        interop.state.shares_state.Route,
+        interop.shares.Route,
+        interop.shares_branches.Route,
+        naps.Route,
+        fans.Route,
+        traps.Route,
+        fetches.Route,
+        throws.Route,
+        asks.Route,
+        waits.Route,
+        opens.Route,
     } {
         durable_cloudflare.serve()
     }

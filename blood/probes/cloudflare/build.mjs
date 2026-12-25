@@ -2,8 +2,9 @@ import { fileURLToPath } from "node:url";
 import { basename, dirname, join } from "node:path";
 import { readFileSync } from "node:fs";
 import { build } from "esbuild";
+import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 
-const here = dirname(fileURLToPath(import.meta.url));
+export const here = dirname(fileURLToPath(import.meta.url));
 const packages = join(here, "../../../packages");
 
 const aliases = {
@@ -49,4 +50,14 @@ export async function bundle(entry, wasm) {
     { type: "ESModule", path: "worker.js", contents: outputFiles[0].text },
     ...Object.entries(wasm).map(([name, path]) => ({ type: "CompiledWasm", path: name, contents: readFileSync(path) })),
   ];
+}
+
+/** Starts `workers` in workerd. */
+export function start({ workers }) {
+  const options = workers.map((worker) => ({
+    compatibilityDate: "2026-10-15",
+    compatibilityFlags: ["nodejs_compat"],
+    ...worker,
+  }));
+  return new Miniflare(convertV4MiniflareOptions({ workers: options }));
 }
