@@ -271,7 +271,12 @@ priv fn deliver_and_settle(delivery: Delivery, running: std.sync.Mutex<Vec<Lease
 
 priv fn settle_delivery(lease: Lease, left: Left) needs { Leases, std.Log } fails { LeaseLost, Infrastructure } {
     match left {
-        .With(outcome) => Leases.acknowledge(lease, outcome)?,
+        .With(outcome) => {
+            Leases.acknowledge(lease, outcome)?
+            if outcome is .Diverged(d) {
+                std.Log.warn("Replay diverged from the recorded history; the execution is parked until its divergence is cleared", [.Str("execution_id", lease.execution_id), .Str("code", d.code), .Str("step_key", d.step_key ?? ""), .Str("error", d.message)])
+            }
+        },
         .WithError(message) => {
             std.Log.error("Delivery ended without an outcome, and will be repeated", [.Str("execution_id", lease.execution_id), .Str("error", message)])
             Leases.release(lease)?
