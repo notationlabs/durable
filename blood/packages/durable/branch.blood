@@ -170,6 +170,27 @@ struct Group {
     priv held: Set<str> = Set.new()
     /// Whether every branch has ended, for a decision that the step raises.
     priv is_complete: bool = false
+    /// For a declared `.Graph`, the first downstream node whose sole dependency is `i`.
+    priv sole_child: Vec<Option<u64>> = []
+    /// Downstream nodes currently claimed by a chained `make_call` thread.
+    priv claimed: Set<u64> = Set.new()
+}
+
+/// Precomputes `sole_child` once all graph nodes are declared.
+fn Group.build_sole_children(mut g: Group) {
+    if !(g.combinator is .Graph) || !g.sole_child.is_empty() {
+        return
+    }
+    let n = g.branches.len()
+    g.sole_child = Vec.filled(n, .None)
+    for i in 0..n {
+        if g.branches[i].after.len() == 1 {
+            let parent = g.branches[i].after[0]
+            if parent < i && g.sole_child[parent].is_none() {
+                g.sole_child[parent] = .Some(i)
+            }
+        }
+    }
 }
 
 /// Whether the branches start no more steps.
@@ -209,6 +230,27 @@ fn Group.news(g: Group) -> Vec<bool> {
 
 /// Adds the branches that `branch` depends on, directly or not.
 fn Group.with_needs(g: Group, branch: u64) -> Vec<u64> {
+    // Fast path for single-parent chains (avoids Set and sort).
+    let chain: Vec<u64> = [branch]
+    let cur = branch
+    let is_chain = true
+    while !g.branches[cur].after.is_empty() {
+        if g.branches[cur].after.len() > 1 {
+            is_chain = false
+            break
+        }
+        let parent = g.branches[cur].after[0]
+        if parent >= cur {
+            is_chain = false
+            break
+        }
+        chain.push(parent)
+        cur = parent
+    }
+    if is_chain {
+        chain.reverse()
+        return chain
+    }
     let needed: Set<u64> = Set.new()
     let next: Vec<u64> = [branch]
     loop {
@@ -424,9 +466,9 @@ struct Opened {
     /// The branch that the run is in.
     priv branch: Option<u64> = .None
     priv entered: u64 = 0
-    /// For a graph that is built, the nodes to enter. A run enters all others that it didn't
-    /// know of.
-    priv chosen: Set<u64> = Set.new()
+    /// For a graph that is built, whether to enter each known node. A run enters all others
+    /// that it didn't know of.
+    priv enters: Vec<bool> = []
     priv known: u64 = 0
     /// The branches that returned in this run, so that others can have their values.
     priv returned: Set<u64> = Set.new()
@@ -436,6 +478,8 @@ struct Opened {
     priv asked: bool = false
     /// Whether the step raises something, whatever the branches do.
     priv raises: bool = false
+    /// Set in a `make_call` run that may continue down `sole_child` after this root branch.
+    priv chain_root: Option<u64> = .None
 }
 
 /// The workflow itself, or a branch that a run is in.
@@ -469,6 +513,11 @@ struct Run {
     priv opened: Vec<Opened> = []
     /// Whether the workflow got the failure of a branch, although the step isn't over.
     priv is_early: bool = false
+    /// Chain continuation state for a `make_call` run.
+    priv in_chain: bool = false
+    priv chain_ready: bool = false
+    priv ran_step: bool = false
+    priv claimed_branches: Vec<(u64, u64)> = []
 }
 
 fn Run.top(run: Run) -> u64 { run.frames.len() - 1 }
@@ -615,7 +664,9 @@ fn Replay.open_branches(mut r: Replay, now: u64, request: Request) -> Entry fail
             is_declared: !request.is_built,
             branches: [Branch { after: after.clone() } for after in r.graphs.lookup(key) ?? request.after],
         })
-        r.group_at.insert(key.clone(), r.groups.len() - 1)
+        let created = r.groups.len() - 1
+        if !request.is_built { r.groups[created].build_sole_children() }
+        r.group_at.insert(key.clone(), created)
     }
     let g = r.group_at.lookup(key) ?? 0
     if record is .Some(found) && r.groups[g].decision.is_none() {
@@ -642,7 +693,19 @@ fn Replay.enter_group(mut r: Replay, now: u64, group: u64) -> Entry fails { Stop
         let key = r.groups[group].step.key.clone()
         if call.path.find_index({ p => p.key == key }) is .Some(i) {
             opened.mode = .Looks
-            entry.order = r.groups[group].with_needs(call.path[i].branch)
+            let target = call.path[i].branch
+            let order = r.groups[group].with_needs(target)
+            if r.allow_chain && r.run.opened.is_empty() && call.path.len() == 1 && r.groups[group].combinator is .Graph && r.groups[group].is_declared && !r.groups[group].is_closed() && r.groups[group].at_once > 1 && r.ended.is_none() && !r.is_requested && !r.groups[group].sole_child.is_empty() {
+                opened.chain_root = .Some(target)
+                let cur = target
+                while cur < r.groups[group].sole_child.len() {
+                    let next = r.groups[group].sole_child[cur] ?? break
+                    if !(r.groups[group].branches[next].status is .New) { break }
+                    order.push(next)
+                    cur = next
+                }
+            }
+            entry.order = move order
         } else if r.groups[group].decision.is_none() {
             // The run took another path than the main run.
             r.wait(.Stopped)?
@@ -671,9 +734,9 @@ fn Replay.enter_group(mut r: Replay, now: u64, group: u64) -> Entry fails { Stop
         }
         entry.enters = Vec.filled(opened.known, false)
         for i in entry.order {
-            let _ = opened.chosen.insert(i)
             entry.enters[i] = true
         }
+        opened.enters = entry.enters.clone()
         entry.is_checked = r.groups[group].is_declared || opened.mode is .Looks
     }
     r.run.opened.push(move opened)
@@ -720,6 +783,30 @@ fn Replay.enter_branch(mut r: Replay, branch: u64) -> bool {
     let is_main = r.run.call.is_none()
     if is_main {
         r.groups[group].branches[branch].has_news = false
+    } else if r.run.opened[last].chain_root is .Some(root) && branch > root {
+        // Downstream node in a chained `make_call` run: only enter if the previous node
+        // settled cleanly and this node is unclaimed and ready.
+        let call = r.run.call.clone() ?? return false
+        if !r.run.chain_ready || r.ended.is_some() || r.is_requested || r.groups[group].is_closed() || r.is_abandoned(call) {
+            return false
+        }
+        if !(r.groups[group].branches[branch].status is .New) || r.groups[group].claimed.contains(branch) {
+            return false
+        }
+        if !r.groups[group].branches[branch].after.all({ i => r.run.opened[last].returned.contains(i) }) {
+            return false
+        }
+        let gkey = r.groups[group].step.key.clone()
+        if r.flying.any({ c => c.path.len() == 1 && c.path[0].key == gkey && c.path[0].branch == branch }) || r.wanted.any({ c => c.path.len() == 1 && c.path[0].key == gkey && c.path[0].branch == branch }) {
+            return false
+        }
+        let _ = r.groups[group].claimed.insert(branch)
+        r.run.claimed_branches.push((group, branch))
+        r.run.in_chain = true
+        r.run.ran_step = false
+    } else {
+        r.run.in_chain = false
+        r.run.ran_step = false
     }
     if !(r.run.opened[last].mode is .Looks) && !r.groups[group].can_start(branch) {
         return false
@@ -756,7 +843,8 @@ fn Replay.add_node(mut r: Replay, node: u64, after: Vec<u64>) -> bool {
         r.groups[group].branches.push(Branch { after: after.clone() })
     }
     let is_new = node >= r.run.opened[last].known && r.run.call.is_none()
-    (is_new || r.run.opened[last].chosen.contains(node)) && r.enter_branch(node)
+    let is_chosen = node < r.run.opened[last].enters.len() && r.run.opened[last].enters[node]
+    (is_new || is_chosen) && r.enter_branch(node)
 }
 
 fn Replay.leave_branch(mut r: Replay, has_raised: bool) {
@@ -766,6 +854,7 @@ fn Replay.leave_branch(mut r: Replay, has_raised: bool) {
     r.run.opened[last].branch = .None
     if has_raised {
         r.run.opened[last].was_cut = true
+        r.run.chain_ready = false
     } else {
         let _ = r.run.opened[last].returned.insert(branch)
     }
@@ -813,19 +902,25 @@ fn Replay.close(mut r: Replay, now: u64, opened: Opened, has_raised: bool) -> Cl
         if opened.mode is .Looks { r.wait(.Stopped)? }
         return .Goes
     }
-    r.take_in(group)
     let key = r.groups[group].step.key.clone()
     if r.groups[group].is_built && has_raised && !opened.was_cut && !opened.asked && !opened.raises {
         r.end(plain_error("The function that declares the nodes of graph \"$key\" failed. Only a node can fail."))?
     }
     if opened.mode is .Ended {
+        r.take_in(group)
         return r.close_ended(now, opened)?
     }
     let is_cut = r.groups[group].is_built && opened.was_cut
     if !is_cut {
         r.groups[group].is_declared = true
+        r.groups[group].build_sole_children()
     }
-    if is_cut || r.groups[group].news().any({ is_new => is_new }) {
+    if is_cut {
+        if r.run.top() > 0 { r.take_in(group) }
+        r.repeat()?
+    }
+    r.take_in(group)
+    if r.groups[group].news().any({ is_new => is_new }) {
         r.repeat()?
     }
     if r.groups[group].decision is .Some(d) {

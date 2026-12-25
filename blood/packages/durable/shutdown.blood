@@ -45,5 +45,6 @@ pub layer Step.HandsOver: Step needs { Step, Clock, Shutdown } {
         }
         next
     }
+    fn can_chain() -> bool { !Shutdown.is_requested() }
     ..
 }

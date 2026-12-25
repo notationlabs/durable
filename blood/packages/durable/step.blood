@@ -173,6 +173,11 @@ pub shareable service Step {
     fn landing(errand: Errand) -> Landing
     /// Takes in what a call did in another copy of the program.
     fn landed(landing: Landing)
+    /// Whether a branch call may continue down a dependent graph chain without asking
+    /// `next_move`. `Step.HandsOver` returns `false` when a shutdown is requested.
+    fn can_chain() -> bool { true }
+    /// Enables or disables chain continuation for this delivery.
+    fn allow_chaining(_allow: bool) {}
 }
 
 /// The state of a delivery.
@@ -183,7 +188,11 @@ struct Replay {
     priv delivery: Delivery
     priv version: u64 = 1
     priv records: Map<str, StepRecord> = Map.new()
+    /// Cached parsed responses for `records`, keyed by step key.
+    priv parsed: Map<str, Response> = Map.new()
     priv has_records: bool = false
+    /// Whether `make_call` threads may continue down single-parent graph chains.
+    priv allow_chain: bool = false
     /// The steps recorded before this delivery that it hasn't requested.
     priv unconsumed: Set<str> = Set.new()
     /// Where each key was requested.
@@ -305,8 +314,8 @@ fn Replay.request(mut r: Replay, now: u64, kind: str, key: str) -> Option<StepRe
         r.wait(.Stopped)?
     }
     let top = r.run.top()
-    let is_new = r.run.requested.insert(key.clone())
     if r.run.call.is_none() {
+        let is_new = r.run.requested.insert(key.clone())
         let place = r.places.lookup(key)
         if !is_new || (place is .Some(other) && other != r.run.frames[top].name) {
             r.end(plain_error("Step key \"$key\" is already used in this execution. Give each step its own key."))?
@@ -340,12 +349,17 @@ fn Replay.is_passed(mut r: Replay, record: Option<StepRecord>) -> bool fails { S
 }
 
 fn Replay.response_of(mut r: Replay, record: StepRecord) -> Response fails { Stopped } {
-    try { Response.parse(record.response)? } catch {
+    if r.parsed.lookup(record.key) is .Some(cached) {
+        return cached
+    }
+    let parsed = try { Response.parse(record.response)? } catch {
         std.json.Bad { .. } => {
             r.end(.Aborted("the record of step \"${record.key}\" can't be read"))?
             fail Stopped {}
         },
     }
+    r.parsed.insert(record.key.clone(), parsed.clone())
+    parsed
 }
 
 /// New work outside of branches must find all recorded steps replayed.
@@ -391,7 +405,8 @@ fn Replay.begin(mut r: Replay, time: u64, kind: str, key: str) -> Next fails { S
         step.unfinished = .Some(response)
     }
     if r.run.call is .Some(call) {
-        return r.begin_call(call, step)?
+        let current = call.clone()
+        return r.begin_call(now, current, step)?
     }
     if r.run.top() == 0 {
         r.assert_consumed(now, key)?
@@ -434,7 +449,33 @@ fn Replay.want(mut r: Replay, now: u64, step: OpenStep) fails { Stopped } {
 }
 
 /// For a run that makes a call.
-fn Replay.begin_call(mut r: Replay, call: Call, step: OpenStep) -> Next fails { Stopped } {
+fn Replay.begin_call(mut r: Replay, now: u64, call: Call, step: OpenStep) -> Next fails { Stopped } {
+    if r.run.in_chain {
+        if r.run.ran_step || r.ended.is_some() || r.is_requested || r.is_abandoned(call) {
+            r.land()?
+        }
+        if r.suspended.contains(step.key) || r.places.contains(step.key) || r.flying.any({ c => c.key == step.key }) || r.wanted.any({ c => c.key == step.key }) {
+            r.land()?
+        }
+        if step.unfinished is .Some(.Error { wake_at: .Some(at), .. }) && at > now {
+            r.land()?
+        }
+        if step.unfinished is .Some(.Delay { .. }) {
+            r.land()?
+        }
+        let updated = Call { key: step.key.clone(), kind: step.kind.clone(), ..call.clone() }
+        if r.flying.find_index({ c => c.number == call.number }) is .Some(idx) {
+            r.flying[idx].key = step.key.clone()
+            r.flying[idx].kind = step.kind.clone()
+        }
+        r.run.call = .Some(updated)
+        r.run.open = .Some(step.key.clone())
+        r.run.ran_step = true
+        return .Runs(OpenStep { is_call: true, ..step.clone() })
+    }
+    if r.run.ran_step {
+        r.land()?
+    }
     if step.key != call.key {
         // The main run got past this step, so it has another path than this one.
         r.wait(.Stopped)?
@@ -444,11 +485,13 @@ fn Replay.begin_call(mut r: Replay, call: Call, step: OpenStep) -> Next fails { 
         r.wait(.Stopped)?
     }
     r.run.open = .Some(step.key.clone())
+    r.run.ran_step = true
     .Runs(OpenStep { is_call: true, ..step.clone() })
 }
 
 /// Takes in that a step has a record.
 fn Replay.wrote(mut r: Replay, record: StepRecord) {
+    let _ = r.parsed.remove(record.key)
     r.records.insert(record.key.clone(), record.clone())
     r.number(record.key)
 }
@@ -457,7 +500,7 @@ fn Replay.wrote(mut r: Replay, record: StepRecord) {
 fn Replay.land(mut r: Replay) fails { Stopped } {
     if r.run.call is .Some(call) {
         let before = r.flying.len()
-        r.flying = r.flying.filter { c => c.key != call.key }
+        r.flying = r.flying.filter { c => c.number != call.number }
         if r.flying.len() < before { r.mark_news(call.path) }
         r.wait(.Stopped)?
     }
@@ -841,6 +884,9 @@ pub layer Step.Live: Step needs { Heap, Clock } {
         let now = Clock.now()
         std.sync.Shared.with_mutex(state) { mut r =>
             r.focus()
+            for (group, branch) in r.run.claimed_branches {
+                if group < r.groups.len() { let _ = r.groups[group].claimed.remove(branch) }
+            }
             let call = r.run.call.clone() ?? return
             let is_lost = !r.run.has_found && !r.is_abandoned(call)
             if is_lost {
@@ -914,6 +960,12 @@ pub layer Step.Live: Step needs { Heap, Clock } {
             r.landed(landing)
         }
     }
+
+    fn allow_chaining(allow: bool) {
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.allow_chain = allow
+        }
+    }
 }
 
 priv fn no_delivery() -> Delivery {
@@ -936,6 +988,12 @@ fn Replay.settled(mut r: Replay, step: OpenStep, response: str) fails { Stopped 
     // Fast path for normal step results: avoids re-parsing JSON we just built.
     if response.ends_with(",\"type\":\"step-result\"}") {
         if r.run.call.is_some() {
+            let can_continue = r.allow_chain && r.run.opened.len() == 1 && r.run.opened[0].chain_root.is_some() && r.ended.is_none() && !r.is_requested
+            if can_continue {
+                r.run.chain_ready = true
+                r.passed(step.key, .Result(""))
+                return
+            }
             r.land()?
         }
         r.passed(step.key, .Result(""))
