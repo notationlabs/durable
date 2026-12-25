@@ -24,6 +24,9 @@ pub service Orders {
     fn send_receipt(order: str)
 
     @durable.Activity(idempotent)
+    fn write_audit_entry(order: str)
+
+    @durable.Activity(idempotent)
     fn send_delay_notice(order: str)
 }
 
@@ -38,11 +41,11 @@ pub fn ship_order(
     label
 }
 
-/// Sends the receipt. `place_order_with_receipt` starts it as a detached child, so it goes on
+/// Writes an entry in the audit log. `place_order_with_receipt` starts it as a detached child, so it goes on
 /// when the order is cancelled.
 @derive(durable.Workflow, durable.Child)
 pub fn audit_order(order: str) needs { Orders, durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
-    durable.Step.run_unit("send-receipt") { Orders.send_receipt(order) }?
+    durable.Step.run_unit("write-entry") { Orders.write_audit_entry(order) }?
 }
 
 /// Cancels the order if it can't be shipped.
