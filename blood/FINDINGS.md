@@ -33,7 +33,7 @@ Blood workflows run in a Worker as WebAssembly, and the `DispatcherObject` of Ty
 
 ## Speed
 
-Blood is slower than TypeScript, except when it replays. It ran 637 executions of one step per second, and TypeScript 2,167. On a RAM disk it was 821 and 2,708, so the disk explains only a part. On a Mac, the SQLite of Blood also uses a safer and slower flush. Fewer commits would help most. See [Speed](PLAN.md#speed).
+On a RAM disk, Blood runs about as fast as TypeScript, except for `Step.graph` and for starting executions. On a real disk it ran 807 executions of one step per second, and TypeScript 2,153. Most of that difference is the flush of a commit on macOS, where the SQLite of Blood uses a safer and slower call. Fewer commits would help most. Replay is about six times faster than in TypeScript. See [Speed](PLAN.md#speed).
 
 ## Risks
 
