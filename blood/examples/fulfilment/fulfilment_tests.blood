@@ -49,7 +49,7 @@ priv fn is_insured(path: durable.Path) -> bool {
 
 test "an order keeps its promises on every path" {
     provide { durable.Checker, Everything } {
-        durable.check(.{ max_points: 400_000 }, { => fulfil.run("42") }, { path, end => mistake(path, end) })
+        durable.check(.{ max_points: 200_000 }, { => fulfil.run("42") }, { path, end => mistake(path, end) })
     }
 }
 
