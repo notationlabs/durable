@@ -1,0 +1,158 @@
+namespace interop
+
+// The same workflows as in interop.ts.
+
+/// Something outside the workflows, which counts its calls. The count is in a file that the
+/// two languages share.
+service World {
+    /// Answers how often `name` was called, including this call.
+    fn call(name: str) -> u64
+    /// How the code of `diverges` was changed since the execution began.
+    fn change() -> str
+}
+
+layer World.File(path: str): World needs { std.sys.Fs } {
+    fn call(name: str) -> u64 {
+        let calls = std.sys.Fs.read_text(path) ?? ""
+        calls.push("$name\n")
+        assert (try std.sys.write_text(path, calls)).is_ok()
+        let n: u64 = 0
+        for line in calls.lines() { if line == name { n += 1 } }
+        n
+    }
+    fn change() -> str { std.sys.Fs.read_text("$path.change") ?? "" }
+}
+
+@derive(Eq, std.Json)
+struct Address {
+    city: str
+    zip: Option<str>
+}
+
+@derive(Eq, std.Json)
+struct Customer {
+    id: str
+    score: f64
+    big: durable.BigInt
+    born: durable.Date
+    tags: durable.Values<str>
+    limits: durable.Entries<str, f64>
+    address: Address
+    note: Option<str>
+}
+
+@derive(Eq, durable.Failure)
+enum ShopFailure {
+    @durable.Failure(name: "OutOfStockError")
+    OutOfStock { message: str, sku: str, code: str }
+    @durable.Failure(name: "RetryableError")
+    Busy { message: str, retry: durable.Retry }
+}
+
+@derive(durable.Workflow)
+fn order(
+    @durable.Workflow(id: "placeOrder", version: 3, name: "customerId") customer: str,
+    @durable.Workflow(name: "itemCount") items: u64,
+    gift: Option<bool>,
+) -> Customer needs { durable.Step, World } fails { ShopFailure, durable.RetryableError, durable.WorkflowCancelled, durable.Stopped } {
+    let found = durable.Step.run("load-customer") {
+        let _ = World.call("load")
+        Customer {
+            id: customer.clone(),
+            score: 0.1 + 0.2,
+            big: durable.BigInt { value: 9_007_199_254_740_993 },
+            born: durable.Date { ms: 951_782_400_123 },
+            tags: durable.Values { values: ["é", "😀", "\u{ffff}"] },
+            limits: durable.Entries { entries: [("day", 1e21), ("hour", 5e-7)] },
+            address: Address { city: "Zürich \"HB\"", zip: .None },
+            note: .Some("line\n\u{1}"),
+        }
+    }?
+    durable.Step.run_unit("notify") { let _ = World.call("notify") }?
+    durable.Step.poll("wait-for-stock", .{ max_attempts: 5, interval_ms: 250 }) { World.call("poll") >= 3 }?
+    let n = durable.Step.try_run("reserve", ShopFailure.raise) {
+        if World.call("reserve") < 3 {
+            .Err(.Busy { message: "The shop is busy", retry: .{ max_attempts: 4, interval_ms: 1_000 } })
+        } else {
+            .Ok(items * 2)
+        }
+    }?
+    durable.Step.delay("settle", 60_000)?
+    let why = try { durable.Step.try_run_unit("wrap", ShopFailure.raise) {
+        let _ = World.call("wrap")
+        .Err(.OutOfStock { message: "No paper left", sku: "paper", code: "E_STOCK" })
+    }?; "wrapped" } catch {
+        ShopFailure.OutOfStock { message, sku, code } => "$message/$sku/$code",
+        _ => ?,
+    }
+    if durable.Step.patched("audit")? {
+        durable.Step.run_unit("audit") { let _ = World.call("audit") }?
+    }
+    durable.Step.delay("no-wait", 0)?
+    durable.Step.run("finish") {
+        let _ = World.call("finish")
+        Customer { note: .Some("$why $n ${gift ?? false} ${durable.Step.open_key() ?? ""}"), ..found.clone() }
+    }?
+}
+
+/// It fails with an error that a step has recorded.
+@derive(durable.Workflow)
+fn fails_late(@durable.Workflow(id: "failsLate") _p: ()) needs { durable.Step, World } fails { ShopFailure, durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.run_unit("first") { let _ = World.call("first") }?
+    durable.Step.try_run_unit("second", ShopFailure.raise) {
+        let _ = World.call("second")
+        .Err(.OutOfStock { message: "Sold out", sku: "s", code: "E_STOCK" })
+    }?
+}
+
+/// It gives up after the last attempt.
+@derive(durable.Workflow)
+fn exhausts(@durable.Workflow(id: "exhausts") _p: ()) needs { durable.Step, World } fails { durable.RetryableError, durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.poll("never", .{ max_attempts: 3, interval_ms: 100 }) { World.call("never") > 9 }?
+}
+
+/// It cleans up when it is cancelled.
+@derive(durable.Workflow)
+fn cancels(@durable.Workflow(id: "cancels") _p: ()) needs { durable.Step, World } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.run_unit("book") { let _ = World.call("book") }?
+    try {
+        durable.Step.run_unit("prepare") { let _ = World.call("prepare") }?
+        durable.Step.delay("trip", 1_000_000)?
+    } catch {
+        durable.WorkflowCancelled { reason, source } => {
+            durable.Step.run_unit("release") { let _ = World.call("release ${reason ?? "-"}") }?
+            fail durable.WorkflowCancelled { reason, source }
+        },
+        _ => ?,
+    }
+}
+
+/// The code of this workflow changes while an execution runs.
+@derive(durable.Workflow)
+fn diverges(@durable.Workflow(id: "diverges") _p: ()) needs { durable.Step, World } fails { ShopFailure, durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.run_unit("a") { let _ = World.call("a") }?
+    match World.change() {
+        "renamed" => durable.Step.run_unit("b2") { let _ = World.call("b2") }?,
+        "other kind" => durable.Step.delay("b", 5)?,
+        "removed at the end" => return,
+        "throws" => fail ShopFailure.OutOfStock { message: "Sold out", sku: "s", code: "E_STOCK" },
+        "repeats a key" => durable.Step.run_unit("a") { let _ = World.call("a") }?,
+        "patched" => {
+            if durable.Step.patched("p")? {
+                durable.Step.run_unit("b3") { let _ = World.call("b3") }?
+            } else {
+                durable.Step.run_unit("b") { let _ = World.call("b") }?
+            }
+        },
+        "added" => {
+            durable.Step.run_unit("before") { let _ = World.call("before") }?
+            durable.Step.run_unit("b") { let _ = World.call("b") }?
+        },
+        "added at the end" => {
+            durable.Step.run_unit("b") { let _ = World.call("b") }?
+            durable.Step.run_unit("late") { let _ = World.call("late") }?
+        },
+        _ => durable.Step.run_unit("b") { let _ = World.call("b") }?,
+    }
+    durable.Step.run_unit("c") { let _ = World.call("c") }?
+}

@@ -174,8 +174,8 @@ priv fn shape_of(s: std.meta.Schema, name: str, sig: std.meta.FnSig) -> Shape fa
         if i > 0 && (std.meta.has_attr(p.attrs, "id")? || std.meta.has_attr(p.attrs, "version")?) {
             fail std.meta.Refused { field: p.name.clone(), reason: "`id` and `version` belong to the first parameter" }
         }
-        if version < 1 {
-            fail std.meta.Refused { field: p.name.clone(), reason: "`version` starts at 1" }
+        if version < 0 {
+            fail std.meta.Refused { field: p.name.clone(), reason: "`version` can't be negative" }
         }
         if i == 0 {
             shape.version = version.to_u64()
