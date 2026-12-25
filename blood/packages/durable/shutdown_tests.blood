@@ -1,12 +1,12 @@
 namespace durable
 
 /// What a test can do to a `Shutdown`.
-priv shareable service Shutdown.Control {
+shareable service Shutdown.Control {
     fn request()
     fn has_given_up() -> bool
 }
 
-priv layer Shutdown.Manual: Shutdown, Shutdown.Control {
+layer Shutdown.Manual: Shutdown, Shutdown.Control {
     let requested: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
     let gave_up: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
 

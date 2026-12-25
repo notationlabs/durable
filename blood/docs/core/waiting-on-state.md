@@ -1,4 +1,3 @@
-<!-- code: code -->
 <!-- code: ../examples -->
 
 # Waiting on State
@@ -8,85 +7,93 @@ A workflow can wait until a [store]{term} changes. This workflow waits until a m
 ```blood [expense.blood]
 @derive(durable.Workflow)
 pub fn expense(
-    expense_id: str,
+    @durable.Workflow(name: "expenseId") expense_id: str,
     email: str,
-) needs { Email, durable.Step, durable.StoreSteps } fails { durable.Stopped } {
+) needs { Email, durable.Step, durable.StoreSteps } fails { durable.WorkflowCancelled, durable.Stopped } {
     let approval = durable.Step.store<Approval>(expense_id)
 
-    approval.when { state => state.approved }?
+    approval.when("approved") { state => state.approved }? // [!code highlight]
 
-    Email.send(email, "Expense approved")?
+    durable.Step.run_unit("send-email") { Email.send(email, "Expense approved") }?
 }
 ```
 
-The workflow uses no task during the wait. When [your application code](./external-store-access.md) or another workflow sets `approved` to `true`, Durable wakes it. The [Introduction](./introduction.md#stores) shows the `Approval` store and the code that approves the expense.
+No worker runs during the wait. When [your application code](./external-store-access.md) or another workflow sets `approved` to `true`, Durable wakes the workflow. The [Introduction](./introduction.md#stores) shows the `Approval` store and the code that approves the expense.
 
-## Waiting for a condition or a value
+## Waiting with `when` and `when_some`
 
-There are two operations, because a condition and a value have different types in Blood:
+`when` runs a closure on the state of the store. This closure is the selector. In the example, the selector is `state => state.approved`.
 
-| Operation | The closure returns | Result |
+| Operation | Selector returns | What happens |
 | :--- | :--- | :--- |
-| `when { state => .. }?` | `bool` | Nothing. The workflow goes on when the closure returns `true` |
-| `when_some { state => .. }?` | `Option<T>` | The value, when the closure returns `.Some(value)` |
+| `when(key)` | `false` | The [execution]{term} is suspended until the store changes |
+| | `true` | The workflow goes on |
+| `when_some(key)` | `.None` | The execution is suspended until the store changes |
+| | `.Some(value)` | Durable saves the value, and `when_some` returns it |
 
-For example, this wait returns the time of a payment:
+Neither operation changes the store. If the selector can fail, use `try_when_some`. Durable saves the failure, and a replay raises it again.
 
-```blood [cancellation/hold_seats.blood]
-let _ = booking.when_some { state => state.paid_at }?
-```
+In a loop, use a different key each time, such as `"wait:$turn"`.
 
-Neither of them changes the store. Durable records the value, so a replay returns the same one.
+## Wake triggers
 
-## When a waiting workflow wakes
+If the selector does not match, the [delivery]{term} ends, and the next change of the store wakes the execution. Durable saves the change and wakes the execution in the same atomic write.
 
-Every change of the store wakes the workflow. Durable saves the change and wakes the execution in the same transaction. The workflow then runs the closure on the current state, and waits again if it doesn't match.
-
-TypeScript records which parts of the state the selector reads, and only wakes the workflow for a change to those parts. Blood can't do this. A store that changes often therefore makes a waiting workflow run often. Use a small store for each thing that a workflow waits for.
+Every change of the store wakes its [waiters]{term}, even if it changes a part of the state that the selector does not read. A TypeScript workflow waits only for changes to the parts that it reads. If many workflows wait on a store that changes often, split it into smaller stores.
 
 If several changes arrive before the workflow runs, they wake it once.
 
-## Waiting with a deadline
+After a wake, the workflow replays and the selector runs on the current state. If it still does not match, the workflow waits again.
 
-`when_by` and `when_some_by` stop waiting at a certain time. This workflow waits for two days at most:
+## Timed waits
+
+Give `when_by` or `when_some_by` a deadline to stop waiting at a certain time. This workflow waits up to two days for the approval:
 
 ```blood [expense.blood]
-@derive(durable.Workflow)
-pub fn expense_within_two_days(
-    expense_id: str,
-    email: str,
-) -> Decision needs { Email, durable.Step, durable.StoreSteps } fails { durable.Stopped } {
-    let approval = durable.Step.store<Approval>(expense_id)
-
-    let approved = approval.when_by(.After(2 * DAY)) { state => state.approved }?
-    if !approved {
-        return .Expired
-    }
-
-    Email.send(email, "Expense approved")?
-    .Approved
+let approved = approval.when_by("approved", .After(2 * DAY)) { state => state.approved }? // [!code highlight]
+if !approved {
+    return .Expired
 }
 ```
 
 | Deadline | Meaning |
 | :--- | :--- |
-| `.After(ms)` | A number of milliseconds after the first delivery that waits |
-| `.At(time)` | A time in milliseconds since the epoch, for example from the arguments of the workflow |
+| `.After(ms)` | Milliseconds from the first delivery that waits |
+| `.At(time)` | A time in milliseconds since the epoch |
 
-`when_by` returns `false` when the deadline has passed, and `when_some_by` returns `.None`.
+If the deadline passes before the selector matches, `when_by` returns `false`, and `when_some_by` returns `.None`.
 
-- **The deadline doesn't move.** Durable saves it the first time that the workflow waits.
-- **Durable looks at the state first.** If the expense is approved when the workflow wakes, the result is `true`, even after the deadline.
-- **The result doesn't change.** After Durable has saved the timeout, a later approval doesn't change it.
+These rules decide the result:
 
-## Queues and mailboxes with `take`
+- **The deadline does not move** – Durable saves the deadline the first time the workflow waits. A replay uses the saved deadline.
+- **The selector runs first** – Durable runs the selector before it checks the deadline. If the expense is approved when the workflow wakes, the result is `true`, even after the deadline.
+- **The result does not change** – After Durable saves that the deadline has passed, a later approval does not change it.
 
-If two workflows use `when_some` to wait for the same item, both of them get it. Use `take` if only one workflow must get each item. It selects the item and changes the store in the same transaction:
+In tests with their own clock, step delays, retries, and deadlines all use that clock.
+
+## Atomic queues and mailboxes with `take`
+
+When two workflows use `when_some` to wait for the same item, both of them wake and receive it. Use `take` when only one workflow must get each item. Its closure selects the item and changes the store in one atomic write:
+
+::code-group
 
 ```blood [claim_job.blood]
+let job = queue.take("claim-next") { mut state =>
+    for job in mut state.jobs {
+        if job.claimed_by.is_none() {
+            job.claimed_by = .Some(me.clone())
+            return .Some(job.clone())
+        }
+    }
+    .None
+}?
+```
+
+```blood [claim_job.blood (types)]
 @derive(Eq, std.Json)
 pub struct Job {
     pub id: str
+    @std.Json(rename: "claimedBy")
     pub claimed_by: Option<str> = .None
 }
 
@@ -95,92 +102,58 @@ pub struct Job {
 pub struct Queue {
     pub jobs: Vec<Job> = []
 }
-
-/// Returns the ID of a job that no other execution has.
-@derive(durable.Workflow)
-pub fn claim_job(queue_id: str) -> str needs { durable.Step, durable.StoreSteps } fails { durable.Stopped } {
-    let queue = durable.Step.store<Queue>(queue_id)
-    let me = durable.Step.event().execution_id
-
-    let job = queue.take { mut state =>
-        for job in mut state.jobs {
-            if job.claimed_by.is_none() {
-                job.claimed_by = .Some(me.clone())
-                return .Some(job.clone())
-            }
-        }
-        .None
-    }?
-    job.id
-}
 ```
 
-- If the closure returns `.None`, `take` waits, and the store doesn't change.
-- If the closure returns an item, Durable saves the changed state and records the item.
-- If two executions select the same item, one of them gets it. Durable runs the closure of the other one again on the new state.
+::
 
-In TypeScript, `take` has a function that selects and another one that claims. The Blood closure does both, because it can change the state and return the item.
+1. If the closure returns `.None`, `take` does not change the store, and waits in the same way as `when`.
+2. If the closure returns `.Some(item)`, Durable saves the changed state.
+3. If two executions select the same item, only one of them gets it. The closure of the other runs again on the new state, and takes another item or waits.
+
+`take` returns the item. After Durable saves the result, a replay returns the same item and does not run the closure again.
+
+If the closure can fail, use `try_take`. The store does not change when it fails.
 
 ### Messages in a loop
 
 `take` has no deadline. To stop after a time without messages, wait with `when_by` first, and then take the message. This workflow answers the messages of a conversation, and closes it after 30 minutes without a new one:
 
-```blood [conversation/conversation.blood]
-/// Answers the messages of a conversation, and closes it after 30 minutes without a
-/// new one. Returns how many it answered.
-@derive(durable.Workflow)
-pub fn answer_messages(
-    id: str,
-) -> u64 needs { Replies, durable.Step, durable.StoreSteps } fails { durable.Stopped } {
-    let conversation = durable.Step.store<Conversation>(id)
-    let answered: u64 = 0
-    loop {
-        let has_message = conversation.when_by(.After(30 * MINUTE)) { c => !c.inbox.is_empty() }?
-        if has_message {
-            let message = conversation.take { mut c => c.next_message() }?
-            Replies.send(id, message.text)?
-            answered += 1
-            continue
-        }
-        // A message can arrive between the end of the wait and this change.
-        let closed = conversation.update_returning { mut c => c.close_if_read() }?
-        if closed {
-            return answered
-        }
+::code-group
+
+```blood [answer_messages.blood]
+let turn: u64 = 0
+loop {
+    let has_message = conversation.when_by("wait:$turn", .After(30 * MINUTE)) { state => !state.inbox.is_empty() }?
+    if has_message {
+        let message = conversation.take("take:$turn") { mut state => next_message(mut state) }?
+        durable.Step.run_unit("reply:$turn") { Replies.send(message) }?
+    } else {
+        // A message can arrive after the wait has ended, so the update looks again.
+        let after = conversation.update_and_get("close:$turn") { mut state =>
+            if state.inbox.is_empty() { state.status = .Closed }
+        }?
+        if after.state.status == .Closed { return }
     }
+    turn += 1
 }
 ```
 
-::code-group
-
-```blood [conversation/conversation.blood]
-/// Moves the oldest message out of the inbox.
-pub fn Conversation.next_message(mut c: Conversation) -> Option<Message> {
-    let message = c.inbox.remove(0) ?? return .None
-    c.answered.push(message.clone())
+```blood [answer_messages.blood (types)]
+priv fn next_message(mut state: stores.Conversation) -> Option<stores.Message> {
+    let message = state.inbox.remove(0) ?? return .None
+    state.messages.push(message.clone())
     .Some(message)
-}
-
-/// Closes the conversation, unless a message is waiting.
-pub fn Conversation.close_if_read(mut c: Conversation) -> bool {
-    c.is_open = !c.inbox.is_empty()
-    !c.is_open
 }
 ```
 
 ::
 
-If another workflow takes the message first, `take` waits for the next one, without a deadline.
+Each key contains `turn`, because every step in a loop needs its own key. If another workflow takes the message first, `take` waits for the next message, without a deadline.
 
-> [!IMPORTANT]
-> A message can arrive after the wait has ended, but before the workflow closes the conversation. `close_if_read` therefore looks at the inbox again, and closes the conversation only if it is empty.
-
-The [checker](./testing.md) finds this mistake if you leave the check out. Its report shows a message that arrives as the conversation closes:
+A message can arrive after the deadline, but before the workflow closes the conversation. The update therefore checks the inbox again. Without this check, the message is never answered. The [checker](./testing.md) finds this mistake:
 
 ```text [conversation/conversation_tests.blood]
 closed with an unread message
   1800000 ms pass
   the customer writes "hello"
 ```
-
-The last example on the TypeScript page has this mistake.

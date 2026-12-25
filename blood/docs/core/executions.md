@@ -1,10 +1,10 @@
 # Executions
 
-An execution is one run of a workflow. The service `durable.Executions` starts executions, reads their status and results, lists them, and cancels them. The [HTTP SDK](./http-sdk.md) has the same operations for other processes.
+An execution is one admitted run of a workflow. The service `durable.Executions` exposes the lifecycle operations – starting executions, inspecting status, paging through history, and requesting cancellation. It works on the database directly (see [Local SDK](./local-sdk.md)) or over HTTP (see [HTTP SDK](./http-sdk.md)).
 
-Neither of them runs workflow code. A trigger saves an execution and returns. A [worker](../environments/running-a-program.md) on the same database runs it.
+The service does not run workflow code itself. A trigger writes an execution record and returns, while a [worker](../environments/running-a-program.md) on the same database claims due executions and [delivers]{term="delivery"} them.
 
-These functions manage a workflow that exports a monthly report:
+These functions manage a monthly CSV export workflow (`export_report`):
 
 ::code-group
 
@@ -49,7 +49,18 @@ pub fn cancel_export(
 ```
 
 ```blood [export_report.blood]
-@derive(Eq, std.Json, durable.Sample)
+@derive(durable.Workflow)
+pub fn export_report(
+    @durable.Workflow(name: "accountId") account_id: str,
+    month: str,
+) -> str needs { Reports, durable.Step } fails { QuotaExceeded, durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.delay("settle", 1_000)?
+    durable.Step.try_run("export", QuotaExceeded.raise) { try Reports.export(account_id, month) }?
+}
+```
+
+```blood [export_report.blood (types)]
+@derive(Eq, durable.Failure, durable.Sample)
 pub struct QuotaExceeded {
     pub limit: u64
 }
@@ -58,17 +69,7 @@ pub struct QuotaExceeded {
 pub service Reports {
     /// Writes the CSV file, and returns its URL.
     @durable.Activity(idempotent)
-    fn export(account_id: str, month: str) -> str fails { QuotaExceeded, durable.Stopped }
-    fn is_recorded() -> bool { false }
-}
-
-@derive(durable.Workflow)
-pub fn export_report(
-    account_id: str,
-    month: str,
-) -> str needs { Reports, durable.Step } fails { QuotaExceeded, durable.Stopped } {
-    durable.Step.delay(1_000)?
-    Reports.export(account_id, month)?
+    fn export(account_id: str, month: str) -> str fails { QuotaExceeded }
 }
 ```
 
@@ -76,21 +77,21 @@ pub fn export_report(
 
 ## Starting executions
 
-`trigger` saves the execution, makes it ready to run, and returns its ID. It doesn't wait until the workflow runs.
+`durable.Executions.trigger` admits an execution, makes it due immediately, and returns a `durable.TriggerAck` once the write commits. It does not wait for a worker to claim or start the execution.
 
-`export_report.trigger(..)` returns the `durable.Trigger` for a workflow. It has the ID of the workflow, and the compiler checks the arguments. These functions add to it:
+`export_report.trigger(account_id, month)` makes the `durable.Trigger` for a workflow. It has the workflow's ID, and the compiler checks the params. These functions add to it:
 
 | Function | Purpose |
 | :--- | :--- |
-| `.with_id(id)` | Sets the execution ID. Without it, Durable creates one |
-| `.once(id)` | Sets the execution ID, and makes a repeated trigger with this ID safe |
-| `.with_context(name, value)` | Adds metadata, such as the ID of the user |
+| `.with_id(id)` | Caller-chosen unique identifier for the execution. Without it, Durable generates a random UUID |
+| `.once(id)` | The same, and deduplicates repeated triggers |
+| `.with_context(name, value)` | Per-request metadata, which a workflow reads from [the event](./workflows.md#the-event) |
 
-`durable.Trigger` is a struct with the fields `workflow_id`, `params`, `context`, `execution_id` and `idempotent`. Write it yourself only if the ID of the workflow comes from outside, as in an HTTP request. The execution of an unknown ID fails in its first delivery.
+`durable.Trigger` is a struct, so you can also write it yourself. Do this only if the workflow ID comes from outside, as in an HTTP request.
 
 ### Chosen IDs and idempotent triggers
 
-An execution ID is never used again, also not after the execution has ended. To start the same work only once, choose the ID and use `once`:
+Execution IDs are unique and never reused, even after an execution completes, fails, or is cancelled. To start the same work only once, choose the ID and use `once`:
 
 ::dont[The second request for this export fails]
 
@@ -102,11 +103,6 @@ let message = try {
     durable.TriggerError { code, message } => "${code.as_str()}: $message",
     _ => ?,
 }
-```
-
-The second trigger fails with this message:
-
-```blood [executions_tests.blood]
 assert message == "EXECUTION_ID_CONFLICT: Execution \"export:acme:2026-11\" already exists"
 ```
 
@@ -121,41 +117,53 @@ durable.Executions.trigger(trigger)?.execution_id
 
 ::
 
-With `once`, Durable compares the request with the execution that has this ID:
+With `once`, Durable checks whether the ID already exists and compares the incoming request against the recorded execution:
 
-| Execution | Result |
+| Record state | Outcome |
 | :--- | :--- |
-| There is none | Saves a new one. `ack.existing` is `false` |
-| The same workflow and params | Saves nothing. `ack.existing` is `true` |
-| Another workflow or other params | Raises `durable.TriggerError` with `EXECUTION_REQUEST_MISMATCH` |
+| ID does not exist | Admits a new execution. `existing` is `false` |
+| Matching workflow ID and params | Admits nothing. `existing` is `true` |
+| Different workflow ID or params | Raises `durable.TriggerError` with `EXECUTION_REQUEST_MISMATCH` |
 
-The order of the keys in `params` doesn't matter, and Durable doesn't compare the context. It doesn't matter either whether the execution has ended.
+- **Key order ignored** – The order of the fields in the params does not matter.
+- **Context excluded** – The context is not compared because it holds per-request metadata such as caller identity or request traces.
+- **Status ignored** – A matching repeat returns the execution whether it is still active or already terminal. A pruned ID raises `durable.TriggerError` with `EXECUTION_PRUNED`, because the params it would compare are gone.
 
-In a `durable.Trigger` that you write yourself, `idempotent` without an ID raises `durable.TriggerError` with the code `IDEMPOTENT_TRIGGER_REQUIRES_ID`. TypeScript refuses this when it checks the types.
+`code.as_str()` returns the code as text. The codes are those of TypeScript's [`ExecutionAdmissionError`](../../../docs/reference/errors.md).
 
 ## Reading an execution
 
-`poll` returns the execution, or `.None` if there is no execution with this ID. These are the fields that you use most:
+`durable.Executions.poll(execution_id)` reads the execution record once. It returns `.None` when no execution has that ID.
 
 | Field | Meaning |
 | :--- | :--- |
-| `execution_id`, `workflow_id` | What was started |
-| `status` | The [status](./steps.md#execution-statuses) |
-| `outcome` | How the execution ended. It is `.None` while it is active |
-| `admitted_at`, `updated_at` | Times in milliseconds since the epoch |
-| `parent` | The execution that started it, for a child |
-| `cancellation` | The request to [cancel](./cancellation.md) it |
-| `workflow_version` | The [version](./replay-stability.md#workflow-versions) that it started with |
-| `divergence` | Why it is [parked](./replay-stability.md#divergence) |
-| `details` | The params, the context, and the number of deliveries that failed |
+| `execution_id` | Unique identifier of the execution |
+| `workflow_id` | ID of the workflow |
+| `status` | Current [execution status](./steps.md#execution-statuses) |
+| `outcome` | How a terminal execution ended. It is `.None` while the execution is active |
+| `admitted_at` | Time when admission committed |
+| `updated_at` | Time of the most recent record update |
+| `parent` | Caller `execution_id`, `step_key`, and `detached` flag of a child execution |
+| `cancellation` | Recorded [cancellation request](./cancellation.md) |
+| `workflow_version` | Recorded [workflow version](./replay-stability.md#workflow-versions), once a step has been recorded |
+| `divergence` | Present while the execution is [parked](./replay-stability.md#divergence) |
+| `details` | The params, the context, and the number of failed deliveries |
 
-`outcome` contains JSON. `export_report.result(outcome)?` turns it into the result or the failure of the workflow, with their types. `get_export` above handles every way in which the export can end.
+All times are in milliseconds since the epoch. `details` is `.None` for an execution that was read over HTTP, because callers could see data in it that is not for them.
 
-The HTTP routes leave the params and the context out, because users could see data in them that isn't for them. `details` is therefore `.None` for an execution that was read over HTTP. The view in TypeScript never has them.
+`outcome` is not tied to a single workflow signature. `export_report.result(outcome)?` turns it into the workflow's return value or raises the workflow's failure, as in `get_export` above. If the execution ended in another way, `result` raises `durable.NoResult`:
 
-## Waiting for an outcome
+| `durable.NoResult` | Meaning |
+| :--- | :--- |
+| `.Failed(error)` | The execution failed with an error that the workflow does not declare |
+| `.Cancelled { reason, source }` | The execution was cancelled |
+| `.Unfinished` | The execution has not ended |
 
-`durable.wait` reads the execution until it has ended, or until a number of milliseconds has passed:
+`poll` raises `durable.ExecutionPruned` for a pruned execution. See [Execution Retention](./retention.md#observing-a-pruned-execution).
+
+## Waiting for outcomes
+
+`durable.wait(execution_id, timeout)` waits until the execution reaches a terminal status, or until the timeout in milliseconds elapses:
 
 ```blood [wait_export.blood]
 /// Waits for up to 30 seconds. Answers `false` if the export needs longer, or if
@@ -170,16 +178,16 @@ pub fn is_exported(
 
 | Condition | Result |
 | :--- | :--- |
-| The execution ends, or has ended | The execution, with a terminal status |
-| The time is over | The execution as it is now. TypeScript returns `timed-out` |
-| There is no execution with this ID | `.None` |
-| The task that waits is cancelled | Raises `std.tasks.Cancelled` |
+| Execution is already or becomes terminal | Returns the execution with its `outcome` |
+| Timeout elapses before termination | Returns the execution with a status that is not terminal |
+| Execution ID does not exist | Returns `.None` immediately |
+| The waiting task is cancelled | Raises `std.tasks.Cancelled` |
 
-With `.None` instead of a time, `wait` has no limit. It reads the database, so it also sees an outcome that another process has recorded.
+With the timeout `.None`, `wait` waits indefinitely until the execution terminates. Because `wait` reads the durable execution record, it observes outcomes recorded by any process sharing the database and survives restarts.
 
 ### Starting and waiting in one call
 
-`export_report.trigger_and_wait` does both, and returns the result of the workflow:
+`export_report.trigger_and_wait` admits an execution and waits without a timeout, returning the workflow's return value:
 
 ```blood [run_export.blood]
 pub fn run_export(
@@ -190,13 +198,13 @@ pub fn run_export(
 }
 ```
 
-It raises the failures of the workflow, such as `QuotaExceeded`. `durable.NotCompleted` has a message for everything else, such as a cancellation or a database that can't be read.
+If the workflow fails, `trigger_and_wait` raises its failure, such as `QuotaExceeded`. In every other case, such as a cancellation, it raises `durable.NotCompleted` with a message.
 
-To handle those cases one by one, or to choose the execution ID, use `durable.trigger_and_wait(trigger)?`. It returns the outcome for `export_report.result(outcome)?`.
+To choose the execution ID, or to handle the other cases one by one, use `durable.trigger_and_wait(trigger)`. It returns the outcome for `export_report.result`.
 
-## Listing executions
+## Listing execution history
 
-`list` returns a page with the newest executions first. Children are in the list too:
+`durable.Executions.list` returns a page ordered newest first by admission sequence, including child executions.
 
 ```blood [export_history.blood]
 pub fn list_exports() -> Vec<durable.Execution> needs { durable.Executions } fails { durable.ListRequestError, durable.Infrastructure } {
@@ -221,29 +229,27 @@ pub fn list_exports() -> Vec<durable.Execution> needs { durable.Executions } fai
 
 | Option | Behavior |
 | :--- | :--- |
-| `workflow_id` | Only executions of this workflow |
-| `status` | Only executions with this status |
-| `diverged` | `.Some(true)` for parked executions only, and `.Some(false)` for all others |
-| `limit` | The size of a page. The default is `50`, and the maximum is `1000` |
-| `cursor` | Continues after the page that returned it |
+| `workflow_id` | Filters to executions of one workflow |
+| `status` | Filters to executions matching that status |
+| `diverged` | `.Some(true)` returns only parked diverged executions; `.Some(false)` returns only the others |
+| `limit` | Sets maximum executions returned per page |
+| `cursor` | Resumes after the last execution of the previous page |
 
-An execution that starts after the first page isn't in the later pages. A larger limit counts as `1000`. A limit of `0` or a cursor that Durable didn't return raises `durable.ListRequestError`.
+`limit` defaults to `50` and is clamped to at most `1000`. Paging remains stable while new executions arrive: no execution is returned twice, and executions admitted after the first page are excluded from later pages.
 
-For example, this function finds the latest failures:
+A limit of 0 or a malformed cursor raises `durable.ListRequestError`.
 
-```blood [export_history.blood]
-pub fn failed_exports() -> Vec<durable.Execution> needs { durable.Executions } fails { durable.ListRequestError, durable.Infrastructure } {
-    durable.Executions.list(.{ workflow_id: .Some(export_report.id()), status: .Some(.Failed), limit: 20 })?.executions
-}
-```
+## Cancelling executions
 
-## Cancelling and clearing a divergence
+`durable.Executions.cancel(execution_id, options)` records a cancellation request on an execution and its [non-detached]{term="detached child"} descendants, then returns immediately without waiting for workflow code to stop. See [Cancellation](./cancellation.md) for what it returns, and for how workflows run cleanup steps.
 
-`cancel` requests a [cancellation](./cancellation.md) and returns without waiting for the workflow. `clear_divergence` makes a [parked](./replay-stability.md#clearing-a-divergence) execution run again.
+## Clearing a divergence
 
-## Code that works locally and over HTTP
+`durable.Executions.clear_divergence(execution_id)` removes a parked execution's `divergence` and makes it due now. See [Replay Stability](./replay-stability.md#divergence-clearing-a-divergence).
 
-A function that needs `durable.Executions` doesn't know where the executions are:
+## Writing SDK-agnostic helpers
+
+A function that lists `durable.Executions` in its `needs` runs in-process or over HTTP. The program decides which, when it provides the service:
 
 ```blood [export_queries.blood]
 /// Cancels the export unless it has ended, and returns how it is now.
@@ -255,5 +261,3 @@ pub fn cancel_if_active(
     durable.Executions.cancel(execution_id, .{ reason: .Some("aborted by operator") })?
 }
 ```
-
-The layer that the program provides decides this. `durable.Stored` reads the database, and [`durable_http.Remote(client)`](./http-sdk.md#code-that-works-locally-and-over-http) sends requests to a server. In TypeScript, such a function takes an SDK as `ExecutionObserver & ExecutionControl`.

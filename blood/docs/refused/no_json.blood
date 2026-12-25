@@ -7,6 +7,11 @@ struct StockHold {
 
 @derive(durable.Activity)
 service Stock {
-    fn reserve(sku: str) -> StockHold fails { durable.Stopped }
-    fn is_recorded() -> bool { false }
+    fn reserve(sku: str) -> StockHold
+}
+
+@derive(durable.Workflow)
+fn reserve_stock(sku: str) -> str needs { durable.Step, Stock } fails { durable.WorkflowCancelled, durable.Stopped } {
+    let hold = durable.Step.run("reserve-stock") { Stock.reserve(sku) }?
+    hold.id
 }

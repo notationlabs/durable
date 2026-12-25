@@ -1,9 +1,8 @@
 <!-- code: ../examples/deploy -->
-<!-- code: code/steps -->
 
 # Steps
 
-Steps perform actions, pauses and polling inside a workflow. Durable records the outcome of each step, so that a [replay]{term} returns the saved result and doesn't run finished work again.
+Steps perform actions, pauses, and polling inside a workflow. Notation Durable records each step's outcome under its key, so that a [replay]{term} returns the saved result instead of running finished work again.
 
 This workflow builds a site, publishes it, and clears a cache five minutes later:
 
@@ -14,238 +13,229 @@ const MINUTE: u64 = 60_000
 
 @derive(durable.Workflow)
 pub fn deploy_site(
-    site: str,
-) needs { Builds, Hosting, Cdn, durable.Step } fails { Building, durable.Stopped } {
-    let build = Builds.start(site)?
-    Builds.wait_for(build)?
-    Hosting.publish(site, build)?
-    durable.Step.delay(5 * MINUTE)?
-    Cdn.purge(site)?
+    @durable.Workflow(name: "siteId") site: str,
+) needs { Builds, Hosting, Cdn, durable.Step } fails { durable.RetryableError, durable.WorkflowCancelled, durable.Stopped } {
+    let build = durable.Step.run("start-build") { Builds.start(site) }?
+    durable.Step.poll("wait-for-build", .{ max_attempts: 30, interval_ms: 10_000 }) { Builds.is_finished(build) }?
+    durable.Step.run_unit("publish") { Hosting.publish(site, build) }?
+    durable.Step.delay("settle", 5 * MINUTE)?
+    durable.Step.run_unit("purge-cache") { Cdn.purge(site) }?
 }
 ```
 
 ```blood [deploy.blood (services)]
-/// The build hasn't finished.
-@derive(std.Json, durable.Sample)
-pub struct Building {}
-
 @derive(durable.Activity)
 pub service Builds {
     @durable.Activity(idempotent)
-    fn start(site: str) -> str fails { durable.Stopped }
-
-    /// Fails with `Building` until the build has finished. This is how a
-    /// workflow polls.
-    @durable.Activity(idempotent, retry: "Building", attempts: 30, interval: 10000)
-    fn wait_for(build: str) fails { Building, durable.Stopped }
-    fn is_recorded() -> bool { false }
+    fn start(site: str) -> str
+    fn is_finished(build: str) -> bool
 }
 
 @derive(durable.Activity)
 pub service Hosting {
     @durable.Activity(idempotent)
-    fn publish(site: str, build: str) fails { durable.Stopped }
-    fn is_recorded() -> bool { false }
+    fn publish(site: str, build: str)
 }
 
 @derive(durable.Activity)
 pub service Cdn {
     @durable.Activity(idempotent)
-    fn purge(site: str) fails { durable.Stopped }
-    fn is_recorded() -> bool { false }
+    fn purge(site: str)
 }
 ```
 
 ::
 
-## Activities
+## `durable.Step.run`
 
-An activity is an operation of a service with `@derive(durable.Activity)`. It is the equivalent of `step.run`. The workflow calls it like any other function:
-
-```blood [deploy.blood]
-let build = Builds.start(site)?
-```
-
-- The service says [what the operation takes and returns]{mark="Builds.start(site)"}, and not how it works.
-- A layer implements the operation. The program chooses one layer, and a test chooses another one.
-- Durable saves the [result]{mark="let build"}.
-
-After the result is saved, a replay returns it and doesn't call the layer again.
-
-If the process stops before the result is saved, the operation runs again. For a payment, or anything else that must not happen twice, use an [external effect](./external-effects.md).
-
-An operation can say that it is safe to repeat:
+`durable.Step.run` runs a block and saves the value that the block returns:
 
 ```blood [deploy.blood]
-@durable.Activity(idempotent)
-fn start(site: str) -> str fails { durable.Stopped }
+let build = durable.Step.run("start-build") { Builds.start(site) }?
 ```
 
-`idempotent` doesn't change how Durable runs the operation. It is for the [checker](./testing.md), which otherwise counts an operation that ran twice as two actions.
+- The [key]{mark='"start-build"'} is the name of the step.
+- The block [starts the build]{mark="Builds.start(site)"}.
+- Durable saves the [result]{mark="let build"} under the key.
 
-An operation that raises a failure ends in that failure, and the workflow can handle it. See [Errors & Retries](./errors-and-retries.md).
+After the result is saved, a replay returns it and does not run the block again.
 
-### The layer that records
+If the process stops before the result is saved, the block runs again. For a payment, or anything else that must not happen twice, use an [external effect](./external-effects.md).
 
-The derive writes a layer `Builds.Recorded`, which saves the results of the layer before it:
+On both the first run and every replay, `durable.Step.run` returns a value that was read from the record. The workflow therefore sees the same value every time.
 
-```blood [deploy_tests.blood]
-Builds.Fake(world),
-Builds.Recorded,
-```
+The function to call depends on what the block returns:
 
-The operation `is_recorded` is for this layer. Your own layers leave it out, and `Builds.Recorded` answers it with `true`. A program that provides `Builds.Fake` without `Builds.Recorded` compiles, but its workflows don't run. The worker stops at the start with this message:
+| Block | Function |
+| :--- | :--- |
+| Returns a value | `durable.Step.run(key) { .. }?` |
+| Returns nothing | `durable.Step.run_unit(key) { .. }?` |
+| Returns a value or fails | `durable.Step.try_run(key, CrmFailure.raise) { try .. }?` |
+| Returns nothing or fails | `durable.Step.try_run_unit(key, CrmFailure.raise) { try .. }?` |
 
-```text [output]
-The calls of `deploy.Builds` aren't recorded, so a replay would repeat them. Provide `deploy.Builds.Recorded` next to your own layer
-```
+If the block fails, `try_run` records the failure and raises it in the workflow. A failure with a `durable.Retry` runs the step again first. [Errors & Retries](./errors-and-retries.md) explains both.
 
 ## `durable.Step.delay`
 
-`durable.Step.delay` pauses the execution for a number of milliseconds:
+`durable.Step.delay` pauses the execution for a duration in milliseconds:
 
 ```blood [deploy.blood]
-durable.Step.delay(5 * MINUTE)?
+durable.Step.delay("settle", 5 * MINUTE)?
 ```
 
-When the workflow reaches the delay for the first time, Durable records the time at which it ends and ends the delivery. No task or thread stays active during the wait.
+When the workflow reaches the delay for the first time, Durable records the time at which the delay ends, and ends the delivery. No thread stays active during the wait.
 
-When that time has passed, the [dispatcher]{term} starts a new delivery, and the workflow continues after the delay. If you deploy another duration, it doesn't change a delay that has begun.
+Once that time has passed, the [dispatcher]{term} starts a new delivery, marks the delay as passed, and the workflow continues after it. Later replays pass a completed delay at once. If you deploy another duration, a delay that has begun doesn't change.
 
-## Polling
+## `durable.Step.poll`
 
-Blood has no `step.poll`. An activity polls if it raises a failure until the answer is there, and retries that failure:
+`durable.Step.poll` runs a block on an interval until the block returns `true`:
 
 ```blood [deploy.blood]
-/// Fails with `Building` until the build has finished. This is how a
-/// workflow polls.
-@durable.Activity(idempotent, retry: "Building", attempts: 30, interval: 10000)
-fn wait_for(build: str) fails { Building, durable.Stopped }
+durable.Step.poll("wait-for-build", .{ max_attempts: 30, interval_ms: 10_000 }) { Builds.is_finished(build) }?
 ```
 
 | Option | Description |
 | :--- | :--- |
-| `retry` | The failure that means "not yet" |
-| `interval` | The milliseconds between the checks |
-| `attempts` | The maximum number of checks, including the first |
+| `interval_ms` | Milliseconds to wait between checks |
+| `max_attempts` | Maximum number of checks, including the first |
 
-The workflow waits between the checks, and uses no task. If the last check still raises `Building`, the workflow gets this failure. That is why `deploy_site` has it in `fails`.
+Each check follows what the block returned:
+
+| Block | Step behavior |
+| :--- | :--- |
+| Returns `true` | Completes, and the workflow goes on |
+| Returns `false` | Checks again after `interval_ms`. If the last check returns `false` too, the step raises `durable.RetryableError` |
+
+A workflow that polls has `durable.RetryableError` in its `fails`, or catches it.
+
+If the check itself can fail, use `durable.Step.try_poll(key, retry, CrmFailure.raise) { .. }?`. Its block returns a `Result` with a `bool`:
+
+| Failure of the block | Step behavior |
+| :--- | :--- |
+| Has a `durable.Retry` | Checks again with the attempts and the interval of that failure |
+| Has no `durable.Retry` | Records the failure and raises it without further checks |
 
 ## Deliveries and replay
 
-A workflow runs in **deliveries**. Each delivery runs the workflow from its first line. When the workflow has to wait, the delivery ends. When the wait is over, the dispatcher starts a new delivery.
+A workflow runs in **deliveries**. Each delivery runs the workflow from its first line. When the workflow has to wait, the delivery ends. When the wait is over, the [dispatcher]{term} starts a new delivery.
 
 For example, the workflow in the [Quickstart](./quickstart.md) sends an email, waits three seconds and sends another email. It needs two deliveries:
 
 | Step | Delivery 1 | Delivery 2 |
 | :--- | :--- | :--- |
-| `Email.send` (welcome) | Runs | Returns the saved result |
-| `durable.Step.delay` | Starts to wait | Has finished |
-| `Email.send` (tips) | Not reached | Runs |
+| `send-welcome` | Runs | Returns the saved result |
+| `wait` | Starts to wait | Has finished |
+| `send-tips` | Not reached | Runs |
 
-A step that has finished returns its saved result, or raises its saved failure. The operation doesn't run again.
+A step that has finished returns its saved result, or raises its saved failure. Its block does not run again.
 
 ### Code outside steps
 
-Code outside steps runs again in every delivery that reaches it. In TypeScript, you have to remember to put random values and the current time inside a step. In Blood, the compiler refuses a workflow that uses them directly:
+Code outside steps runs again in every delivery that reaches it. Put random values, the current time and side effects inside a step, so that every delivery sees the same result.
 
-::dont[The saved code would not be the code in the email]
+::dont[The saved code is not the code in the email]
 
-```blood [refused/clock.blood]
-@derive(durable.Workflow)
-fn verify_email(email: str) needs { Codes, durable.Step, std.sys.Clock } fails { durable.Stopped } {
-    let code = "${std.sys.Clock.now()}"
-    Codes.send(email, code)?
-    durable.Step.delay(60_000)?
-}
+```blood [steps_tests.blood]
+let code = Codes.create()
+
+durable.Step.run_unit("email-code") { Codes.send(email, code) }?
+durable.Step.delay("wait", 60_000)?
+durable.Step.run_unit("save-code") { Codes.save(email, code) }?
 ```
+
+The wait ends the first delivery. The second delivery creates a new code, and saves that one.
 
 ::
 
-::do[Create the code in an activity]
+::do[Create the code in a step]
 
 ```blood [verify_email.blood]
-@derive(durable.Workflow)
-pub fn verify_email(email: str) needs { Codes, durable.Step } fails { durable.Stopped } {
-    let code = Codes.create()?
+let code = durable.Step.run("create-code") { Codes.create() }?
 
-    Codes.send(email, code)?
-    durable.Step.delay(60_000)?
-    Codes.save(email, code)?
-}
+durable.Step.run_unit("email-code") { Codes.send(email, code) }?
+durable.Step.delay("wait", 60_000)?
+durable.Step.run_unit("save-code") { Codes.save(email, code) }?
 ```
 
 ::
 
-[Workflows](./workflows.md#forbidden-services) shows the message of the compiler, and what the compiler can't find.
+The compiler refuses a workflow that [uses the clock or a random number directly](./workflows.md#function-signature-forbidden-services). It accepts the wrong example above, because it can't tell where a service of the app is called. A test with the [checker](./testing.md) reports the mistake:
 
-A workflow with [concurrent steps](./concurrent-steps.md) runs from the top several times in the same delivery, once for each result. Code outside steps therefore runs more often there.
+```text [steps_tests.blood]
+Codes.create was called outside the block of a step, so each replay repeats it
+```
 
 ## Execution statuses
 
-Every execution has one of these statuses:
+Every execution has one of six statuses:
 
 | Status | Description |
 | :--- | :--- |
 | `.Admitted` | The execution is recorded, and no delivery has finished yet |
-| `.Running` | A delivery of the execution is running |
-| `.Suspended` | The last delivery ended at a wait, such as a delay, a retry, a store or a child |
-| `.Completed` | The workflow returned a value |
-| `.Failed` | The workflow raised a failure |
-| `.Cancelled` | The execution ended because of a cancellation request |
+| `.Running` | A worker is currently running a delivery for the execution |
+| `.Suspended` | The last delivery paused at a delay, poll, retry, store wait, effect, or join |
+| `.Completed` | The workflow returned and finished |
+| `.Failed` | The workflow raised a failure, or used its steps in a wrong way |
+| `.Cancelled` | The execution stopped because of a cancellation request |
 
-`.Completed`, `.Failed` and `.Cancelled` are terminal. Durable never runs workflow code again for an execution with a terminal status.
+`.Completed`, `.Failed`, and `.Cancelled` are terminal statuses. Once an execution reaches a terminal status, Durable never delivers workflow code for it again.
 
-## Step positions
+## Step keys
 
-Blood has no step keys. Durable gives each step a position, which is its number in the order of the execution. When a workflow replays, Durable compares each step with the record at the same position. The kind of step, the operation and its arguments all have to be the same.
-
-A loop therefore needs nothing special:
-
-::code-group
+Every step has a string key that identifies its recorded outcome within an execution. When a workflow replays, Durable matches each step to its stored record by key.
 
 ```blood [reminders.blood]
-@derive(durable.Workflow)
-pub fn reminders(customer_id: str) needs { Invoices } fails { durable.Stopped } {
-    let overdue = Invoices.overdue(customer_id)?
-    for invoice in overdue {
-        Invoices.send_reminder(invoice)?
-    }
+let overdue = durable.Step.run("load-overdue") { Invoices.overdue(customer_id) }?
+```
+
+The key is always the first argument. An empty key fails the execution.
+
+### Unique keys and loops
+
+No two steps in the same execution may share a key. Inside a loop, put something that is different in each iteration in the key, such as an ID or the loop index:
+
+::dont[Every reminder has the same key]
+
+```blood [steps_tests.blood]
+for invoice in overdue {
+    durable.Step.run_unit("remind") { Invoices.send_reminder(invoice) }?
 }
 ```
 
-```blood [reminders.blood (types)]
-@derive(Eq, std.Json)
-pub struct Invoice {
-    pub id: str
-    pub email: str
-}
+```text [steps_tests.blood]
+Step key "remind" is already used in this execution. Give each step its own key.
+```
 
-// ...
-@derive(durable.Activity)
-pub service Invoices {
-    fn overdue(customer_id: str) -> Vec<Invoice> fails { durable.Stopped }
-    fn send_reminder(invoice: Invoice) fails { durable.Stopped }
-    fn is_recorded() -> bool { false }
+::
+
+::do[Put the invoice ID in the key]
+
+```blood [reminders.blood]
+for invoice in overdue {
+    durable.Step.run_unit("remind:${invoice.id}") { Invoices.send_reminder(invoice) }?
 }
 ```
 
 ::
 
+The compiler doesn't find a repeated key. The execution fails with this message, and the workflow can't catch it. The checker reports it too.
+
+### No steps in a step
+
+A step can't be requested in the block of another step. The execution then fails with ``Step "inner" was requested in the block of step "outer". Move it out of the block.``
+
 ## Changing workflows across deploys
 
-A step that doesn't match the record at its position [diverges](./replay-stability.md#divergence). Durable then parks the execution, and doesn't run the step.
+Durable matches step records by step key, and not by the order of the steps. When you deploy updated workflow code while executions are suspended, the next delivery depends on how the keys changed:
 
-Positions make this stricter than in TypeScript. If you deploy new code while executions are suspended, the next delivery behaves as follows:
+| Code change | Next delivery behavior |
+| :--- | :--- |
+| Remove a finished step | The delivery diverges, because the recorded key is never requested |
+| Add a new step before the suspended point | The delivery diverges, because a recorded step after it has not been requested |
+| Rename a finished step key | The delivery diverges under the new key |
+| Change code inside a finished step | The stored result is returned without running the new code |
+| Change the type of a finished step | The delivery diverges if the stored result [doesn't fit](./replay-stability.md#type-changes) the new type |
+| Reorder finished steps | Each step receives its own stored result by key |
 
-| Code change | TypeScript | Blood |
-| :--- | :--- | :--- |
-| Remove a finished step | Diverges | Diverges |
-| Add a step before the suspended point | Diverges | Diverges |
-| Rename a finished step or operation | Diverges | Diverges |
-| Reorder finished steps | Each step gets its own result | Diverges |
-| Change an argument of a finished call | Uses the saved result | Diverges |
-| Change the layer that implements an operation | Uses the saved result | Uses the saved result |
-| Add a step after the suspended point | Runs the step | Runs the step |
-
-To change which steps an execution runs, use a [workflow version or a patch](./replay-stability.md). `durable.upgrade` can check a change against every point at which an execution can be suspended.
+Keep a step's key unchanged when updating its code. To change which steps an in-flight execution runs, gate the edit on a [workflow version or a patch](./replay-stability.md).

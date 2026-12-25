@@ -52,7 +52,7 @@ test "the checker tries each way in which a child can turn out" {
 test "a wait without a deadline goes on when the child ends" {
     let text = provide { durable.Checker, Orders.Checked, durable.Children.Checked } {
         durable.explore(.{ crashes: 0, cancels: false }, { => place_order.run("42") }, { path, end =>
-            if end is .Done(.Some(_)) && path.effects.len() == 3 { .Some("found") } else { .None }
+            if end is .Done(.Some(_)) && path.records.any({ r => r.key == "ship" }) { .Some("found") } else { .None }
         })
     }.text()
     assert text == """

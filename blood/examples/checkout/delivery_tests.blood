@@ -62,17 +62,12 @@ priv layer Courier.Fake(move world: std.sync.Shared<std.sync.Mutex<World>>): Cou
             fail Refused {}
         }
     }
-    fn picked_up(_order: str) fails { NotYet } {
+    fn is_picked_up(_order: str) -> bool {
         visit(world, "picked up")
-        let waits = std.sync.Shared.with_mutex(world) { mut w =>
-            let more = w.not_yet > 0
-            if more {
-                w.not_yet -= 1
-            }
-            more
-        }
-        if waits {
-            fail NotYet {}
+        std.sync.Shared.with_mutex(world) { mut w =>
+            let waits = w.not_yet > 0
+            if waits { w.not_yet -= 1 }
+            !waits
         }
     }
 }
@@ -108,13 +103,9 @@ priv fn deliver(workflow: str, params: str, move world: World, move history: dur
         durable.Step.Live,
         durable.Branches.Live,
         Warehouse.Fake(shared.share()),
-        Warehouse.Recorded,
         Fraud.Fake(shared.share()),
-        Fraud.Recorded,
         Courier.Fake(shared.share()),
-        Courier.Recorded,
         Suppliers.Fake(shared.share()),
-        Suppliers.Recorded,
         App,
     } {
         durable.History.play(store, workflow, params)
@@ -163,7 +154,7 @@ test "the quote that arrives first wins, and the other one is recorded" {
     provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
         let went = deliver("quote", quote_with_fallback.params("42"), World { together: 2 }, durable.History.new())
         assert quote_with_fallback.result(went.played.outcome)? is .Some(q) && q.price == 12
-        assert went.world.calls.len() == 2 && went.records.len() == 3
+        assert went.world.calls.len() == 2 && went.records.len() == 4
     }
 }
 

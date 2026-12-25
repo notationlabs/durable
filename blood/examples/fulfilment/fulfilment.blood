@@ -11,45 +11,61 @@ pub struct Payment {
 @derive(durable.Activity)
 pub shareable service Warehouse {
     @durable.Activity(idempotent)
-    fn reserve(order: str) fails { durable.Stopped }
+    fn reserve(order: str)
 
     /// Puts the stock back, unless it wasn't reserved or the parcel has left.
     @durable.Activity(idempotent)
-    fn release(order: str) fails { durable.Stopped }
+    fn release(order: str)
 
     @durable.Activity(idempotent)
-    fn hand_over(order: str) fails { durable.Stopped }
-    fn is_recorded() -> bool { false }
+    fn hand_over(order: str)
 }
 
 @derive(durable.Activity)
 pub shareable service Insurer {
-    /// Insures the parcel. It can take a while until the answer is known.
-    @durable.Activity(idempotent, effect: "insurer:policy:{order}", lookup: "find_policy", interval: 60000, attempts: 3)
-    fn insure(order: str) -> str fails { durable.OutcomeUnknown, durable.RequestMismatch, durable.Stopped }
+    /// Insures the parcel once for each `effect_id`. It can take a while until the answer is
+    /// known.
+    @durable.Activity(idempotent)
+    fn insure(effect_id: str, order: str) -> durable.Performed<str, durable.NoFailure>
 
     @durable.Activity(strict)
-    fn find_policy(effect_id: str) -> str fails { durable.NotMade, durable.OutcomeUnknown, durable.Stopped }
+    fn find_policy(effect_id: str) -> durable.Found<str, durable.NoFailure>
 
     /// Ends the policy of the order, also if there is none.
     @durable.Activity(idempotent)
-    fn revoke(order: str) fails { durable.Stopped }
-    fn is_recorded() -> bool { false }
+    fn revoke(order: str)
 }
 
 const MINUTE: u64 = 60_000
 
 /// Hands the parcel to the courier an hour later, and returns the tracking number.
 @derive(durable.Workflow, durable.Child)
-pub fn deliver_parcel(order: str) -> str needs { Warehouse, durable.Step } fails { durable.Stopped } {
-    durable.Step.delay(60 * MINUTE)?
-    Warehouse.hand_over(order)?
+pub fn deliver_parcel(order: str) -> str needs { Warehouse, durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.delay("pick-up", 60 * MINUTE)?
+    durable.Step.run_unit("hand-over") { Warehouse.hand_over(order) }?
     "track-$order"
 }
 
 /// The customer pays, for an HTTP handler.
 pub fn pay(order: str) needs { durable.Stores } fails { durable.Infrastructure } {
     durable.Stores.store<Payment>(order).update { mut p => p.paid = true }?
+}
+
+@derive(std.Json)
+priv struct Parcel {
+    order: str
+}
+
+/// Insures the parcel, and returns the number of the policy.
+priv fn insure(order: str) -> str needs { Insurer, durable.Step, durable.EffectSteps } fails { durable.EffectError, durable.WorkflowCancelled, durable.Stopped } {
+    let request = durable.EffectRequest {
+        effect_id: "insurer:policy:$order",
+        operation: "insure-v1",
+        input: Parcel { order: order.clone() },
+        retry_in_ms: MINUTE,
+        max_attempts: .Some(3),
+    }
+    durable.Step.effect("insure", request, { id => Insurer.find_policy(id) }, { id => Insurer.insure(id, order) })?
 }
 
 /// Waits half an hour for the payment. Then the parcel is delivered and insured at
@@ -60,11 +76,19 @@ pub fn pay(order: str) needs { durable.Stores } fails { durable.Infrastructure }
 @derive(durable.Workflow)
 pub fn fulfil(
     order: str,
-) -> Option<str> needs { Warehouse, Insurer, durable.Step, durable.Branches, durable.StoreSteps, durable.Children } fails { durable.AllBranchesFailed, durable.OutcomeUnknown, durable.RequestMismatch, durable.JoinError, durable.Stopped } {
+) -> Option<str> needs {
+    Warehouse,
+    Insurer,
+    durable.Step,
+    durable.Branches,
+    durable.StoreSteps,
+    durable.EffectSteps,
+    durable.Children,
+} fails { durable.AllBranchesFailed, durable.EffectError, durable.ChildError, durable.WorkflowCancelled, durable.Stopped } {
     fulfil_paid(order) catch {
-        durable.Stopped.Cancelled => {
-            Warehouse.release(order)?
-            fail durable.Stopped.Cancelled
+        durable.WorkflowCancelled { reason, source } => {
+            durable.Step.run_unit("release-cancelled") { Warehouse.release(order) }?
+            fail durable.WorkflowCancelled { reason, source }
         },
         _ => ?,
     }
@@ -72,24 +96,34 @@ pub fn fulfil(
 
 priv fn fulfil_paid(
     order: str,
-) -> Option<str> needs { Warehouse, Insurer, durable.Step, durable.Branches, durable.StoreSteps, durable.Children } fails { durable.AllBranchesFailed, durable.OutcomeUnknown, durable.RequestMismatch, durable.JoinError, durable.Stopped } {
-    Warehouse.reserve(order)?
+) -> Option<str> needs {
+    Warehouse,
+    Insurer,
+    durable.Step,
+    durable.Branches,
+    durable.StoreSteps,
+    durable.EffectSteps,
+    durable.Children,
+} fails { durable.AllBranchesFailed, durable.EffectError, durable.ChildError, durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.run_unit("reserve") { Warehouse.reserve(order) }?
     let first = durable.Step.race2(
-        { => durable.Step.store<Payment>(order).when { p => p.paid }? },
-        { => durable.Step.delay(30 * MINUTE)? },
+        "payment-or-timeout",
+        { => durable.Step.store<Payment>(order).when("paid") { p => p.paid }? },
+        { => durable.Step.delay("payment-timeout", 30 * MINUTE)? },
     )?
     if first is .Second(_) {
-        Warehouse.release(order)?
+        durable.Step.run_unit("release") { Warehouse.release(order) }?
         return .None
     }
     let (tracking, _) = durable.Step.all2(
-        { => deliver_parcel.call(order)? },
+        "send",
+        { => deliver_parcel.call("deliver", deliver_parcel.child(order))? },
         { =>
-            Insurer.insure(order) catch {
-                durable.Stopped.Cancelled => {
+            insure(order) catch {
+                durable.WorkflowCancelled { reason, source } => {
                     // The insurer can have accepted, even if no answer has come.
-                    Insurer.revoke(order)?
-                    fail durable.Stopped.Cancelled
+                    durable.Step.run_unit("revoke") { Insurer.revoke(order) }?
+                    fail durable.WorkflowCancelled { reason, source }
                 },
                 _ => ?,
             }
@@ -112,32 +146,39 @@ pub enum News {
 @derive(durable.Workflow)
 pub fn first_news(
     order: str,
-) -> News needs { Insurer, durable.Step, durable.Branches, durable.StoreSteps, durable.Children } fails { durable.AllBranchesFailed, durable.OutcomeUnknown, durable.RequestMismatch, durable.JoinError, durable.Stopped } {
+) -> News needs {
+    Insurer,
+    durable.Step,
+    durable.Branches,
+    durable.StoreSteps,
+    durable.EffectSteps,
+    durable.Children,
+} fails { durable.AllBranchesFailed, durable.EffectError, durable.ChildError, durable.WorkflowCancelled, durable.Stopped } {
     let ways: Vec<u64> = [0, 1, 2, 3]
-    let news = durable.Step.graph { mut g =>
-        let shipment = g.node { => deliver_parcel.start(order)? }?
-        let first = g.after(shipment) { id =>
-            durable.Step.race_of(ways) { way =>
+    let news = durable.Step.graph("news") { g =>
+        let shipment = g.node("shipment") { => deliver_parcel.start("deliver", deliver_parcel.child(order))? }?
+        let first = g.after("first", shipment) { id =>
+            durable.Step.race_of("ways", ways) { way =>
                 match way {
                     0 => {
-                        durable.Step.store<Payment>(order).when { p => p.paid }?
+                        durable.Step.store<Payment>(order).when("paid") { p => p.paid }?
                         News.Paid
                     },
-                    1 => News.Delivered(deliver_parcel.join(id)?),
+                    1 => News.Delivered(deliver_parcel.join("delivered", id)?),
                     2 => {
-                        let _ = Insurer.insure(order)?
+                        let _ = insure(order)?
                         News.Insured
                     },
                     _ => {
-                        durable.Step.delay(10 * MINUTE)?
+                        durable.Step.delay("give-up", 10 * MINUTE)?
                         News.Nothing
                     },
                 }
             }?
         }?
-        first.get()?.value.clone()
+        g.get(first)?.value
     }?
     // The execution goes on, so what wakes it from here on is visible.
-    durable.Step.delay(120 * MINUTE)?
+    durable.Step.delay("rest", 120 * MINUTE)?
     news
 }

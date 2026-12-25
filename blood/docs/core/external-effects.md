@@ -2,145 +2,173 @@
 
 # External Effects
 
-Some operations must not happen twice, such as charging a payment card. An ordinary activity can run again after a crash, so it isn't safe for these operations. An operation with `effect` in its attribute is. Durable checks whether the operation already happened before it tries again. The external system must [support this check](#what-the-external-system-must-guarantee).
+Some operations must not happen twice, such as charging a payment card. `durable.Step.run` can run its block again after a crash, so it is not safe for these operations. Use `durable.Step.effect` instead. It checks whether the operation already happened before it tries again. The external system must [support this check](#idempotency-requirements-on-the-external-api).
 
 ## The double-execution hazard
 
-This workflow charges a customer with an ordinary activity:
+Consider charging a customer inside `durable.Step.run`:
 
-::dont[An ordinary activity can charge a customer twice]
+::dont[`durable.Step.run` can charge a customer twice]
 
 ```blood [unsafe_charge.blood]
-@derive(durable.Activity)
-pub service Payments {
-    /// Returns the ID of the payment.
-    fn charge(order: str, pence: u64) -> str fails { durable.Stopped }
-    fn is_recorded() -> bool { false }
-}
-
 @derive(durable.Workflow)
-pub fn unsafe_checkout(order: str, pence: u64) -> str needs { Payments } fails { durable.Stopped } {
-    Payments.charge(order, pence)?
+pub fn unsafe_checkout(@durable.Workflow(name: "orderId") order: str, amount: u64) -> str needs { Payments, durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.run("charge") { Payments.charge(order, amount) }?
 }
 ```
 
 ::
 
-The worker can die or lose its [lease]{term} after the customer is charged, but before Durable saves the result. In the next [delivery]{term}, the step has no saved result, so Durable calls the operation again.
+The worker can crash or lose its [lease]{term} after the customer is charged, but before Durable saves the result. In the next [delivery]{term}, the step has no saved result, so `durable.Step.run` runs the block again and charges the card twice.
 
-The [checker](./testing.md) finds this path. Its report shows what happened:
-
-```text [external_effects_tests.blood]
-charged twice
-  Payments.charge "42" 1200 -> "example", then the worker dies
-  Payments.charge "42" 1200 -> "example"
-```
+`durable.Step.effect` takes two closures instead of one. The closure `perform` makes the charge, and the closure `lookup` checks whether the charge was made.
 
 ## Defining an effect
 
-An effect has two operations instead of one. `charge` makes the payment, and `find_charge` looks for it:
+Both closures call an activity of the payment system. `Performed` and `Found` are the answers that they can give:
 
-::do[Durable looks for an earlier charge before it charges again]
-
-::code-group
-
-```blood [charge/charge.blood]
-/// A payment provider that takes an idempotency key, and can find a payment by it.
+```blood [charge_order.blood (types)]
 @derive(durable.Activity)
-pub service Payments {
-    @durable.Activity(idempotent, effect: "acme:charge:order-{order}", lookup: "find_charge", fails_on: "Declined", interval: 60000, attempts: 5)
-    fn charge(order: str, pence: u64) -> str fails { Declined, durable.OutcomeUnknown, durable.RequestMismatch, durable.Stopped }
+pub service Provider {
+    /// Charges once for each `effect_id`, however often it is called.
+    @durable.Activity(idempotent)
+    fn charge(effect_id: str, order: str, amount: u64) -> durable.Performed<str, CardDeclined>
 
-    /// The provider lists a payment as soon as it accepts it.
+    /// Looks for the charge that an earlier attempt may have made.
     @durable.Activity(strict)
-    fn find_charge(effect_id: str) -> str fails { Declined, durable.NotMade, durable.OutcomeUnknown, durable.Stopped }
-    fn is_recorded() -> bool { false }
+    fn find_charge(effect_id: str) -> durable.Found<str, CardDeclined>
 }
 ```
 
-```blood [charge/charge.blood (types)]
+The step takes a [step key]{term}, a description of the operation, and the closures. This workflow uses `try_effect`, because the charge can fail with `CardDeclined`:
+
+::do[An effect looks for an earlier charge before it charges again]
+
+::code-notes
+
+```blood [charge_order.blood]
 @derive(durable.Workflow)
-pub fn charge_order(order: str, pence: u64) -> Receipt needs { Payments } fails { durable.RequestMismatch, durable.Stopped } {
-    let charge = Payments.charge(order, pence) catch {
-        Declined { .. } => return .Declined,
-        durable.OutcomeUnknown { .. } => return .NeedsReview,
+pub fn charge_order(
+    @durable.Workflow(name: "orderId") order: str,
+    amount: u64,
+) -> Charged needs { Provider, durable.Step, durable.EffectSteps } fails { CardDeclined, durable.EffectError, durable.WorkflowCancelled, durable.Stopped } {
+    let request = durable.EffectRequest {
+        effect_id: "acme:charge:order-$order",
+        operation: "charge-v1",
+        input: ChargeInput { amount },
+        retry_in_ms: 60_000,
+        max_attempts: .Some(5),
+    }
+
+    let charge = durable.Step.try_effect(
+        "charge",
+        request,
+        CardDeclined.raise,
+        { effect_id => Provider.find_charge(effect_id) },
+        { effect_id => Provider.charge(effect_id, order, amount) },
+    ) catch {
+        durable.EffectError { code, .. } if code is .OutcomeUnknown => return .NeedsReview,
         _ => ?,
     }
     .Paid(charge)
 }
 ```
 
-::
+- `effect_id:`: Identifies this charge in every execution, and in the payment system.
+- `operation:` to `input:`: Describe the request. Durable saves them, and raises an error if they change for the same effect ID.
+- `retry_in_ms:`: The time in milliseconds to wait before the next attempt, when the result is not known.
+- `{ effect_id => Provider.find_charge(effect_id) },`: The `lookup`. It asks the payment system whether an earlier attempt made the charge.
+- `{ effect_id => Provider.charge(effect_id, order, amount) },`: The `perform`. It makes the charge. The effect ID is the idempotency key, so the payment system can recognise a repeated request.
 
 ::
 
-| Option | Description |
+::
+
+A workflow with an effect lists `durable.EffectSteps` in its `needs`.
+
+| Function | Use it when the operation |
 | :--- | :--- |
-| `effect` | The effect ID. It identifies this charge in every execution, and in the payment system. `{order}` is replaced by the argument |
-| `lookup` | The operation that asks whether an earlier attempt made the charge. It returns the same type as the charge |
-| `fails_on` | The failures that prove that the charge didn't happen and never will |
-| `interval` | The milliseconds to wait before the next attempt, when the result isn't known |
-| `attempts` | The maximum number of attempts. Without it, Durable tries until the result is known |
-| `operation` | A name for the kind of request. It is the name of the operation if you leave it out |
+| `effect` | Returns a value, and never fails for certain |
+| `effect_unit` | Returns nothing, and never fails for certain |
+| `try_effect` | Returns a value or a failure |
+| `try_effect_unit` | Returns nothing or a failure |
 
-The workflow calls `Payments.charge` like any other operation. It can only see that the operation is an effect by its failures.
+The `input` and the results must be [durable values](./step-values.md).
 
-The layer that calls the payment system passes the effect ID on as the idempotency key. The derive writes `Payments.charge_id` for this:
+### Step key vs effect ID
 
-```blood [charge/delivery_tests.blood]
-let id = Payments.charge_id(order, pence)
-```
+The step key identifies a step in one execution. The effect ID identifies the operation everywhere, in all executions and in the external system.
 
-Build the effect ID from values that don't change, such as the account, the action and the order. Never use the same ID for another operation.
+Build the effect ID from values that do not change, such as the account, the action and the order ID. Never use the same effect ID for a different operation.
 
-Durable keeps the record of an effect after the execution ends. If you cancel an execution while the result isn't known, the external operation doesn't stop, and the record stays.
+Durable keeps the record of an effect after the execution ends. If you cancel an execution while the result is not known, the external operation does not stop, and the record stays.
 
 ## Decision flow
 
-Durable keeps a record for each effect ID. When a workflow reaches `Payments.charge`:
+Durable keeps a record for each effect ID. When a workflow reaches the effect:
 
-1. If the ID is new, Durable saves it as pending, and then calls `charge`.
-2. If it is still pending from an earlier attempt, for example after a crash, Durable calls `find_charge` first. It calls `charge` again only when `find_charge` raises `durable.NotMade`.
-3. If the result still isn't known, the workflow waits for `interval`, and then continues from step 2.
+1. If the effect ID is new, Durable saves it as pending, and then calls `perform`.
+2. If it is still pending from an earlier attempt, for example after a crash, Durable calls `lookup` first. It calls `perform` again only when `lookup` returns `.NotFound`.
+3. If the result is still not known, the workflow waits for `retry_in_ms`, and then continues from step 2.
 4. When the result is known, Durable saves it, and the step returns the result or raises the failure.
 
-A saved result is permanent. Every step or execution with the same effect ID gets it, and Durable doesn't call either operation again.
+A saved result or failure is permanent. Every step or execution with the same effect ID gets it, and Durable does not call `lookup` or `perform` again.
 
-`find_charge` answers in one of these ways:
+`lookup` returns one of these `durable.Found` values:
 
-| Answer | Meaning |
+| Value | Meaning |
 | :--- | :--- |
-| Returns a result | The operation succeeded |
-| Raises a failure in `fails_on` | The operation failed permanently |
-| Raises `durable.NotMade` | No operation was accepted, none is running, and none can still complete |
-| Raises `durable.OutcomeUnknown`, or another failure | The external system can't tell yet |
+| `.Settled(result)` | Operation succeeded with `result` |
+| `.Failed(failure)` | Operation failed permanently with `failure` |
+| `.NotFound` | No operation was accepted, none is running, and none can still complete |
+| `.Unknown(reason)` | External state is not yet determinable |
 
-## Failures
+## Definite failures and uncertain retries
 
-`charge_order` handles each of the ways in which the charge can fail:
+An error of the payment system does not prove that the operation failed. After a timeout, for example, the customer may or may not have been charged. The layer that calls the payment system therefore says what it knows. `perform` returns one of these `durable.Performed` values:
 
-- **`Declined`** is in `fails_on`. It proves that the customer wasn't charged. To try again, use a new effect ID.
-- **`durable.OutcomeUnknown`** means that five attempts ended without a known result. The customer may have been charged, so a person has to check.
-- **`durable.RequestMismatch`** means that the arguments or the operation changed for an effect ID that already exists.
+| Value | Meaning |
+| :--- | :--- |
+| `.Settled(result)` | Operation succeeded with `result` |
+| `.Failed(failure)` | The operation did not happen and never will |
+| `.Unknown(reason)` | Anything else. Durable waits for `retry_in_ms`, and then calls `lookup` |
 
-A timeout doesn't prove that the charge failed. The layer raises `durable.OutcomeUnknown` for it, and Durable looks for the charge after the interval.
+### Failures that are certain
 
-> [!NOTE]
-> All of the arguments belong to the request. If you add a note or a label as an argument and change it, you get a `RequestMismatch`. In TypeScript, you choose what is in `input`.
+Return `.Failed` only for errors that prove that the operation did not happen, such as a declined card. Durable saves the failure, and `try_effect` raises it as `CardDeclined`. To try the operation again, use a new effect ID.
 
-If a deploy changes the effect ID itself, an execution that has reached the step [diverges](./replay-stability.md#divergence).
+Return `.Unknown` for timeouts, lost connections and unclear server errors.
 
-## What the external system must guarantee
+### A limit on attempts
 
-Durable prevents a double execution only if the external system gives these guarantees for each effect ID:
+Without `max_attempts`, the step tries again until the result is known. `charge_order` stops after five attempts:
 
-- **Idempotent execution** – Repeated or simultaneous calls make at most one payment, and return the same result. Mark the operation as `idempotent` if this is true.
-- **Strict absence check** – The lookup says `NotMade` only if no payment was accepted, none is in progress, and no earlier call can still make one. Mark the lookup as `strict` if this is true.
-- **Permanent result** – A payment that was found never changes.
-- **Permanent failure** – A failure in `fails_on` means that the payment can't succeed later.
-- **Honest unknown status** – If the system can't tell, the lookup raises `durable.OutcomeUnknown`.
+```blood [charge_order.blood]
+) catch {
+    durable.EffectError { code, .. } if code is .OutcomeUnknown => return .NeedsReview,
+    _ => ?,
+}
+```
 
-The marks `idempotent` and `strict` don't change how Durable runs the effect. They tell the checker what it can rely on. Without them, the checker shows you how the customer can be charged twice. This is its report for a lookup that isn't strict and a payment that isn't idempotent:
+After five attempts without a known result, the step raises a `durable.EffectError`. The customer may have been charged, so a person has to check. The record of the effect stays pending.
+
+With `max_attempts: .Some(1)`, the step raises this error after the first attempt, without waiting.
+
+## Idempotency requirements on the external API
+
+An effect prevents double execution only when the external API upholds these guarantees for each effect ID:
+
+- **Idempotent execution** – Repeated or concurrent calls to `perform` execute at most one operation and return one consistent result. Pass the effect ID as the API's idempotency key.
+- **Strict absence check** – Return `.NotFound` from `lookup` only when no operation was accepted, none is currently in flight, and no prior call can still finish. If `lookup` returns `.NotFound` for a call that is in flight, Durable calls `perform` again.
+- **Immutable settlement** – A settled status always returns the same result produced by execution and never changes afterward.
+- **Permanent failure** – `.Failed` guarantees the operation did not succeed and cannot succeed later.
+- **Honest unknown status** – When the API cannot confirm success, failure, or absence, `lookup` returns `.Unknown` so Durable retries later.
+
+### Checking the guarantees
+
+Mark an activity as `idempotent` or `strict` if the external API gives the first or the second guarantee. The marks don't change how Durable runs the effect. They tell the [checker](./testing.md) what it can rely on.
+
+Without the marks, the checker shows how a customer can be charged twice. This is its report for a payment system whose list of payments is behind:
 
 ```text [charge/unsafe_tests.blood]
 charged twice
@@ -149,15 +177,24 @@ charged twice
   Slow.charge "42" -> 1
 ```
 
-> [!WARNING]
-> Use an idempotency key even if the lookup is strict. A worker that has lost its lease can still make the call that it was about to make. TypeScript checks the lease again before each call, which makes this less likely. Blood doesn't check it yet.
+## Validation, mismatches, and conflicts
 
-## Compared with TypeScript
+A `durable.EffectError` has one of these codes:
 
-| TypeScript | Blood |
-| :--- | :--- |
-| `step.effect(key, { .. })` in the workflow | `effect` and `lookup` in the attribute of the operation |
-| `lookup` returns `{ status: "not-found" }` | `lookup` raises `durable.NotMade` |
-| `failsOn` is a function | `fails_on` lists the names of failures. It can't look at the values in them |
-| `WorkflowEffectError` with a code | The failures `durable.OutcomeUnknown` and `durable.RequestMismatch` |
-| `INVALID_EFFECT_REQUEST` | The code doesn't compile |
+| Code | In the record | Cause |
+| :--- | :--- | :--- |
+| `.InvalidRequest` | `INVALID_EFFECT_REQUEST` | A field has an invalid value |
+| `.RequestMismatch` | `EFFECT_REQUEST_MISMATCH` | `operation` or `input` changed for an existing effect ID |
+| `.OutcomeUnknown` | `EFFECT_OUTCOME_UNKNOWN` | The result is not known after `max_attempts` |
+
+These values are valid:
+
+- `effect_id` and `operation` are strings that are not empty.
+- `input` is a struct of durable values.
+- `max_attempts` is at least 1.
+
+If a deploy changes the operation name or the input for an effect ID that is already recorded – such as changing the charge amount without changing the ID – the step raises `.RequestMismatch` before calling `lookup` or `perform`.
+
+Keep the same effect ID when updating `lookup` or `perform` only if the new closures preserve the same external contract.
+
+If two callers settle the same effect ID concurrently with different outcomes, the first recorded outcome wins. Durable logs a warning and records the discrepancy as a conflict on the effect record.

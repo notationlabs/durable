@@ -2,11 +2,10 @@ namespace refused
 
 @derive(durable.Activity)
 service Mailer {
-    fn send(to: str) fails { durable.Stopped }
-    fn is_recorded() -> bool { false }
+    fn send(to: str)
 }
 
 @derive(durable.Workflow)
-fn send_welcome(email: str) needs { Mailer } fails { durable.Stopped } {
-    Mailer.send(email)
+fn send_welcome(email: str) needs { durable.Step, Mailer } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.run_unit("send-email") { Mailer.send(email) }
 }

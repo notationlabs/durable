@@ -1,0 +1,133 @@
+namespace durable
+
+// Stores, effects and children in the branches of a step, in the checker. The stores and
+// events are those of store_tests.blood. examples/fulfilment does the same on SQLite, and
+// probes/interop compares it with TypeScript.
+
+/// Two waits for the same store. The first one ends at its deadline, unless there are
+/// `enough` messages.
+@derive(Workflow)
+priv fn two_waits(deadline: u64, enough: u64) -> str needs { Step, StoreSteps, Branches } fails { AllBranchesFailed, WorkflowCancelled, Stopped } {
+    let desk = Step.store<Desk>("7")
+    let won = Step.race2(
+        "first",
+        { => desk.when_by("many", .After(deadline)) { d => d.inbox.len() > 5 }? },
+        { => desk.when("enough") { d => d.inbox.len() >= enough }? },
+    )?
+    if won is .First(_) { "late" } else { "a message" }
+}
+
+/// The shortest path on which `two_waits` is late.
+priv fn late_path(deadline: u64, enough: u64) -> str {
+    provide { Checker, CheckedStores, Branches.Live, Post } {
+        explore(.{ crashes: 0, cancels: false }, { => two_waits.run(deadline, enough) }, { _path, end => if end is .Done("late") { .Some("found") } else { .None } })
+    }.text()
+}
+
+test "a deadline in a branch can pass first" {
+    assert late_path(100, 1).contains("100 ms pass")
+    // A wake is one event, and either branch can see it first.
+    assert provide { Checker, CheckedStores, Branches.Live, Post } {
+        explore(.{ crashes: 0 }, { => two_waits.run(100, 2) }, { _path, _end => .None })
+    }.text().starts_with("proved")
+}
+
+@derive(Workflow)
+priv fn waits_or_gives_up(_p: ()) -> bool needs { Step, StoreSteps, Branches } fails { AllBranchesFailed, WorkflowCancelled, Stopped } {
+    let desk = Step.store<Desk>("7")
+    let won = Step.race2("message", { => Step.delay("give-up", 100)? }, { => desk.when("wait") { d => !d.inbox.is_empty() }? })?
+    won is .Second(_)
+}
+
+test "a wait for a store that is over wins against a delay that is over" {
+    let text = provide { Checker, CheckedStores, Branches.Live, Post } {
+        explore(.{ crashes: 0, cancels: false }, { => waits_or_gives_up.run(()) }, { path, end =>
+            let has_passed = path.records.any { r => r.key == "give-up" && r.response == passed_response(100) }
+            if end is .Done(true) && has_passed { .Some("the message won") } else { .None }
+        })
+    }.text()
+    assert text.ends_with("100 ms pass\n  a arrives")
+}
+
+/// One branch writes what the other one waits for.
+@derive(Workflow)
+priv fn answers_itself(_p: ()) needs { Step, StoreSteps, Branches } fails { WorkflowCancelled, Stopped } {
+    let desk = Step.store<Desk>("7")
+    let _ = Step.all2(
+        "both",
+        { => desk.when("wait") { d => !d.inbox.is_empty() }? },
+        { =>
+            Step.delay("pause", 10)?
+            desk.update("answer") { mut d => d.inbox.push("self") }?
+        },
+    )?
+}
+
+test "a branch wakes another branch that waits for the store" {
+    let text = provide { Checker, CheckedStores, Branches.Live, Outside.Quiet } {
+        explore(.{ crashes: 0, cancels: false }, { => answers_itself.run(()) }, { path, end => if end is .Done(_) { .Some("${path.now} ms") } else { .None } })
+    }.text()
+    assert text == "10 ms\n  the worker stops\n  10 ms pass"
+}
+
+/// Two branches of a race take a message each.
+@derive(Workflow)
+priv fn takes_two(_p: ()) needs { Step, StoreSteps, Branches } fails { AllBranchesFailed, WorkflowCancelled, Stopped } {
+    let desk = Step.store<Desk>("7")
+    let _ = Step.race2("take", { => desk.take("a") { mut d => pop_message(mut d) }? }, { => desk.take("b") { mut d => pop_message(mut d) }? })?
+}
+
+test "the checker finds a message that a losing branch takes" {
+    provide { Checker, CheckedStores, Branches.Live, Post } {
+        let text = explore(.{ crashes: 0, cancels: false }, { => takes_two.run(()) }, { path, end =>
+            let is_empty = path.store<Desk>("7") is .Some(desk) && desk.inbox.is_empty()
+            if end is .Done(_) && path.world.happened.len() == 2 && is_empty { .Some("lost a message") } else { .None }
+        }).text()
+        assert text == "lost a message\n  a arrives\n  b arrives"
+    }
+}
+
+@derive(Workflow, Child)
+priv fn errand(_p: ()) -> u64 needs { Step } fails { WorkflowCancelled, Stopped } {
+    Step.delay("walk", 1_000)?
+    7
+}
+
+/// Gives a child some time. The child goes on after that.
+@derive(Workflow)
+priv fn sends_out(_p: ()) -> Option<u64> needs { Step, Children, Branches } fails { ChildError, AllBranchesFailed, WorkflowCancelled, Stopped } {
+    match Step.race2("back", { => errand.call("errand", errand.child(()))? }, { => Step.delay("late", 100)? })? {
+        .First(n) => .Some(n),
+        .Second(_) => .None,
+    }
+}
+
+test "a child in a losing branch is started and can end or not" {
+    provide { Checker, Branches.Live, Children.Checked } {
+        check(.{}, { => sends_out.run(()) }, { path, end =>
+            if end is .Done(.None) && path.now < 100 { .Some("too early") } else if errand.start_count(path) > 1 { .Some("two children") } else { .None }
+        })
+        assert explore(.{ crashes: 0 }, { => sends_out.run(()) }, { path, end => if end is .Done(.None) && errand.start_count(path) == 1 { .Some("found") } else { .None } }).text().starts_with("found")
+        assert explore(.{ crashes: 0 }, { => sends_out.run(()) }, { path, end => if end is .Done(.Some(_)) && path.now == 100 { .Some("found") } else { .None } }).text().starts_with("found")
+    }
+}
+
+/// Two branches wait for the same execution, and the slower one looks again.
+@derive(Workflow)
+priv fn joins_twice(_p: ()) -> Vec<u64> needs { Step, Children, Branches } fails { ChildError, WorkflowCancelled, Stopped } {
+    let id = errand.start("start", errand.child(()))?
+    let keys: Vec<str> = ["a", "b"]
+    Step.all_of("both", keys) { key => errand.join(key, id)? }?
+}
+
+test "two branches that wait for one execution both get its end" {
+    provide { Checker, Branches.Live, Children.Checked } {
+        check(.{}, { => joins_twice.run(()) }, { path, end =>
+            if end is .Done(both) && (both[0] != both[1] || errand.completed_count(path) != 1) { .Some("two ends") } else { .None }
+        })
+        // The one that looked first waits, and is woken by what the other one found.
+        assert explore(.{ crashes: 0, cancels: false }, { => joins_twice.run(()) }, { path, end =>
+            if end is .Done(_) && path.records.any({ r => r.key == "a" && r.attempt == 1 }) && path.records.any({ r => r.key == "b" && r.attempt == 0 }) { .Some("found") } else { .None }
+        }).text().starts_with("found")
+    }
+}

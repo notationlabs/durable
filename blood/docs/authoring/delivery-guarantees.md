@@ -2,13 +2,13 @@
 
 # Leases & Delivery
 
-A [worker](../environments/running-a-program.md) runs an [execution]{term} under a lease, which expires if it isn't renewed. Every lease has a number, called a fencing token. The storage refuses writes with an old token. Together, these rules let another process take over after a crash, and stop a process that was only slow from changing the history.
+A [worker](../environments/running-a-program.md) delivers due [executions]{term} under time-bounded leases, and the storage rejects stale writes using monotonic fencing tokens. Together, leases and fencing tokens let another process take over after a crash while preventing a paused process from corrupting step history.
 
-The rules are the same as in TypeScript.
+The rules are the same as in TypeScript, and both languages use the same columns for them. A Blood worker and a TypeScript worker on the same database therefore respect each other's leases.
 
-## Leases
+## Leases and clock expiry
 
-When an execution is ready to run, the dispatcher claims it through `durable.Leases`:
+When an execution is due, the dispatcher of the worker claims it through the service `durable.Leases`:
 
 ```blood [executions.blood]
 pub shareable service Leases {
@@ -26,15 +26,17 @@ pub shareable service Leases {
 }
 ```
 
-At any time, an execution has at most one current lease, however many processes share the storage. While a [delivery]{term} runs, a task of the dispatcher renews its lease.
+A `durable.Lease` has the `execution_id`, the fencing `token` and the time `expires_at`.
+
+An execution has at most one live lease at a time across every process sharing the database. While a [delivery]{term} runs, a thread of the worker renews the lease. The worker ends the lease with `acknowledge` on completion or `release` on failure.
 
 | Option | Default | Description |
 | :--- | :--- | :--- |
-| `lease_ms` | `30_000` | How long a lease lasts without a renewal |
+| `lease_ms` | 30,000 | How long a lease lasts without a renewal |
 | `renew_ms` | A third of `lease_ms` | The time between renewals |
-| `poll_ms` | `10` | How long to wait before looking for work again |
+| `poll_ms` | 10 | How long the worker waits before it looks for due executions again |
 
-A lease that has expired is still current until somebody claims the execution again. A process that was slow, but wasn't replaced, can continue.
+An expired lease remains current until another claim replaces it. If a process pauses past lease expiration without being superseded, renewals, acknowledgements, and step writes still succeed. The clock decides when an execution can be claimed again, never whether a token is valid.
 
 ```mermaid [Fencing a paused delivery]
 sequenceDiagram
@@ -43,46 +45,41 @@ sequenceDiagram
   participant B as Process B
 
   A->>DB: claim_due()
-  DB-->>A: lease (token 1)
-  Note over A: Pauses before it records a step
-  Note over DB: The lease expires, and 1 s passes
+  DB-->>A: lease (token: 1, expires_at: 30s)
+  Note over A: Pauses before writing step
+  Note over DB: Clock passes 30s + 1s delay
   B->>DB: claim_due()
-  DB-->>B: lease (token 2)
-  B->>DB: record a step (token 2)
-  A->>DB: record a step (token 1)
+  DB-->>B: lease (token: 2, expires_at: 61s)
+  B->>DB: write step (token: 2)
+  DB-->>B: ok
+  A->>DB: write step (token: 1)
   DB-->>A: LeaseLost
 ```
 
-## Writes that need the lease
+## Fencing tokens and `LeaseLost`
 
-These operations check the token in the same transaction as the write. If the lease isn't current, they change nothing and raise `durable.LeaseLost`:
+Each claim issues a fencing token strictly greater than every previous token for that execution. Forced cancellation also raises the token, immediately fencing active workers.
+
+These operations check the token inside the same transaction as their write. If the lease is not current, they change nothing and raise `durable.LeaseLost`:
 
 - renewing and releasing a lease;
-- saving the outcome of a delivery;
+- recording the outcome of a delivery;
 - recording a step, a change of a store or a cancellation;
 - starting a child.
 
-TypeScript doesn't check the lease when it starts a child or changes a store. It is safe there too, because a repeated request is recognised by its step.
+When a delivery loses its lease, it ends at its next step record. A block that is already running is not interrupted.
 
-A forced cancellation also takes the lease away, so a running delivery can't record anything else.
+## Calls that run twice
 
-## When a delivery loses its lease
+Fencing tokens guarantee that only one delivery's step records and outcome are committed. They do not stop a block that already began executing before losing its lease from calling an external system twice. Notation Durable provides at-least-once step execution and relies on [External Effects](../core/external-effects.md) for idempotent side effects.
 
-A Blood delivery notices this at its next step record, and then ends. A call that is already running isn't interrupted. TypeScript stops a delivery as soon as a renewal fails, and gives it a second to end.
+## Unacknowledged deliveries and backoff
 
-The fencing token protects the records, and not the external systems. An operation that has begun can run twice, once in each process. Use an [external effect](../core/external-effects.md) if that must not happen.
+A delivery can end without an outcome in these ways:
 
-## Deliveries without an outcome
+- The database failed while the process still runs. The worker releases the lease.
+- The process has ended. The lease expires.
 
-A delivery can end without an outcome, because the storage failed or because its process ended:
+In both cases, the execution waits before it can be claimed again. The delay starts at 1,000 ms, and doubles per consecutive failure up to 300,000 ms. An outcome resets the count to zero, and so does a new finished step.
 
-- If the process still runs, it releases the lease.
-- If the process has ended, the lease expires.
-
-In both cases, Durable waits before it delivers the execution again. The delay is one second after the first time, and doubles each time, up to five minutes. A delivery with an outcome sets it back to zero, and so does a new finished step.
-
-Durable tries again without a limit. `max_expired_deliveries` in `DispatcherOptions` sets one. After that many deliveries in a row have ended with an expired lease, the execution fails with `DeliveryLimitError`. Released leases don't count.
-
-## How the rules are checked
-
-`packages/durable` has a model of the lease protocol. The tests go through every order of the steps of two workers, with crashes and cancellations up to a limit. Another script kills workers that share a SQLite file at random moments. TypeScript has no equivalent of the model.
+Redelivery has no limit by default. Set `max_expired_deliveries` in the options of `durable.work` to fail an execution with a `DeliveryLimitError` after that many consecutive deliveries end with an expired lease. Released leases do not count.

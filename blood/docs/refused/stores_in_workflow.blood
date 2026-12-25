@@ -1,0 +1,11 @@
+namespace refused
+
+@derive(durable.Store, std.Json)
+struct Approval {
+    approved: bool = false
+}
+
+@derive(durable.Workflow)
+fn approve(expense_id: str) needs { durable.Step, durable.Stores } fails { durable.Infrastructure, durable.WorkflowCancelled, durable.Stopped } {
+    durable.Stores.store<Approval>(expense_id).update { mut state => state.approved = true }?
+}

@@ -1,0 +1,8 @@
+namespace refused
+
+@derive(durable.Workflow)
+fn update_contact(
+    customer: str,
+) needs { durable.Step, Crm } fails { InvalidContact, durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.run_unit("push-to-crm") { Crm.upsert_contact(customer)? }?
+}

@@ -169,8 +169,8 @@ struct Amount { amount: u64 }
 @derive(std.Json)
 struct Nothing {}
 
-@derive(durable.Workflow)
-fn pay(order: str, amount: u64, script: str, limit: Option<u64>) -> str needs { durable.Step, durable.EffectSteps, interop.World } fails { durable.EffectError, durable.WorkflowCancelled, durable.Stopped } {
+/// Pays an order, and tells how it went.
+fn pays(key: str, order: str, amount: u64, script: str, limit: Option<u64>) -> str needs { durable.Step, durable.EffectSteps, interop.World } fails { durable.WorkflowCancelled, durable.Stopped } {
     let request = durable.EffectRequest {
         effect_id: if order.is_empty() { "" } else { "pay-$order" },
         operation: PAY,
@@ -178,14 +178,19 @@ fn pay(order: str, amount: u64, script: str, limit: Option<u64>) -> str needs { 
         retry_in_ms: 1_000,
         max_attempts: limit,
     }
-    let said = try {
-        let paid = durable.Step.try_effect("pay", request, CardDeclined.raise, { _id => find(order, script) }, { _id => charge(order, script) })?
+    try {
+        let paid = durable.Step.try_effect(key, request, CardDeclined.raise, { _id => find(order, script) }, { _id => charge(order, script) })?
         "${paid.id} ${paid.paid_at.ms}"
     } catch {
         CardDeclined { reason, .. } => "declined $reason",
         durable.EffectError { code, message } => "${code.as_str()} $message",
         _ => ?,
     }
+}
+
+@derive(durable.Workflow)
+fn pay(order: str, amount: u64, script: str, limit: Option<u64>) -> str needs { durable.Step, durable.EffectSteps, interop.World } fails { durable.EffectError, durable.WorkflowCancelled, durable.Stopped } {
+    let said = pays("pay", order, amount, script, limit)?
     let told = durable.EffectRequest { effect_id: "tell-$order-$amount", operation: "tell", input: Nothing {}, retry_in_ms: 0 }
     durable.Step.effect_unit("tell", told, { _id => .Unknown }, { _id =>
         let _ = interop.World.call("tell $said")

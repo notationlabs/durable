@@ -1,10 +1,11 @@
+<!-- code: code/http_server -->
+<!-- code: ../examples -->
+
 # HTTP Server
 
-`durable_http` serves the operations on [executions]{term} as HTTP routes. The [HTTP SDK](./http-sdk.md), the TypeScript SDK and plain JSON clients can use them to start, read, list, wait for and cancel executions.
+The package `durable_http` serves Notation Durable's execution lifecycle over POST routes. The [HTTP SDK](./http-sdk.md), the [TypeScript SDK](../../../docs/core/http-sdk.md) or plain JSON clients can trigger, inspect, list, wait on, and cancel [executions]{term}.
 
-The routes only read and write executions. Run a [worker](../environments/running-a-program.md) on the same database, in this process or another one, so that the executions run.
-
-This server lets users start executions, and see only their own:
+The routes only read and write execution records. Run a [worker](../environments/running-a-program.md) on the same database in this process or another process so [admitted]{term="admission"} executions run:
 
 ::code-group
 
@@ -44,9 +45,8 @@ pub layer RequireUser: durable_http.Trigger needs { durable_http.Trigger, Sessio
         let user = Sessions.user_of(req.bearer() ?? "")
             ?? return http.Response.error_json(401, "UNAUTHORIZED", "Sign in first")
 
-        event.context = "{}"
-        event.set_context("userId", user)
-        durable_http.Trigger.trigger(req, move event)?
+        event.context = "[]"
+        durable_http.Trigger.trigger(req, event.with_context("userId", user))?
     }
 }
 
@@ -65,7 +65,7 @@ pub layer OwnExecutionsOnly: durable_http.Observation needs { durable.Executions
         }
         if found is .Some(execution)
             && execution.details is .Some(details)
-            && details.text("userId") == .Some(user) {
+            && details.value<str>("userId") == .Some(user) {
             return .Allow
         }
         .Forbidden
@@ -75,13 +75,29 @@ pub layer OwnExecutionsOnly: durable_http.Observation needs { durable.Executions
 
 ::
 
-`serve` needs `durable.Executions`, so the program provides the database around it. The example [`blood/examples/server`](../../examples/server/main.blood) is a complete program, with a worker in the same process.
+| Layer | What it does |
+| :--- | :--- |
+| `durable_http.Trigger.Admit` | Admits the execution for a request to `/trigger` |
+| `RequireUser` | [Trigger middleware](#auth-and-execution-privacy-trigger-middleware) of this app |
+| `OwnExecutionsOnly` | [Observation policy](#auth-and-execution-privacy-observation-policy) of this app |
 
-`durable_http.serve` returns when the program is [told to stop](../environments/running-a-program.md#stopping-a-program), after it has answered the requests that have begun. `durable.Shutdown` is the service that says so. The bundle `durable_host.Serving` has a layer for it that receives SIGTERM and Ctrl-C.
+## Serving the routes
 
-### The address
+`durable_http.serve(options, config)` runs the server until the program [has to stop](../environments/running-a-program.md). It then answers the requests that have begun, and returns. The service `durable.Shutdown` says when to stop, and the bundle `durable_host.Serving` implements it for `SIGTERM` and Ctrl-C.
 
-The server accepts connections only from the same computer, because `http.ServerConfig` has the address `127.0.0.1` by default. In a container, or for clients on other computers, set `addr` too:
+This is how the example server runs the routes and a worker in the same process:
+
+```blood [server/main.blood]
+// Both end when the program has to stop. If one of them fails, the other one stops too.
+provide { durable_host.Signals, durable_sqlite.File(args[0], .{}) } {
+    let _ = all {
+        listen(port)?,
+        durable.work(options) { worker => try work(worker) }?,
+    }
+}
+```
+
+The server accepts connections only from the same computer, because the default address is `127.0.0.1`. In a container, or for clients on other computers, set `addr`:
 
 ```blood [every_address.blood]
 /// Accepts connections from other computers too.
@@ -90,78 +106,62 @@ pub fn every_address(port: u16) -> http.ServerConfig {
 }
 ```
 
-The server logs its address when it starts, such as `Listening on http://0.0.0.0:8080`.
-
-`durable_http.serve_with_port` also calls a function of yours with the port. A test can then use the port `0`, for which the system chooses a free port.
-
-## The layers
-
-| Layer | What it does |
-| :--- | :--- |
-| `durable_http.Trigger.Admit` | Saves the execution for a request to `/trigger` |
-| `RequireUser` | Your own layer around `Trigger.Admit`. It is the equivalent of `middleware` |
-| `OwnExecutionsOnly` | Your own decision about all other routes. It is the equivalent of `observationMiddleware` |
-
-## Routes
-
-`base_path` comes before every route. All of them are `POST` routes:
+Passing a `base_path` such as `"/durable"` prefixes every route. Omitting it mounts them at the root:
 
 | Path | Operation |
 | :--- | :--- |
-| `/trigger` | Saves an execution. Responds `202`, or `200` if an idempotent trigger found one |
-| `/poll` | Returns an execution, or `404` |
-| `/wait` | Waits up to `max_wait` for an outcome |
-| `/list` | Returns a page of executions |
-| `/cancel` | Requests a cancellation |
-| `/clear-divergence` | Makes a parked execution run again |
-| `/events` | Deprecated. Use `/wait` |
+| `/trigger` | Admits an execution and responds `202` or `200` on idempotent match |
+| `/poll` | Returns an execution's current view or `404` |
+| `/wait` | Keeps the request open up to `max_wait` for a [terminal]{term="terminal status"} outcome or `timed-out` |
+| `/list` | Returns a cursor-paginated page of executions |
+| `/cancel` | Records a cancellation request and returns active or terminal view |
+| `/clear-divergence` | Removes a parked execution's divergence and makes it due now |
+| `/events` | Deprecated wait endpoint kept for legacy callers |
 
-The routes, bodies and error codes are the same as in TypeScript, so a client in either language can use a server in either language. `/events` is different for an active execution. Blood responds `503` with the code `EXECUTION_ACTIVE`, while TypeScript keeps the request open.
+The routes, request schemas and status codes are the same as in TypeScript, so a client of either language can use a server of either language. See [`@notation/durable/http`](../../../docs/reference/http.md) for the tables.
 
-## Long waits
+The deprecated route `/events` differs. While an execution is active, the Blood server responds `503` with the code `EXECUTION_ACTIVE`, and does not keep the request open. Use `/wait` instead.
 
-`/wait` keeps the connection open until the execution ends or `max_wait` has passed. It then responds `timed-out`, and the SDK sends another request.
+## Long waits and `max_wait`
 
-The server also responds `timed-out` to every open wait when the program has to stop. If another process serves the same address, such as one behind the same load balancer, the next request goes there. Otherwise the wait of the client fails, because it can't connect.
+`/wait` keeps a connection open until the execution terminates or `max_wait` elapses. When `max_wait` expires first, the server returns a `timed-out` status with the current execution view, and the HTTP SDK sends a follow-up request automatically. The server also answers every open wait with `timed-out` when the program has to stop.
 
 | Option | Default | Description |
 | :--- | :--- | :--- |
-| `max_wait` | `8000` | The longest wait, in milliseconds. Keep it below the idle timeout of a proxy or load balancer |
-| `poll_interval` | `25` | How often an open wait reads the execution, in milliseconds |
+| `max_wait` | 8000 | Longest wait in milliseconds. Keep it shorter than the idle timeout of any proxy or load balancer in front of the server |
+| `poll_interval` | 25 | How often each open wait reads the execution record, in milliseconds |
 
-`durable_http.serve` raises `durable.Infrastructure` if one of them is zero. There is no option like `invoker`, so an outcome is seen after `poll_interval` at the latest.
+`durable_http.serve` raises `durable.Infrastructure` if one of these options is 0.
 
-## Plain JSON clients
+## Wire format and plain JSON clients
 
-Every route takes and returns JSON:
+Request and response bodies use Durable's JSON value codec, which encodes values outside plain JSON – such as bigints, dates, maps, sets, and errors – as tagged objects while accepting standard JSON inputs unchanged. Plain HTTP clients such as `curl` can call every route directly:
 
 ```sh [Terminal]
 curl -X POST http://localhost:8080/durable/trigger \
   -H "content-type: application/json" \
   -H "authorization: Bearer your-session-token" \
-  -d '{"workflowId":"export-report","params":{"account_id":"acct-1","month":"2026-10"}}'
+  -d '{"workflowId":"export-report","params":{"accountId":"acct-1","month":"2026-10"}}'
 ```
 
-The names in `params` are the names of the arguments of the workflow, such as `account_id`.
+The names in `params` are the [stored names of the params](./workflows.md#function-signature-attributes), such as `accountId`.
 
-The server reads the body before it calls your layers, so a wrong body gets `400` even without a token. If storage or a layer raises `durable.Infrastructure`, the server logs it, and responds `500` with the code `INTERNAL_ERROR` and without the message.
+Request bodies are parsed and validated before your layers run, so malformed JSON or invalid field types return `400` even for unauthenticated requests. If a layer or the database raises `durable.Infrastructure`, the server logs it and returns `500` with `{ code: "INTERNAL_ERROR", message: "Internal error" }`, keeping internal messages off the wire.
 
-TypeScript can send values that JSON doesn't have, such as a `Date`. Blood reads them as the nearest JSON value. A date becomes text, and a set becomes a list.
+## Auth and execution privacy
 
-## Who can use the routes
+Trigger admission and execution observation use separate layers because `/trigger` creates records, whereas the observation and cancel routes expose execution outcomes and allow termination.
 
-Triggers and the other routes have separate layers, because a trigger creates an execution, and the other routes show results and can end an execution.
+### Trigger middleware
 
-### Triggers
-
-`RequireUser` wraps the layer before it. If it returns a response without calling `durable_http.Trigger.trigger`, no execution is saved.
+A layer such as `RequireUser` implements `durable_http.Trigger` and wraps the layer that is provided before it. Returning a response without calling `durable_http.Trigger.trigger` rejects the request and admits nothing.
 
 > [!CAUTION]
-> `event.context` starts with what the caller sent. Clear it, or replace every value that your application trusts with `event.set_context(name, text)`. Otherwise a caller can claim to be another user.
+> `event.context` starts with whatever `context` the caller sent in the request body. Always clear it, as `RequireUser` does with `event.context = "[]"`, so callers cannot forge attributes such as `userId`.
 
-### All other routes
+### Observation policy
 
-`OwnExecutionsOnly` implements `durable_http.Observation`. The routes ask it before they read or change an execution, and it answers with one of these decisions:
+A layer for `durable_http.Observation` decides about every route except `/trigger`, before the route reads or changes any record:
 
 | Decision | Response |
 | :--- | :--- |
@@ -169,13 +169,9 @@ Triggers and the other routes have separate layers, because a trigger creates an
 | `.Unauthorized` | `401` |
 | `.Forbidden` | `403` |
 
-The request is an enum with the variants `Poll`, `Wait`, `Events`, `List`, `ListPruned`, `Cancel` and `ClearDivergence`. `request.execution_id()` returns `.None` for the two lists. `ListPruned` is a request to `/list` with the status `pruned`.
+The compiler refuses a server without such a layer:
 
-A policy reads the execution with `durable.Executions.poll`. The context is in `execution.details`, which the routes never send. A pruned execution has no context any more, so `OwnExecutionsOnly` hides it from everybody.
-
-A program that provides no `Observation` layer doesn't compile. In TypeScript, the routes would be open, with a warning at the start:
-
-::dont[The program doesn't say who can see the executions]
+::dont[The program does not say who can see the executions]
 
 ```blood [refused/no_policy.blood]
 provide { durable_http.Trigger.Admit } {
@@ -191,15 +187,24 @@ this call needs `durable_http.Observation`, which the enclosing definition does 
 
 If everyone who can reach the server may see and cancel every execution, provide `durable_http.Observation.Open`.
 
-Follow these rules when you write a policy:
+The request is one of these variants:
 
-- **Don't say which IDs exist.** Answer `.Forbidden` for an unknown ID too, as `OwnExecutionsOnly` does.
-- **Name what you allow, and refuse the rest.** `/list` makes two kinds of request, `List` and `ListPruned`. A policy that refuses only `List` still shows the executions that were pruned.
-- **Separate reading from changing.** The policy also decides about `Cancel` and `ClearDivergence`. Match on the request if a user may read an execution but not cancel it.
-- **Protect chosen IDs.** The policy doesn't apply to `/trigger`, which says that an ID exists if a caller chooses one that is taken.
+| Request | Route |
+| :--- | :--- |
+| `.Poll`, `.Wait`, `.Events` | `/poll`, `/wait` and `/events` |
+| `.Cancel`, `.ClearDivergence` | `/cancel` and `/clear-divergence` |
+| `.List` | `/list` |
+| `.ListPruned` | `/list` with the status `"pruned"` |
+
+`request.execution_id()` returns the ID, or `.None` for the lists. To look at the params or the context, read the execution with `durable.Executions.poll`, as `OwnExecutionsOnly` does. Follow these rules when writing a policy:
+
+- **Hide ID existence on denial** – Deny both executions of other users and unknown IDs with `.Forbidden`, so callers cannot probe which execution IDs exist.
+- **Name what you allow, and refuse the rest** – A policy that refuses only `.List` still shows the tombstones of pruned executions.
+- **Separate read, cancel, and clear-divergence permissions** – Match on the request if a role may inspect executions without cancelling them or clearing a divergence.
+- **Protect caller-chosen IDs on `/trigger`** – The policy does not guard admission, where an existing execution ID triggers conflict or idempotent match responses. Protect `/trigger` with trigger middleware or let the runtime assign random UUIDs.
 
 ## Limits
 
-- All requests share one thread. A policy or a storage call that is slow delays every other request.
+- All requests share one thread. A policy or a database call that is slow delays every other request.
 - The server refuses a body larger than 1 MiB, unless `http.ServerConfig` says otherwise.
-- The HTTP package of Blood says that its TLS isn't ready for production. Put a proxy in front of the server that ends TLS.
+- Blood's TLS implementation has not been audited. Put a proxy that ends TLS in front of the server.
