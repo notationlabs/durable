@@ -17,37 +17,24 @@ priv layer Warehouse.Fake(move records: std.sync.Shared<std.sync.Mutex<Records>>
 }
 
 priv layer Insurer.Fake(move records: std.sync.Shared<std.sync.Mutex<Records>>): Insurer {
-    fn insure(order: str) -> str fails { durable.OutcomeUnknown } {
+    fn insure(_effect_id: str, order: str) -> durable.Performed<str, durable.NoFailure> {
         let is_silent = std.sync.Shared.with_mutex(records) { mut r =>
             r.calls.push("insure $order")
             r.silent > 0
         }
-        if is_silent { fail durable.OutcomeUnknown {} }
-        "policy-$order"
+        if is_silent { .Unknown } else { .Settled("policy-$order") }
     }
 
-    fn find_policy(effect_id: str) -> str fails { durable.OutcomeUnknown } {
+    fn find_policy(effect_id: str) -> durable.Found<str, durable.NoFailure> {
         let is_silent = std.sync.Shared.with_mutex(records) { mut r =>
             r.calls.push("find")
             if r.silent > 0 { r.silent -= 1 }
             r.silent > 0
         }
-        if is_silent { fail durable.OutcomeUnknown {} }
-        "found-$effect_id"
+        if is_silent { .Unknown } else { .Settled("found-$effect_id") }
     }
 
     fn revoke(order: str) { std.sync.Shared.with_mutex(records) { mut r => r.calls.push("revoke $order") } }
-}
-
-priv layer Workflows: durable.Router needs { Warehouse, Insurer, durable.Step, durable.Branches, durable.StoreSteps, durable.Children, std.tasks.Tasks } {
-    fn deliver(delivery: durable.Delivery) -> durable.RunOutcome fails { durable.LeaseLost, durable.Infrastructure } {
-        match delivery.workflow_id {
-            "fulfil" => fulfil.deliver(delivery)?,
-            "first-news" => first_news.deliver(delivery)?,
-            "deliver-parcel" => deliver_parcel.deliver(delivery)?,
-            _ => durable.unknown_workflow(delivery),
-        }
-    }
 }
 
 /// When things happen, in minutes after the start.
@@ -68,7 +55,9 @@ priv struct Ran {
 }
 
 priv fn count_waits() -> u64 needs { durable_db.Connection } fails { sql.Error } {
-    provide { durable_db.Over } { sql.scalar<i64>("SELECT count(*) FROM waiters", [])?.to_u64() }
+    provide { durable_db.Over } { 
+        sql.scalar<i64>("SELECT (SELECT count(*) FROM store_waiters) + (SELECT count(*) FROM join_waiters) + (SELECT count(*) FROM effect_waiters)", [])?.to_u64()
+     }
 }
 
 priv fn one(text: str) -> Vec<str> { [text.clone()] }
@@ -84,14 +73,16 @@ priv fn play(plan: Plan) -> Ran needs { std.tasks.Tasks, std.sys.Random, std.Log
             durable.Stored,
             durable.Stores.Stored,
             durable.StoreSteps.Stored,
-            durable.Effects.Stored,
+            durable.EffectSteps.Stored,
+            durable.Children.Stored,
             durable.Step.Live,
             durable.Branches.Live,
             Warehouse.Fake(records.share()),
-            Warehouse.Recorded,
             Insurer.Fake(records.share()),
-            Insurer.Recorded,
-            Workflows,
+            durable.Router.Empty,
+            fulfil.Route,
+            first_news.Route,
+            deliver_parcel.Route,
         } {
             let _ = durable.Executions.trigger(durable.Trigger {
                 workflow_id: plan.workflow_id.clone(),
@@ -112,7 +103,7 @@ priv fn play(plan: Plan) -> Ran needs { std.tasks.Tasks, std.sys.Random, std.Log
             for e in durable.Executions.list(.{})?.executions {
                 out.push(match e.outcome {
                     .Some(.Completed(result)) => "${e.workflow_id} $result",
-                    .Some(.Failed(f)) => "${e.workflow_id} ${f.name} ${f.value}",
+                    .Some(.Failed(f)) => "${e.workflow_id} $f",
                     .Some(.Cancelled { reason, .. }) => "${e.workflow_id} cancelled ${reason ?? "-"}",
                     _ => "${e.workflow_id} ${e.status.as_str()} ${if e.divergence is .Some(d) { d.message.clone() } else { "" }}",
                 })
@@ -133,7 +124,7 @@ priv fn play(plan: Plan) -> Ran needs { std.tasks.Tasks, std.sys.Random, std.Log
 }
 
 /// What `play` needs from the test.
-priv bundle Machine = { std.tasks.PoolTasks, durable.Random.Sequence, std.Log.Null }
+priv bundle Machine = { std.sys.Clock.Fixed, std.tasks.PoolTasks, durable.Random.Sequence, std.Log.Null }
 
 test "a paid order is delivered and insured at the same time" {
     let ran = provide { Machine } { play(Plan { minutes: 90, pays_at: .Some(10) }) }

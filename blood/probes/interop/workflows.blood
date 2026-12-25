@@ -4,7 +4,7 @@ namespace interop
 
 /// Something outside the workflows, which counts its calls. The count is in a file that the
 /// two languages share.
-service World {
+shareable service World {
     /// Answers how often `name` was called, including this call.
     fn call(name: str) -> u64
     /// How the code of `diverges` was changed since the execution began.

@@ -273,7 +273,9 @@ priv fn effect_result<I: std.Json, F: Failure>(
         .Mismatch => fail settle_refusal(step, EffectError { code: .RequestMismatch, message: "Effect \"${stored.effect_id}\" was begun with a different operation or input" })?,
         .New => (),
         .Pending => {
-            if recorded_deadline(step) is .Some(due) && Step.now() < due {
+            // Another branch can wake the execution before the next attempt is due. Outside
+            // of branches only a dead worker does, and TypeScript then tries again at once.
+            if step.is_call && recorded_deadline(step) is .Some(due) && Step.now() < due {
                 Step.suspend(.Some(due))?
             }
             before_call(step, stored.effect_id, request.max_attempts)?
