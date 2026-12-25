@@ -1,11 +1,11 @@
 namespace cloud
 
 test "a function is never created before its queue, and the CDN is ready at the end" {
-    provide { durable.Checker, Cloud.Checked } {
+    provide { durable.Checker, durable.Branches.Live, Cloud.Checked } {
         durable.check(.{ crashes: 0 }, { => deploy.run("shop") }, { path, end =>
             if Cloud.create_function_count(path) > Cloud.create_queue_count(path) {
                 .Some("created the function too early")
-            } else if end is .Done(_) && Cloud.cdn_ready_count(path) != 1 {
+            } else if end is .Done(_) && Cloud.is_cdn_ready_count(path) == 0 {
                 .Some("ended before the CDN was ready")
             } else {
                 .None
@@ -15,7 +15,7 @@ test "a function is never created before its queue, and the CDN is ready at the 
 }
 
 test "the function doesn't wait for the CDN" {
-    let text = provide { durable.Checker, Cloud.Checked } {
+    let text = provide { durable.Checker, durable.Branches.Live, Cloud.Checked } {
         durable.explore(.{ crashes: 0 }, { => deploy.run("shop") }, { path, _end =>
             if Cloud.create_function_count(path) == 1 && Cloud.create_cdn_count(path) == 0 { .Some("early") } else { .None }
         })
@@ -42,18 +42,14 @@ priv layer Cloud.Fake(move world: std.sync.Shared<std.sync.Mutex<World>>): Cloud
         note(world, "cdn")
         "cdn of $app"
     }
-    fn cdn_ready(_cdn: str) fails { Building } {
-        let waits = std.sync.Shared.with_mutex(world) { mut w =>
-            let more = w.building > 0
-            if more {
-                w.building -= 1
-            }
-            more
+    fn is_cdn_ready(_cdn: str) -> bool {
+        let is_ready = std.sync.Shared.with_mutex(world) { mut w =>
+            let waits = w.building > 0
+            if waits { w.building -= 1 }
+            !waits
         }
-        if waits {
-            fail Building {}
-        }
-        note(world, "ready")
+        if is_ready { note(world, "ready") }
+        is_ready
     }
     fn create_function(_app: str, queue: str) -> str {
         note(world, "function")
@@ -70,8 +66,6 @@ priv layer App: durable.Router needs { Cloud, durable.Step, durable.Branches, st
         match delivery.workflow_id {
             "deploy" => deploy.deliver(delivery)?,
             "one" => one_by_one.deliver(delivery)?,
-            "early" => reads_early.deliver(delivery)?,
-            "unready" => reads_unready.deliver(delivery)?,
             "nested" => nested.deliver(delivery)?,
             _ => deploy_all.deliver(delivery)?,
         }
@@ -86,7 +80,6 @@ priv fn play(workflow: str, params: str, building: u64) -> (durable.Played, Vec<
         durable.Step.Live,
         durable.Branches.Live,
         Cloud.Fake(world.share()),
-        Cloud.Recorded,
         App,
     } {
         durable.History.play(store, workflow, params)
@@ -134,10 +127,10 @@ test "a graph from a list creates each resource after its dependencies" {
 @derive(durable.Workflow)
 priv fn one_by_one(
     names: Vec<str>,
-) needs { Cloud, durable.Step, durable.Branches } fails { durable.Stopped } {
-    durable.Step.graph(1) { g =>
+) needs { Cloud, durable.Step, durable.Branches } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.graph("deploy", .{ at_once: 1 }) { g =>
         for name in names {
-            let _ = g.node { => Cloud.create(name)? }?
+            let _ = g.node(name) { => create(name)? }?
         }
     }?
 }
@@ -169,54 +162,32 @@ test "a graph with a limit makes every call" {
     }
 }
 
-/// Gets the value of a node before it declares the next ones, which don't say that they
-/// need it.
-@derive(durable.Workflow)
-priv fn reads_early(
-    app: str,
-) -> str needs { Cloud, durable.Step, durable.Branches } fails { durable.Stopped } {
-    durable.Step.graph { g =>
-        let first = g.node { => Cloud.create(app)? }?
-        let other = g.node { => Cloud.create("other")? }?
-        let name = first.get()?
-        let second = g.node { => Cloud.create("$name 2")? }?
-        let third = g.after(second) { _ => Cloud.create("$name 3 ${other.get()?}")? }?
-        third.get()?
-    }?
-}
-
-test "a node can use a value that it doesn't declare" {
-    provide { std.tasks.PoolTasks } {
-        for _ in 0..50 {
-            let (played, calls) = play("early", reads_early.params("shop"), 0)
-            assert reads_early.result(played.outcome)? == "shop 3 other"
-            assert calls.len() == 4 && calls[3] == "shop 3 other" && played.deliveries == 1
-        }
-    }
+priv fn create(name: str) -> str needs { Cloud, durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.run("create:$name") { Cloud.create(name) }?
 }
 
 /// Has a graph and an `all_of` in the nodes of a graph.
 @derive(durable.Workflow)
 priv fn nested(
     app: str,
-) -> str needs { Cloud, durable.Step, durable.Branches } fails { durable.Stopped } {
-    durable.Step.graph { g =>
-        let a = g.node { => Cloud.create("$app a")? }?
-        let _ = g.node { => Cloud.create("unused")? }?
-        let b = g.after(a) { a =>
-            durable.Step.graph { h =>
-                let x = h.node { => Cloud.create("$a x")? }?
-                let _ = h.node { => Cloud.create("unused too")? }?
-                let y = h.after(x) { x => Cloud.create("$x y")? }?
-                y.get()?
+) -> str needs { Cloud, durable.Step, durable.Branches } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.graph("outer") { g =>
+        let a = g.node("a") { => create("$app a")? }?
+        let _ = g.node("unused") { => create("unused")? }?
+        let b = g.after("b", a) { a =>
+            durable.Step.graph("inner") { h =>
+                let x = h.node("x") { => create("$a x")? }?
+                let _ = h.node("unused") { => create("unused too")? }?
+                let y = h.after("y", x) { x => create("$x y")? }?
+                h.get(y)?
             }?
         }?
-        let c = g.after2(a, b) { a, b =>
+        let c = g.after2("c", a, b) { a, b =>
             let names: Vec<str> = [a.clone(), b.clone()]
-            let made = durable.Step.all_of(names) { name => Cloud.create("$name c")? }?
+            let made = durable.Step.all_of("all", names) { name => create("$name c")? }?
             std.text.join(made, "+")
         }?
-        c.get()?
+        g.get(c)?
     }?
 }
 
@@ -241,8 +212,8 @@ priv layer Restarts(from: u64): durable.Shutdown {
     fn give_up() {}
 }
 
-/// Plays `reads_early` while something goes wrong. The execution has to end all the same.
-priv fn play_disturbed(history: durable.History, stops_from: u64) -> durable.Played needs { std.tasks.Tasks } {
+/// Plays `nested` while something goes wrong. The execution has to end all the same.
+priv fn play_disturbed(history: durable.History, stops_from: u64) -> str needs { std.tasks.Tasks } fails { durable.WorkflowCancelled, durable.NoResult } {
     let world = std.sync.Shared.new_mutex<World>(World {})
     let store = std.sync.Shared.new_mutex<durable.History>(history.clone())
     let played = provide {
@@ -252,70 +223,22 @@ priv fn play_disturbed(history: durable.History, stops_from: u64) -> durable.Pla
         durable.Step.HandsOver,
         durable.Branches.Live,
         Cloud.Fake(world.share()),
-        Cloud.Recorded,
         App,
     } {
-        durable.History.play(store, "early", reads_early.params("shop"))
+        durable.History.play(store, "nested", nested.params("s"))
     }
     std.sync.Shared.release_mutex(move world)
     std.sync.Shared.release_mutex(move store)
-    move played
+    nested.result(played.outcome)?
 }
 
-test "a failed write doesn't park a graph that reads a value early" {
+test "a failed write or a shutdown doesn't disturb a nested graph" {
     provide { std.tasks.PoolTasks } {
-        for _ in 0..20 {
-            for write in 0..5 {
-                let played = play_disturbed(durable.History.dies_at(write), std.u64.MAX)
-                assert reads_early.result(played.outcome)? == "shop 3 other"
+        for _ in 0..10 {
+            for at in 0..12 {
+                assert play_disturbed(durable.History.dies_at(at), std.u64.MAX)? == "s a c+s a x y c"
+                assert play_disturbed(durable.History.new(), at)? == "s a c+s a x y c"
             }
         }
-    }
-}
-
-test "a shutdown doesn't park a graph that reads a value early" {
-    provide { std.tasks.PoolTasks } {
-        for _ in 0..20 {
-            for call in 0..10 {
-                let played = play_disturbed(durable.History.new(), call)
-                assert reads_early.result(played.outcome)? == "shop 3 other"
-            }
-        }
-    }
-}
-
-/// A node gets the value of another one that still waits, once directly and once in a
-/// graph of its own.
-@derive(durable.Workflow)
-priv fn reads_unready(
-    app: str,
-) -> str needs { Cloud, durable.Step, durable.Branches } fails { durable.Stopped } {
-    durable.Step.graph { g =>
-        let late = g.node { =>
-            durable.Step.delay(100)?
-            Cloud.create("$app late")?
-        }?
-        let direct = g.node { => Cloud.create("${late.get()?} a")? }?
-        let nested = g.node { =>
-            durable.Step.graph { h =>
-                let _ = h.node { => durable.Step.delay(50)? }?
-                let x = h.node { => Cloud.create("${late.get()?} b")? }?
-                x.get()?
-            }?
-        }?
-        "${direct.get()?}+${nested.get()?}"
-    }?
-}
-
-test "a node waits for a value that isn't there yet" {
-    provide { std.tasks.PoolTasks } {
-        let (played, calls) = play("unready", reads_unready.params("s"), 0)
-        assert reads_unready.result(played.outcome)? == "s late a+s late b"
-        assert calls.len() == 3 && played.ended_at == 100
-    }
-    provide { durable.Checker, Cloud.Checked } {
-        durable.check(.{}, { => reads_unready.run("s") }, { path, end =>
-            if end is .Done(_) && Cloud.create_count(path) != 3 { .Some("ended too early") } else { .None }
-        })
     }
 }

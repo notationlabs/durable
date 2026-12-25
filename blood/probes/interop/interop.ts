@@ -282,6 +282,10 @@ const router = createWorkflowRouter({
       yield* step.all("trip", [
         cleans("hotel", 2_000),
         step.race("travel", [cleans("train", 3_000), cleans("plane", 1_500)]),
+        // Every branch is a generator, so that TypeScript gets to their steps in their order.
+        (async function* () {
+          yield* step.run("letter", () => void call("letter"));
+        })(),
       ]);
       yield* step.run("pay", () => void call("pay"));
     } catch (err) {

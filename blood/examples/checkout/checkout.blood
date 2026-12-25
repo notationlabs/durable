@@ -2,51 +2,43 @@ namespace checkout
 
 // The Blood versions of the workflows in docs/core/concurrent-steps.md.
 
-@derive(std.Json, durable.Sample)
+@derive(Copy, Eq, durable.Failure, durable.Sample)
 pub struct Refused {}
-
-/// The courier hasn't picked the order up yet.
-@derive(std.Json, durable.Sample)
-pub struct NotYet {}
 
 @derive(durable.Activity)
 pub shareable service Warehouse {
     @durable.Activity(idempotent)
-    fn check_stock(order: str) -> bool fails { durable.Stopped }
+    fn check_stock(order: str) -> bool
 
     @durable.Activity(idempotent)
-    fn reserve(order: str) fails { durable.Stopped }
+    fn reserve(order: str)
 
     @durable.Activity(idempotent)
-    fn release(order: str) fails { durable.Stopped }
-    fn is_recorded() -> bool { false }
+    fn release(order: str)
 }
 
 @derive(durable.Activity)
 pub shareable service Fraud {
     @durable.Activity(idempotent)
-    fn score(order: str) -> u64 fails { durable.Stopped }
-    fn is_recorded() -> bool { false }
+    fn score(order: str) -> u64
 }
 
 @derive(durable.Activity)
 pub shareable service Courier {
     @durable.Activity(idempotent)
-    fn quote(carrier: str, order: str) -> u64 fails { Refused, durable.Stopped }
+    fn quote(carrier: str, order: str) -> u64 fails { Refused }
 
     @durable.Activity(idempotent)
-    fn ship(order: str) fails { Refused, durable.Stopped }
+    fn ship(order: str) fails { Refused }
 
-    @durable.Activity(idempotent, retry: "NotYet", attempts: 100, interval: 60000)
-    fn picked_up(order: str) fails { NotYet, durable.Stopped }
-    fn is_recorded() -> bool { false }
+    @durable.Activity(idempotent)
+    fn is_picked_up(order: str) -> bool
 }
 
 @derive(durable.Activity)
 pub shareable service Suppliers {
     @durable.Activity(idempotent)
-    fn notify(item: str) fails { durable.Stopped }
-    fn is_recorded() -> bool { false }
+    fn notify(item: str)
 }
 
 const MINUTE: u64 = 60_000
@@ -62,11 +54,12 @@ pub struct Checks {
 @derive(durable.Workflow)
 pub fn check_order(
     order: str,
-) -> Checks needs { Warehouse, Fraud, Courier, durable.Step, durable.Branches } fails { Refused, durable.Stopped } {
+) -> Checks needs { Warehouse, Fraud, Courier, durable.Step, durable.Branches } fails { Refused, durable.WorkflowCancelled, durable.Stopped } {
     let (in_stock, fraud, shipping) = durable.Step.all3(
-        { => Warehouse.check_stock(order)? },
-        { => Fraud.score(order)? },
-        { => Courier.quote("dhl", order)? },
+        "checks",
+        { => durable.Step.run("check-stock") { Warehouse.check_stock(order) }? },
+        { => durable.Step.run("score-fraud") { Fraud.score(order) }? },
+        { => durable.Step.try_run("quote-shipping", Refused.raise) { try Courier.quote("dhl", order) }? },
     )?
     Checks { in_stock, fraud, shipping }
 }
@@ -75,20 +68,22 @@ pub fn check_order(
 @derive(durable.Workflow)
 pub fn reserve_and_ship(
     order: str,
-) needs { Warehouse, Courier, durable.Step, durable.Branches } fails { durable.Stopped } {
+) needs { Warehouse, Courier, durable.Step, durable.Branches } fails { durable.WorkflowCancelled, durable.Stopped } {
     let reserved = false
-    let _ = durable.Step.all2(
-        { =>
-            Warehouse.reserve(order)?
-            reserved = true
-        },
-        { => Courier.ship(order)? },
-    ) catch {
+    try {
+        let _ = durable.Step.all2(
+            "reserve-and-ship",
+            { =>
+                durable.Step.run_unit("reserve") { Warehouse.reserve(order) }?
+                reserved = true
+            },
+            { => durable.Step.try_run_unit("ship", Refused.raise) { try Courier.ship(order) }? },
+        )?
+    } catch {
         Refused {} => {
             if reserved {
-                Warehouse.release(order)?
+                durable.Step.run_unit("release") { Warehouse.release(order) }?
             }
-            return
         },
         _ => ?,
     }
@@ -104,17 +99,19 @@ pub struct Quote {
 @derive(durable.Workflow)
 pub fn quote_with_fallback(
     order: str,
-) -> Option<Quote> needs { Courier, durable.Step, durable.Branches } fails { durable.Stopped } {
-    let first = durable.Step.race2(
-        { => Courier.quote("dhl", order)? },
-        { => Courier.quote("ups", order)? },
-    ) catch {
-        durable.AllBranchesFailed {} | Refused {} => return .None,
+) -> Option<Quote> needs { Courier, durable.Step, durable.Branches } fails { Refused, durable.WorkflowCancelled, durable.Stopped } {
+    try {
+        match durable.Step.race2(
+            "courier-quote",
+            { => durable.Step.try_run("quote-dhl", Refused.raise) { try Courier.quote("dhl", order) }? },
+            { => durable.Step.try_run("quote-ups", Refused.raise) { try Courier.quote("ups", order) }? },
+        )? {
+            .First(price) => .Some(Quote { carrier: "dhl", price }),
+            .Second(price) => .Some(Quote { carrier: "ups", price }),
+        }
+    } catch {
+        durable.AllBranchesFailed { .. } => .None,
         _ => ?,
-    }
-    match first {
-        .First(price) => .Some(Quote { carrier: "dhl", price }),
-        .Second(price) => .Some(Quote { carrier: "ups", price }),
     }
 }
 
@@ -122,13 +119,14 @@ pub fn quote_with_fallback(
 @derive(durable.Workflow)
 pub fn await_pickup(
     order: str,
-) -> bool needs { Courier, Warehouse, durable.Step, durable.Branches } fails { NotYet, durable.AllBranchesFailed, durable.Stopped } {
+) -> bool needs { Courier, Warehouse, durable.Step, durable.Branches } fails { durable.RetryableError, durable.AllBranchesFailed, durable.WorkflowCancelled, durable.Stopped } {
     let first = durable.Step.race2(
-        { => Courier.picked_up(order)? },
-        { => durable.Step.delay(30 * MINUTE)? },
+        "pickup",
+        { => durable.Step.poll("picked-up", .{ max_attempts: 100, interval_ms: MINUTE }) { Courier.is_picked_up(order) }? },
+        { => durable.Step.delay("too-late", 30 * MINUTE)? },
     )?
     if first is .Second(_) {
-        Warehouse.release(order)?
+        durable.Step.run_unit("release") { Warehouse.release(order) }?
         return false
     }
     true
@@ -138,18 +136,22 @@ pub fn await_pickup(
 @derive(durable.Workflow)
 pub fn notify_suppliers(
     items: Vec<str>,
-) needs { Suppliers, durable.Step, durable.Branches } fails { durable.Stopped } {
-    let _ = durable.Step.all_of(items, 5) { item => Suppliers.notify(item)? }?
+) needs { Suppliers, durable.Step, durable.Branches } fails { durable.WorkflowCancelled, durable.Stopped } {
+    let _ = durable.Step.all_of("notify", items, .{ at_once: 5 }) { item =>
+        durable.Step.run_unit("notify:$item") { Suppliers.notify(item) }?
+    }?
 }
 
 /// Makes every check, whether or not another one fails.
 @derive(durable.Workflow)
 pub fn quote_all(
     order: str,
-) -> Vec<Option<u64>> needs { Courier, durable.Step, durable.Branches } fails { durable.Stopped } {
+) -> Vec<Option<u64>> needs { Courier, durable.Step, durable.Branches } fails { durable.WorkflowCancelled, durable.Stopped } {
     let carriers: Vec<str> = ["dhl", "ups"]
-    durable.Step.all_of(carriers) { carrier =>
-        try { .Some(Courier.quote(carrier, order)?) } catch {
+    durable.Step.all_of("quotes", carriers, .{ settles: true }) { carrier =>
+        try {
+            .Some(durable.Step.try_run("quote-$carrier", Refused.raise) { try Courier.quote(carrier, order) }?)
+        } catch {
             Refused {} => .None,
             _ => ?,
         }

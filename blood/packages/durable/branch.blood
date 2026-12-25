@@ -385,7 +385,8 @@ pub struct Call {
     /// The branches around it, from the outermost.
     pub path: Vec<Place>
     /// How many steps one after another have results that the branch needed to get here. The
-    /// calls with the fewest are made first, which is about the order of TypeScript.
+    /// calls with the fewest are made first, and of those the least nested ones. That is about
+    /// the order of TypeScript.
     pub passed: u64
     /// Whether the call has got past the point where a decision could still stop it. Only the
     /// checker sets this one and the next.
@@ -930,10 +931,14 @@ fn Replay.close_raising(mut r: Replay, now: u64, group: u64, verdict: Verdict) -
     .Stops
 }
 
+fn Call.is_before(c: Call, other: Call) -> bool {
+    c.passed < other.passed || (c.passed == other.passed && c.path.len() < other.path.len())
+}
+
 /// Adds a call in the order in which they are made.
 fn Replay.add_wanted(mut r: Replay, move call: Call) {
     let place = r.wanted.len()
-    while place > 0 && r.wanted[place - 1].passed > call.passed { place -= 1 }
+    while place > 0 && call.is_before(r.wanted[place - 1]) { place -= 1 }
     let _ = try r.wanted.insert(place, move call)
 }
 
