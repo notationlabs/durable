@@ -1,0 +1,20 @@
+namespace durable
+
+priv fn op_of(name: str, return_type: u64, fails: Vec<std.meta.Def>) -> std.meta.OpSig {
+    let params: Vec<std.meta.ParamSig> = [read_param("effect_id", std.meta.Ty { id: 0 })]
+    let sig = std.meta.FnSig { name: name.clone(), params, return_type: std.meta.Ty { id: return_type }, fails: fails.clone(), needs: [] }
+    std.meta.OpSig { sig, suspends: false, attrs: [], doc: "" }
+}
+
+test "a lookup returns the same type as its operation" {
+    let s = std.meta.Schema { types: [.Str, .Bool], ..schema_of(["durable.NotMade"], true) }
+    let charge = op_of("charge", 0, [])
+    for (returned, expected) in [(0u64, "accepted"), (1u64, "it has to return the same type as `charge`, because its result is stored as that of `charge`")] {
+        let lookup = op_of("find_charge", returned, [std.meta.Def { id: 0 }])
+        let found = try {
+            let _ = find_lookup(s, [charge.clone(), lookup], charge, "find_charge")?
+            "accepted"
+        } catch { std.meta.Refused { reason, .. } => reason }
+        assert found == expected
+    }
+}

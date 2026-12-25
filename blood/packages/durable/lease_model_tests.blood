@@ -223,13 +223,13 @@ priv fn do_work(m: LeaseProtocol, mut s: LeaseWorld, w: u64) {
             if !fenced(m, mut s, w, lease) { return }
             let _ = s.db.deliver_cancellation(now)
             s.waiter = false
-            s.db.stored_step(model_step("3", true))
+            s.db.stored_step(true, 1)
             s.jobs[w] = if m.bug is .SkipsCleanup { .Finish { lease, end: .Cancelled } } else { .Cleanup { lease } }
         },
         .Cleanup { lease } => {
             if !fenced(m, mut s, w, lease) { return }
             s.cleaned = true
-            s.db.stored_step(model_step("4", true))
+            s.db.stored_step(true, 1)
             s.jobs[w] = .Finish { lease, end: .Cancelled }
         },
         .Call { lease } => {
@@ -242,7 +242,7 @@ priv fn do_work(m: LeaseProtocol, mut s: LeaseWorld, w: u64) {
         .WriteCall { lease } => {
             if !fenced(m, mut s, w, lease) { return }
             s.called = .Done
-            s.db.stored_step(model_step("1", true))
+            s.db.stored_step(true, 1)
             s.jobs[w] = .Wait { lease }
         },
         .Wait { lease } => {
@@ -250,7 +250,7 @@ priv fn do_work(m: LeaseProtocol, mut s: LeaseWorld, w: u64) {
                 if !fenced(m, mut s, w, lease) { return }
                 s.waited = .Done
                 s.waiter = false
-                s.db.stored_step(model_step("2", true))
+                s.db.stored_step(true, 1)
                 s.jobs[w] = .Finish { lease, end: .Completed }
                 return
             }
@@ -261,7 +261,7 @@ priv fn do_work(m: LeaseProtocol, mut s: LeaseWorld, w: u64) {
             if !fenced(m, mut s, w, lease) { return }
             s.waited = .Waiting
             s.waiter = true
-            s.db.stored_step(model_step("2", false))
+            s.db.stored_step(false, 1)
             s.jobs[w] = .Finish { lease, end: .Suspended }
         },
         .Register { lease } => {
@@ -291,14 +291,10 @@ priv fn do_work(m: LeaseProtocol, mut s: LeaseWorld, w: u64) {
     }
 }
 
-priv fn model_step(position: str, done: bool) -> StepRecord {
-    StepRecord { position: position.clone(), kind: "call", request: "", attempt: 1, done, result: "", wake_at: .None }
-}
-
 impl verify.Model<LeaseWorld, LeaseMove> for LeaseProtocol {
     fn init(_m: Self, mut out: Vec<LeaseWorld>) {
         out.push(LeaseWorld {
-            db: ExecutionState.admitted("x", "w", "{}", "{}", MODEL_NOW),
+            db: ExecutionState.admitted("x", "w", "{}", "[]", MODEL_NOW),
             called: .Nothing,
             waited: .Nothing,
             waiter: false,

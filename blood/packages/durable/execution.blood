@@ -10,7 +10,7 @@ namespace durable
 ///
 /// `status` is the status between deliveries, so it is never `Running`. Use
 /// `status_at` for the status that a user sees.
-@derive(Eq)
+@derive(Eq, Hash)
 pub struct ExecutionState {
     pub execution_id: str
     pub workflow_id: str

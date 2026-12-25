@@ -4,7 +4,7 @@ namespace durable
 // `durable.Workflow` writes calls these functions.
 
 /// The arguments of the execution don't fit the workflow.
-@derive(Eq, Failure)
+@derive(Eq, Failure, Sample)
 pub struct InvalidParams {
     pub message: str
     pub param: str
