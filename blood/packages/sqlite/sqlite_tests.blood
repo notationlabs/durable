@@ -150,3 +150,33 @@ test "a file that can't be opened has a reason" {
         open_and_close(std.path.join(dir.path(), "new/folder/app.db"))?
     }
 }
+
+/// Uses the connection again and again until `calm` has done all of its transactions.
+priv fn hurry(is_done: std.sync.WaitFlag) needs { durable_db.Connection } fails { sql.Error } {
+    while !is_done.is_set() {
+        provide { durable_db.Over } { let _ = sql.scalar<i64>("SELECT n FROM t", [])? }
+    }
+}
+
+priv fn take_part(is_calm: bool, is_done: std.sync.WaitFlag) needs { durable_db.Connection } fails { sql.Error } {
+    if !is_calm {
+        return hurry(is_done)?
+    }
+    defer is_done.notify_all()
+    count_up(200)?
+}
+
+test "a task gets the connection in its turn, also if others ask for it all the time" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("durable-sqlite")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // Without an order, a wait of this length is reached within a few transactions.
+        provide { File(std.path.join(dir.path(), "test.db"), .{ busy_ms: 250 }) } {
+            provide { durable_db.Over } { sql.exec_script("CREATE TABLE t(n INTEGER); INSERT INTO t VALUES (0)")? }
+            let is_done = std.sync.WaitFlag.new()
+            let ended = std.tasks.all_n(4, 4) { me => try take_part(me == 0, is_done) }
+            std.sync.WaitFlag.close(move is_done)
+            assert ended.is_ok()
+        }
+    }
+}
