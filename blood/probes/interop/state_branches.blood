@@ -90,11 +90,11 @@ fn together(how: str, script: str) -> str needs { durable.Step, durable.StoreSte
 @derive(durable.Workflow)
 fn fails_beside(@durable.Workflow(id: "failsBeside") script: str) -> str needs { durable.Step, durable.StoreSteps, durable.EffectSteps, durable.Children, durable.Branches, interop.World } fails { Broken, durable.ChildError, durable.WorkflowCancelled, durable.Stopped } {
     let desk = durable.Step.store<Desk>("7")
+    desk.update("open") { mut d => d.inbox.push("open") }?
     try {
         let _ = durable.Step.all4(
             "parts",
             { =>
-                desk.update("open") { mut d => d.inbox.push("open") }?
                 durable.Step.delay("pause", 300)?
                 let _ = desk.try_update("refuse", Overdrawn.raise) { mut _d => .Err(Overdrawn { by: 7 }) }?
             },
@@ -121,7 +121,7 @@ fn undo_nested() needs { durable.Step, durable.StoreSteps, durable.Children, dur
     let _ = durable.Step.all2(
         "undo",
         { => desk.update("undo-desk") { mut d => d.inbox.push("undone") }? },
-        { => let _ = work.start("undo-work", work.child("ok").as_detached())? },
+        { => let _ = work.start("undo-child", work.child("ok").as_detached())? },
     )?
 }
 
@@ -135,7 +135,7 @@ fn nested(deadline: u64, script: str) -> str needs { durable.Step, durable.Store
                 durable.Step.race2(
                     "inner",
                     { =>
-                        try { desk.when_some_by("when", .At(deadline)) { d => d.by.clone() }? } catch {
+                        try { desk.when_some_by("by", .At(deadline)) { d => d.by.clone() }? } catch {
                             durable.WorkflowCancelled { reason, source } => {
                                 undo("when")?
                                 fail durable.WorkflowCancelled { reason, source }
@@ -201,10 +201,16 @@ fn news(script: str, patience: u64) -> str needs { durable.Step, durable.StoreSt
             let ways: Vec<u64> = [0, 1, 2, 3]
             let won = durable.Step.race_of("ways", ways) { way =>
                 match way {
-                    0 => { desk.when("approved") { d => d.approved }?; "true" },
+                    0 => {
+                        desk.when("approved") { d => d.approved }?
+                        "true"
+                    },
                     1 => joins_work("done", id)?,
-                    2 => pays("pay", "7", 5, script, .None)?,
-                    _ => { durable.Step.delay("ten", patience)?; "undefined" },
+                    2 => {
+                        durable.Step.delay("ten", patience)?
+                        "undefined"
+                    },
+                    _ => pays("pay", "7", 5, script, .None)?,
                 }
             }?
             "${won.index} ${won.value}"
@@ -234,16 +240,19 @@ fn pairs(script: str) -> str needs { durable.Step, durable.EffectSteps, durable.
 @derive(durable.Workflow)
 fn shares_state(@durable.Workflow(id: "sharesState") _p: ()) -> str needs { durable.Step, durable.StoreSteps, durable.Children, durable.Branches } fails { durable.AllBranchesFailed, durable.WorkflowCancelled, durable.Stopped } {
     let desk = durable.Step.own_store<Desk>()
-    let (_, item, child, first) = durable.Step.all4(
+    let who = durable.Step.run("who-1") { "b" }?
+    let (second, item, child, first) = durable.Step.all4(
         "all",
         { =>
             durable.Step.delay("pause", 15)?
             desk.update("push") { mut d => d.inbox.push("x") }?
+            durable.Step.run("who-2") { "b" }?
         },
         { => desk.take("take") { mut d => shift(mut d) }? },
         { => calls_work("work", "ok")? },
         { => durable.Step.race2("race", { => durable.Step.delay("short", 10)? }, { => desk.when("never") { d => d.approved }? })? },
     )?
     let last = desk.get("last")?
-    "$item $child ${if first is .First(_) { 0u64 } else { 1 }} ${last.state.inbox.len()} ${last.version}"
+    let end = durable.Step.run("who-3") { "b" }?
+    "$who$second$end $item $child ${if first is .First(_) { 0u64 } else { 1 }} ${last.state.inbox.len()} ${last.version}"
 }

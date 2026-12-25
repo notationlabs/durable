@@ -5,12 +5,12 @@
  * end, and so do the calls. From the repository root:
  *
  *   (cd blood && blood build interop.state.main -o /tmp/interop-state)
- *   bun blood/probes/interop/state.ts /tmp/interop-state [TEXT IN A NAME]
+ *   bun blood/probes/interop/state.ts /tmp/interop-state [PATTERN OF A NAME]
  *
  * The workflows are also in state.blood. Those with branches are in state_branches.ts and
  * state_branches.blood.
  */
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -493,7 +493,7 @@ let runs = 0;
 const other = (language: Language): Language => (language === "ts" ? "blood" : "ts");
 
 async function compareAll(scene: Scene) {
-  if (only && !scene.name.includes(only)) return;
+  if (only && !new RegExp(only).test(scene.name)) return;
   const base = await play(scene, { first: "ts", language: () => "ts" });
   let ok = base.lines[0]!.includes(scene.ends) && Math.max(0, ...Object.keys(scene.before ?? {}).map(Number)) <= base.deliveries;
   if (!ok) {
@@ -697,6 +697,48 @@ const scenes: Scene[] = [
     ends: "cancelled",
   })),
 ];
+/** A worker of each language works on the same file at the same time, with whole deliveries. */
+async function shareFile(count: number) {
+  const name = "two workers at once";
+  if (only && !new RegExp(only).test(name)) return;
+  const dir = mkdtempSync(join(tmpdir(), "durable-interop-"));
+  const path = join(dir, "x.db");
+  const db = createSqliteDb({ path });
+  const runtime = new SqliteRuntime(db) as any;
+  const sdk = createLocalSdk<any>(runtime as Runtime);
+  for (let i = 0; i < count; i++) await sdk.trigger({ workflowId: "sharesState", executionId: `x${i}` } as any);
+  const worker = spawn(binary!, ["work", path, "60000"], { stdio: ["ignore", "ignore", "inherit"] });
+  const exited = new Promise((resolve) => worker.on("exit", resolve));
+  const runner = new WorkflowRunner(runtime as Runtime, { router: router as any, logger: quiet });
+  const rows = (sql: string) => db.query<any>(sql).all() as any[];
+  const until = Date.now() + 60_000;
+  while (Date.now() < until && rows("SELECT 1 FROM executions WHERE status <> 'completed'").length > 0) {
+    for (const lease of await runtime.executions.claimDue({ limit: 1, duration: 30_000 })) {
+      const { workflowId, executionId, params, context } = await runtime.executions.get(lease.executionId);
+      const outcome = await runner.run({ workflowId, executionId, params, context }, { lease, signal: new AbortController().signal });
+      await runtime.executions.acknowledge({ lease, outcome });
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+  worker.kill();
+  await exited;
+  const ended = rows("SELECT status, outcome, divergence_message FROM executions WHERE workflow_id = 'sharesState'");
+  const results = ended.map((row) => (row.status === "completed" ? JSON.parse(row.outcome).result : `${row.status} ${row.divergence_message}`) as string);
+  const children = rows("SELECT 1 FROM executions WHERE workflow_id = 'doWork' AND status = 'completed'").length;
+  const waiters = rows("SELECT execution_id FROM store_waiters UNION ALL SELECT execution_id FROM join_waiters").length;
+  const intact = Object.values(rows("PRAGMA integrity_check")[0])[0];
+  db.close();
+  rmSync(dir, { recursive: true, force: true });
+  runs++;
+  const mixed = results.filter((text) => text.slice(0, 3).includes("t") && text.slice(0, 3).includes("b")).length;
+  const right = results.every((text) => /^[tb]{3} x ok 951782400123 0 0 2$/.test(text));
+  const ok = right && children === count && waiters === 0 && intact === "ok" && mixed > 0;
+  if (!ok) failures++;
+  console.log(`${ok ? "ok" : "FAIL"} ${name}: ${count} executions, ${mixed} of them run by both languages, ${children} children, ${waiters} waiters left, integrity ${intact}`);
+  if (!ok) console.log([...new Set(results)].join("\n"));
+}
+
 for (const scene of [...scenes, ...branchScenes(START)]) await compareAll(scene);
+await shareFile(100);
 console.log(`${runs} runs compared, ${failures} different`);
 process.exit(failures === 0 ? 0 : 1);
