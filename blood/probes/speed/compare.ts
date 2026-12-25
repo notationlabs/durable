@@ -210,6 +210,8 @@ try {
     for (const n of [nodes, nodes * 4]) {
       const m = await run(join(dir, `graph-${n}.db`), "graph", { nodes: n, width: 40 }, 1, 1);
       say(`graph: ${n} nodes in chains of ${n / 40}`, (n * 1000) / m.runMs, "nodes/s");
+      const wide = await run(join(dir, `wide-${n}.db`), "graph", { nodes: n, width: n / 5 }, 1, 1);
+      say(`graph: ${n} nodes in chains of 5`, (n * 1000) / wide.runMs, "nodes/s");
     }
   }
 } finally {

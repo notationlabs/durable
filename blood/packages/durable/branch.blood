@@ -428,7 +428,6 @@ struct Opened {
     /// know of.
     priv chosen: Set<u64> = Set.new()
     priv known: u64 = 0
-    priv nodes: u64 = 0
     /// The branches that returned in this run, so that others can have their values.
     priv returned: Set<u64> = Set.new()
     /// Whether a node raised, so that the later ones aren't declared.
@@ -484,6 +483,10 @@ pub struct Entry {
     pub order: Vec<u64>
     /// What the step raises, whatever the branches do.
     pub raises: Raises = .Nothing
+    /// For a graph that is built, whether the run enters each node that is known.
+    pub enters: Vec<bool> = []
+    /// Whether an earlier run has checked the IDs of all nodes.
+    pub is_checked: bool = false
 }
 
 pub enum Raises {
@@ -666,7 +669,12 @@ fn Replay.enter_group(mut r: Replay, now: u64, group: u64) -> Entry fails { Stop
             let decided = r.groups[group].decided_on()
             entry.order = entry.order.filter { i => decided is .Some(d) && d == i || r.groups[group].branches[i].status is .New || r.groups[group].branches[i].status is .Returned }
         }
-        for i in entry.order { let _ = opened.chosen.insert(i) }
+        entry.enters = Vec.filled(opened.known, false)
+        for i in entry.order {
+            let _ = opened.chosen.insert(i)
+            entry.enters[i] = true
+        }
+        entry.is_checked = r.groups[group].is_declared || opened.mode is .Looks
     }
     r.run.opened.push(move opened)
     entry
@@ -735,12 +743,12 @@ fn Replay.enter_branch(mut r: Replay, branch: u64) -> bool {
     true
 }
 
-/// Declares the next node of a graph that is built, and enters it if the run needs it.
-fn Replay.add_node(mut r: Replay, after: Vec<u64>) -> bool {
+/// Declares a node of a graph that is built, and enters it if the run needs it. The nodes are
+/// numbered in the order in which they are declared. The graph leaves out the known ones that
+/// the run doesn't enter.
+fn Replay.add_node(mut r: Replay, node: u64, after: Vec<u64>) -> bool {
     let last = r.run.opened.len() - 1
     let group = r.run.opened[last].group
-    let node = r.run.opened[last].nodes
-    r.run.opened[last].nodes += 1
     if node >= r.groups[group].branches.len() {
         if r.run.call.is_some() {
             return false

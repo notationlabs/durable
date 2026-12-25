@@ -289,40 +289,47 @@ pub fn insert_execution(tx: sql.Tx, e: ExecutionState) -> bool needs { sql.Db } 
         parent_key = .Some(p.step_key.clone())
         detached = p.detached
     }
-    let inserted = tx.exec(sql"INSERT INTO executions (execution_id, workflow_id, params, context, status, admitted_at, updated_at, parent_execution_id, parent_step_key, parent_detached) VALUES (${e.execution_id}, ${e.workflow_id}, ${e.params}, ${e.context}, ${e.status.as_str()}, ${e.admitted_at}, ${e.updated_at}, $parent_id, $parent_key, $detached) ON CONFLICT (execution_id) DO NOTHING")?
-    if inserted == 0 {
-        return false
+    let x = extras_of(e)
+    let inserted = tx.exec(sql"INSERT INTO executions (execution_id, workflow_id, params, context, admitted_at, parent_execution_id, parent_step_key, parent_detached, status, outcome, updated_at, due_at, claimed_due_at, lease_token, lease_expires_at, unacknowledged_delivery_count, expired_delivery_count, redeliver_at, next_claim_at, workflow_version, cancellation_reason, cancellation_source, cancellation_forced, cancellation_requested_at, cancellation_delivered_at, divergence_code, divergence_step_key, divergence_message, divergence_detected_at) VALUES (${e.execution_id}, ${e.workflow_id}, ${e.params}, ${e.context}, ${e.admitted_at}, $parent_id, $parent_key, $detached, ${e.status.as_str()}, ${e.outcome}, ${e.updated_at}, ${e.due_at}, ${e.claimed_due_at}, ${e.lease_token}, ${e.lease_expires_at}, ${e.unacknowledged}, ${e.expired}, ${e.redeliver_at}, ${e.next_claim_at()}, ${e.workflow_version}, ${x.reason}, ${x.source}, ${x.forced}, ${x.requested_at}, ${x.delivered_at}, ${x.code}, ${x.step_key}, ${x.message}, ${x.detected_at}) ON CONFLICT (execution_id) DO NOTHING")?
+    inserted > 0
+}
+
+/// The columns of what an execution can have none of.
+priv struct Extras {
+    reason: Option<str> = .None
+    source: Option<str> = .None
+    forced: Option<bool> = .None
+    requested_at: Option<u64> = .None
+    delivered_at: Option<u64> = .None
+    code: Option<str> = .None
+    step_key: Option<str> = .None
+    message: Option<str> = .None
+    detected_at: Option<u64> = .None
+}
+
+priv fn extras_of(e: ExecutionState) -> Extras {
+    let out = Extras {}
+    if e.cancellation is .Some(c) {
+        out.reason = c.reason.clone()
+        out.source = c.source.clone()
+        out.forced = .Some(c.forced)
+        out.requested_at = .Some(c.requested_at)
+        out.delivered_at = c.delivered_at
     }
-    save_execution(tx, e)?
-    true
+    if e.divergence is .Some(d) {
+        out.code = .Some(d.code.clone())
+        out.step_key = d.step_key.clone()
+        out.message = .Some(d.message.clone())
+        out.detected_at = .Some(d.detected_at)
+    }
+    out
 }
 
 /// Writes what can change of an execution, which has to exist.
 pub fn save_execution(tx: sql.Tx, e: ExecutionState) needs { sql.Db } fails { sql.Error } {
     let rowid = tx.scalar<u64>(sql"SELECT rowid FROM executions WHERE execution_id = ${e.execution_id}")?
-    let reason: Option<str> = .None
-    let source: Option<str> = .None
-    let forced: Option<bool> = .None
-    let requested_at: Option<u64> = .None
-    let delivered_at: Option<u64> = .None
-    if e.cancellation is .Some(c) {
-        reason = c.reason.clone()
-        source = c.source.clone()
-        forced = .Some(c.forced)
-        requested_at = .Some(c.requested_at)
-        delivered_at = c.delivered_at
-    }
-    let code: Option<str> = .None
-    let step_key: Option<str> = .None
-    let message: Option<str> = .None
-    let detected_at: Option<u64> = .None
-    if e.divergence is .Some(d) {
-        code = .Some(d.code.clone())
-        step_key = d.step_key.clone()
-        message = .Some(d.message.clone())
-        detected_at = .Some(d.detected_at)
-    }
-    let _ = tx.exec(sql"UPDATE executions SET status = ${e.status.as_str()}, outcome = ${e.outcome}, updated_at = ${e.updated_at}, due_at = ${e.due_at}, claimed_due_at = ${e.claimed_due_at}, lease_token = ${e.lease_token}, lease_expires_at = ${e.lease_expires_at}, unacknowledged_delivery_count = ${e.unacknowledged}, expired_delivery_count = ${e.expired}, redeliver_at = ${e.redeliver_at}, next_claim_at = ${e.next_claim_at()}, workflow_version = ${e.workflow_version}, cancellation_reason = $reason, cancellation_source = $source, cancellation_forced = $forced, cancellation_requested_at = $requested_at, cancellation_delivered_at = $delivered_at, divergence_code = $code, divergence_step_key = $step_key, divergence_message = $message, divergence_detected_at = $detected_at WHERE rowid = $rowid")?
+    let x = extras_of(e)
+    let _ = tx.exec(sql"UPDATE executions SET status = ${e.status.as_str()}, outcome = ${e.outcome}, updated_at = ${e.updated_at}, due_at = ${e.due_at}, claimed_due_at = ${e.claimed_due_at}, lease_token = ${e.lease_token}, lease_expires_at = ${e.lease_expires_at}, unacknowledged_delivery_count = ${e.unacknowledged}, expired_delivery_count = ${e.expired}, redeliver_at = ${e.redeliver_at}, next_claim_at = ${e.next_claim_at()}, workflow_version = ${e.workflow_version}, cancellation_reason = ${x.reason}, cancellation_source = ${x.source}, cancellation_forced = ${x.forced}, cancellation_requested_at = ${x.requested_at}, cancellation_delivered_at = ${x.delivered_at}, divergence_code = ${x.code}, divergence_step_key = ${x.step_key}, divergence_message = ${x.message}, divergence_detected_at = ${x.detected_at} WHERE rowid = $rowid")?
 }
 
 @derive(sql.Row)

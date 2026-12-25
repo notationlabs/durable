@@ -136,7 +136,7 @@ pub shareable service Step {
     fn enter_branch(branch: u64) -> bool
     /// Declares the next node of a graph and what it depends on, and answers like
     /// `enter_branch`.
-    fn add_node(after: Vec<u64>) -> bool
+    fn add_node(node: u64, after: Vec<u64>) -> bool
     fn leave_branch(has_raised: bool)
     /// The graph needs a value that isn't there yet.
     fn await_node()
@@ -752,10 +752,10 @@ pub layer Step.Live: Step needs { Heap, Clock } {
         }
     }
 
-    fn add_node(after: Vec<u64>) -> bool {
+    fn add_node(node: u64, after: Vec<u64>) -> bool {
         std.sync.Shared.with_mutex(state) { mut r =>
             r.focus()
-            r.add_node(after)
+            r.add_node(node, after)
         }
     }
 

@@ -57,6 +57,11 @@ pub struct Dispatcher {
     /// Held by the task that looks for a due execution, so that the other idle ones
     /// wait instead of asking the database too.
     priv turn: std.sync.Mutex<()>
+    /// How many tasks wait for a delivery. A claim takes as many executions as that, because
+    /// each claim is a commit.
+    priv idle: std.sync.Atomic<u64>
+    /// What was claimed for the tasks that wait for their turn. Used within the turn.
+    priv ready: std.sync.Mutex<Vec<Delivery>>
     /// The leases of the deliveries that are running.
     priv running: std.sync.Mutex<Vec<Lease>>
     /// The executions that were reported because their rows can't be read.
@@ -74,6 +79,8 @@ pub fn Dispatcher.new(options: DispatcherOptions) -> Dispatcher requires options
         options: options.clone(),
         joined: std.sync.Atomic.new(0u64),
         turn: std.sync.Mutex.new(()),
+        idle: std.sync.Atomic.new(0u64),
+        ready: std.sync.Mutex.new([]),
         running: std.sync.Mutex.new([]),
         reported: std.sync.Mutex.new(Set.new()),
         stopping: std.sync.WaitFlag.new(),
@@ -81,8 +88,9 @@ pub fn Dispatcher.new(options: DispatcherOptions) -> Dispatcher requires options
 }
 
 pub fn Dispatcher.close(move d: Dispatcher) {
-    let Dispatcher { turn, running, reported, stopping, .. } = move d
+    let Dispatcher { turn, ready, running, reported, stopping, .. } = move d
     std.sync.Mutex.into_inner(move turn)
+    let _ = std.sync.Mutex.into_inner(move ready)
     let _ = std.sync.Mutex.into_inner(move reported)
     let _ = std.sync.Mutex.into_inner(move running)
     std.sync.WaitFlag.close(move stopping)
@@ -166,7 +174,7 @@ priv fn deliver_due(options: DispatcherOptions, running: std.sync.Mutex<Vec<Leas
     defer drop_reported(move reported)
     let count: u64 = 0
     loop {
-        let claimed = claim_one(options, reported)?
+        let claimed = claim_up_to(options, 1, reported)?
         if claimed.deliveries.is_empty() && claimed.exhausted.is_empty() {
             return count
         }
@@ -182,16 +190,14 @@ priv fn drop_reported(move reported: std.sync.Mutex<Set<str>>) {
     let _ = std.sync.Mutex.into_inner(move reported)
 }
 
-/// Claims and delivers one execution after another. The idle slots take turns, so
-/// that only one of them polls.
+/// Delivers one execution after another. The idle slots take turns, so that only one of them
+/// polls.
 priv fn run_slot(d: Dispatcher) needs { Leases, Router, Shutdown, std.tasks.Tasks, std.Log } {
     loop {
+        let _ = d.idle.fetch_add(1, std.sync.Ordering.SeqCst)
         let next = d.turn.with { _ =>
             let next = wait_for_delivery(d)
-            // Within the turn, because of how `keep_renewing` decides to stop.
-            if next is .Some(delivery) {
-                d.running.with { mut leases => leases.push(delivery.lease.clone()) }
-            }
+            let _ = d.idle.fetch_sub(1, std.sync.Ordering.SeqCst)
             next
         }
         let .Some(delivery) = next else { return }
@@ -199,23 +205,31 @@ priv fn run_slot(d: Dispatcher) needs { Leases, Router, Shutdown, std.tasks.Task
     }
 }
 
-/// `.None` means that the dispatcher has to stop.
+/// `.None` means that the dispatcher has to stop. What is claimed already is still delivered,
+/// and a slot is waiting for each of these deliveries.
 priv fn wait_for_delivery(d: Dispatcher) -> Option<Delivery> needs { Leases, Shutdown, std.tasks.Tasks, std.Log } {
     loop {
+        if d.ready.with({ mut ready => ready.try_remove(0) }) is .Some(delivery) {
+            return .Some(delivery)
+        }
         if d.is_stopping() {
             return .None
         }
-        let claimed = claim_one(d.options, d.reported) catch {
+        let claimed = claim_up_to(d.options, std.sync.Atomic.load(d.idle, std.sync.Ordering.SeqCst), d.reported) catch {
             Infrastructure { message } => {
                 std.Log.error("Failed to claim due executions", [.Str("error", message)])
                 Claimed { deliveries: [], exhausted: [] }
             },
         }
-        if claimed.deliveries.get_cloned(0) is .Some(delivery) {
-            return .Some(delivery)
+        // The leases are renewed from here on, also while a delivery waits for its slot. This
+        // is within the turn, because of how `keep_renewing` decides to stop.
+        d.running.with { mut leases =>
+            for delivery in claimed.deliveries { leases.push(delivery.lease.clone()) }
         }
-        // An execution that reached the limit used up the claim, so others can be due.
-        if claimed.exhausted.is_empty() && (try std.tasks.sleep(std.time.nanos(nanos_of(d.options.poll_ms)))).is_err() {
+        let is_idle = claimed.deliveries.is_empty() && claimed.exhausted.is_empty()
+        d.ready.with { mut ready => ready.append_cloned(claimed.deliveries) }
+        // An execution that reached the limit used up its place in the claim, so others can be due.
+        if is_idle && (try std.tasks.sleep(std.time.nanos(nanos_of(d.options.poll_ms)))).is_err() {
             return .None
         }
     }
@@ -223,9 +237,9 @@ priv fn wait_for_delivery(d: Dispatcher) -> Option<Delivery> needs { Leases, Shu
 
 /// `reported` has the executions with a row that can't be read. They are found each time, and
 /// are logged once.
-priv fn claim_one(options: DispatcherOptions, reported: std.sync.Mutex<Set<str>>) -> Claimed needs { Leases, std.Log } fails { Infrastructure } {
+priv fn claim_up_to(options: DispatcherOptions, limit: u64, reported: std.sync.Mutex<Set<str>>) -> Claimed needs { Leases, std.Log } fails { Infrastructure } {
     let claimed = Leases.claim_due(ClaimRequest {
-        limit: 1,
+        limit,
         lease_ms: options.lease_ms,
         filter: options.filter.clone(),
         max_expired_deliveries: options.max_expired_deliveries,

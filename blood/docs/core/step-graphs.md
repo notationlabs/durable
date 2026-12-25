@@ -127,7 +127,7 @@ pub struct Resource {
 
 The `resources` list must be in dependency order. `graph_of` returns the values of all nodes in the order of the list, and passes the values of the dependencies to the closure as its second argument.
 
-Use `graph_of` for graphs with hundreds of nodes. `graph` becomes slow for them, because it runs its closure again for each node that begins to wait.
+`graph` runs its closure again when nodes return. It goes past the nodes that have nothing new to do, so a graph can have thousands of nodes. A long chain costs more, because a node runs again through the nodes that it depends on, with their recorded results.
 
 ## Failure and concurrency
 
