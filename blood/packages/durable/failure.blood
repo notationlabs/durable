@@ -140,7 +140,7 @@ pub fn Thrown.raise(move e: Thrown) fails { Thrown } { fail move e }
 /// The error of the TypeScript API that a step retries. A failure of your own with a
 /// [[durable.Retry]] says more about what went wrong. A poll raises it after its last
 /// attempt.
-@derive(Eq, Failure)
+@derive(Eq, Failure, Sample)
 pub struct RetryableError {
     pub message: str
     pub retry: Retry
