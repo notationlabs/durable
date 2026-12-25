@@ -1,9 +1,17 @@
 namespace stores
 
 @derive(Eq, std.Json)
+@std.Json(rename_all: "lowercase")
 pub enum Role {
     User
     Assistant
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Status {
+    Open
+    Closed
 }
 
 @derive(Eq, std.Json)
@@ -16,7 +24,7 @@ pub struct Message {
 @derive(durable.Store, std.Json)
 @durable.Store(name: "conversation")
 pub struct Conversation {
-    pub is_open: bool = true
+    pub status: Status = Status.Open
     pub inbox: Vec<Message> = []
     pub messages: Vec<Message> = []
 }

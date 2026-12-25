@@ -4,7 +4,7 @@ namespace durable
 // steps are `start`, `join` and `call`, as in packages/sdk/src/internal/step-runner.ts.
 // child.blood writes typed functions around them for each workflow.
 
-/// An execution that a step starts.
+/// An execution that a step starts. `<fn>.child` of a workflow in Blood makes one.
 @derive(Eq, std.Json)
 pub struct ChildRequest {
     pub workflow_id: str
@@ -15,8 +15,14 @@ pub struct ChildRequest {
     pub detached: bool = false
 }
 
-pub fn child_request(workflow_id: str, params: str, detached: bool) -> ChildRequest {
-    ChildRequest { workflow_id: workflow_id.clone(), params: params.clone(), detached }
+/// What `<fn>.child` calls.
+pub fn child_request(workflow_id: str, params: str) -> ChildRequest {
+    ChildRequest { workflow_id: workflow_id.clone(), params: params.clone() }
+}
+
+/// The same child, but one that goes on when its parent is cancelled.
+pub fn ChildRequest.as_detached(child: ChildRequest) -> ChildRequest {
+    ChildRequest { detached: true, ..child.clone() }
 }
 
 @derive(Copy, Eq, Sample)
@@ -126,8 +132,6 @@ pub struct JoinRequest {
     /// The execution and the step that wait.
     pub execution_id: str
     pub step_key: str
-    /// The workflow of the target, if the code says it.
-    pub workflow_id: str
     /// How the target can end. Only the checker looks at it.
     pub possible: Vec<PossibleEnd>
     /// Whether the step has waited already.
@@ -171,8 +175,8 @@ pub enum Joined {
 
 /// Starts an execution of another workflow, and returns its ID without waiting for it.
 ///
-/// It is for a workflow that isn't written in Blood, or whose ID is known only when the code
-/// runs. For the others, `<fn>.start` of [[durable.Child]] checks the arguments.
+/// Use it for a workflow that isn't written in Blood, or whose ID is known only when the code
+/// runs.
 ///
 /// ```blood
 /// let id = durable.Step.start_child("audit", .{ workflow_id: "auditOrder", params: durable.encode_value(order) })?
@@ -198,13 +202,13 @@ pub fn start_execution(key: str, child: ChildRequest) -> str needs { Children, S
 
 /// Waits for an execution to end, and returns its result. Anybody can have started it.
 pub fn Step.join<T: Sample + std.Json>(key: str, execution_id: str) -> T needs { Children, Step } fails { ChildError, WorkflowCancelled, Stopped } {
-    joined_value<T>(key, join_execution(key, execution_id, "", possible_results<T>())?)?
+    joined_value<T>(key, join_execution(key, execution_id, possible_results<T>())?)?
 }
 
 /// Like [[durable.Step.join]], but returns `.None` if `deadline` passes first. The first
 /// delivery that waits decides when that is.
 pub fn Step.join_by<T: Sample + std.Json>(key: str, deadline: Deadline, execution_id: str) -> Option<T> needs { Children, Step } fails { ChildError, WorkflowCancelled, Stopped } {
-    let joined = join_execution_by(key, deadline, execution_id, "", possible_results<T>())?
+    let joined = join_execution_by(key, deadline, execution_id, possible_results<T>())?
     if has_timed_out(joined) { .None } else { .Some(joined_value<T>(key, joined)?) }
 }
 
@@ -222,12 +226,12 @@ pub fn Step.call_child_by<T: Sample + std.Json>(key: str, deadline: Deadline, ch
 
 // What the derive calls. `possible` is for the checker.
 
-pub fn join_execution(key: str, target: str, workflow_id: str, possible: Vec<PossibleEnd>) -> Joined needs { Children, Step } fails { WorkflowCancelled, Stopped } {
-    join_step(key, "join", .Execution { id: target.clone(), workflow_id: workflow_id.clone() }, .None, possible)?
+pub fn join_execution(key: str, target: str, possible: Vec<PossibleEnd>) -> Joined needs { Children, Step } fails { WorkflowCancelled, Stopped } {
+    join_step(key, "join", .Execution(target.clone()), .None, possible)?
 }
 
-pub fn join_execution_by(key: str, deadline: Deadline, target: str, workflow_id: str, possible: Vec<PossibleEnd>) -> Joined needs { Children, Step } fails { WorkflowCancelled, Stopped } {
-    join_step(key, "join", .Execution { id: target.clone(), workflow_id: workflow_id.clone() }, .Some(deadline), possible)?
+pub fn join_execution_by(key: str, deadline: Deadline, target: str, possible: Vec<PossibleEnd>) -> Joined needs { Children, Step } fails { WorkflowCancelled, Stopped } {
+    join_step(key, "join", .Execution(target.clone()), .Some(deadline), possible)?
 }
 
 pub fn call_child(key: str, child: ChildRequest, possible: Vec<PossibleEnd>) -> Joined needs { Children, Step } fails { WorkflowCancelled, Stopped } {
@@ -320,7 +324,7 @@ priv fn start_target(step: OpenStep, child: ChildRequest) -> Result<str, ChildEr
 priv enum Target {
     /// Started by the step, in each delivery until the step has a result.
     Start(ChildRequest)
-    Execution { id: str, workflow_id: str }
+    Execution(str)
 }
 
 priv fn join_step(key: str, kind: str, target: Target, deadline: Option<Deadline>, possible: Vec<PossibleEnd>) -> Joined needs { Children, Step } fails { WorkflowCancelled, Stopped } {
@@ -331,17 +335,17 @@ priv fn join_step(key: str, kind: str, target: Target, deadline: Option<Deadline
     }
     let ends_at: Option<u64> = if deadline is .Some(d) { .Some(recorded_deadline(step) ?? d.time(Step.now())) } else { .None }
     let own_id = Step.event().execution_id
-    let (id, workflow_id) = match target {
+    let id = match target {
         .Start(child) => match start_target(step, child)? {
-            .Ok(id) => (id.clone(), child.workflow_id.clone()),
+            .Ok(id) => id.clone(),
             .Err(error) => return .Failed(settle_refusal(step, error)?),
         },
-        .Execution { id, workflow_id } => (id.clone(), workflow_id.clone()),
+        .Execution(id) => id.clone(),
     }
     if id == own_id {
         return .Failed(settle_refusal(step, join_error(.JoinedItself, id, "Execution \"$id\" cannot join itself"))?)
     }
-    let request = JoinRequest { target: id.clone(), execution_id: own_id, step_key: key.clone(), workflow_id, possible: possible.clone(), has_waited: step.unfinished.is_some() }
+    let request = JoinRequest { target: id.clone(), execution_id: own_id, step_key: key.clone(), possible: possible.clone(), has_waited: step.unfinished.is_some() }
     let error = match expect_storage(try Children.look(request))? {
         .Ended(.Completed(value)) => {
             let result = if ends_at.is_some() { "{\"result\":$value,\"status\":\"completed\"}" } else { value.clone() }

@@ -1,6 +1,6 @@
 namespace executions
 
-@derive(Eq, std.Json, durable.Sample)
+@derive(Eq, durable.Failure, durable.Sample)
 pub struct QuotaExceeded {
     pub limit: u64
 }
@@ -9,15 +9,14 @@ pub struct QuotaExceeded {
 pub service Reports {
     /// Writes the CSV file, and returns its URL.
     @durable.Activity(idempotent)
-    fn export(account_id: str, month: str) -> str fails { QuotaExceeded, durable.Stopped }
-    fn is_recorded() -> bool { false }
+    fn export(account_id: str, month: str) -> str fails { QuotaExceeded }
 }
 
 @derive(durable.Workflow)
 pub fn export_report(
-    account_id: str,
+    @durable.Workflow(name: "accountId") account_id: str,
     month: str,
-) -> str needs { Reports, durable.Step } fails { QuotaExceeded, durable.Stopped } {
-    durable.Step.delay(1_000)?
-    Reports.export(account_id, month)?
+) -> str needs { Reports, durable.Step } fails { QuotaExceeded, durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.delay("settle", 1_000)?
+    durable.Step.try_run("export", QuotaExceeded.raise) { try Reports.export(account_id, month) }?
 }

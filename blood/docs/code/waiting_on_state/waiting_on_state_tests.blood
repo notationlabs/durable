@@ -48,3 +48,23 @@ test "a job goes to one execution" {
         })
     }
 }
+
+priv layer Customer: durable.Outside needs { durable.Stores } {
+    fn events() -> Vec<str> { ["the customer writes"] }
+    fn happen(_event: str) fails { durable.Infrastructure } {
+        durable.Stores.store<stores.Conversation>("7").update { mut state =>
+            if state.status == .Open {
+                state.inbox.push(stores.Message { id: "m1", role: .User, text: "hello" })
+            }
+        }?
+    }
+}
+
+test "a closed conversation has no unread message" {
+    provide { durable.Checker, durable.CheckedStores, Customer, Replies.Checked } {
+        durable.check(.{}, { => answer_messages.run("7") }, { path, end =>
+            let conversation = path.store<stores.Conversation>("7") ?? return .None
+            if end is .Done(_) && !conversation.inbox.is_empty() { .Some("closed with an unread message") } else { .None }
+        })
+    }
+}

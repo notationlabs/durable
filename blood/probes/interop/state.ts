@@ -222,8 +222,8 @@ const router = createWorkflowRouter({
     });
     return said;
   }),
-  work: workflow(async function* (step: any, event: any): Steps {
-    const { how } = event.params;
+  doWork: workflow(async function* (step: any, event: any): Steps {
+    const { howItGoes: how } = event.params;
     const at = yield* step.run("do", () => new Date(951_782_400_123));
     if (how === "waits") yield* step.delay("pause", 1_000);
     if (how === "fails") throw new OverdrawnError(7);
@@ -235,7 +235,7 @@ const router = createWorkflowRouter({
   }),
   parent: workflow(async function* (step: any, event: any): Steps {
     const { how, deadline, detached } = event.params;
-    const target = { workflowId: "work", params: { how } };
+    const target = { workflowId: "doWork", params: { howItGoes: how } };
     const options = deadline === undefined ? { detached } : { detached, deadline };
     const said = yield* told(step.call("work", target, options));
     yield* step.run("tell", () => void call(`tell ${said}`));
@@ -243,14 +243,14 @@ const router = createWorkflowRouter({
   }),
   /** Lets the error of its child through. */
   middle: workflow(async function* (step: any, event: any): Steps {
-    return yield* step.call("work", { workflowId: "work", params: { how: event.params.how } });
+    return yield* step.call("work", { workflowId: "doWork", params: { howItGoes: event.params.how } });
   }),
   top: workflow(async function* (step: any, event: any): Steps {
     return yield* told(step.call("middle", { workflowId: "middle", params: { how: event.params.how } }));
   }),
   family: workflow(async function* (step: any, event: any): Steps {
     const { deadline } = event.params;
-    const { executionId: first } = yield* step.start("first", { workflowId: "work", params: { how: "waits" } });
+    const { executionId: first } = yield* step.start("first", { workflowId: "doWork", params: { howItGoes: "waits" } });
     const { executionId: second } = yield* step.start("second", { workflowId: "quiet" }, { detached: true });
     const said = [
       yield* told(step.join("first-late", first, { deadline })),
@@ -266,10 +266,10 @@ const router = createWorkflowRouter({
   }),
   cleans: workflow(async function* (step: any): Steps {
     try {
-      yield* step.start("on", { workflowId: "work", params: { how: "waits" } }, { detached: true });
-      yield* step.call("work", { workflowId: "work", params: { how: "waits" } });
+      yield* step.start("on", { workflowId: "doWork", params: { howItGoes: "waits" } }, { detached: true });
+      yield* step.call("work", { workflowId: "doWork", params: { howItGoes: "waits" } });
     } catch (err) {
-      if (err instanceof WorkflowCancelledError) yield* step.start("late", { workflowId: "work", params: { how: "ok" } });
+      if (err instanceof WorkflowCancelledError) yield* step.start("late", { workflowId: "doWork", params: { howItGoes: "ok" } });
       throw err;
     }
   }),
@@ -359,7 +359,7 @@ async function deliver(language: Language, path: string, now: number, id: string
     const [lease] = await runtime.executions.claimDue({ limit: 1, duration: 30_000, filter: { executionIds: [id] } });
     if (child) {
       const { stepKey, workflowId, how } = child;
-      await runtime.executions.start({ requestId: { executionId: id, stepKey }, workflowId, params: { how } });
+      await runtime.executions.start({ requestId: { executionId: id, stepKey }, workflowId, params: { howItGoes: how } });
       return;
     }
     if (how === "dies") return;
@@ -632,13 +632,13 @@ const scenes: Scene[] = [
   },
   {
     name: "a join of an execution that is cancelled",
-    starts: [{ workflowId: "joins", id: "x", params: { target: "y" } }, { workflowId: "work", id: "y", params: { how: "waits" } }],
+    starts: [{ workflowId: "joins", id: "x", params: { target: "y" } }, { workflowId: "doWork", id: "y", params: { howItGoes: "waits" } }],
     before: { 3: [{ cancel: "y" }] },
     ends: "was cancelled: stop|stop|-",
   },
   {
     name: "a join of an execution that is cancelled by force",
-    starts: [{ workflowId: "joins", id: "x", params: { target: "y" } }, { workflowId: "work", id: "y", params: { how: "waits" } }],
+    starts: [{ workflowId: "joins", id: "x", params: { target: "y" } }, { workflowId: "doWork", id: "y", params: { howItGoes: "waits" } }],
     before: { 3: [{ cancel: "y", force: true }] },
     ends: "was cancelled: stop|stop|-",
   },
@@ -647,20 +647,20 @@ const scenes: Scene[] = [
     starts: [
       { workflowId: "joins", id: "x", params: { target: "z" } },
       { workflowId: "joins", id: "y", params: { target: "z" } },
-      { workflowId: "work", id: "z", params: { how: "waits" } },
+      { workflowId: "doWork", id: "z", params: { howItGoes: "waits" } },
     ],
     ends: "waits 951",
   },
   ...["call", "start"].map((kind) => ({
     name: `a worker dies after it started a child for a ${kind}`,
     starts: one(kind === "call" ? "parent" : "family", { how: "waits", deadline: START + 200 }),
-    before: { 0: [{ startsAndDies: { stepKey: kind === "call" ? "work" : "first", workflowId: "work", how: "waits" } }] },
+    before: { 0: [{ startsAndDies: { stepKey: kind === "call" ? "work" : "first", workflowId: "doWork", how: "waits" } }] },
     ends: "waits 951",
   })),
   {
     name: "a worker dies after it started another child",
     starts: one("parent", { how: "ok" }),
-    before: { 0: [{ startsAndDies: { stepKey: "work", workflowId: "work", how: "waits" } }] },
+    before: { 0: [{ startsAndDies: { stepKey: "work", workflowId: "doWork", how: "waits" } }] },
     ends: "START_REQUEST_MISMATCH",
   },
   { name: "a worker dies in a join", starts: one("parent", { how: "waits" }), before: { 1: [{ dies: true }], 4: [{ dies: true }] }, ends: "waits 951" },

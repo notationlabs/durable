@@ -10,15 +10,9 @@ priv layer Reports.Fake: Reports {
 }
 
 priv bundle Runtime = {
-    durable.Random.Sequence,
-    std.Log.Null,
     durable_sqlite.Memory,
-    durable.Clock.Manual,
-    durable.Stored,
-    durable.Step.Live,
-    durable.Router.Empty,
+    durable.TestWorker,
     Reports.Fake,
-    Reports.Recorded,
     export_report.Route,
 }
 
@@ -30,7 +24,7 @@ priv fn run_all() needs { durable.Leases, durable.Router, durable.Clock.Control,
 }
 
 test "a second request gets the same export" {
-    provide { std.sys.Clock.Fixed, Runtime } {
+    provide { Runtime } {
         let id = start_export("acme", "2026-11")?
         assert id == "export:acme:2026-11" && get_export(id)? is .Active(.Admitted)
         run_all()?
@@ -41,7 +35,7 @@ test "a second request gets the same export" {
 }
 
 test "without idempotent, a second request with the same ID is refused" {
-    provide { std.sys.Clock.Fixed, Runtime } {
+    provide { Runtime } {
         let _ = start_export("acme", "2026-11")?
         let message = try {
             let _ = durable.Executions.trigger(export_report.trigger("acme", "2026-11").with_id("export:acme:2026-11"))?
@@ -55,7 +49,7 @@ test "without idempotent, a second request with the same ID is refused" {
 }
 
 test "exports are listed from the newest, and a failure has its name" {
-    provide { std.sys.Clock.Fixed, Runtime } {
+    provide { Runtime } {
         let _ = start_export("acme", "2026-11")?
         let big = start_export("big", "2026-11")?
         let late = start_export("late", "2026-11")?
@@ -68,7 +62,20 @@ test "exports are listed from the newest, and a failure has its name" {
 }
 
 test "a wait ends when the export has" {
-    provide { std.sys.Clock.Live, std.tasks.PoolTasks, Runtime } {
+    // `durable.wait` sleeps between its looks, which needs the clock of the host.
+    provide {
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        std.Log.Null,
+        durable.Random.Sequence,
+        durable_sqlite.Memory,
+        durable.Clock.Manual,
+        durable.Stored,
+        durable.Step.Live,
+        durable.Router.Empty,
+        Reports.Fake,
+        export_report.Route,
+    } {
         let id = start_export("acme", "2026-11")?
         run_all()?
         assert is_exported(id)? && !is_exported("nobody")?
@@ -105,5 +112,5 @@ priv fn work_until_cancelled(file: str) -> str needs { Machine } {
 priv bundle Machine = { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, durable.Shutdown.Never }
 
 priv fn serve(worker: durable.Dispatcher, file: str) needs { Machine } fails { durable.Infrastructure } {
-    provide { durable_sqlite.File(file, .{}), durable.Worker, Reports.Fake, Reports.Recorded, export_report.Route } { worker.run()? }
+    provide { durable_sqlite.File(file, .{}), durable.Worker, Reports.Fake, export_report.Route } { worker.run()? }
 }

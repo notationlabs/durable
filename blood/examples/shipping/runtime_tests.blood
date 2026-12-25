@@ -34,10 +34,10 @@ priv layer Orders.Fake(world: view std.sync.Shared<std.sync.Mutex<World>>): Orde
 /// waits, and starts a child.
 @derive(durable.Workflow)
 priv fn cleans_up(order: str) -> str needs { Orders, durable.Step, durable.Children } fails { Lost, Refused, durable.ChildError, durable.WorkflowCancelled, durable.Stopped } {
-    ship_order.call("ship", order) catch {
+    ship_order.call("ship", ship_order.child(order)) catch {
         durable.WorkflowCancelled { reason, source } => {
             durable.Step.delay("wait", 1_000)?
-            let _ = audit_order.start("audit", "after ${reason ?? ""}")?
+            let _ = audit_order.start("audit", audit_order.child("after ${reason ?? ""}"))?
             durable.Step.run_unit("cancel") { Orders.cancel(order) }?
             fail durable.WorkflowCancelled { reason, source }
         },

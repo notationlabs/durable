@@ -84,9 +84,7 @@ pub layer Children.Checked: Children needs { Explorer, Worlds } {
             if state is .Some(ended) { next.ends.push(KeptEnd { execution_id: join.target.clone(), state: ended.clone() }) }
             leaves.push(next)
         }
-        let known = join.workflow_id.is_empty() || join.target.starts_with("${join.workflow_id} ")
-        let call = if known { "join ${join.target}" } else { "join ${join.workflow_id} ${join.target}" }
-        let chosen = Explorer.choose(Question { call, idempotent: false, outcomes, leaves: leaves.clone() })
+        let chosen = Explorer.choose(Question { call: "join ${join.target}", idempotent: false, outcomes, leaves: leaves.clone() })
         Worlds.set_world(leaves[chosen])
         if states[chosen] is .Some(state) { target_of(state)? } else { .Active }
     }
