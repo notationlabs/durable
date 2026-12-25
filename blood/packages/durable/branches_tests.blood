@@ -323,3 +323,67 @@ test "a worker that has to stop hands over between the calls of branches" {
         }
     }
 }
+
+// A kind of step that waits for something outside, as stores, joins and effects do.
+
+/// Whether the message is there yet.
+shareable service Post {
+    fn has_message() -> bool
+}
+
+layer Post.At(slow_ms: i64): Post needs { Clock, std.sys.Clock } {
+    /// The message arrives at 50.
+    fn has_message() -> bool {
+        let is_there = Clock.now() >= 50
+        std.sys.Clock.sleep(std.time.millis(slow_ms))
+        is_there
+    }
+}
+
+fn message(kind: str, key: str) -> str needs { Step, Post } fails { WorkflowCancelled, Stopped } {
+    match Step.begin(kind, key)? {
+        .Recorded(_) => "message",
+        .Open(step) => {
+            if Post.has_message() {
+                Step.settle(step, result_response("\"message\""))?
+                return "message"
+            }
+            if step.unfinished.is_none() { Step.hold(step, "{\"type\":\"$kind-wait\"}", .None)? }
+            Step.suspend(.None)?
+            ""
+        },
+    }
+}
+
+@derive(Workflow)
+fn waits_for(kind: str) -> str needs { Step, Post, Branches } fails { AllBranchesFailed, WorkflowCancelled, Stopped } {
+    match Step.race2("race", { => Step.delay("deadline", 100)? }, { => message(kind, "message")? })? {
+        .First(_) => "too late",
+        .Second(text) => text,
+    }
+}
+
+/// Delivers at these times, and returns the last outcome.
+fn waits_at(kind: str, times: Vec<u64>, slow_ms: i64) -> str needs { std.sys.Clock, std.tasks.Tasks } {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { History.Store(h.share()), Step.Live, Branches.Live, Post.At(slow_ms) } {
+        let last = ""
+        for at in times {
+            last = try { text(waits_for.deliver(next(h, at, waits_for.params(kind)))?) } catch { LeaseLost {} | Infrastructure { .. } => "failed" }
+        }
+        last
+    }
+}
+
+test "something that is there when the deadline passes still wins, but not an effect" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for slow_ms in [0i64, 20] {
+            assert waits_at("store", [0], slow_ms) == "until 100"
+            assert waits_at("store", [0, 60], slow_ms) == "completed \"message\""
+            assert waits_at("store", [0, 100], slow_ms) == "completed \"message\""
+            assert waits_at("effect", [0, 60], slow_ms) == "completed \"message\""
+            assert waits_at("effect", [0, 100], slow_ms) == "completed \"too late\""
+        }
+    }
+}

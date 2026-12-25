@@ -828,9 +828,12 @@ fn Replay.close(mut r: Replay, now: u64, opened: Opened, has_raised: bool) -> Cl
     }
     let waits = r.groups[group].why_waiting()
     let is_replaying = r.groups[group].branches.any { b => b.looks && b.status is .Waits(.Call) }
-    if !(waits is .Some(.Parked)) && !is_replaying && r.groups[group].verdict() is .Some(verdict) {
+    let reached: Option<Verdict> = if r.chosen.lookup(key) is .Some(v) { .Some(v) } else { r.groups[group].verdict() }
+    if !(waits is .Some(.Parked)) && !is_replaying && reached is .Some(verdict) {
         // Nothing may start to wait for something after the decision removed the waiters.
         if r.flying.any({ c => c.is_in(key) && !c.is_local() }) {
+            // What these calls return comes too late.
+            r.chosen.insert(key.clone(), verdict.clone())
             r.drop_wanted(key)
             r.wait(.Call)?
         }
@@ -1078,6 +1081,13 @@ pub struct Patched {
     pub applies: bool
 }
 
+/// A decision that isn't recorded yet, in the form of a record.
+@derive(Eq, std.Json)
+pub struct Choice {
+    pub key: str
+    pub decision: str
+}
+
 /// The nodes of a graph that is built, by what they depend on.
 @derive(Eq, std.Json)
 pub struct Nodes {
@@ -1097,6 +1107,7 @@ pub struct Progress {
     pub patches: Vec<Patched> = []
     /// The graphs that calls are being made in.
     pub graphs: Vec<Nodes> = []
+    pub chosen: Vec<Choice> = []
     /// Whether the workflow received the cancellation in this delivery.
     pub has_received: bool = false
 }
@@ -1109,6 +1120,9 @@ fn Replay.progress(r: Replay) -> Progress {
     out.written = [key.clone() for (_, key) in written]
     out.suspended = [Sleep { key: key.clone(), wake_at: r.suspended.lookup(key) ?? .None } for key in r.suspended.keys()]
     for group in r.groups {
+        if group.decision.is_none() && r.chosen.lookup(group.step.key) is .Some(verdict) {
+            out.chosen.push(Choice { key: group.step.key.clone(), decision: decision_response(Decision { verdict: verdict.clone() }) })
+        }
         if group.is_built && r.flying.any({ c => c.is_in(group.step.key) }) {
             out.graphs.push(Nodes { key: group.step.key.clone(), after: [branch.after.clone() for branch in group.branches] })
         }
@@ -1135,6 +1149,9 @@ fn Replay.deciding_keys(r: Replay) -> Set<str> {
 fn Replay.resume(mut r: Replay, p: Progress) {
     for key in p.written { r.number(key) }
     for s in p.suspended { r.suspended.insert(s.key.clone(), s.wake_at) }
+    for choice in p.chosen {
+        if (Response.parse(choice.decision) ?? .Other("")) is .Decision(d) { r.chosen.insert(choice.key.clone(), d.verdict.clone()) }
+    }
     for graph in p.graphs { r.graphs.insert(graph.key.clone(), graph.after.clone()) }
     for patch in p.patches {
         r.patches.insert(patch.key.clone(), patch.applies)
