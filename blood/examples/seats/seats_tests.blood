@@ -18,11 +18,11 @@ test "nobody keeps seats that they didn't pay for" {
 /// The mistake that is easy to make. Each failure is handled, and the cancellation
 /// goes past the handler.
 @derive(durable.Workflow)
-priv fn forgets_cancellation(booking: str) needs { Venue, Payments } fails { NotPaid, durable.Stopped } {
-    Venue.hold(booking)?
-    Payments.received(booking) catch {
-        NotPaid {} => {
-            Venue.release(booking)?
+priv fn forgets_cancellation(booking: str) needs { Venue, Payments, durable.Step } fails { NotPaid, durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.run_unit("hold") { Venue.hold(booking) }?
+    durable.Step.poll("wait-for-payment", PAYMENT) { Payments.is_paid(booking) } catch {
+        durable.RetryableError { .. } => {
+            durable.Step.run_unit("release") { Venue.release(booking) }?
             fail NotPaid {}
         },
         _ => ?,
@@ -43,15 +43,15 @@ test "the checker finds a cancellation without cleanup" {
 /// Cleans up while it waits for the payment, but not if the worker dies after it
 /// made the call to hold the seats.
 @derive(durable.Workflow)
-priv fn trusts_the_record(booking: str) needs { Venue, Payments } fails { NotPaid, durable.Stopped } {
-    Venue.hold(booking)?
-    Payments.received(booking) catch {
-        durable.Stopped.Cancelled => {
-            Venue.release(booking)?
-            fail durable.Stopped.Cancelled
+priv fn trusts_the_record(booking: str) needs { Venue, Payments, durable.Step } fails { NotPaid, durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.run_unit("hold") { Venue.hold(booking) }?
+    durable.Step.poll("wait-for-payment", PAYMENT) { Payments.is_paid(booking) } catch {
+        durable.WorkflowCancelled { reason, source } => {
+            durable.Step.run_unit("release-after-cancel") { Venue.release(booking) }?
+            fail durable.WorkflowCancelled { reason, source }
         },
-        NotPaid {} => {
-            Venue.release(booking)?
+        durable.RetryableError { .. } => {
+            durable.Step.run_unit("release") { Venue.release(booking) }?
             fail NotPaid {}
         },
         _ => ?,
@@ -72,17 +72,17 @@ test "the checker finds a cancellation after a call that wasn't recorded" {
 /// Handles both ways to end, but the cancellation can also arrive at the release
 /// after a payment that failed.
 @derive(durable.Workflow)
-priv fn catches_side_by_side(booking: str) needs { Venue, Payments } fails { NotPaid, durable.Stopped } {
+priv fn catches_side_by_side(booking: str) needs { Venue, Payments, durable.Step } fails { NotPaid, durable.WorkflowCancelled, durable.Stopped } {
     try {
-        Venue.hold(booking)?
-        Payments.received(booking)?
+        durable.Step.run_unit("hold") { Venue.hold(booking) }?
+        durable.Step.poll("wait-for-payment", PAYMENT) { Payments.is_paid(booking) }?
     } catch {
-        durable.Stopped.Cancelled => {
-            Venue.release(booking)?
-            fail durable.Stopped.Cancelled
+        durable.WorkflowCancelled { reason, source } => {
+            durable.Step.run_unit("release-after-cancel") { Venue.release(booking) }?
+            fail durable.WorkflowCancelled { reason, source }
         },
-        NotPaid {} => {
-            Venue.release(booking)?
+        durable.RetryableError { .. } => {
+            durable.Step.run_unit("release") { Venue.release(booking) }?
             fail NotPaid {}
         },
         _ => ?,
@@ -96,11 +96,11 @@ test "the checker finds a cancellation of the cleanup after another failure" {
     assert text == """
         kept the seats
           Venue.hold "42" -> ok
-          Payments.received "42" -> NotPaid:{}
+          Payments.is_paid "42" -> false
           60000 ms pass
-          Payments.received "42" -> NotPaid:{}
+          Payments.is_paid "42" -> false
           60000 ms pass
-          Payments.received "42" -> NotPaid:{}
+          Payments.is_paid "42" -> false
           the execution is cancelled
         """
 }
