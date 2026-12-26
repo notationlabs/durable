@@ -179,6 +179,9 @@ dist
 
 .explainers
 
+# Blood compiler cache
+.blood/
+
 # Wrangler local state and secrets
 .wrangler
 .dev.vars
