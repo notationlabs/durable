@@ -92,4 +92,6 @@ Derive `durable.Child` alongside `durable.Workflow` to generate `f.start`, `f.jo
 
 For plain JSON supplied by a caller, use `durable.canonical(text)`. It returns `.None` for invalid JSON. For an existing Durable record use `durable.canonical_record(text)`. For a typed Blood value use `durable.encode_value(value)`. Its intermediate JSON reserves objects with the special key `\u0000durable` and an internal tag payload. Keep arbitrary JSON input on the plain JSON path.
 
+For a canonical record, `durable.is_object_record(text)` tells you whether decoding it creates a new JavaScript object. Maps and sets keep separate entries for those objects. Tagged bigints and `undefined` are primitives.
+
 Use `std.Json` for records and `durable.Failure` for typed errors. `durable.Date`, `BigInt`, `Entries` and `Values` represent JavaScript dates, arbitrary-precision bigints, maps and sets. `durable.Optional<T>` preserves the distinction between an omitted property, `undefined`, `null` and a value. See [Step Values](../core/step-values.md) for limits, field names and the difference between `null` and `undefined`.

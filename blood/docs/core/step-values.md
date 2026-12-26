@@ -83,6 +83,8 @@ A Blood worker can read the records of a TypeScript worker, and the other way ro
 | `T` or `null` | `Option<T>` | `.Some(value)` or `.None` |
 | A property that may be absent, `undefined`, `null` or a value | `durable.Optional<T>` | `.Missing`, `.Undefined`, `.Null` or `.Value(value)` |
 
+In a JavaScript map or set, two objects with the same fields are still distinct. Blood preserves each object, including arrays and dates. A repeated primitive key in `durable.Entries` keeps its first position and its last value. A repeated primitive in `durable.Values` appears once.
+
 When a property may be absent, give the struct field a default such as `pub note: durable.Optional<str> = .Missing`. The encoder leaves that field out. As a workflow parameter, `durable.Optional<T>` reads a missing parameter as `.Missing` automatically. In a list or at the top level, `.Missing` is stored as `undefined`.
 
 Choose the type that matches the TypeScript declaration. A field declared with `Option<T>` writes `.None` as `null` and cannot read an explicit `undefined`. The difference matters when a trigger, child start or effect must match a previous request.
