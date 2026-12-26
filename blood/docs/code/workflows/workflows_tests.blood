@@ -10,9 +10,11 @@ priv layer Mailer.Fake: Mailer {
 
 /// A log that a test can read.
 priv layer Lines(move lines: std.sync.Shared<std.sync.Mutex<Vec<str>>>): durable.Log {
-    fn info(message: str) { std.sync.Shared.with_mutex(lines) { mut l => l.push(message.clone()) } }
-    fn warn(_message: str) {}
-    fn error(_message: str) {}
+    fn write(level: std.log.Level, message: str, fields: [std.log.Field]) {
+        assert level is .Info && fields.len == 1
+        assert fields[0] is .Str("invoiceId", "inv-42")
+        std.sync.Shared.with_mutex(lines) { mut l => l.push(message.clone()) }
+    }
 }
 
 test "a trigger gets a typed result, and the workflow gets the context" {
@@ -36,7 +38,7 @@ test "a trigger gets a typed result, and the workflow gets the context" {
         assert reminded.outcome is .Some(o) && send_reminder.result(o)? == "$reminder was requested by user-7"
         let sent = durable.Executions.poll(invoice.execution_id)? ?? fail durable.Infrastructure { message: "gone" }
         assert sent.outcome is .Some(o) && send_invoice.result(o)? == Sent { sent_to: "ada@example.com" }
-        assert std.sync.Shared.with_mutex(lines) { mut l => l.clone() } == ["Sent invoice inv-42"]
+        assert std.sync.Shared.with_mutex(lines) { mut l => l.clone() } == ["Sent invoice"]
 
         let missing = durable.Executions.poll(lost.execution_id)? ?? fail durable.Infrastructure { message: "gone" }
         assert missing.outcome is .Some(.Failed(e)) && e.message == "No workflow registered for \"missing\""

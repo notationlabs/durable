@@ -460,3 +460,20 @@ test "a similarly named column cannot hide a missing migration" {
         assert sql"SELECT step_kind FROM step_responses".scalar<str>()? == "run"
     }
 }
+
+test "adding to a context preserves tagged values from earlier entries" {
+    let request = order("tags").with_context("age", BigInt.from_i64(7))
+        .with_context("missing", Optional<str>.Undefined).with_context("active", true)
+    assert request.context == "[[\"age\",{\"$$type\":\"bigint\",\"value\":\"7\"}],[\"missing\",$UNDEFINED],[\"active\",true]]"
+    let event = Event { execution_id: "tags", workflow_id: "order", workflow_version: 1, context: request.context.clone() }
+    assert event.context_keys() == ["age", "missing", "active"]
+    assert event.value<BigInt>("age") == .Some(BigInt.from_i64(7))
+    assert event.value<Optional<str>>("missing") is .Some(.Undefined)
+    assert event.value<bool>("active") == .Some(true)
+    assert event.value<bool>("missing").is_none()
+    provide { durable_sqlite.Memory, TestWorker } {
+        let _ = Executions.trigger(request)?
+        let view = Executions.poll("tags")? ?? fail Infrastructure { message: "no execution" }
+        assert view.details is .Some(d) && d.context_keys() == event.context_keys()
+    }
+}

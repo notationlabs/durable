@@ -6,6 +6,7 @@ import module from "./probe.wasm";
 type Steps = AsyncGenerator<any, any, any>;
 
 const calls = new Map<string, number>();
+const logs = new Map<string, unknown[]>();
 
 const blood = bloodWorkflows(module, {
   functions: {
@@ -14,6 +15,11 @@ const blood = bloodWorkflows(module, {
       const key = `${executionId} ${name}`;
       calls.set(key, (calls.get(key) ?? 0) + 1);
       return calls.get(key);
+    },
+    logs: (_, { executionId }) => {
+      const lines = logs.get(executionId);
+      logs.delete(executionId);
+      return JSON.stringify(lines);
     },
     change: () => "",
     sleep: (ms: number) => new Promise((resolve) => setTimeout(resolve, ms)),
@@ -68,6 +74,15 @@ export const router: WorkflowRouter = Object.fromEntries(
     (params: any) => {
       const plan: string = params.event.context.get("plan") ?? "b";
       const isBlood = plan[(params.lease.token - 1) % plan.length] === "b";
+      if (id === "logs") {
+        const lines: unknown[] = [];
+        const capture = (level: string) => ({ executionId, ...fields }: Record<string, unknown>, message: string) => {
+          lines.push([level, message, fields, executionId === params.lease.executionId]);
+        };
+        logs.set(params.lease.executionId, lines);
+        const logger = Object.fromEntries(["debug", "info", "warn", "error"].map((level) => [level, capture(level)]));
+        return blood[id]!({ ...params, logger });
+      }
       return (isBlood ? blood : typescript)[id]!(params);
     },
   ])

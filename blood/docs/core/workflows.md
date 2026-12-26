@@ -22,7 +22,7 @@ pub fn send_invoice(
     let pdf = durable.Step.run("render-pdf") { Invoices.render_pdf(invoice_id) }?
     durable.Step.run_unit("send-email") { Mailer.send(email, pdf) }?
 
-    durable.Log.info("Sent invoice $invoice_id")
+    durable.Log.info("Sent invoice", [.Str("invoiceId", invoice_id)])
     Sent { sent_to: email.clone() }
 }
 ```
@@ -63,7 +63,7 @@ A workflow can use these services of Durable:
 | `durable.EffectSteps` | [External effects](./external-effects.md) |
 | `durable.Children` | [Child workflows](./child-workflows.md) |
 | `durable.Branches` | [Concurrent steps](./concurrent-steps.md) and [step graphs](./step-graphs.md) |
-| `durable.Log` | `info`, `warn` and `error` |
+| `durable.Log` | `debug`, `info`, `warn` and `error` with optional fields |
 
 Code outside steps runs again in every delivery, so a workflow writes a log line again in each delivery that reaches it.
 

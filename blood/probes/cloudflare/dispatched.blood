@@ -104,3 +104,14 @@ fn waits(gate: str) -> str needs { durable.Step, durable.StoreSteps } fails { du
 fn opens(gate: str) needs { durable.Step, durable.StoreSteps } fails { durable.WorkflowCancelled, durable.Stopped } {
     durable.Step.store<Gate>(gate).update("open") { mut g => g.opener = .Some("b") }?
 }
+
+@derive(durable.Workflow)
+fn logs(_p: ()) -> str needs { durable.Step, durable.Log, durable_cloudflare.Js } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.run("logs") {
+        durable.Log.debug("trace", [.Str("name", "A \"B\" 😀"), .Int("delta", -2)])
+        durable.Log.info("sent", [.Uint("items", 3), .Float("seconds", 1.5)])
+        durable.Log.warn("again", [.Bool("repeated", true), .Str("executionId", "wrong")])
+        durable.Log.error("failed")
+        durable_cloudflare.Js.call<bool, str>("logs", true) ?? ""
+    }?
+}

@@ -20,7 +20,7 @@ pub shareable extern service Host {
     /// Whether the delivery has to end at the next step.
     fn is_handing_over() -> u32 = "durable_is_handing_over"
     fn now() -> u64 = "durable_now"
-    fn log(level: u32, message: [u8]) = "durable_log"
+    fn log(level: u32, message: [u8], fields: [u8]) = "durable_log"
 }
 
 /// Why JavaScript has no answer.

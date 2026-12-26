@@ -13,6 +13,6 @@ pub fn send_invoice(
     let pdf = durable.Step.run("render-pdf") { Invoices.render_pdf(invoice_id) }?
     durable.Step.run_unit("send-email") { Mailer.send(email, pdf) }?
 
-    durable.Log.info("Sent invoice $invoice_id")
+    durable.Log.info("Sent invoice", [.Str("invoiceId", invoice_id)])
     Sent { sent_to: email.clone() }
 }
