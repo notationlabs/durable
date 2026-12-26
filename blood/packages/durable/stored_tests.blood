@@ -208,6 +208,20 @@ test "a native claim replaces the duration and clears a previous dispatcher's sl
     }
 }
 
+test "the largest lease duration fits a TypeScript record" {
+    provide { durable_sqlite.Memory, durable_db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
+        Clock.Control.set(123)
+        let _ = Executions.trigger(order("x"))?
+        let batch = Leases.claim_due(ClaimRequest { lease_ms: std.u64.MAX })?
+        let lease = batch.deliveries[0].lease.clone()
+        assert lease.expires_at == LAST_MS
+        assert sql"SELECT lease_duration FROM executions".scalar<u64>()? == LAST_MS
+        assert Leases.renew(lease, std.u64.MAX)?.expires_at == LAST_MS
+        Leases.acknowledge(lease, .Completed("1"))?
+        assert status_of("x")? == "completed"
+    }
+}
+
 test "a renewed lease lasts longer" {
     provide { durable_sqlite.Memory, durable_db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
         let _ = Executions.trigger(order("x"))?
