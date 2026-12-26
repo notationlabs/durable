@@ -21,7 +21,12 @@ export default {
           links: [
             { label: "Introduction", slug: "core/introduction" },
             { label: "Quickstart", slug: "core/quickstart" },
-            { label: "Moving from TypeScript", slug: "core/moving-from-typescript" },
+            {
+              label: "Moving to Blood",
+              slug: "core/moving-to-blood",
+              labelByLanguage: { blood: "Moving from TypeScript" },
+              slugByLanguage: { blood: "core/moving-from-typescript" },
+            },
           ],
         },
         {
@@ -75,8 +80,12 @@ export default {
           heading: "Workflow Execution",
           icon: "cpu",
           links: [
-            { label: "Bun/Node", slug: "environments/bun-and-node" },
-            { label: "Running a Program", slug: "environments/running-a-program" },
+            {
+              label: "Bun/Node",
+              slug: "environments/bun-and-node",
+              labelByLanguage: { blood: "Running a Program" },
+              slugByLanguage: { blood: "environments/running-a-program" },
+            },
             { label: "Cloudflare", slug: "environments/cloudflare-execution" },
           ],
         },

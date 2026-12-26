@@ -18,7 +18,7 @@
 
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 
 const docs = import.meta.dirname;
@@ -67,7 +67,7 @@ function sources(file: string, language: string): string[] {
 
 function checkPage(page: string) {
   const text = readFileSync(page, "utf8");
-  const name = page.slice(docs.length + 1);
+  const name = relative(docs, page);
   const dirs = [join(docs, "code", basename(page, ".md").replaceAll("-", "_")), docs];
   for (const match of text.matchAll(/<!-- code: (.+?) -->/g)) dirs.push(join(docs, match[1]!));
 
@@ -145,6 +145,11 @@ for (const entry of readdirSync(docs, { recursive: true, encoding: "utf8" })) {
   pages++;
   blocks += checkPage(join(docs, entry));
 }
+const cutover = join(workspace, "..", "docs", "core", "moving-to-blood.md");
+const checked = checkPage(cutover);
+if (!checked) problems.push("Moving to Blood must include the tested TypeScript workflow");
+blocks += checked;
+pages++;
 if (process.argv.includes("refused")) checkRefused();
 if (process.argv.includes("quickstart")) checkQuickstart();
 
