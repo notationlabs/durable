@@ -1,17 +1,19 @@
 namespace durable_host
 
-test "SIGTERM requests a shutdown" {
-    provide { std.sys.Host, Signals } {
-        assert !durable.Shutdown.is_requested()
-        std.sys.Process.kill(std.sys.Process.pid().to_u64(), 15)?
-        for _ in 0..500 {
-            if durable.Shutdown.is_requested() {
-                break
-            }
-            std.sys.Clock.sleep(std.time.millis(10))
+test "SIGTERM and SIGINT request shutdown and restore the default signal action" {
+    provide { std.sys.Signals.Test } {
+        for signal in [std.sys.Signal.Term, std.sys.Signal.Int] {
+            let watcher = std.sys.Signals.open([.Term, .Int])?
+            let held = std.sync.Mutex.new(Option<std.sys.SignalWatcher>.Some(move watcher))
+            assert !has_signal(held)
+            assert std.sys.Signals.Test.is_watching(signal)
+            std.sys.Signals.Test.inject(signal)
+            assert has_signal(held)
+            assert !std.sys.Signals.Test.is_watching(signal)
+            assert has_signal(held)
+            let remaining = std.sync.Mutex.into_inner(move held)
+            match move remaining { .Some(w) => std.sys.Signals.close(move w)?, .None => () }
         }
-        assert durable.Shutdown.is_requested()
-        assert durable.Shutdown.is_requested()
     }
 }
 
