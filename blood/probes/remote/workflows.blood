@@ -26,7 +26,7 @@ fn fulfil(order: str) -> str needs { durable.Step, durable.Children, durable.Sto
 }
 
 @derive(Copy, std.Json)
-struct Gate { open: bool = false }
+struct Gate { open: bool = false, visits: u64 = 0 }
 
 impl durable.Store for Gate {
     fn store_name() -> str { "gates" }
@@ -45,7 +45,10 @@ fn run_workflows() needs {
     durable.EffectSteps, durable.Pruning, durable.Router, std.tasks.Tasks, std.sys.Stdio,
     std.Log,
 } fails { durable.Infrastructure, durable.TriggerError, durable.ExecutionPruned, durable.ListRequestError } {
-    durable.Stores.store<Gate>("from-ts").update { mut g => g.open = true }?
+    let gate = durable.Stores.store<Gate>("from-ts")
+    gate.update { mut g => g.visits += 1 }?
+    assert durable.dispatch_due(.{})? == 0
+    gate.update { mut g => g.open = true }?
     let _ = durable.Executions.trigger(handoff.trigger(()).once("from-blood"))?
     assert durable.dispatch_due(.{})? == 2
     let _ = durable.Executions.trigger(fulfil.trigger("a").once("a"))?

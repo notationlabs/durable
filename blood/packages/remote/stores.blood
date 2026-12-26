@@ -61,7 +61,7 @@ priv fn commit(key: durable.StoreKey, seen: durable.StoredState, change: durable
     let result = record(receipt ?? durable.UNDEFINED)?
     if change is .Replace { state } {
         let next = record(state)?
-        let paths = if next == seen.state { "[]" } else { "[[]]" }
+        let paths = durable.changed_store_paths(seen.state, next)?
         return committed(ask("stores", "commitStoreMutation", "{$target,\"expected\":{$expected,\"created\":${seen.is_missing}},\"nextState\":$next,\"changedPaths\":$paths,\"result\":$result}")?)?
     }
     if seen.is_missing {
