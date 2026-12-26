@@ -9,13 +9,14 @@
 - Sort object keys by UTF-16 code units, as JavaScript does. Array order stays significant.
 - Convert numbers to the representation the other runtime expects. Safe short integers, booleans, null and empty containers can bypass the full tree walk.
 - Use `$type` tags for values outside ordinary JSON. If application data has a field named `$type`, wrap that object so the field is still data.
+- Compare primitive map keys and set members by their canonical records. Use a separate position for each object, including arrays and dates. This preserves distinct objects that happen to have identical contents.
 - Omit object properties marked `.Missing`. Store `.Undefined` with the same `undefined` tag as a call without a result. An explicit `.Null` stays `null`.
 
 `decode_value<T>` undoes the stored representation and decodes the result into `T`. A failure to fit a previously recorded response can indicate a deployment incompatible with existing history. See [Step Values](../core/step-values.md) for the types and limits.
 
 ## Invalid values
 
-`invalid_values.blood` checks numbers and nesting. The encoder can mark an invalid value with its location. A trigger rejects the request before admission. A step can report `InvalidValue` with the key of the offending operation. Check optional floating point fields before encoding because a non-finite value can already have become null in `std.Json`.
+`invalid_values.blood` checks numbers and nesting. The encoder can mark an invalid value with its location. A trigger rejects the request before admission. A step can report `InvalidValue` with the key of the offending operation. For `durable.Optional<f64>` and `durable.Optional<f32>`, the encoder checks the number inside `.Value` before reading back the nullable field. Otherwise `std.Json` would turn a non-finite number into `null`. Blood’s built-in `Option` still reads that null as `.None`.
 
 ## Errors
 
