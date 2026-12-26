@@ -8,6 +8,7 @@ rounds=${2:-5}
 writes=${WRITES:-300}
 threads=${THREADS:-1}
 bad=0
+total_killed=0
 for round in $(seq "$rounds"); do
   dir=$(mktemp -d)
   db=$dir/test.db
@@ -25,7 +26,8 @@ for round in $(seq "$rounds"); do
     sleep 0.$((RANDOM % 4 + 1))
     index=$((RANDOM % 2))
     victim=${pids[$index]}
-    if kill -9 "$victim" 2>/dev/null; then
+    jobs -pr >"$dir/running"
+    if grep -qx "$victim" "$dir/running" && kill -KILL "$victim" 2>/dev/null; then
       status=0
       wait "$victim" 2>/dev/null || status=$?
       if [ "$status" = 137 ]; then
@@ -41,6 +43,7 @@ for round in $(seq "$rounds"); do
     wait "$pid" || failed=$((failed + 1))
   done
 
+  total_killed=$((total_killed + killed))
   integrity=$(sqlite3 "$db" "PRAGMA integrity_check")
   n=$(sqlite3 "$db" "SELECT n FROM counter")
   rows=$(sqlite3 "$db" "SELECT count(*) FROM log")
@@ -64,4 +67,8 @@ for round in $(seq "$rounds"); do
     echo "  kept $dir"
   fi
 done
-exit $bad
+if [ "$total_killed" -eq 0 ]; then
+  echo "No writer was killed. Increase WRITES for this machine." >&2
+  exit 1
+fi
+exit "$bad"
