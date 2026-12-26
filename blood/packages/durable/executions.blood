@@ -186,6 +186,8 @@ pub struct ExecutionPruned {
 }
 
 pub shareable service Executions {
+    /// Changes when a local delivery ends. Read before polling to avoid missing a completion.
+    fn generation() -> Option<u64> { .None }
     /// Stores a new execution, which is due at once.
     fn trigger(trigger: Trigger) -> TriggerAck fails { TriggerError, Infrastructure }
     /// `.None` means that the ID was never used.
@@ -266,6 +268,7 @@ pub shareable service Leases {
 pub fn wait(
     execution_id: str,
     timeout_ms: Option<u64>,
+    poll_ms: u64 = 25,
 ) -> Option<Execution> needs { Executions, std.sys.Clock, std.tasks.Tasks } fails { ExecutionPruned, std.tasks.Cancelled, Infrastructure } {
     let started = std.sys.Clock.now()
     loop {
@@ -273,15 +276,23 @@ pub fn wait(
         if timeout_ms is .Some(ms) {
             left_ms = .Some(ms - std.num.min(ms, (std.sys.Clock.now() - started) / 1_000_000))
         }
+        let generation = Executions.generation()
         let execution = Executions.poll_ended(execution_id, left_ms)? ?? return .None
         if execution.status.is_terminal() || left_ms == .Some(0) {
             return .Some(execution)
         }
-        std.tasks.sleep(std.time.millis(WAIT_POLL_MS))?
+        let now = std.sys.Clock.now()
+        let limit = std.u64.saturating_add(started, nanos_of(timeout_ms ?? std.u64.MAX))
+        if now >= limit { return .Some(execution) }
+        let until = std.num.min(limit, std.u64.saturating_add(now, nanos_of(std.num.max(poll_ms, 1))))
+        let remaining = until - now
+        while remaining > 0 && generation == Executions.generation() {
+            let pause = if generation.is_some() { std.num.min(remaining, 5_000_000) } else { remaining }
+            std.tasks.sleep(std.time.nanos(pause))?
+            remaining = std.u64.saturating_sub(until, std.sys.Clock.now())
+        }
     }
 }
-
-priv const WAIT_POLL_MS: i64 = 10
 
 /// Triggers an execution and waits for its outcome. `<fn>.result` of the workflow
 /// turns the outcome into what the workflow returned.

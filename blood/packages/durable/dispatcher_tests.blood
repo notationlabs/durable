@@ -187,3 +187,39 @@ test "the largest options don't end the process" {
         assert nanos_of(most) == std.i64.MAX.to_u64()
     }
 }
+
+priv fn run_manual(d: Dispatcher, script: std.sync.Shared<std.sync.Mutex<Script>>) needs { std.tasks.Tasks, Leases, Heap, Pruning, Shutdown, std.Log, std.sys.Clock } fails { Infrastructure } {
+    provide { Router.Scripted(script) } { d.run()? }
+}
+
+test "a manual dispatcher claims free slots and wakes a local wait after acknowledgement" {
+    let d = Dispatcher.manual(.{ concurrency: 1 })
+    defer Dispatcher.close(move d)
+    let script = std.sync.Shared.new_mutex<Script>(Script { slow_ms: 50 })
+    defer std.sync.Shared.release_mutex(move script)
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Shutdown.Never, durable_sqlite.Memory, Client, Executions.Notified(d.notifications()) } {
+        trigger_all(["slow", "z"])?
+        d.settled()?
+        assert d.tick()? == 1
+        assert d.active_deliveries() == 1 && d.tick()? == 0
+        scope {
+            let worker = fork { try d.serve { slot => try run_manual(slot, script) } }
+            defer {
+                d.stop()
+                assert (std.tasks.Task.join_ok(move worker)).is_ok()
+            }
+            let before = std.sys.Clock.now()
+            let got = wait("slow", .Some(4_000), 3_000)? ?? fail Infrastructure { message: "missing execution" }
+            assert got.status == .Completed
+            assert std.sys.Clock.now() - before < 2_000_000_000
+            d.settled()?
+            assert d.active_deliveries() == 0 && delivered(script) == ["slow"]
+            assert d.tick()? == 1
+            d.stop()
+            d.drain()?
+            assert d.tick()? == 0 && d.active_deliveries() == 0
+        }
+        assert delivered(script) == ["slow", "z"]
+        assert Executions.generation() == .Some(2)
+    }
+}

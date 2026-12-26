@@ -52,6 +52,9 @@ priv fn is_empty_list(ids: Option<Vec<str>>) -> bool {
 /// Then it claims nothing more, and `run` returns when nothing is running any more.
 pub struct Dispatcher {
     priv options: DispatcherOptions
+    priv manual: bool = false
+    priv active: std.sync.Atomic<u64>
+    priv finished: std.sync.Shared<std.sync.Atomic<u64>>
     /// How many tasks have called `run`.
     priv joined: std.sync.Atomic<u64>
     /// Held by the task that looks for a due execution, so that the other idle ones
@@ -77,6 +80,8 @@ pub struct Dispatcher {
 pub fn Dispatcher.new(options: DispatcherOptions) -> Dispatcher requires options.is_valid() {
     Dispatcher {
         options: options.clone(),
+        active: std.sync.Atomic.new(0u64),
+        finished: std.sync.Shared.new_atomic(0u64),
         joined: std.sync.Atomic.new(0u64),
         turn: std.sync.Mutex.new(()),
         idle: std.sync.Atomic.new(0u64),
@@ -88,7 +93,8 @@ pub fn Dispatcher.new(options: DispatcherOptions) -> Dispatcher requires options
 }
 
 pub fn Dispatcher.close(move d: Dispatcher) {
-    let Dispatcher { turn, ready, running, reported, stopping, .. } = move d
+    let Dispatcher { turn, ready, running, reported, stopping, finished, .. } = move d
+    std.sync.Shared.release_atomic(move finished)
     std.sync.Mutex.into_inner(move turn)
     let _ = std.sync.Mutex.into_inner(move ready)
     let _ = std.sync.Mutex.into_inner(move reported)
@@ -117,9 +123,9 @@ pub fn Dispatcher.run(d: Dispatcher) needs { Leases, Pruning, Router, Shutdown, 
 }
 
 /// Makes the other tasks stop too, for example after one of them failed.
-fn Dispatcher.stop(d: Dispatcher) { d.stopping.notify_all() }
+pub fn Dispatcher.stop(d: Dispatcher) { d.stopping.notify_all() }
 
-priv fn Dispatcher.is_stopping(d: Dispatcher) -> bool needs { Shutdown } {
+fn Dispatcher.is_stopping(d: Dispatcher) -> bool needs { Shutdown } {
     if !d.stopping.is_set() && (std.tasks.scope_cancelled() || Shutdown.is_requested()) {
         d.stop()
     }
@@ -194,14 +200,20 @@ priv fn drop_reported(move reported: std.sync.Mutex<Set<str>>) {
 /// polls.
 priv fn run_slot(d: Dispatcher) needs { Leases, Router, Shutdown, std.tasks.Tasks, std.Log } {
     loop {
-        let _ = d.idle.fetch_add(1, std.sync.Ordering.SeqCst)
-        let next = d.turn.with { _ =>
-            let next = wait_for_delivery(d)
-            let _ = d.idle.fetch_sub(1, std.sync.Ordering.SeqCst)
-            next
+        let next = if d.manual {
+            manual_delivery(d)
+        } else {
+            let _ = d.idle.fetch_add(1, std.sync.Ordering.SeqCst)
+            d.turn.with { _ =>
+                let next = wait_for_delivery(d)
+                let _ = d.idle.fetch_sub(1, std.sync.Ordering.SeqCst)
+                next
+            }
         }
         let .Some(delivery) = next else { return }
         deliver_and_settle(delivery, d.running)
+        let _ = d.active.fetch_sub(1, std.sync.Ordering.SeqCst)
+        let _ = d.finished.with { n => n.fetch_add(1, std.sync.Ordering.SeqCst) }
     }
 }
 
@@ -223,11 +235,8 @@ priv fn wait_for_delivery(d: Dispatcher) -> Option<Delivery> needs { Leases, Shu
         }
         // The leases are renewed from here on, also while a delivery waits for its slot. This
         // is within the turn, because of how `keep_renewing` decides to stop.
-        d.running.with { mut leases =>
-            for delivery in claimed.deliveries { leases.push(delivery.lease.clone()) }
-        }
+        d.enqueue(claimed.deliveries)
         let is_idle = claimed.deliveries.is_empty() && claimed.exhausted.is_empty()
-        d.ready.with { mut ready => ready.append_cloned(claimed.deliveries) }
         // An execution that reached the limit used up its place in the claim, so others can be due.
         if is_idle && (try std.tasks.sleep(std.time.nanos(nanos_of(d.options.poll_ms)))).is_err() {
             return .None
@@ -237,7 +246,7 @@ priv fn wait_for_delivery(d: Dispatcher) -> Option<Delivery> needs { Leases, Shu
 
 /// `reported` has the executions with a row that can't be read. They are found each time, and
 /// are logged once.
-priv fn claim_up_to(options: DispatcherOptions, limit: u64, reported: std.sync.Mutex<Set<str>>) -> Claimed needs { Leases, std.Log } fails { Infrastructure } {
+fn claim_up_to(options: DispatcherOptions, limit: u64, reported: std.sync.Mutex<Set<str>>) -> Claimed needs { Leases, std.Log } fails { Infrastructure } {
     let claimed = Leases.claim_due(ClaimRequest {
         limit,
         lease_ms: options.lease_ms,
