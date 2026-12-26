@@ -276,11 +276,10 @@ test "/wait answers at once for an ended execution, and for a timeout of zero" {
     }
 }
 
-test "/events sends the raw outcome, and doesn't hold an active execution" {
+test "/events sends the raw outcome of an ended execution" {
     provide { Quiet, Storage, Trigger.Admit, Observation.Open, Routes(RouteOptions {}) } {
         for id in ["order-42", "failed", "cancelled"] { admit(id)? }
         let body = "{\"executionId\":\"order-42\"}"
-        assert post("events", body).error() == "503 EXECUTION_ACTIVE"
         deliver("order-42", .Completed("{\"receipt\":\"r-42\"}"))?
         let completed = post("events", body)
         assert completed.status == 200 && completed.body == "{\"receipt\":\"r-42\"}"

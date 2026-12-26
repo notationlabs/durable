@@ -186,7 +186,36 @@ test "a wait outlasts max_wait, and other requests are answered meanwhile" {
     }
 }
 
-test "a storage failure during a wait ends the wait, and the repeated request responds 500" {
+test "events waits for the outcome before choosing the status" {
+    provide { Net, http.ClientFetch(fetch_config()), Storage, Trigger.Admit, Observation.Open } {
+        let options = RouteOptions { max_wait: 20, poll_interval: 5 }
+        let ready: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move ready)
+        scope {
+            let server = fork { run_server(options, ready) }
+            defer std.tasks.Task.cancel(move server)
+            let client = client_of(ready.recv()?, options)
+            for id in ["ok", "declined"] {
+                admit(id)?
+                let _ = Watch.take_calls()
+                let outcome = if id == "ok" { durable.RunOutcome.Completed("7") } else { declined() }
+                scope {
+                    let task = fork { end_later(id, 100, outcome) }
+                    defer std.tasks.Task.cancel(move task)
+                    let response = send(client, "events", "{\"executionId\":\"$id\"}")?
+                    assert Watch.take_calls().len() >= 2
+                    if id == "ok" {
+                        assert response.status == 200 && read_response(response)?.as_u64() == .Some(7)
+                    } else {
+                        assert response.status == 500 && error_in(response).code == .Some("CARD_DECLINED")
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a storage failure during a wait returns 500 on the same request" {
     provide { Net, http.ClientFetch(fetch_config()), Storage, Trigger.Admit, Observation.Open } {
         let options = RouteOptions { max_wait: 5_000, poll_interval: 5 }
         let ready: std.sync.Channel<u16> = std.sync.Channel.new(1)
@@ -200,11 +229,12 @@ test "a storage failure during a wait ends the wait, and the repeated request re
             scope {
                 let task = fork { fail_later(100) }
                 defer std.tasks.Task.cancel(move task)
-                let error: Option<(Option<u16>, Option<str>)> = try { client.wait("later", .None)?; .None } catch {
-                    RequestError { status, code, .. } => .Some((status, code.clone())),
-                    _ => ?,
-                }
-                assert error == .Some((Option.Some(500u16), Option.Some("INTERNAL_ERROR")))
+                let response = send(client, "wait", "{\"executionId\":\"later\"}")?
+                let error = error_in(response)
+                assert error.status == .Some(500u16)
+                assert error.code == .Some("INTERNAL_ERROR")
+                assert error.message == "Internal error"
+                assert Watch.take_calls().len() >= 2
             }
         }
     }
@@ -378,7 +408,6 @@ test "a result can be larger than the usual limit of the HTTP client" {
             deliver("export", .Completed(std.json.encode(std.text.repeat("x", size))))?
             assert client.wait_for_result<str>("export")?.len() == size
 
-            // The server has begun the response when this execution ends.
             admit("late")?
             let task = fork { end_later("late", 200, .Completed(std.json.encode(std.text.repeat("x", size)))) }
             defer std.tasks.Task.cancel(move task)

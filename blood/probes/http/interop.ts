@@ -292,7 +292,32 @@ async function answers(url: string) {
   return out;
 }
 
+async function activeEvents(url: string) {
+  const post = (route: string, fields: Record<string, unknown> = {}) =>
+    fetch(`${url}/${route}`, {
+      method: "POST",
+      body: JSON.stringify({ executionId: "active-events", ...fields }),
+      signal: AbortSignal.timeout(10_000),
+    });
+  const trigger = await post("trigger", { workflowId: "hold" });
+  deepStrictEqual(trigger.status, 202);
+  await trigger.text();
+  const [response] = await Promise.all([
+    post("events"),
+    sleep(100).then(async () => {
+      const cancel = await post("cancel", { force: true, reason: "abandoned" });
+      deepStrictEqual(cancel.status, 200);
+      await cancel.text();
+    }),
+  ]);
+  deepStrictEqual(response.status, 500);
+  return response.json();
+}
+
 async function sameAnswers(blood: string, typescript: string) {
+  await check("an open /events receives the cancellation from another request", async () => {
+    deepStrictEqual(await activeEvents(blood), await activeEvents(typescript));
+  });
   const [ours, theirs] = [await answers(blood), await answers(typescript)];
   for (const [i, { route, body }] of REQUESTS.entries()) {
     await check(`/${route} ${body}`, async () => deepStrictEqual(ours[i], theirs[i]));

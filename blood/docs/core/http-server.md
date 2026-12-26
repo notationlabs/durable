@@ -120,11 +120,11 @@ Passing a `base_path` such as `"/durable"` prefixes every route. Omitting it mou
 
 The routes, request schemas and status codes are the same as in TypeScript, so a client of either language can use a server of either language. See the [route table](../reference/http.md#post-routes) for the request fields and outcomes.
 
-The deprecated route `/events` differs. While an execution is active, the Blood server responds `503` with the code `EXECUTION_ACTIVE`, and does not keep the request open. Use `/wait` instead.
+The deprecated `/events` route waits for a final outcome without a time limit. Use `/wait` for new clients. Its bounded requests let a client reconnect to a different server when the program restarts.
 
 ## Long waits and `max_wait`
 
-`/wait` keeps a connection open until the execution terminates or `max_wait` elapses. When `max_wait` expires first, the server returns a `timed-out` status with the current execution view, and the HTTP SDK sends a follow-up request automatically. The server also answers every open wait with `timed-out` when the program has to stop.
+`/wait` keeps a connection open until the execution terminates or `max_wait` elapses. When `max_wait` expires first, the server returns a `timed-out` status with the current execution view, and the HTTP SDK sends a follow-up request automatically. On shutdown, the server returns `timed-out` for each `/wait` request whose execution is still active. It closes any `/events` request that has no outcome yet.
 
 | Option | Default | Description |
 | :--- | :--- | :--- |

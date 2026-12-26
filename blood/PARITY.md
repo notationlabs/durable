@@ -187,8 +187,8 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 |---|---|---|
 | `createRoutes` | `durable_http.serve`, or the layer `durable_http.Routes` | Works, over any layer for `durable.Executions` |
 | `/trigger`, `/poll`, `/wait`, `/list`, `/cancel`, `/clear-divergence` | The same routes, bodies and codes | Works, also between the languages. The probe compares about 140 requests with both servers |
-| `/events` (deprecated) | The same route | Different. It answers `503` with the code `EXECUTION_ACTIVE` while the execution is active |
-| A storage failure during `/wait` | `200` with `timed-out` and the last view | Different. TypeScript answers `500` |
+| `/events` (deprecated) | The same route | Works. An active execution keeps the request open until its outcome is known |
+| A storage failure during `/wait` | `500` with `INTERNAL_ERROR` | Works, including failures after the first read |
 | Requests that are handled at the same time | One thread handles the requests | Different. A slow policy delays the other requests |
 | `createMiddleware` | A layer that wraps `durable_http.Trigger` | Works |
 | `observationMiddleware` | A layer for `durable_http.Observation` | Works, and the compiler asks for one. A policy calls `durable.Executions.poll` instead of `load()` |
