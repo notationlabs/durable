@@ -234,6 +234,29 @@ priv fn observe(mut s: Session) -> bool needs { Network } {
     }
 }
 
+@derive(Copy)
+priv struct ReconnectDeadline {
+    monotonic_ns: u64
+    wall_ms: u64
+}
+
+priv fn wall_ms() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+}
+
+// A suspended machine can stop advancing its monotonic clock while the
+// runtime object keeps aging out replies. A wall clock can also move back.
+priv fn ReconnectDeadline.expired(d: ReconnectDeadline, now_ns: u64, now_ms: u64) -> bool {
+    now_ns >= d.monotonic_ns || now_ms >= d.wall_ms
+}
+
+priv fn check_reconnect(mut s: Session, stop: ReconnectDeadline) needs { std.sys.Clock } fails { durable.Infrastructure } {
+    if stop.expired(std.sys.Clock.now(), wall_ms()) {
+        s.stopped = .Some("runtime reconnect timeout")
+        fail problem("runtime reconnect timeout")
+    }
+}
+
 priv fn exchange(mut s: Session, options: Options, call: Option<Call>) -> Reply needs { Network } fails { durable.Infrastructure } {
     if s.stopped is .Some(reason) { fail problem(reason) }
     let id: Option<str> = .None
@@ -243,7 +266,10 @@ priv fn exchange(mut s: Session, options: Options, call: Option<Call>) -> Reply 
         id = .Some(request.id.clone())
         std.json.encode(Call { confirm: s.confirm.clone(), ..request.clone() })
     } else { "ping" }
-    let stop = until(options.reconnect_ms)
+    let stop = ReconnectDeadline {
+        monotonic_ns: until(options.reconnect_ms),
+        wall_ms: std.u64.saturating_add(wall_ms(), options.reconnect_ms),
+    }
     let pause: u64 = 100
     loop {
         if !s.socket.is_empty_linear() {
@@ -255,20 +281,13 @@ priv fn exchange(mut s: Session, options: Options, call: Option<Call>) -> Reply 
             }
             disconnect(mut s)
         }
-        if std.sys.Clock.now() >= stop {
-            s.stopped = .Some("runtime reconnect timeout")
-            fail problem("runtime reconnect timeout")
-        }
+        check_reconnect(mut s, stop)?
         let random = std.sys.Random.bytes(1) ?? fail problem("cannot randomize reconnect delay")
         let wait_ms = pause / 2 + pause * random[0].to_u64() / 510
-        std.sys.Clock.sleep(std.time.nanos(std.num.min(durable.nanos_of(wait_ms), std.u64.saturating_sub(stop, std.sys.Clock.now()))))
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(durable.nanos_of(wait_ms), std.u64.saturating_sub(stop.monotonic_ns, std.sys.Clock.now()))))
         pause = std.num.min(10_000, pause * 2)
-        if std.sys.Clock.now() < stop {
-            if (try connect(mut s, options)).is_err() && s.stopped is .Some(reason) { fail problem(reason) }
-        }
-        if std.sys.Clock.now() >= stop {
-            s.stopped = .Some("runtime reconnect timeout")
-            fail problem("runtime reconnect timeout")
-        }
+        check_reconnect(mut s, stop)?
+        if (try connect(mut s, options)).is_err() && s.stopped is .Some(reason) { fail problem(reason) }
+        check_reconnect(mut s, stop)?
     }
 }

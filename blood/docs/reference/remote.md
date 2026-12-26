@@ -12,7 +12,7 @@ Pass `durable_remote.Options` to `durable_remote.Connect`.
 | `token` | Required | Nonempty bearer token for `runtimeFetch`. |
 | `dial` | `http.WsDialConfig {}` | WebSocket dial settings. By default cleartext and private addresses are refused. |
 | `heartbeat_ms` | `10_000` | Positive interval for checking an idle connection. Also limits the wait for a greeting or reply. |
-| `reconnect_ms` | `90_000` | Retry window for a call after connection loss. Must be under an hour. Use zero to disable reconnect attempts. |
+| `reconnect_ms` | `90_000` | Time from the start of a call during which the client can reconnect. Time asleep counts. Must be under an hour. Use zero to disable reconnect attempts. |
 
 For a local `workerd` test on loopback, enable both `dial.allow_insecure` and `dial.allow_private_ips`. Use the default transport policy and a secure URL for a remote Worker. Keep the heartbeat short enough to detect connection loss before a lease expires.
 

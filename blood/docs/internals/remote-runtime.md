@@ -12,7 +12,7 @@ The connection serializes calls under a mutex. A request contains a unique call 
 
 The object runs a write and stores its reply in the same transaction. If the socket drops before the process receives the reply, the process resends the same request with the same call ID. The object returns the saved reply. Read-only methods can run again.
 
-The next call confirms the preceding reply. Closing the layer sends outstanding confirmations. The object can delete unconfirmed replies after an hour. The client bounds retries below that interval and stops on protocol refusal. Reconnection uses a randomized exponential delay capped at ten seconds.
+The next call confirms the preceding reply. Closing the layer sends outstanding confirmations. The object can delete unconfirmed replies after an hour. The client stops retrying when either the monotonic clock or the wall clock reaches the reconnect deadline. This prevents a process that wakes after a long suspension from repeating a write after the object has forgotten the reply. A protocol refusal also stops retries. Reconnection uses a randomized exponential delay capped at ten seconds.
 
 A retry **by the application** is a new call. If admission may have succeeded, repeat the same idempotent trigger. For an external effect, use the original effect ID with the external service.
 
