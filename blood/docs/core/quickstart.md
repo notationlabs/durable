@@ -183,7 +183,7 @@ The function `serve` provides the layers that each thread needs for itself:
 
 | Layer | What it does |
 | :--- | :--- |
-| `durable.Worker` | A bundle with everything that Durable needs to run workflows |
+| `durable.Worker` | Sets up the workflow runtime, including `durable.Stored`, which creates any missing tables |
 | `Email.Printed` | Your own implementation of `Email` |
 | `onboarding.Route` | Adds the workflow to the worker. `@derive(durable.Workflow)` writes this layer |
 
@@ -193,6 +193,6 @@ The function `serve` provides the layers that each thread needs for itself:
 | :--- | :--- |
 | `durable_host.Serving` | Supplies threads, files, the clock and the system signal service |
 | `durable_host.Signals(move stop)` | Supplies `durable.Shutdown` inside `with_signals` |
-| `durable_sqlite.File(FILE, .{})` | Opens the database, and creates its tables |
+| `durable_sqlite.File(FILE, .{})` | Opens a shared connection to the database |
 
 [Running a Program](../environments/running-a-program.md) explains the worker, and how to use Durable in a server.

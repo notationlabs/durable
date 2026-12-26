@@ -1,6 +1,6 @@
 # Test suites
 
-Run commands from `blood/`. Use the compiler version recorded in `package.lock` and install the TypeScript workspace dependencies at the repository root. Limit parallel jobs on a shared machine.
+Run commands from `blood/`. Use Blood 0.0.23 with the repository’s `package.lock` and install the TypeScript workspace dependencies at the repository root. Limit parallel jobs on a shared machine.
 
 ```sh
 export BLOOD_JOBS=4
