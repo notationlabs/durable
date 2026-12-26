@@ -275,7 +275,9 @@ Steps in branches run at the same time while they wait for JavaScript. Calculati
 const router = bloodWorkflows(module, { functions: { sendEmail }, branchConcurrency: 3 });
 ```
 
-Each instance uses at least 1.1 MB of memory. All of the deliveries in an isolate share its 128 MB. With `inDispatcher`, 10 deliveries that each run 6 branches need about 78 MB before your workflows store anything, so lower `branchConcurrency` or `concurrency` if your steps have large values.
+The signup module starts with 1,088 KiB of linear memory per instance in Blood 0.0.23. With `inDispatcher`, ten simultaneous deliveries running six branches each can use 70 instances, including the ten main instances. That is about 74 MiB of initial linear memory.
+
+The JavaScript heap, WebAssembly memory and other requests share the [isolate’s 128 MB limit](https://developers.cloudflare.com/workers/platform/limits/#memory). Leave room for step records and activity results. Lower `branchConcurrency` or the dispatcher’s `concurrency` when a delivery uses large values.
 
 ## Moving between TypeScript and Blood
 
@@ -302,5 +304,5 @@ A [trap](./running-a-program.md#traps), such as an index that is out of range, s
 
 - **Services of the computer** – `std.sys` has no files, network or environment in this target. Use JavaScript functions instead.
 - **Types** – `bloodWorkflows` returns a router without the types of your workflows. An SDK in TypeScript accepts any workflow ID and params for them.
-- **Size** – The module of the example has 627 KB, or 222 KB with gzip. It counts towards the size limit of the Worker.
+- **Size** – The [Worker size limit](https://developers.cloudflare.com/workers/platform/limits/#worker-size) applies to the uncompressed bundle, including the WebAssembly module. Run `npx wrangler deploy --dry-run` in `blood/examples/signup` and read `Total Upload` to check the size without deploying.
 - **Native workers** – To keep the state of a native Blood program in a Durable Object, use [Cloudflare Coordination](./cloudflare-coordination.md).
