@@ -287,13 +287,11 @@ A child workflow that an abandoned branch has started keeps running.
 
 ## Delay and wait race priority
 
-When a race pits a store or join wait against a delay, both conditions can become ready before the next delivery runs – for example, when payment arrives before the deadline, but the delivery runs after the deadline has passed.
+When a delivery starts, a store or join wait from an earlier delivery gets to check its condition before an elapsed delay wins. Suppose the workflow was already waiting for payment, and both the payment and the deadline arrived while the worker was down. If the wait is the last step of its branch, payment wins on the next delivery.
 
-Within a single delivery, an unresolved store or join wait evaluates its condition before an elapsed delay decides the race, provided the wait is the final step in its branch. If payment arrived before the delivery ran, the payment wins even if the deadline has also passed.
+The delay can still win if the branch has more steps after the wait, if it is waiting on an effect or if the worker died before recording the wait. A call that starts while the worker records the elapsed delay can still finish. For example, a `take` operation can remove an item from a queue even when the timer wins.
 
-If additional steps follow the wait in that branch, or if the waiting branch uses an effect, the elapsed delay can still win.
-
-Once the race records its decision under `key`, every later delivery returns that recorded winner regardless of timing or clock changes. Keep side effects after the race, in the `match` on the winner, rather than inside the competing branches, so that a branch never runs unwanted work when another branch wins.
+The recorded winner stays the same on replay. Check the winner in a `match` before performing an action that depends on the result.
 
 ## Step key uniqueness
 
