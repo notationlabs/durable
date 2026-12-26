@@ -1,21 +1,22 @@
-# Durable for Blood: scope
+# The Blood programming model
 
 ## Summary
 
 Durable for Blood runs the same executions as the TypeScript version, on the same SQLite file. The steps have the same keys and the same records. [PLAN.md](PLAN.md#compatibility-with-typescript) has the rule for this.
 
-The API isn't a translation of the TypeScript API. In Durable for Blood, a workflow is an ordinary function. Durable records the steps in it, and a checker can try every path through it, including worker crashes.
-
-A second form, where the author writes a transition function, is possible but should wait until someone needs it. See [Machine workflows](#machine-workflows).
-
-The code in this folder runs on Blood 0.0.22, which is a pre-alpha release. [What we tested](#what-we-tested) separates what works from what we only expect.
+A workflow is a function whose activities run inside keyed steps. A checker explores the paths that result from different replies, waits and worker crashes. The examples use the Blood 0.0.23 toolchain. See the [release checks](README.md#check-a-release-locally) for setup.
 
 | Folder | Contents |
 |---|---|
 | `packages/durable` | The derives, the steps, the runtime and the checker |
 | `packages/db`, `packages/sqlite` | The connection that threads share, and SQLite behind it |
-| `packages/host` | What a program needs from the computer: threads, signals and a log on stderr |
+| `packages/host` | Threads, worker processes, signals and logging to stderr |
 | `packages/http` | The HTTP routes and client |
+| `packages/remote` | A native client for a Cloudflare runtime object |
+| `packages/cloudflare` | The WebAssembly runner and TypeScript bridge |
+| `examples/isolated` | A parent dispatcher and a child process for each delivery |
+| `examples/coordinated` | Native workflows with remote storage |
+| `examples/signup` | Blood workflows inside a Worker |
 | `packages/conformance` | The suites that every runtime has to pass |
 | `examples/orders` | An order with a refund, planted mistakes, and new versions of the workflow |
 | `examples/expense` | A claim with a manager's decision |
@@ -237,25 +238,25 @@ The prototype was in `probes/machine`, up to commit `0584a41`.
 
 ## The runtime
 
-These parts of Durable carry over as designs. The code is new.
+The following components implement that model.
 
-| Part | Plan in Blood |
+| Part | Implementation |
 |---|---|
-| Heap | Done. `Heap`, a service over SQLite in a file or in memory, with the tables and records of TypeScript |
-| Leases and fencing tokens | Done, with the same protocol |
-| Dispatcher | Done. `durable.work` runs it on several threads, and hands its executions over after `SIGTERM` |
-| `step.delay`, `when`, `take` | Done. `Step.delay`, and the operations of a store |
-| `step.all`, `step.race`, `step.dag` | Done, in `branches.blood` |
-| `step.effect` | Done. `Step.effect`, in `effect.blood` |
-| Retention | Done, in `retention.blood`. An option of the dispatcher |
-| Child workflows | Done, with typed functions from `durable.Child` |
-| Conformance suite | Done, in `packages/conformance`. `lease_model_tests.blood` and `store_model_tests.blood` also check the protocol with `pkg/verify` |
+| Heap | `Heap`, a service over SQLite in a file or in memory, with the tables and records of TypeScript |
+| Leases and fencing tokens | with the same protocol |
+| Dispatcher | `durable.work` runs it on several threads, and hands its executions over after `SIGTERM` |
+| `step.delay`, `when`, `take` | `Step.delay`, and the operations of a store |
+| `step.all`, `step.race`, `step.dag` | in `branches.blood` |
+| `step.effect` | `Step.effect`, in `effect.blood` |
+| Retention | in `retention.blood`. An option of the dispatcher |
+| Child workflows | with typed functions from `durable.Child` |
+| Conformance suite | in `packages/conformance`. `lease_model_tests.blood` and `store_model_tests.blood` also check the protocol with `pkg/verify` |
 
 The lease protocol is a good use of the model checker in Durable itself. It is small, it has real races, and the result also helps the TypeScript version. If the model finds a bad interleaving, we can add it to `packages/runtime-conformance`.
 
 ## What we tested
 
-Run `blood test` in this folder.
+Run `BLOOD_JOBS=4 nice -n 10 blood test` in this folder. The [release checks](README.md#check-a-release-locally) also run the cross-language and process tests.
 
 - An order with a refund keeps its rules on every path, with up to two crashes.
 - The checker finds a missing refund, and a payment that is not idempotent and is made twice.
@@ -276,13 +277,7 @@ Code that does not compile cannot be a test in Blood. `bun docs/check.ts refused
 - A workflow can change between a TypeScript worker and a Blood worker at each step. `probes/interop` compares the records.
 - The same works on Cloudflare in `workerd`, with the TypeScript dispatcher and Blood as WebAssembly. `probes/cloudflare` tests it.
 
-**Not tested:** any storage except SQLite.
+- A native worker can exchange deliveries with a TypeScript worker on the same local `RuntimeObject`.
+- An isolated delivery runs in a child process. The parent survives a child crash and can stop a child after lease loss.
 
-## Plan
-
-[PLAN.md](PLAN.md) lists the areas of work and what each one found. [PARITY.md](PARITY.md) compares each part with TypeScript. A native program that keeps its state on Cloudflare is left.
-
-## Open questions
-
-- Can we find changed workflows from Blood's store? The compiler caches tests by a digest of the code that they reach. If a program can read that digest for a workflow, Durable could warn before a deploy that executions in flight run different code.
-- Blood is at 0.0.22 and makes no compatibility promise before 1.0. We should pin a version, and expect to rewrite the derives, which use `std.meta`.
+See [Findings](FINDINGS.md) for the measured results and [Parity](PARITY.md) for API differences. Cloudflare verification covers local workerd only. The compatibility requirements are in [the design](PLAN.md#compatibility-with-typescript).

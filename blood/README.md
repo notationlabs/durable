@@ -1,0 +1,57 @@
+# Notation Durable for Blood
+
+A workflow can keep running while you move it between TypeScript and Blood. Both workers use the same execution IDs, SQLite tables, step records and durable value encoding. A TypeScript dispatcher can also run Blood workflows as WebAssembly, and a native program can use the storage of a Cloudflare `RuntimeObject`.
+
+Keep the same workflow ID and version, parameter and result shapes, error names, store names and explicit step keys. A completed step returns its recorded value. If a worker died after making a call but before recording the result, the next worker can repeat the call. Give an external operation a stable idempotency key.
+
+Read [Moving from TypeScript](docs/core/moving-from-typescript.md) before moving a live workflow. [Parity](PARITY.md) covers the API differences. [Findings](FINDINGS.md) records test results and limits.
+
+## Run a workflow
+
+Use Blood 0.0.23 and Clang 16 or newer. Blood is pre-alpha. Work from the `blood` directory in a checkout of Durable. The manifests refer to sibling packages in [workspace.blood](workspace.blood). Keep [package.lock](package.lock) with the workspace.
+
+```sh
+export BLOOD_JOBS=4
+blood pkg fetch
+out=$(mktemp -d)
+nice -n 10 blood build quickstart.main -o "$out/quickstart"
+(cd "$out" && ./quickstart)
+```
+
+The [quickstart](docs/core/quickstart.md) prints two emails three seconds apart and leaves its SQLite file in the temporary directory. See the [workflow](docs/code/quickstart/onboarding.blood) and [program](docs/code/quickstart/main.blood).
+
+| For | Start with |
+| --- | --- |
+| A workflow with typed failures, retries and cleanup | [orders](examples/orders) |
+| A store, a child workflow and an external effect | [fulfilment](examples/fulfilment) |
+| Concurrent steps and graphs | [checkout](examples/checkout) and [cloud](examples/cloud) |
+| A worker and an HTTP server | [server](examples/server) |
+| A separate child process for each delivery | [isolated](examples/isolated) |
+| A native dispatcher backed by a Cloudflare object | [coordinated](examples/coordinated) |
+| Blood workflows inside a Worker | [signup](examples/signup) |
+
+## Check a release locally
+
+The cross-language checks use the TypeScript packages from the same checkout. Use the repository’s pnpm version, Node with `node:sqlite`, Bun, npm and the `sqlite3` command. The Cloudflare checks run local workerd processes.
+
+From the repository root, prepare the dependencies and the local runtime.
+
+```sh
+pnpm --filter '!@notation/durable-docs' install --frozen-lockfile
+pnpm --filter './packages/*' --workspace-concurrency=1 run build
+cd blood
+blood pkg fetch
+(cd probes/cloudflare && npm ci)
+(cd examples/signup && npm ci)
+```
+
+Run `BLOOD_JOBS=4 nice -n 10 bash verify.sh` for the full sequence or pass one suite name. Each suite exits on failure. Compiled probe programs go in a temporary directory.
+
+| Suite | What it checks |
+| --- | --- |
+| `core` | Compiler, lint, tests, documentation excerpts, rejected programs and quickstart output |
+| `interop` | Native workflows and state on the same SQLite file as TypeScript, then both HTTP clients against the other server |
+| `cloudflare` | WebAssembly, all four dispatch destinations, native handoff through the runtime object, signup type check and Wasm build |
+| `recovery` | Concurrent SQLite writes, process death, graceful shutdown and child process isolation. The scripts signal only their own test processes |
+
+Run [benchmarks](docs/internals/benchmarks.md) separately on an idle machine. The [design](PLAN.md) explains what a storage adapter and the replay engine must preserve. For a new runtime, start with the [storage contracts](docs/authoring/runtimes.md) and [conformance suites](docs/reference/conformance.md).

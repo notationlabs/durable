@@ -1,8 +1,8 @@
 # Parity with TypeScript
 
-This page compares the port with each page of the TypeScript docs in `/docs`. A row that says "Works" has the same behaviour, unless it names a difference. Rows with "Different" or "Missing" are the gaps that are left.
+This page maps the [TypeScript API](../docs) to the [Blood API](docs/reference/durable.md). **Works** describes the shared behavior under the stated conditions. **Different** names a limit or a difference in the programming model. The execution record format is the same in both languages.
 
-The largest gaps are worker processes, and the state of a native program on Cloudflare. [PLAN.md](PLAN.md#findings) has the reasons for the differences.
+Start with [Moving from TypeScript](docs/core/moving-from-typescript.md). A running workflow keeps its authored step keys, workflow ID, recorded version and durable values. The [verification results](FINDINGS.md) cover the matching runtime in this checkout. A published TypeScript version may predate the lease checks.
 
 ## Steps
 
@@ -15,9 +15,9 @@ The largest gaps are worker processes, and the state of a native program on Clou
 | `step.patched(id)` | `durable.Step.patched(id)?` | Works |
 | `workflow({ version: 3 }, ..)` | `@durable.Workflow(version: 3)` on the first parameter | Works. `Step.event().workflow_version` is the version that the execution started with |
 | `event.executionId`, `workflowId`, `workflowVersion` | `durable.Step.event()` | Works |
-| `event.context` | `durable.Step.event().value<T>(name)` | Works for a value whose name is known. A value of another type reads as `.None`, and there is no loop over all values |
+| `event.context` | `durable.Step.event().context_keys()` and `.value<T>(name)` | Works. A missing name or a value that cannot decode as `T` gives `.None` |
 | `event.params` | The arguments of the function | Works |
-| `logger` | The service `durable.Log` | Different. It has `info`, `warn` and `error` with a text. It has no `debug` and no structured fields |
+| `logger` | `durable.Log.debug`, `info`, `warn` and `error` | Works with text and optional `std.log.Field` values for strings, signed and unsigned integers, floats and booleans. The host controls filtering |
 | `createWorkflowRouter` | The layer `sync_contact.Route` of each workflow, on `durable.Router.Empty` | Works. The ID is the name of the function with hyphens, such as `sync-contact`, or `@durable.Workflow(id: "..")` on the first parameter |
 | No equivalent | A workflow that needs a service of the host, such as the clock, doesn't compile | Works |
 | No equivalent | `durable.check` reports a call outside the block of a step | Works |
@@ -27,8 +27,8 @@ The largest gaps are worker processes, and the state of a native program on Clou
 | Custom errors with `registerErrorClass` | `fails`, and `@derive(durable.Failure)` | Works, with nothing to register. `@durable.Failure(name: "..")` sets the recorded name |
 | Durable values | Types with `std.Json` | Works. A type without it doesn't compile |
 | `INVALID_STEP_VALUE` | The failure `durable.InvalidValue` | Works. Inside an `Option`, a `NaN` or an infinite number becomes `null` without an error |
-| `bigint` | `durable.BigInt` | Different. It has the range of an `i64`. A `u64` or `i64` beyond 2^53 − 1 is stored as a `bigint` |
-| `undefined` and `null` | `Option<T>` | Different. Both read as `.None`, which is written as `null`. A trigger, child or effect that is repeated from the other language with `undefined` counts as another request |
+| `bigint` | `durable.BigInt` | Works with arbitrary precision. Use `.from_i64` or `.parse`. An ordinary integer beyond the JavaScript safe range also writes a bigint |
+| `undefined` and `null` | `durable.Optional<T>` | Works. Use `.Missing` as the default for an omitted struct field, `.Undefined`, `.Null` or `.Value(v)`. For a value that can be null but never undefined, `Option<T>` writes `.None` as null |
 | `stack`, `cause` and `errors` of an error | A failure of Blood has none. A `durable.Thrown` keeps those that TypeScript recorded | Different |
 | `{ schema }`, `STEP_SCHEMA_INVALID` | The type of the result. A rule that a type can't express belongs in the block | Different. A value that a TypeScript schema rejected is a failed step in Blood too. The workflow can catch it with a failure whose name is `WorkflowValueError`, and is parked otherwise |
 | `STEP_SCHEMA_CHANGED` | A recorded value that no longer fits its type, or a recorded failure that is no longer in `fails` | Works |
@@ -37,8 +37,8 @@ The largest gaps are worker processes, and the state of a native program on Clou
 | Step keys | The same keys | Works. An empty or repeated key fails the execution |
 | `requireStepKeys`, `STEP_KEY_REQUIRED` | Every step has a key | Not needed. An execution with steps without a key can't go on in Blood |
 | The workflow function runs once in each delivery | With branches it runs several times, also on threads | Different. A line that it logs outside a step can appear more often |
-| An error that isn't caught fails the execution | A failure does. A trap, such as an index that is out of range, ends the program | Different. The lease expires, and the execution is delivered again until it reaches the delivery limit |
-| Times with a fraction of a millisecond | Whole milliseconds | Different. An execution row with a fraction isn't read |
+| An error that is not caught fails the execution | A typed failure ends the execution | Different. A native trap ends the process. `durable_host.Processes` isolates the delivery and leaves its lease to expire. Set a delivery limit to bound repeated crashes |
+| Times with a fraction of a millisecond | Whole milliseconds | Different. A stored timestamp is rounded up. A wait or retry may finish less than a millisecond later |
 | The SQLite file | The same tables and records | Works in both directions for these steps, and for stores, effects and children, also in branches. See `probes/interop` |
 | `handOverAfter` of the Cloudflare runtime | The same option of `WorkflowService` and `workflowQueueConsumer` | Works on Cloudflare. In a native program, a delivery runs until the workflow waits or ends |
 
@@ -56,7 +56,7 @@ The largest gaps are worker processes, and the state of a native program on Clou
 | `WorkflowRaceError`, `ALL_BRANCHES_FAILED` | `durable.AllBranchesFailed`, with `errors` | Works. An error that no step recorded has no details |
 | `step.dag` with `node(id, deps, run)` | `durable.Step.graph(key) { g => .. }?` with `g.node(id)`, `g.after(id, dep)`, `g.after2`, `g.after3` and `g.after_all`, or `graph_of` for nodes that are data | Works. A node can depend on up to three types |
 | A wait wins against an elapsed delay | The same | Works for each kind of step |
-| Abandoned branches | Their waits are removed when the step is decided | Different on replay. Blood doesn't enter a branch that lost, so a variable that this branch set is lost |
+| Abandoned branches | Decisions record reached keys and held steps | Works. A losing race branch replays to its held step. Waiters are removed with the decision. An external call already in flight may still finish |
 | Unique step keys in branches | The same | Works |
 
 A workflow with branches lists `durable.Branches` in `needs`, and its services are `shareable`. `examples/fulfilment` uses a store, a child, an effect and a cancellation in branches.
@@ -119,7 +119,7 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 | TypeScript | Blood | Status |
 |---|---|---|
 | `SqliteRuntime` | The layers `durable_sqlite.File(path, .{})` and `durable.Stored` | Works, also with several processes on the same file |
-| `createSqliteDb({ path, wal })` | `durable_sqlite.File(path, .{ busy_ms })` | Different. The path has no default, and the file always uses WAL. Blood checks the whole file when it opens it |
+| `createSqliteDb({ path, wal })` | `durable_sqlite.File(path, .{ busy_ms })` | Different. The path is required. The file uses WAL and is checked on open. Concurrent transactions on a connection can share one commit. [SQLite](docs/reference/sqlite.md) describes the guarantee |
 | `BunSqliteDriver`, `NodeSqliteDriver`, `SqliteDriver` | The service `durable_db.Connection` | Works |
 | `clock` | The service `durable.Clock` | Works |
 | `Runtime` and its clients, for a runtime of your own | The services `Executions`, `Leases`, `Heap`, `Pruning`, `Stores`, `StoreSteps`, `Effects`, `EffectSteps` and `Children` | Different. See `docs/authoring/runtimes.md`. The clients don't have the same functions |
@@ -127,15 +127,15 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 | `MemoryRuntime` | The layers `durable_sqlite.Memory` and `durable.Stored` | Works. Threads can share it |
 | The runtime, `createLocalSdk`, the dispatcher and the worker file of a program | `durable.work`, with the bundles `durable.Worker`, `durable.Client` and `durable_host.Serving` | Works |
 | `createTestSdk` | The bundle `durable.TestWorker` | Different. No dispatcher starts, so the test calls `durable.dispatch_due`. The clock starts at 0 and moves only when the test moves it |
-| `ExecutionDispatcher` | `durable.work`, and `durable.dispatch_due` for a single pass | Works. It polls, and has no wakes. Both renew leases |
+| `ExecutionDispatcher` | `durable.work` or `Dispatcher.new(options)` and `serve` | Works. Polls for due work, renews held leases and responds to storage wakeups. `dispatch_due` runs due work serially |
 | `concurrency`, `pollInterval`, `leaseDuration`, `renewInterval`, `maxExpiredDeliveries`, `filter` | The same options in `DispatcherOptions` | Works. A filter with an empty list of workflows is refused. In TypeScript it claims nothing |
 | `dispatcher.stop()` | `durable.Shutdown`, which `durable_host.Signals` connects to SIGTERM and SIGINT | Works. It ends a delivery before its next call, and TypeScript waits for the whole delivery |
-| `abortGracePeriod` | None | Missing. After a lost lease, the slot stays busy until the running call returns. The delivery can then start another block before it notices. An effect checks the lease first. `stop_ms` is for a program that has to stop |
-| `keepAlive`, `tick`, `drain`, `settled` | `durable.dispatch_due` for a single pass | Missing. The program runs as long as `durable.work` |
-| Worker processes, `createWorkflowInvoker`, `listen` | None | Missing. Workflows run on threads, so a trap or an endless loop in a workflow affects the whole program |
+| `abortGracePeriod` | `durable_host.ProcessOptions.abort_grace_ms` | Works for isolated deliveries. After lease loss the parent sends SIGTERM and ends the child when its grace period runs out. A zero grace period ends it immediately. A thread cannot interrupt an arbitrary blocking call |
+| `keepAlive`, `tick`, `drain`, `settled` | `Dispatcher.manual`, `serve`, `tick`, `drain`, `settled`, `active_deliveries` and `stop` | Works. The task scope controls the lifetime. See [Workers and dispatchers](docs/reference/worker.md) |
+| Worker processes, `createWorkflowInvoker`, `listen` | `durable_host.Processes` and `durable_host.listen` | Works. A new child runs each delivery. The parent claims, renews and acknowledges it. See [examples/isolated](examples/isolated) |
 | `trigger`, `idempotent` | `durable.Executions.trigger(..)` | Works, with the same error codes |
 | `poll`, `wait` | `durable.Executions.poll(id)`, `durable.wait(id, timeout_ms)` | Works |
-| `pollInterval` and `invoker` of `createLocalSdk` | `durable.wait` looks every 10 ms | Missing. TypeScript looks every 25 ms by default |
+| `pollInterval` and `invoker` of `createLocalSdk` | `durable.wait(id, timeout_ms, poll_ms)` and `durable.Executions.Notified(dispatcher.notifications())` | Works. The default interval is 25 ms. A notification prompts an earlier read |
 | `triggerAndWait` | `sync_contact.trigger_and_wait(..)`, or `durable.trigger_and_wait(trigger)` for the outcome | Works |
 | `list` with `status`, `workflowId`, `diverged`, `limit`, `cursor` | `durable.Executions.list(..)` | Works |
 | `clearDivergence` | `durable.Executions.clear_divergence(id)` | Works |
@@ -174,7 +174,7 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 | `WorkflowCancelledError` in a workflow | `durable.WorkflowCancelled` | Works |
 | `err.reason`, `err.source` | The fields `reason` and `source` | Works |
 | Cleanup steps that wait or retry | The same | Works |
-| Propagation to children, `source` | The same | Works. A worker whose execution was cancelled by force can't start a child, and in TypeScript it can |
+| Propagation to children, `source` | The same | Works. Both clients fence child starts with the parent lease, including starts of detached children |
 | `execution.cancellation` | The same | Works |
 | `WorkflowCancelledError` from a wait helper | `RunOutcome.Cancelled` and `NoResult.Cancelled`, with the reason and the source | Works |
 | Cancellation inside `step.all`, `step.race`, `step.dag` | The same | Works. Each branch cleans up, and then the combinator raises the cancellation |
@@ -192,7 +192,7 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 | Requests that are handled at the same time | One thread handles the requests | Different. A slow policy delays the other requests |
 | `createMiddleware` | A layer that wraps `durable_http.Trigger` | Works |
 | `observationMiddleware` | A layer for `durable_http.Observation` | Works, and the compiler asks for one. A policy calls `durable.Executions.poll` instead of `load()` |
-| `invoker` option, to end waits early | None | Missing. A wait ends within `poll_interval` |
+| `invoker` option, to end waits early | `durable.Executions.Notified(dispatcher.notifications())` | Works. A generation change prompts a read on the next server tick |
 | `createHttpSdkFactory` | `durable_http.Client` | Different. Params are a record, and the workflow ID is text. `trigger` returns only the acknowledgement. There is no client for a browser |
 | `fetchOptions`, and a `fetch` of your own | `with_bearer` and `with_header`, or a layer for `http.Client` | Works |
 | `waitForResult` | `Client.wait_for_result<T>` | Different. A failure of the workflow is in `NoResult.Failed`, as a `durable.Thrown`. `Failure.from_thrown` gives it its type |
@@ -222,7 +222,7 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 
 ## Cloudflare
 
-Workflows in Blood run as WebAssembly in a Worker with the TypeScript package. See [PLAN.md](PLAN.md#cloudflare-what-works-and-what-is-left) for what is tested, and [Cloudflare Execution](docs/environments/cloudflare-execution.md).
+Workflows in Blood run as WebAssembly in a Worker with the TypeScript package. See [the release checks](FINDINGS.md) for what is tested, and [Cloudflare Execution](docs/environments/cloudflare-execution.md).
 
 | TypeScript | Blood | Status |
 |---|---|---|
@@ -230,5 +230,5 @@ Workflows in Blood run as WebAssembly in a Worker with the TypeScript package. S
 | `DispatcherObject`, `inDispatcher`, `toDurableObject`, `toService`, `toQueue` | The TypeScript package itself | Works |
 | `fetch` and bindings in a step | `durable_cloudflare.fetch`, and `durable_cloudflare.Js.call` for a function in JavaScript | Works. `fetch` reads whole bodies as text |
 | Branches on the event loop | Each step of a branch runs in an instance of its own. `branchConcurrency` is 6 | Different. Each instance needs at least 1.1 MB. Calculations in branches don't run at the same time in either language |
-| An error in the code fails the execution | A trap ends the delivery, and the execution is delivered again with a growing delay | Different, and `maxExpiredDeliveries` doesn't limit it. In a native program, the delivery limit does |
-| `RuntimeObject`, `connectRemoteRuntime` | None | Missing. `probes/remote` shows that a native program can use the protocol. `durable_http.Remote` starts and observes executions over HTTP, and can't run them |
+| An error in the code fails the execution | A Wasm trap ends the delivery and the dispatcher releases the lease | Different. The delivery can run again. `maxExpiredDeliveries` counts consecutive expiries, so it cannot stop repeated releases after Wasm traps |
+| `RuntimeObject`, `connectRemoteRuntime` | `durable_remote.Connect`, `Client` and `Steps` | Works on local workerd. A native program can run the dispatcher and keep state on the same object as TypeScript. See [Cloudflare Coordination](docs/environments/cloudflare-coordination.md) |
