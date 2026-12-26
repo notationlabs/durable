@@ -48,7 +48,9 @@ A program that calls these functions therefore contains the code of the workflow
 
 ## Waiting
 
-`durable.wait` and `trigger_and_wait` read the execution record at short intervals. They have no option for the interval, and a wait does not end earlier when the worker runs in the same process.
+`durable.wait(id, timeout_ms, poll_ms)` reads the execution immediately. If it is still active, the function reads it again every `poll_ms` milliseconds, which defaults to 25. With `timeout_ms: .None` it can wait indefinitely. A timeout returns the most recent view, so check its status. An unknown ID returns `.None`.
+
+If the client shares a process with a [dispatcher](../reference/worker.md#manual-dispatch-and-completion), provide `durable.Executions.Notified(dispatcher.notifications())` after `durable.Client`. Local completions then wake the wait early. The client still polls because another process can finish the execution.
 
 ## Methods
 

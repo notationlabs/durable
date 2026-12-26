@@ -2,7 +2,7 @@
 
 The package `durable_sqlite` coordinates Notation Durable executions, step records, [stores]{term}, [effects]{term="external effect"}, and joins in a single local SQLite database file. Changes that belong together commit atomically inside a transaction, with no external database server to operate.
 
-Use local SQLite when your [programs](./running-a-program.md) run on a single host. Blood has no way to share coordination across multiple machines yet.
+Use local SQLite when your [programs](./running-a-program.md) run on a single host. For workers on different machines, see [Cloudflare Coordination](./cloudflare-coordination.md).
 
 ## Setup
 
@@ -27,13 +27,19 @@ pub fn start_order(
 | `durable.Client` | Starts and reads executions, and reads and changes stores |
 | `durable.Worker` | Runs workflows. See [Running a Program](./running-a-program.md) |
 
-`durable_sqlite.File` sets WAL mode and a busy timeout of 5 seconds. It uses `synchronous = FULL`, so a commit is not lost when the power fails. If the file cannot be opened, it raises `durable.Infrastructure` with a message.
+`durable_sqlite.File` sets WAL mode and a busy timeout of 5 seconds. It uses `synchronous = FULL` and waits for the filesystem to confirm each commit. If the file cannot be opened, it raises `durable.Infrastructure` with a message.
 
 ### One connection for the program
 
 A `durable_sqlite.File` layer has one connection. Provide it once, around everything in the program that uses the database, as in the [Quickstart](../core/quickstart.md). The threads then take turns.
 
 Threads with a `File` layer each would wait for each other's locks on the file, which is slower.
+
+### Group commit
+
+When several tasks are ready to write, the connection can save up to 64 immediate transactions in the same commit. Each task finishes its statements before the next starts. All successful writers wait for SQLite to commit. The connection does not wait for a group to form, so a sequence of steps in a single workflow still pays for each commit.
+
+Group commit works across tasks sharing this layer. Separate processes and connections commit independently. See [`durable_sqlite`](../reference/sqlite.md#transactions-and-group-commit) for rollback behavior.
 
 ## WAL mode and backups
 
