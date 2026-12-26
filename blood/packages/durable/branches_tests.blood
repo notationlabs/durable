@@ -454,3 +454,30 @@ test "a recorded race restores the losing branch up to its held step" {
         }
     }
 }
+
+@derive(Workflow)
+priv fn over_deadline(_p: ()) -> str needs { Step, Lab, Branches } fails { LabFailure, AllBranchesFailed, WorkflowCancelled, Stopped } {
+    match Step.race2("race", { => Step.delay("timer", 10)? }, { =>
+        let _ = task("begin")?
+        task("never")?
+    })? {
+        .First(_) => "timeout",
+        .Second(value) => value,
+    }
+}
+
+test "a redelivery after the timer records the ready call but holds its branch there" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, History.Store(h.share()), Shutdown.Manual, Step.Live, Step.HandsOver, Branches.Limited(1), Lab.Fake(1) } {
+        Shutdown.Control.request()
+        let input = over_deadline.params(())
+        assert text(over_deadline.deliver(next(h, 0, input))?) == "until 0"
+        assert Lab.calls() == ""
+        assert text(over_deadline.deliver(next(h, 100, input))?) == "completed \"timeout\""
+        assert decided(h, "race") == "{\"decision\":\"won\",\"index\":0,\"held\":[\"begin\"],\"keys\":[\"begin\"],\"type\":\"branches-decision\"}"
+        assert Lab.calls() == "begin"
+        assert text(over_deadline.deliver(next(h, 200, input))?) == "completed \"timeout\""
+        assert Lab.calls() == "begin"
+    }
+}
