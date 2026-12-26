@@ -55,7 +55,16 @@ for round in $(seq "$rounds"); do
   missing=$(comm -23 "$dir/acked" "$dir/saved" | wc -l | tr -d ' ')
   errors=$(cat "$dir"/*.err | sort | uniq -c | tr '\n' ';')
   verdict=ok
-  # The last two processes run to completion. An empty log must never count as a pass.
+  # Uninterrupted writers must each acknowledge their own complete sequence.
+  for worker in w3 w4; do
+    if ! awk -F'|' -v count="$writes" -v id="$worker" '
+      $2 == id { if ($3 < 0 || $3 >= count || seen[$3]++) exit 1; n++ }
+      END { if (n != count) exit 1 }
+    ' "$dir/acked"; then
+      verdict=BROKEN
+      bad=1
+    fi
+  done
   if [ "$failed" != 0 ] || [ -z "$n" ] || [ "$integrity" != ok ] || [ "$n" != "$rows" ] || [ "$n" != "$max" ] || [ "$acked" -lt "$((2 * writes))" ] || [ "$acked" != "$distinct" ] || [ "$missing" != 0 ]; then
     verdict=BROKEN
     bad=1

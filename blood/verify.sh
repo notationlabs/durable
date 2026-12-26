@@ -48,7 +48,7 @@ if [[ "$suite" = all || "$suite" = recovery ]]; then
   blood build sqlite_probe.main -o "$out/sqlite"
   THREADS="${GROUP_THREADS:-2}" WRITES=1000 bash probes/sqlite/stress.sh "$out/sqlite" 4
   THREADS="${GROUP_THREADS:-2}" WRITES=1000 FRESH=1 bash probes/sqlite/stress.sh "$out/sqlite" 4
-  THREADS=1 FRESH=1 bash probes/sqlite/stress.sh "$out/sqlite" 3
+  THREADS=1 WRITES=1000 FRESH=1 bash probes/sqlite/stress.sh "$out/sqlite" 3
   blood build worker.main -o "$out/worker"
   bash examples/worker/stop.sh "$out/worker"
   bash examples/worker/kill.sh "$out/worker" 20
