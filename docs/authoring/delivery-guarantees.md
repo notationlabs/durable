@@ -42,13 +42,14 @@ sequenceDiagram
 
 Each claim issues a fencing token strictly greater than every previous token for that execution. Forced cancellation also bumps `leaseToken` and clears the lease expiration, immediately fencing active workers.
 
-Every fenced operation checks `isLeaseCurrent(state, lease)` inside the same atomic write:
+Check `isLeaseCurrent(state, lease)` in the same transaction as each write. For [replay history](./heap-client.md), check the lease in the same snapshot or after reading the step keys. Checking it only before reading the keys would let a concurrent prune erase the history.
 
 | Method | Client |
 | :--- | :--- |
 | `renew` | `ExecutionClient` |
 | `release` | `ExecutionClient` |
 | `acknowledge` | `ExecutionClient` |
+| `readHistory` during a delivery | `HeapClient` |
 | `writeStep` | `HeapClient` |
 | `recordCancellation` | `HeapClient` |
 | `start` during a delivery | `ExecutionClient` |
