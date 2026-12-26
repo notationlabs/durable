@@ -268,7 +268,6 @@ priv const INDEXES: str = """
 @derive(sql.Row)
 priv struct SchemaRow {
     name: str
-    sql: Option<str>
 }
 
 priv const EXPECTED_TABLES: [str; 10] = [
@@ -288,74 +287,60 @@ priv const EXPECTED_INDEXES: [str; 13] = [
 /// of the TypeScript runtime doesn't have. Several processes can do this at once.
 pub fn prepare_tables() -> bool needs { durable_db.Connection } fails { Infrastructure } {
     let rows = provide { durable_db.Over } {
-        try { sql"SELECT name, sql FROM sqlite_schema WHERE type IN ('table', 'index')".query_as<SchemaRow>()? } catch { e => fail storage_failed(e) }
+        try { sql"SELECT name FROM sqlite_schema WHERE type IN ('table', 'index')".query_as<SchemaRow>()? } catch { e => fail storage_failed(e) }
     }
     if rows.is_empty() {
         return prepare_tables_from("$FULL_TABLES $INDEXES")?
     }
-    let defs: Map<str, str> = Map.new()
-    for row in rows {
-        defs.insert(row.name.clone(), row.sql.clone() ?? "")
-    }
-    let missing_table = false
+    let names: Set<str> = Set.new()
+    for row in rows { let _ = names.insert(std.text.ascii_lower_str(row.name)) }
     for name in EXPECTED_TABLES {
-        if !defs.contains(name) { missing_table = true }
-    }
-    let missing_index = false
-    for name in EXPECTED_INDEXES {
-        if !defs.contains(name) { missing_index = true }
-    }
-    let alters = missing_columns(defs)
-    if !missing_table && !missing_index && alters.is_empty() {
-        return true
-    }
-    if missing_table {
-        let _ = prepare_tables_from(FULL_TABLES)?
-    }
-    if !alters.is_empty() {
-        provide { durable_db.Over } {
-            try { add_missing_columns()? } catch { e => fail storage_failed(e) }
+        if !names.contains(name) {
+            let _ = prepare_tables_from(FULL_TABLES)?
+            break
         }
     }
-    if missing_index {
-        let _ = prepare_tables_from(INDEXES)?
+    provide { durable_db.Over } {
+        try {
+            let current = sql.tx { tx => missing_columns(tx)?.is_empty() }?
+            if !current {
+                // Another process may already have migrated the file while we
+                // waited for the write lock.
+                sql.tx_write { tx =>
+                    for (table, column) in missing_columns(tx)? {
+                        let _ = tx.exec(sql"ALTER TABLE ${sql.unsafe_raw(table)} ADD COLUMN ${sql.unsafe_raw(column)}")?
+                    }
+                }?
+            }
+        } catch { e => fail storage_failed(e) }
+    }
+    for name in EXPECTED_INDEXES {
+        if !names.contains(name) { return prepare_tables_from(INDEXES)? }
     }
     true
 }
 
-priv fn missing_columns(defs: Map<str, str>) -> Vec<(str, str)> {
+priv fn missing_columns(tx: sql.Tx) -> Vec<(str, str)> needs { sql.Db } fails { sql.Error } {
     let out: Vec<(str, str)> = []
-    if defs.lookup("executions") is .Some(def) {
-        for line in ADDED_COLUMNS.trim().lines() {
-            let name = line.split(" ")[0].clone()
-            if !def.contains(name) { out.push(("executions", line.clone())) }
-        }
+    let executions = tx.query_as<SchemaRow>(sql"PRAGMA table_info(executions)")?
+    for line in ADDED_COLUMNS.trim().lines() {
+        let name = line.split(" ")[0].clone()
+        if !has_column(executions, name) { out.push(("executions", line.clone())) }
     }
-    if defs.lookup("step_responses") is .Some(def) && !def.contains("step_kind") {
+    if !has_column(tx.query_as<SchemaRow>(sql"PRAGMA table_info(step_responses)")?, "step_kind") {
         out.push(("step_responses", "step_kind TEXT"))
     }
-    if defs.lookup("start_requests") is .Some(def) && !def.contains("detached") {
+    if !has_column(tx.query_as<SchemaRow>(sql"PRAGMA table_info(start_requests)")?, "detached") {
         out.push(("start_requests", "detached INTEGER NOT NULL DEFAULT 0"))
     }
-    if defs.lookup("effect_conflicts") is .Some(def) {
-        if !def.contains("status") { out.push(("effect_conflicts", "status TEXT NOT NULL DEFAULT 'settled'")) }
-        if !def.contains("conflicting_status") { out.push(("effect_conflicts", "conflicting_status TEXT NOT NULL DEFAULT 'settled'")) }
-    }
+    let conflicts = tx.query_as<SchemaRow>(sql"PRAGMA table_info(effect_conflicts)")?
+    if !has_column(conflicts, "status") { out.push(("effect_conflicts", "status TEXT NOT NULL DEFAULT 'settled'")) }
+    if !has_column(conflicts, "conflicting_status") { out.push(("effect_conflicts", "conflicting_status TEXT NOT NULL DEFAULT 'settled'")) }
     out
 }
 
-/// Re-checks under the write lock and adds any missing columns in one transaction.
-priv fn add_missing_columns() needs { sql.Db } fails { sql.Error } {
-    sql.tx_write { tx =>
-        let rows = tx.query_as<SchemaRow>(sql"SELECT name, sql FROM sqlite_schema WHERE type = 'table'")?
-        let defs: Map<str, str> = Map.new()
-        for row in rows {
-            defs.insert(row.name.clone(), row.sql.clone() ?? "")
-        }
-        for (table, column) in missing_columns(defs) {
-            let _ = tx.exec(sql"ALTER TABLE ${sql.unsafe_raw(table)} ADD COLUMN ${sql.unsafe_raw(column)}")?
-        }
-    }?
+priv fn has_column(columns: Vec<SchemaRow>, name: str) -> bool {
+    columns.any { column => std.text.eq_ignore_ascii_case(column.name, name) }
 }
 
 /// Runs a script of `CREATE ... IF NOT EXISTS` statements. A layer calls it for
