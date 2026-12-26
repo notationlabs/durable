@@ -56,6 +56,7 @@ pub fn deliver() {
         interop.state.shares_state.Route,
         interop.shares.Route,
         interop.shares_branches.Route,
+        logs.Route,
         naps.Route,
         fans.Route,
         traps.Route,

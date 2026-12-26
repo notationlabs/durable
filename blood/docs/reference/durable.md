@@ -38,7 +38,7 @@ Give each step a stable key. It identifies the operation across deployments, inc
 
 | `durable.Step` call | Result or behaviour |
 | --- | --- |
-| `event()` | `Event` with `workflow_id`, `execution_id`, `workflow_version` and `value<T>(name)` for context |
+| `event()` | `Event` with `workflow_id`, `execution_id`, `workflow_version` and the context methods `context_keys()` and `value<T>(name)` |
 | `run(key) { ... }`, `run_unit(key) { ... }` | Save a block's return value or successful completion |
 | `try_run(key, F.raise) { ... }`, `try_run_unit(key, F.raise) { ... }` | Take a block returning `Result<T, F>` or `Result<(), F>`. Raise saved failures as `F` |
 | `delay(key, ms)` | Suspend until the recorded time |
@@ -46,7 +46,9 @@ Give each step a stable key. It identifies the operation across deployments, inc
 | `patched(id)` | Record or replay the choice of a [versioned path](../core/replay-stability.md) |
 | `cancellation()` | The `Cancellation` after the workflow has received it |
 
-Propagate `durable.Stopped`. A workflow may catch `durable.WorkflowCancelled` to clean up. [Activities](../core/workflows.md) provide the I/O in step blocks. `durable.Log` accepts `info`, `warn` and `error`. A log line outside a step can run again on replay.
+Propagate `durable.Stopped`. A workflow may catch `durable.WorkflowCancelled` to clean up. [Activities](../core/workflows.md) provide the I/O in step blocks. `durable.Log` accepts `debug`, `info`, `warn` and `error`. A log line outside a step can run again on replay.
+
+The second argument is an optional list of `std.log.Field` values. For example, `durable.Log.info("Sent invoice", [.Str("invoiceId", invoice_id)])` attaches the invoice ID to the message. Use `.Int`, `.Uint`, `.Float` and `.Bool` for other field types. `durable.Log.Live` forwards fields to `std.Log`. The built-in stderr logger prints messages from `info` upwards. The Worker attaches the current execution ID to every message.
 
 ## Branches and graphs
 

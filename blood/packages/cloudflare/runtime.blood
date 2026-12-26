@@ -249,7 +249,22 @@ priv layer StopsWithoutLease: durable.Step needs { durable.Step, Host } {
 }
 
 priv layer Log: durable.Log needs { Host } {
-    fn info(message: str) { Host.log(0, std.bytes.of_str(message)) }
-    fn warn(message: str) { Host.log(1, std.bytes.of_str(message)) }
-    fn error(message: str) { Host.log(2, std.bytes.of_str(message)) }
+    fn write(level: std.log.Level, message: str, fields: [std.log.Field]) {
+        let code: u32 = match level { .Trace | .Debug => 0, .Info => 1, .Warn => 2, .Error => 3 }
+        let data = "{"
+        for i in 0..fields.len {
+            if i > 0 { data.push(",") }
+            data.push(std.json.encode(fields[i].key()))
+            data.push(":")
+            data.push(match fields[i] {
+                .Str(_, value) => std.json.encode(value),
+                .Int(_, value) => std.json.encode(value),
+                .Uint(_, value) => std.json.encode(value),
+                .Float(_, value) => std.json.encode(value),
+                .Bool(_, value) => std.json.encode(value),
+            })
+        }
+        data.push("}")
+        Host.log(code, std.bytes.of_str(message), std.bytes.of_str(data))
+    }
 }

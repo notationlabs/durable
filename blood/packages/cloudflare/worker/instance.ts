@@ -15,7 +15,7 @@ export interface TaskHost {
   isStopped(): boolean;
   isHandingOver(): boolean;
   now(): number;
-  log(level: number, message: string): void;
+  log(level: number, message: string, fields: Record<string, unknown>): void;
 }
 
 // The parts of JavaScript Promise Integration that TypeScript has no types for.
@@ -67,8 +67,8 @@ export class Instance {
         durable_is_stopped: () => Number(this.#host!.isStopped()),
         durable_is_handing_over: () => Number(this.#host!.isHandingOver()),
         durable_now: () => BigInt(Math.floor(this.#host!.now())),
-        durable_log: (level: number, pointer: number, size: number) => {
-          this.#host!.log(level, this.#text(pointer, size));
+        durable_log: (level: number, pointer: number, size: number, fields: number, length: number) => {
+          this.#host!.log(level, this.#text(pointer, size), JSON.parse(this.#text(fields, length)));
         },
       } as WebAssembly.ModuleImports,
     });

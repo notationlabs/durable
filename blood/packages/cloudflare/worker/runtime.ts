@@ -148,9 +148,9 @@ export class Runtime {
       isStopped: () => signal.aborted || this.#hasCrashed,
       isHandingOver: () => deadline !== undefined && clock() >= deadline,
       now: clock,
-      log: (level, message) => {
-        const write = level === 0 ? logger.info : level === 1 ? logger.warn : logger.error;
-        write.call(logger, { executionId: lease.executionId }, message);
+      log: (level, message, fields) => {
+        const write = [logger.debug, logger.info, logger.warn, logger.error][level]!;
+        write.call(logger, { ...fields, executionId: lease.executionId }, message);
       },
     };
   }

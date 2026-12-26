@@ -144,6 +144,14 @@ export async function run(only) {
     await new Promise((resolve) => setTimeout(resolve, 5_200));
     assert.deepEqual(await (await mf.dispatchFetch(`http://probe/TO_OBJECT/records/${id}`)).json(), []);
   };
+  tests["structured logs retain their level, fields and execution ID"] = async () => {
+    assert.deepEqual(JSON.parse(await result("INSIDE", "logs", undefined)), [
+      ["debug", "trace", { name: 'A "B" 😀', delta: -2 }, true],
+      ["info", "sent", { items: 3, seconds: 1.5 }, true],
+      ["warn", "again", { repeated: true }, true],
+      ["error", "failed", {}, true],
+    ]);
+  };
   tests["fetch passes text, headers and the status"] = async () => {
     assert.equal(await result("TO_SERVICE", "fetches", { url: "http://pages.test/" }), "201 true test naïve 😀");
     assert.deepEqual(pages, ["POST Ada é 😀"]);
