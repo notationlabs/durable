@@ -17,6 +17,8 @@ The file layer raises `durable.Infrastructure` if opening or preparing the datab
 
 Open a file layer outside the worker loop. Each transaction uses that connection exclusively. When several writers are ready, the layer can save their changes in the same SQLite commit. All successful writers wait for that commit. A lone writer commits immediately.
 
+A later writer in the same group sees earlier writes. All these writes are still provisional. Other connections and ordinary readers see them only after the commit succeeds. If it fails, every writer awaiting that commit gets an error. A writer waiting for a file lock also holds up reads on its own connection.
+
 | Transaction | Behavior |
 | :--- | :--- |
 | Immediate | Takes the write lock before reading. Can share a commit with other queued immediate writers. |
@@ -27,4 +29,4 @@ Use the database with WAL and `synchronous = FULL`. The file layer configures bo
 
 ## Storage interface
 
-A custom connection implements `run`, `exec_script`, `begin`, `commit` and `rollback`. Use the transaction ID returned by `begin` for all operations in that transaction. A stale ID fails. A reader must never observe another task's uncommitted changes. For the complete contract see [Custom Runtimes](../authoring/runtimes.md).
+A custom connection implements `run`, `exec_script`, `begin`, `commit` and `rollback`. Use the transaction ID returned by `begin` for all operations in that transaction. A stale ID fails. Leave transaction control to these methods. The adapter uses the savepoint name `_gc` internally. Do not act on a transaction’s results until its commit succeeds. See [Custom Runtimes](../authoring/runtimes.md) for the storage contract.
