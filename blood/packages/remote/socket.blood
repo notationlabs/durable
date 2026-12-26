@@ -196,7 +196,7 @@ priv fn observe(mut s: Session, options: Options) -> bool needs { Network } {
     }
     let event = s.socket.items[0].next_event(until(1)) catch {
         http.WsConnError.Transport(http.FetchError.Timeout {}) => return true,
-        _ => return false,
+        http.WsConnError.Protocol(_) | http.WsConnError.Transport(_) => return false,
     }
     match event {
         .Some(.Message(.Text(text))) => {

@@ -224,11 +224,18 @@ test "a manual dispatcher claims free slots and wakes a local wait after acknowl
     }
 }
 
-priv layer Leases.Signalled(move checked: std.sync.Shared<std.sync.Atomic<bool>>, move change: std.sync.Shared<std.sync.Atomic<u64>>): Leases needs { Leases } {
+priv fn close_signal(move signal: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.release_with(move signal, std.sync.WaitFlag.close)
+}
+
+priv layer Leases.Signalled(move checked: std.sync.Shared<std.sync.WaitFlag>, move change: std.sync.Shared<std.sync.Atomic<u64>>): Leases needs { Leases } {
+    let ready: std.sync.Shared<std.sync.WaitFlag> = move checked
+    defer close_signal(move ready)
+
     fn wake_count() -> Option<u64> { .Some(change.with { n => n.load(std.sync.Ordering.SeqCst) }) }
     fn claim_due(request: ClaimRequest) -> Claimed fails { Infrastructure } {
         let result = Leases.claim_due(request)?
-        checked.with { x => x.store(true, std.sync.Ordering.SeqCst) }
+        ready.with { flag => flag.notify_all() }
         result
     }
     ..
@@ -239,8 +246,8 @@ test "a wake and a stop both interrupt a long dispatcher poll" {
     defer Dispatcher.close(move d)
     let script = std.sync.Shared.new_mutex<Script>(Script {})
     defer std.sync.Shared.release_mutex(move script)
-    let checked = std.sync.Shared.new_atomic(false)
-    defer std.sync.Shared.release_atomic(move checked)
+    let checked = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer close_signal(move checked)
     let change = std.sync.Shared.new_atomic(0u64)
     defer std.sync.Shared.release_atomic(move change)
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Shutdown.Never, durable_sqlite.Memory, Client, Leases.Signalled(checked.share(), change.share()) } {
@@ -251,10 +258,7 @@ test "a wake and a stop both interrupt a long dispatcher poll" {
                 d.stop()
                 assert (std.tasks.Task.join_ok(move worker)).is_ok()
             }
-            while !checked.with({ x => x.load(std.sync.Ordering.SeqCst) }) {
-                assert std.sys.Clock.now() - start < 2_000_000_000
-                std.tasks.sleep(std.time.millis(1))?
-            }
+            assert checked.with({ flag => flag.wait_timeout(2_000_000_000) })
             trigger_all(["wake"])?
             change.with { n => n.store(1, std.sync.Ordering.SeqCst) }
             let done = wait("wake", .Some(2_000))? ?? fail Infrastructure { message: "missing execution" }
