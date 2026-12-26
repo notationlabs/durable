@@ -68,15 +68,11 @@ priv fn line_of(level: std.log.Level, msg: str, fields: [std.log.Field]) -> str 
 /// Provide it outside `durable.work`, so that the signals are held before a thread starts.
 /// While it is provided, nothing but `is_requested` reacts to the first signal.
 pub layer Signals: durable.Shutdown needs { std.sys.Process } fails { durable.Infrastructure } {
-    let requested: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
     let watcher: std.sync.Mutex<Option<std.sys.SignalWatcher>> = hold_signals()?
     defer let_signals_go(move watcher)
 
     fn is_requested() -> bool {
-        if !requested.load(std.sync.Ordering.SeqCst) && has_signal(watcher) {
-            requested.store(true, std.sync.Ordering.SeqCst)
-        }
-        requested.load(std.sync.Ordering.SeqCst)
+        provide { std.sys.Signals.Live } { has_signal(watcher) }
     }
     fn give_up() { std.sys.Process.exit(1) }
 }
@@ -90,17 +86,14 @@ priv fn hold_signals() -> std.sync.Mutex<Option<std.sys.SignalWatcher>> needs { 
     }
 }
 
-/// Whether a signal has arrived. After the first one, the next signal has its usual
-/// effect again.
-priv fn has_signal(watcher: std.sync.Mutex<Option<std.sys.SignalWatcher>>) -> bool needs { std.sys.Process } {
-    provide { std.sys.Signals.Live } {
-        watcher.with { mut held =>
-            let has_arrived = if held is .Some(w) { (std.sys.Signals.try_recv(w) ?? .None).is_some() } else { false }
-            if has_arrived {
-                close_watcher(std.mem.take(mut held))
-            }
-            has_arrived
+/// Taking the watcher and closing it both remembers the request for all
+/// threads and restores the usual action of the next signal.
+fn has_signal(watcher: std.sync.Mutex<Option<std.sys.SignalWatcher>>) -> bool needs { std.sys.Signals } {
+    watcher.with { mut held =>
+        if held is .Some(w) && (std.sys.Signals.try_recv(w) ?? .None).is_some() {
+            close_watcher(std.mem.take(mut held))
         }
+        held.is_none()
     }
 }
 
