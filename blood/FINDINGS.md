@@ -1,77 +1,128 @@
-# Findings
+# Release findings
 
-Durable for Blood covers every area of the documented TypeScript API, with the gaps in [PARITY.md](PARITY.md). A workflow can be rewritten from TypeScript to Blood, and deployed while its executions run. [PLAN.md](PLAN.md) has the design and the details. This page has the results, and what needs a decision.
+A TypeScript worker and a Blood worker can take turns on a running execution. Keep the SQLite file or runtime object and the execution ID. The workflow ID and version, explicit step keys, value shapes, failure names, store identities, effect IDs and child requests must agree.
 
-## A workflow can change its language while it runs
+**Check the keys before a cutover.** A step with a new key cannot reuse the old result. Let executions that depend on generated TypeScript keys finish on their original code. See [Moving from TypeScript](docs/core/moving-from-typescript.md) and the [API comparison](PARITY.md).
 
-Both languages use the same tables, step keys, records and errors. The tests run the same workflow in TypeScript, in Blood, and in both with a switch at each delivery. Then they compare the rows, the results and the calls.
+The [release order](#release-order) matters. The docs need the framework update before this branch can merge. Live Cloudflare deployment remains untested.
 
-| Test | Runs compared | Different |
-| :--- | :--- | :--- |
-| Steps, retries, branches, deploys, cancellation | 1,964 | 0 |
-| Stores, effects, children, retention | 1,905 | 0 |
-| The same two tests with Blood in the runtime of Cloudflare Workers | 3,866 | 0 |
+## Verification
 
-The tests ignore `lease_duration`, the `stack` of an error, and the wording after "is not a durable value:". They round up fractions of a millisecond from TypeScript. `blood test` has 429 tests, and all of them pass.
+The [release checks](README.md#check-a-release-locally) used Blood 0.0.23, Node 24.22.1 and Bun 1.3.14 in the Linux container. The order example installs the published TypeScript runtime `0.12.0`. Other comparisons use the runtime built from the same checkout as Blood. The temporary Cloudflare container ran x86-64 Linux. Worker tests used local `workerd` inside that container.
 
-These cases are different, or can't move:
+| Check | Result |
+|---|---|
+| Compiler, lint and Blood tests | All 469 tests passed, with no skips or refusals. The compiler check passed. Lint returned 98 suggestions and no warnings or errors. |
+| Documentation | 60 pages and 200 code blocks passed, including compiler errors and quickstart output. |
+| Git consumer | All eight Blood packages resolved outside the workspace. The quickstart ran and the native worker with remote storage built without the SQLite adapter. |
+| Cutover from v0.12.0 and back | Each direction completed two orders with the original reservations intact. |
+| Native workflows, retries, branches, upgrades, cancellation | 1,981 runs compared, no differences. |
+| Native stores, effects, children and retention | 1,885 runs compared, no differences. A separate pair of workers ran 100 parents and 100 children, leaving no waiters. |
+| HTTP | 17 checks with the TypeScript client and 22 with the Blood client passed, including 100 simultaneous waits. Both servers agreed on 139 request cases and a cancellation during an open `/events` request. |
+| WebAssembly workflows on Durable Objects | 3,863 delivery combinations in 285 scenarios, no differences. Seven checks passed for each of the four dispatch destinations. |
+| Native worker and runtime object | Blood completed a TypeScript execution and TypeScript completed a Blood execution on the same object. Each kept the original step result. A connection dropped after the object committed admission and before it replied. The retry returned the original admission. |
+| Signup Worker | Type check, Wasm build, admission, wait, repeated admission and poll passed. |
+| SQLite process deaths | Across 11 rounds, 23 writers were killed. All 34,892 acknowledged writes survived, with no gaps in the surviving writers’ sequences. Every integrity check passed. |
+| Worker shutdown and process isolation | After six worker deaths all four orders completed. The test recorded 20 correct packing labels from 22 calls. Graceful shutdown, replay after a child crash, timeouts, large messages, parent disconnect and force cancellation passed. |
+| Docs framework | 324 tests and the production build passed. A separate site installed the framework from Git and type checked Durable. Chromium, Firefox and WebKit passed with a fixed header and with the dock. All 1,147 public links and 1,284 links with internals enabled resolved. |
 
-- **A race after a dead worker.** The delay of a race can be over before another branch begins its next step. TypeScript still runs that step, and Blood doesn't.
-- **A forced cancellation during a delivery.** TypeScript can still start a child for the parent that has ended. Blood refuses.
-- **Values.** A `BigInt` has 64 bits. Text with half of a surrogate pair, and JSON with more than 128 levels, can't be read.
-- **A union of objects**, such as `{ type: "paid", chargeId }`, needs a struct with optional fields in Blood.
-- **`None` is stored as `null`**, and TypeScript stores a missing value as `undefined`.
+The docs checks covered all 58 pairs of pages, including 13 internal pages in each language. The browser runs used widths of 320, 390, 800 and 1,280 pixels. They checked switching after a scroll, keyboard navigation, reloading, going back and following guides with different filenames.
 
-## What Blood adds
+### TypeScript checks
 
-- `durable.check` runs a workflow through each result that its calls can have, with a worker that dies, a cancellation and a deploy in between. It found a message that gets lost in an example of the TypeScript docs.
-- The compiler lists what a workflow needs and how it can fail. A workflow can't use the clock or the network directly.
+The Node and Bun checks ran on macOS. All 65 test files passed in each run. The table separates passed and skipped tests.
 
-## Cloudflare
+| Suite | Passed | Skipped |
+|---|---:|---:|
+| Node | 3,295 | 38 |
+| Bun, direct | 3,295 | 38 |
+| Bun, isolated | 3,292 | 41 |
+| Installed conformance package | 277 | 6 |
+| Cloudflare, five suites on Linux | 823 | 14 |
 
-Blood workflows run in a Worker as WebAssembly, and the `DispatcherObject` of TypeScript stays as it is. This is only tested on a local computer, in `workerd`. Memory, CPU limits and JSPI in a deployed Worker are untested. A native Blood program can't keep its state on Cloudflare yet. A probe shows that it's practical.
+### What the comparisons check
+
+The workflow probes compare all-TypeScript runs with all-Blood runs and with changes of language between deliveries. They check activity calls, outcomes and saved records. They include an interrupted race, a deadline on every delivery, cancellation, interrupted store updates, effects, child workflows and pruning. The native checks also run SQLite’s integrity check.
+
+The native workflow comparison allows different error stacks and diagnostic text following `is not a durable value`. It rounds fractional times up to whole milliseconds. The state probe renames generated IDs by order of appearance, allows parallel calls to arrive in either order and omits `read_paths`. Blood subscribes to the whole store. A separate handoff test checks that a Blood update wakes a TypeScript waiter only when its selected paths change.
+
+## SQLite and group commit
+
+The [SQLite adapter](docs/internals/sqlite-storage.md) groups immediate transactions waiting on the same connection. A writer can pass its open transaction to the next writer. Each later writer uses a savepoint. All successful writers wait for the outer `COMMIT` before reporting success. The group ends at 64 writers, when there are no queued writers to join it, or when a writer rolls back. Readers can wait for that connection, including while SQLite waits for a write lock in another process.
+
+Review of the speed changes exposed several failure cases.
+
+- A failed savepoint release could persist a rejected write. The adapter now fails the group and rolls back. Failure to roll back a savepoint also fails the group.
+- A constraint can make SQLite roll back a whole transaction. The adapter retires the transaction ID immediately, so a caller cannot accidentally continue in autocommit mode. A delayed rollback cannot take another writer’s transaction.
+- SQLite triggers can ignore a change without reporting an error. Required writes check the affected row count. An insert that can legitimately conflict must find the stored row before treating it as a repeat. This protects claims, acknowledgements, step records, store receipts, child starts and effect outcomes.
+- Opening an older file checks column names and repairs missing indexes. A cached statement reads column metadata after SQLite can recompile it. A native claim replaces the previous dispatch slot and stores its duration within the integer range TypeScript can read exactly.
+
+**The recovery tests simulate process death.** With `GROUP_THREADS=4`, four processes share a database. Each starts four writers for the first eight rounds and one for the last three. The crash probes check acknowledged values, writer identities and sequence numbers after abrupt process exits. They do not simulate a power cut or a failed drive. The file uses WAL and `synchronous = FULL`. Open it only from trusted processes. Blood checks the file on open. Repeating a full check after every peer commit would make write costs grow with the database.
 
 ## Speed
 
-On a RAM disk, Blood runs about as fast as TypeScript, except for `Step.graph` and for starting executions. On a real disk it ran 807 executions of one step per second, and TypeScript 2,153. Most of that difference is the flush of a commit on macOS, where the SQLite of Blood uses a safer and slower call. Fewer commits would help most. Replay is about six times faster than in TypeScript. See [Speed](PLAN.md#speed).
+The largest gains came from sharing a commit across writers, running dependency graphs and replaying a history. A step that writes alone still pays for a disk flush.
 
-## Risks
+These are medians of five paired runs on a four-CPU x86-64 Linux container with a Btrfs volume. The [benchmark](docs/internals/benchmarks.md) alternated Blood 0.0.23 in release mode with Bun 1.3.14 and SQLite 3.53.0. Both adapters requested `synchronous = FULL`. The activities do almost no work. A ratio above 1 means Blood ran faster.
 
-- Blood is pre-alpha, and its TLS and cryptography are unaudited.
-- A trap or an endless loop in a workflow affects the whole native program, because there are no worker processes.
-- While another process writes, a step that waits to be saved blocks the reads of its program.
-- A program that provides `durable_host.Serving` and never serves ignores SIGTERM.
+### Throughput with 5,000 earlier executions
 
-## Decisions for the maintainer
+| Workload | Unit | Blood | TypeScript | Relative speed |
+|---|---|---:|---:|---:|
+| One row per commit | µs | 430.0 | 351.4 | 0.82× |
+| 100 steps in sequence | steps/s | 2,031.1 | 1,980.6 | 1.03× |
+| One trigger at a time | triggers/s | 1,772.1 | 1,984.5 | 0.89× |
+| One step, 10 executions at a time | executions/s | 1,463.3 | 581.1 | 2.52× |
+| One step, 4 executions at a time | executions/s | 841.9 | 484.4 | 1.74× |
+| 10 triggers at a time | triggers/s | 8,988.5 | 1,963.8 | 4.58× |
+| Three steps, 10 executions at a time | executions/s | 1,144.0 | 390.8 | 2.93× |
+| One store update at a time | updates/s | 1,585.7 | 910.7 | 1.74× |
+| Store updates, 10 executions at a time | updates/s | 4,429.8 | 817.2 | 5.42× |
+| One effect at a time | effects/s | 904.7 | 652.1 | 1.39× |
+| Effects, 10 executions at a time | effects/s | 3,374.9 | 680.0 | 4.96× |
 
-1. **Steps that can fail.** `durable.Step.try_run("key", CrmFailure.raise) { .. }` names the type of the failure, because a generic function can't find it out.
-2. **Cancellation.** A workflow lists `durable.WorkflowCancelled` in `fails`, and can catch it to clean up.
-3. **Checking the SQLite file.** It is checked once, when it opens. A check after each commit of another connection is safer, and slower as the file grows.
-4. **Hashed step keys.** `main` at v0.12.0 still makes a key for a step without one. Blood always needs a key, so a TypeScript workflow without keys can't move.
+Starting with a new file, the relative rates at 10 executions at a time were 2.64× for one step, 3.03× for three steps, 5.19× for store updates and 5.32× for effects.
 
-## Before `blood` is merged into `main`
+### Long histories and graphs
 
-`docs/site.ts` uses `languages`, an option that the published docs framework doesn't have. Release the branch `language-switch` of the docs framework first.
+| Workload | Unit | Blood | TypeScript | Relative speed |
+|---|---|---:|---:|---:|
+| Write 2,000 steps | steps/s | 1,942.6 | 2,043.1 | 0.95× |
+| Replay 2,000 steps | ms | 6.1 | 30.9 | 5.07× |
+| Write 10,000 steps | steps/s | 1,951.7 | 1,890.7 | 1.03× |
+| Replay 10,000 steps | ms | 29.0 | 126.0 | 4.34× |
+| 800 nodes in 40 chains | nodes/s | 18,634.4 | 2,198.8 | 8.47× |
+| 800 nodes in chains of five | nodes/s | 16,848.3 | 2,019.1 | 8.34× |
+| 3,200 nodes in 40 chains | nodes/s | 21,984.1 | 2,171.1 | 10.13× |
+| 3,200 nodes in chains of five | nodes/s | 15,583.1 | 2,168.8 | 7.19× |
+| 8,000 nodes in 40 chains | nodes/s | 20,463.3 | 1,955.2 | 10.47× |
+| 8,000 nodes in chains of five | nodes/s | 10,404.4 | 2,067.7 | 5.03× |
 
-## Seen in TypeScript, and not changed
+Use the default sizes for the first run. For the second, append `--long=10000 --nodes=2000 long graph` to the command in the benchmark guide.
 
-In the code:
+### Filesystem limits
 
-- `SqliteExecution.start` doesn't check the lease of the parent, so a parent that was cancelled by force can still start a detached child, which runs. Seen in a test.
-- `packages/sdk/src/client.ts` doesn't export `ExecutionPrunedError`, which the HTTP SDK throws.
-- If a deadline has already passed whenever a delivery begins, an execution with two waits in branches never ends. This needs a worker that hands over after each step. Blood does the same.
-- `/events` sends a `WorkflowCancelledError` with the stack of the server. From reading.
-- `Runtime.heap` returns an empty history for a pruned execution, so a very late delivery could repeat calls. From reading.
+The Mac gave a different result. In a single run under load with 5,000 prior executions, a one-row transaction took 601.4 µs in Blood and 59.1 µs in TypeScript. The SQLite implementations use different flush calls on macOS. In that run Blood reached 25% of TypeScript throughput for sequential steps, 42% for sequential store updates and 15% for sequential effects. At ten concurrent executions, the three-step workload reached 80%. Measure on the target disk before sizing a worker pool.
 
-In the docs:
+## Workflow and delivery constraints
 
-- The last example of `core/waiting-on-state.md` can close a conversation with an unread message. The checker found this in the Blood version.
-- The example in `core/cancellation.md` only catches a cancellation around the wait, so seats can stay reserved. From reading.
-- The sample in `authoring/store-client.md` removes waiters without waking them.
-- `reference/http.md` and `internals/http-wire.md` leave out `clear-divergence`, which is a write.
-- The build of the site warns about 13 wrong heading anchors.
+- Every Blood step takes a key from the author. The [checker](docs/core/testing.md) can run a workflow against sample activity results, cancellations, crashes and changes of code. Its coverage depends on the supplied examples and exploration limits.
+- `try_run` takes the failure’s `raise` function so Blood can infer the type. A workflow lists `WorkflowCancelled` in `fails` and can catch it for cleanup. Propagate `Stopped` to the runner.
+- A provider can complete an operation just before a worker dies without saving its result. Use the same idempotency key on retry. An effect can keep the provider’s answer after its delivery loses the right to save a step.
+- Isolate workflows prone to traps in a separate process with `durable_host.Processes`. A native trap or endless loop can otherwise take down or block the host. Set the expired delivery limit for repeated crashes. Process isolation provides no security sandbox.
+- `Option<T>` maps `.None` to null. Use `durable.Optional<T>` to preserve omission, undefined and null separately. Use `durable.Optional<f64>` or `durable.Optional<f32>` for nullable numbers. A non-finite number in Blood’s built-in `Option` becomes null. Use `durable.BigInt` for a JavaScript bigint. Blood strings require valid Unicode. The encoder accepts up to 120 levels of nested lists and objects. The reader accepts up to 128. For arbitrary JSON with application-defined keys, use [the plain JSON codec](docs/reference/durable.md#values).
 
-## Running the tests
+## TypeScript changes
 
-- `BLOOD_JOBS=4 nice -n 10 blood test` limits the test processes. Without `BLOOD_JOBS`, Blood starts one for each core.
-- `probes/interop/interop.ts` and `state.ts` compare the languages on the same file, `probes/http/interop.ts` over HTTP, and `npm test` in `probes/cloudflare` in `workerd`. Each file says how to run it.
+The two runtimes check the delivery lease before replay, child creation and workflow store writes. These checks prevent a late delivery from treating a pruned history as new, creating a detached child after force cancellation or updating a store from a revoked claim. Custom runtime authors should apply the same checks inside their transactions. The [changeset](../.changeset/guard-active-deliveries.md) describes the public changes.
+
+An elapsed handover deadline no longer prevents a sibling branch from registering its wait. The HTTP client exports `ExecutionPrunedError` and the legacy events route omits the server’s cancellation stack. The TypeScript docs cover the last unread message, cancellation cleanup, waking store waiters and authorization for clearing divergence.
+
+## Release order
+
+1. Release `language-switch` in the docs framework. The `@notation/docs` entry in `pnpm-lock.yaml` still resolves to `be4c0f2`. Update it with `pnpm --filter @notation/durable-docs update @notation/docs` and rebuild the site before merging `blood`. Run `pnpm --filter @notation/durable-docs exec tsc --noEmit` and commit the lockfile. A rehearsal with a local mirror of `f856677` changed only the framework revision. The frozen install passed. The esbuild and Vitest peer warnings were identical with either revision.
+2. Release the matching TypeScript runtime and conformance package together. Build the WebAssembly bridge against that runtime. The published v0.12.0 runtime predates the lease checks. For remote storage, update the state Worker in place before connecting Blood. Preserve its Durable Object binding, deployment ID and credentials. The native client requires the `delivery-leases` capability. The v0.12.0 greeting lacks it.
+3. Give Blood consumers a published Git revision containing the workspace and all its packages. Use the same revision for every Durable dependency. Commit each application’s generated `package.lock`.
+4. Run a staging deployment before claiming production Cloudflare support. Deployed resource limits, JSPI and network behavior remain unverified. Blood is pre-alpha. Its TLS implementation has not been audited as part of this work.
+
+Keep a backup and rehearse the cutover on a copy. Stop the original dispatcher or give the workers disjoint workflow filters while only some workflows have moved. To go back, run the matching TypeScript code against the same state. The TypeScript code must understand any new records written after the cutover.
