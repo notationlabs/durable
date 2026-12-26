@@ -958,6 +958,8 @@ export function cloneStoreState<T>(state: T): T {
  */
 export function diffStorePaths(previous: unknown, next: unknown): StorePath[] {
   const paths: StorePath[] = [];
+  // A selector can distinguish a missing property from an own value of undefined.
+  const absent = Symbol("absent property");
 
   function visit(left: unknown, right: unknown, path: StorePath) {
     if (Object.is(left, right)) return;
@@ -982,15 +984,10 @@ export function diffStorePaths(previous: unknown, next: unknown): StorePath[] {
 
     const keys = new Set([...Object.keys(left), ...Object.keys(right)]);
     for (const key of keys) {
-      const child = [...path, arrayKeyToPathSegment(key)];
-      if (!Object.hasOwn(left, key) || !Object.hasOwn(right, key)) {
-        paths.push(child);
-        continue;
-      }
       visit(
-        (left as Record<string, unknown>)[key],
-        (right as Record<string, unknown>)[key],
-        child
+        Object.hasOwn(left, key) ? left[key] : absent,
+        Object.hasOwn(right, key) ? right[key] : absent,
+        [...path, arrayKeyToPathSegment(key)]
       );
     }
   }
