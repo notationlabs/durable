@@ -323,3 +323,48 @@ test "a statement after an automatic rollback never runs in autocommit mode" {
         assert later is .Err(.Transaction)
     }
 }
+
+test "a group becomes visible to another connection only after the outer commit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("durable-sqlite")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = std.path.join(dir.path(), "test.db")
+        let pool = open_file_pool(file, .{})?
+        defer close_pool(move pool)
+        let peer = open_file_pool(file, .{})?
+        defer close_pool(move peer)
+        let done: std.sync.Channel<Result<(), sql.Error>> = std.sync.Channel.new(1)
+        defer { let _ = std.sync.Channel.into_vec<Result<(), sql.Error>>(move done) }
+        stage_write(pool, done)?
+        let id = begin_in_pool(pool, .Immediate)?
+        let _ = run_in_pool(pool, .In(id), .Exec, "INSERT INTO t VALUES (2)", [])?
+        assert row_count(peer)? == 0
+        assert std.sync.Channel.try_recv(done) is .Err(_)
+        commit_in_pool(pool, id)?
+        assert std.sync.Channel.try_recv(done) is .Ok(.Ok(_))
+        assert row_count(peer)? == 2
+    }
+}
+
+test "a deferred constraint at the outer commit rejects every member and leaves no rows" {
+    provide { std.sys.Host } {
+        let pool = open_memory()?
+        defer close_pool(move pool)
+        script_in_pool(pool, "PRAGMA foreign_keys = ON; CREATE TABLE links(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES links(id) DEFERRABLE INITIALLY DEFERRED)")?
+        let done: std.sync.Channel<Result<(), sql.Error>> = std.sync.Channel.new(1)
+        defer { let _ = std.sync.Channel.into_vec<Result<(), sql.Error>>(move done) }
+        stage_write(pool, done)?
+        let id = begin_in_pool(pool, .Immediate)?
+        let _ = run_in_pool(pool, .In(id), .Exec, "INSERT INTO links VALUES (2, 3)", [])?
+        assert std.sync.Channel.try_recv(done) is .Err(_)
+        let failed = try commit_in_pool(pool, id)
+        assert failed.is_err()
+        let previous = std.sync.Channel.try_recv(done) ?? fail sql.Error.Internal
+        assert previous == failed
+        assert row_count(pool)? == 0
+        // This insert would collide if the failing writer had left a row.
+        let next = begin_in_pool(pool, .Immediate)?
+        let _ = run_in_pool(pool, .In(next), .Exec, "INSERT INTO links VALUES (2, NULL)", [])?
+        commit_in_pool(pool, next)?
+    }
+}
