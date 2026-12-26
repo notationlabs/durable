@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
@@ -32,8 +32,9 @@ async function interrupt(job) {
   const pid = Number(/started \w+ in pid (\d+)/.exec(line.toString())?.[1]);
   assert.ok(Number.isInteger(pid) && pid !== parent.pid, line.toString());
   if (job === "orphan") {
-    parent.kill("SIGKILL");
-    await ended;
+    assert.ok(parent.kill("SIGKILL"));
+    const [, signal] = await ended;
+    assert.equal(signal, "SIGKILL");
   } else {
     const cancel = spawnSync(program, [join(dir, "jobs.db"), "--cancel=" + job], {
       timeout: 5_000,
@@ -56,9 +57,24 @@ async function interrupt(job) {
       if (err.code === "ESRCH") return;
       throw err;
     }
+    if (job === "orphan" && process.platform === "linux") {
+      // A container's PID 1 may leave the child waiting to be reaped. Check
+      // the exit status in /proc before accepting a PID that still exists.
+      try {
+        const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+        const fields = stat.slice(stat.lastIndexOf(")") + 2).trim().split(" ");
+        if (fields[0] === "Z") {
+          // Field 3 is the state and field 52 is the wait status.
+          assert.equal(Number(fields[52 - 3]), 75 << 8, "expected durable_host.ORPHANED");
+          return;
+        }
+      } catch (err) {
+        if (err.code !== "ENOENT") throw err;
+      }
+    }
     await pause(20);
   }
-  assert.fail("orphaned worker still running");
+  assert.fail(`worker ${pid} still running after ${job}`);
 }
 
 try {
