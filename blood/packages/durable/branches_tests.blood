@@ -387,3 +387,22 @@ test "something that is there when the deadline passes still wins, but not an ef
         }
     }
 }
+
+@derive(Workflow)
+priv fn stop_in_graph(_p: ()) needs { Step, Branches, Shutdown.Control } fails { WorkflowCancelled, Stopped } {
+    Step.graph("pipeline") { g =>
+        let a = g.node("a") { => Step.run("load") { Shutdown.Control.request(); 1u64 }? }?
+        let _ = g.after("b", a) { x => Step.run("save") { x + 1 }? }?
+    }?
+}
+
+test "shutdown during a graph call hands over before the dependent node" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, History.Store(h.share()), Shutdown.Manual, Step.Live, Step.HandsOver, Branches.Live } {
+        assert text(stop_in_graph.deliver(next(h, 7, stop_in_graph.params(())))?) == "until 7"
+        assert sorted_keys(h) == "load"
+        let _ = stop_in_graph.deliver(next(h, 7, stop_in_graph.params(())))?
+        assert sorted_keys(h) == "load pipeline save"
+    }
+}
