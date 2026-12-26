@@ -2,7 +2,7 @@
 
 # Workers and dispatchers
 
-Use `durable.work` to run workflows until the program stops. Use `durable.dispatch_due` to run the work that is ready now. Both claim executions, renew [leases](../authoring/delivery-guarantees.md), run the router, and acknowledge outcomes.
+Use `durable.work` to run workflows until the program stops. Use `durable.dispatch_due` to run the work that is ready now. Both claim executions, run the router and acknowledge outcomes.
 
 ## Starting a worker
 
@@ -14,6 +14,8 @@ Use `durable.work` to run workflows until the program stops. Use `durable.dispat
 | `durable.Dispatcher.manual(options)` | Creates a dispatcher that claims work only when you call `tick`. |
 | `dispatcher.serve { worker => try serve(worker) }?` | Starts the tasks of a dispatcher you created. Call once. Run it in a sibling task if you also call `tick` or `stop`. |
 | `durable.Dispatcher.close(move dispatcher)` | Consumes the dispatcher after its tasks have finished. |
+
+A running worker renews [leases](../authoring/delivery-guarantees.md) during each delivery. `dispatch_due` can do this when the task pool has at least two carriers. On a single carrier, choose a `lease_ms` longer than the longest delivery or a second worker can take over before the first finishes.
 
 For a native SQLite worker, provide `durable_host.Serving` and `durable_sqlite.File` in `main`. Run `work` inside `durable_host.with_signals` with `durable_host.Signals(move stop)`. Inside the callback provide `durable.Worker`, your activity layers and each workflow's `.Route`. See [Running a Program](../environments/running-a-program.md).
 
