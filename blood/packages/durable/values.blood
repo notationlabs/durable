@@ -5,8 +5,9 @@ namespace durable
 // equal values have equal text.
 //
 // A value goes through `std.Json` first. The types at the end of this file stand for the
-// JavaScript values that JSON doesn't have. They mark themselves with the key `MARK`,
-// which can't be confused with a key of the app.
+// JavaScript values that JSON doesn't have. Only the intermediate JSON
+// produced by those types uses MARK. Plain JSON and records can contain
+// the same key as ordinary data.
 
 priv const MARK: str = "\u{0}durable"
 
@@ -25,44 +26,51 @@ pub fn decode_value<T: std.Json>(text: str) -> T fails { std.json.Bad } {
 /// What a step or a workflow without a result has in its record.
 pub const UNDEFINED: str = "{\"$$type\":\"undefined\"}"
 
-/// The JSON in `text`, in the form that a record has. `.None` if it isn't JSON.
-pub fn canonical(text: str) -> Option<str> { canonical_with(text, false) }
+@derive(Copy, Eq)
+priv enum Source {
+    Plain
+    Typed
+    Record
+}
+
+/// Convert plain JSON to a record. Every object key belongs to the application.
+pub fn canonical(text: str) -> Option<str> { canonical_with(text, .Plain) }
 
 /// Like `canonical`, for text that is in the form of a record already, but whose keys can
 /// have another order.
-pub fn canonical_record(text: str) -> Option<str> { canonical_with(text, true) }
+pub fn canonical_record(text: str) -> Option<str> { canonical_with(text, .Record) }
 
-priv fn canonical_with(text: str, has_tags: bool) -> Option<str> {
+priv fn canonical_with(text: str, source: Source) -> Option<str> {
     if text == "[]" || text == "{}" || text == "true" || text == "false" || text == "null" || is_safe_plain_int(text) {
         return .Some(text.clone())
     }
     let value = (try std.json.Value.parse(text)).ok() ?? return .None
     let out = ""
-    write_canonical(mut out, value, has_tags)
+    write_canonical(mut out, value, source)
     .Some(out)
 }
 
-priv fn write_canonical(mut out: str, value: std.json.Value, has_tags: bool) {
+priv fn write_canonical(mut out: str, value: std.json.Value, source: Source) {
     match value {
-        .Number(number) => out.push(if has_tags { recorded_number(number.text) } else { canonical_number(number.text) }),
+        .Number(number) => out.push(if source == .Record { recorded_number(number.text) } else { canonical_number(number.text) }),
         .List { items } => {
             out.push("[")
             for i in 0..items.len() {
                 if i > 0 { out.push(",") }
-                write_canonical(mut out, items.get(i), has_tags)
+                write_canonical(mut out, items.get(i), source)
             }
             out.push("]")
         },
         .Object { keys, values } => {
-            if !has_tags && keys.len() == 2 && keys.get(0) == MARK {
-                write_tag(mut out, values.get(0).as_str() ?? "", keys.get(1), values.get(1))
+            if source == .Typed && keys.len() == 2 && keys.get(0) == MARK
+                && write_marker(mut out, values.get(0).as_str() ?? "", keys.get(1), values.get(1)) {
                 return
             }
             let order: Vec<(str, u64)> = []
             let is_tag = false
             for i in 0..keys.len() {
-                if !has_tags && is_marker(values.get(i), "missing") { continue }
-                is_tag = is_tag || (!has_tags && keys.get(i) == "$$type")
+                if source == .Typed && is_marker(values.get(i), "missing") { continue }
+                is_tag = is_tag || (source != .Record && keys.get(i) == "$$type")
                 order.push((keys.get(i).clone(), i))
             }
             order.sort_by { a, b => compare_utf16(a.0, b.0) }
@@ -75,7 +83,7 @@ priv fn write_canonical(mut out: str, value: std.json.Value, has_tags: bool) {
                 is_first = false
                 out.push(std.json.encode(key))
                 out.push(":")
-                write_canonical(mut out, values.get(i), has_tags)
+                write_canonical(mut out, values.get(i), source)
             }
             out.push(if is_tag { "}}" } else { "}" })
         },
@@ -83,20 +91,34 @@ priv fn write_canonical(mut out: str, value: std.json.Value, has_tags: bool) {
     }
 }
 
-/// `$type` sorts before the only other key that a tag has.
-priv fn write_tag(mut out: str, tag: str, key: str, value: std.json.Value) {
-    if tag == "undefined" || tag == "missing" {
-        out.push(UNDEFINED)
-        return
+/// A marker must have both the name and the payload written by its type.
+/// Never splice unchecked text into a surrounding record.
+priv fn write_marker(mut out: str, tag: str, key: str, value: std.json.Value) -> bool {
+    let valid = match tag {
+        "undefined" | "missing" => {
+            if key != "value" || !(value is .Null) { return false }
+            out.push(UNDEFINED)
+            return true
+        },
+        "error" => {
+            if key != "text" { return false }
+            let text = value.as_str() ?? return false
+            let record = std.json.Value.parse(text) ?? return false
+            out.push(record.encode())
+            return true
+        },
+        "bigint" => key == "value" && is_decimal_integer(value.as_str() ?? ""),
+        "date" => key == "value" && date_ms(value.as_str() ?? "").is_some(),
+        "map" => key == "entries" && value.is_array(),
+        "set" => key == "values" && value.is_array(),
+        "invalid" => key == "value" && value.is_array(),
+        _ => false,
     }
-    if tag == "error" {
-        // It is the text of the error already.
-        out.push(value.as_str() ?? "null")
-        return
-    }
+    if !valid { return false }
     out.push("{\"$$type\":${std.json.encode(tag)},${std.json.encode(key)}:")
-    write_canonical(mut out, value, false)
+    write_canonical(mut out, value, .Typed)
     out.push("}")
+    true
 }
 
 /// The order of the UTF-16 code units, in which JavaScript sorts keys. It differs from
