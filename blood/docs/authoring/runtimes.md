@@ -10,15 +10,15 @@ Use `durable_sqlite.File` for processes that share a file on the same machine, a
 
 | Service | Responsibility | Layer |
 | :--- | :--- | :--- |
-| `durable.Executions` | Admission, reads, lists and cancellation requests | `durable.Stored` |
-| `durable.Leases` | Claims, renewals, releases and outcomes under [leases]{term} | `durable.Stored` |
-| `durable.Heap` | Step records, written under a lease | `durable.Stored` |
+| [`durable.Executions`](./execution-client.md) | Admission, reads, lists and cancellation requests | `durable.Stored` |
+| [`durable.Leases`](./execution-client.md) | Claims, renewals, releases and outcomes under [leases]{term} | `durable.Stored` |
+| [`durable.Heap`](./heap-client.md) | Step records, written under a lease | `durable.Stored` |
 | `durable.Pruning` | [Retention](../core/retention.md) | `durable.Stored` |
-| `durable.Children` | Starts of children, and joins | `durable.Children.Stored` |
-| `durable.StoreSteps` | Stores in a workflow | `durable.StoreSteps.Stored` |
-| `durable.Stores` | Stores outside a workflow | `durable.Stores.Stored` |
-| `durable.EffectSteps` | External effects in a workflow | `durable.EffectSteps.Stored` |
-| `durable.Effects` | The records of external effects, outside a workflow | `durable.Effects.Stored` |
+| [`durable.Children`](./join-client.md) | Starts of children, and joins | `durable.Children.Stored` |
+| [`durable.StoreSteps`](./store-client.md) | Stores in a workflow | `durable.StoreSteps.Stored` |
+| [`durable.Stores`](./store-client.md) | Stores outside a workflow | `durable.Stores.Stored` |
+| [`durable.EffectSteps`](./effect-client.md) | External effects in a workflow | `durable.EffectSteps.Stored` |
+| [`durable.Effects`](./effect-client.md) | The records of external effects, outside a workflow | `durable.Effects.Stored` |
 | `durable.Clock` | The time in milliseconds | `durable.Clock.System` |
 
 The bundles `durable.Worker` and `durable.Client` contain these layers. The doc comments of each service describe its operations, and `blood show --docs durable.Leases` prints them.
@@ -55,11 +55,11 @@ Several operations require a companion write. If the primary write commits and a
 
 | Triggering write | Required companion write |
 | :--- | :--- |
-| Store mutation | Request a wake on every waiting execution |
+| Store mutation | Request a wake on each execution watching a changed path |
 | Effect settles or fails | Request a wake on every waiting execution |
 | Execution reaches terminal status | Request a wake on every joining execution |
 | A step is recorded as finished | Delete the store, effect, and join waiters of the step |
-| Execution is cancelled | Propagate to [non-detached children]{term="detached child"}; force-cancel also deletes waiters and wakes joiners |
+| Execution is cancelled | Propagate to [non-detached children]{term="detached child"}. Force-cancel also deletes waiters and wakes joiners |
 
 Registering a waiter has the same rule. Read the store, the effect or the target execution in the transaction that saves the waiter, so that a change cannot come between them.
 
