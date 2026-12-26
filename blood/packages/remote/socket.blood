@@ -54,6 +54,7 @@ priv linear struct Session {
     object_ms: u64 = 0
     local_ns: u64 = 0
     generation: u64 = 0
+    last_reply_ns: u64 = 0
     confirm: Vec<str> = []
     stopped: Option<str> = .None
 }
@@ -72,7 +73,15 @@ pub layer Connect(options: Options): Connection needs { Network } fails { durabl
     fn now() -> u64 {
         state.with { mut s => s.object_ms + (std.sys.Clock.now() - s.local_ns) / 1_000_000 }
     }
-    fn generation() -> u64 { state.with { mut s => s.generation } }
+    fn generation() -> u64 {
+        state.with { mut s =>
+            if s.stopped.is_none() && !s.socket.is_empty_linear() && !observe(mut s, options) {
+                disconnect(mut s)
+                s.generation += 1
+            }
+            s.generation
+        }
+    }
     fn ping() fails { durable.Infrastructure } {
         let _ = state.with { mut s => exchange(mut s, options, .None)? }
     }
@@ -138,6 +147,7 @@ priv fn connect(mut s: Session, options: Options) needs { Network } fails { dura
     }
     s.object_ms = first.now ?? fail problem("missing object time")
     s.local_ns = std.sys.Clock.now()
+    s.last_reply_ns = s.local_ns
     s.socket.push_linear(move socket)
     s.generation += 1
 }
@@ -170,6 +180,36 @@ priv fn attempt(mut s: Session, text: str, id: Option<str>, deadline: u64) -> Re
     }
 }
 
+priv fn disconnect(mut s: Session) needs { Network } {
+    for old in move std.mem.replace(mut s.socket, Vec.new_linear()) {
+        http.WsConn.abort(move old)
+    }
+}
+
+// No call is outstanding while the dispatcher checks for wakes. Keep the
+// read short so another task can use the socket to renew a lease.
+priv fn observe(mut s: Session, options: Options) -> bool needs { Network } {
+    if std.sys.Clock.now() - s.last_reply_ns >= durable.nanos_of(options.heartbeat_ms) {
+        if (try attempt(mut s, "ping", .None, until(options.heartbeat_ms))).is_err() { return false }
+        s.last_reply_ns = std.sys.Clock.now()
+        return true
+    }
+    let event = s.socket.items[0].next_event(until(1)) catch {
+        http.WsConnError.Transport(http.FetchError.Timeout {}) => return true,
+        _ => return false,
+    }
+    match event {
+        .Some(.Message(.Text(text))) => {
+            let message = std.json.decode<Message>(text) ?? return false
+            if message.type != "wake" { return false }
+            s.generation += 1
+            true
+        },
+        .Some(.Closed(_)) | .None => false,
+        _ => true,
+    }
+}
+
 priv fn exchange(mut s: Session, options: Options, call: Option<Call>) -> Reply needs { Network } fails { durable.Infrastructure } {
     if s.stopped is .Some(reason) { fail problem(reason) }
     let id: Option<str> = .None
@@ -185,18 +225,19 @@ priv fn exchange(mut s: Session, options: Options, call: Option<Call>) -> Reply 
         if !s.socket.is_empty_linear() {
             let result = try attempt(mut s, text, id, until(options.heartbeat_ms))
             if result is .Ok(reply) {
+                s.last_reply_ns = std.sys.Clock.now()
                 if id is .Some(done) { s.confirm = [done.clone()] }
                 return reply.clone()
             }
-            for old in move std.mem.replace(mut s.socket, Vec.new_linear()) {
-                http.WsConn.close(move old, http.WsClose.normal(), 0)
-            }
+            disconnect(mut s)
         }
         if std.sys.Clock.now() >= stop {
             s.stopped = .Some("runtime reconnect timeout")
             fail problem("runtime reconnect timeout")
         }
-        std.sys.Clock.sleep(std.time.nanos(std.num.min(durable.nanos_of(pause), std.u64.saturating_sub(stop, std.sys.Clock.now()))))
+        let random = std.sys.Random.bytes(1) ?? fail problem("cannot randomize reconnect delay")
+        let wait_ms = pause / 2 + pause * random[0].to_u64() / 510
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(durable.nanos_of(wait_ms), std.u64.saturating_sub(stop, std.sys.Clock.now()))))
         pause = std.num.min(10_000, pause * 2)
         if std.sys.Clock.now() < stop {
             if (try connect(mut s, options)).is_err() && s.stopped is .Some(reason) { fail problem(reason) }

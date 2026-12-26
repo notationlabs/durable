@@ -46,12 +46,23 @@ pub fn main() -> u8 {
             } catch { durable.Infrastructure { .. } => true }
             assert refused
             provide {
-                durable_remote.Connect(config), durable_remote.Client,
+                durable_remote.Connect(config.clone()), durable_remote.Client,
                 durable.Step.Live, durable_remote.Steps(30_000),
                 durable.Router.Empty, label.Route, fulfil.Route, handoff.Route,
             } {
                 exercise()?
                 run_workflows()?
+                let observed = durable.Leases.wake_count()
+                provide { durable_remote.Connect(config), durable_remote.Runtime } {
+                    let _ = durable.Executions.trigger(label.trigger("wake").once("wake"))?
+                }
+                let start = std.sys.Clock.now()
+                while observed == durable.Leases.wake_count() {
+                    assert std.sys.Clock.now() - start < 2_000_000_000
+                    std.sys.Clock.sleep(std.time.millis(5))
+                }
+                assert durable.dispatch_due(.{})? == 1
+                std.sys.Stdio.eprintln("ok pushed wake from another connection")
             }
             0
         } catch {

@@ -188,7 +188,7 @@ test "the largest options don't end the process" {
     }
 }
 
-priv fn run_manual(d: Dispatcher, script: std.sync.Shared<std.sync.Mutex<Script>>) needs { std.tasks.Tasks, Leases, Heap, Pruning, Shutdown, std.Log, std.sys.Clock } fails { Infrastructure } {
+priv fn run_script(d: Dispatcher, script: std.sync.Shared<std.sync.Mutex<Script>>) needs { std.tasks.Tasks, Leases, Heap, Pruning, Shutdown, std.Log, std.sys.Clock } fails { Infrastructure } {
     provide { Router.Scripted(script) } { d.run()? }
 }
 
@@ -203,7 +203,7 @@ test "a manual dispatcher claims free slots and wakes a local wait after acknowl
         assert d.tick()? == 1
         assert d.active_deliveries() == 1 && d.tick()? == 0
         scope {
-            let worker = fork { try d.serve { slot => try run_manual(slot, script) } }
+            let worker = fork { try d.serve { slot => try run_script(slot, script) } }
             defer {
                 d.stop()
                 assert (std.tasks.Task.join_ok(move worker)).is_ok()
@@ -221,5 +221,45 @@ test "a manual dispatcher claims free slots and wakes a local wait after acknowl
         }
         assert delivered(script) == ["slow", "z"]
         assert Executions.generation() == .Some(2)
+    }
+}
+
+priv layer Leases.Signalled(move checked: std.sync.Shared<std.sync.Atomic<bool>>, move change: std.sync.Shared<std.sync.Atomic<u64>>): Leases needs { Leases } {
+    fn wake_count() -> Option<u64> { .Some(change.with { n => n.load(std.sync.Ordering.SeqCst) }) }
+    fn claim_due(request: ClaimRequest) -> Claimed fails { Infrastructure } {
+        let result = Leases.claim_due(request)?
+        checked.with { x => x.store(true, std.sync.Ordering.SeqCst) }
+        result
+    }
+    ..
+}
+
+test "a wake and a stop both interrupt a long dispatcher poll" {
+    let d = Dispatcher.new(.{ concurrency: 1, poll_ms: 10_000 })
+    defer Dispatcher.close(move d)
+    let script = std.sync.Shared.new_mutex<Script>(Script {})
+    defer std.sync.Shared.release_mutex(move script)
+    let checked = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move checked)
+    let change = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move change)
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Shutdown.Never, durable_sqlite.Memory, Client, Leases.Signalled(checked.share(), change.share()) } {
+        let start = std.sys.Clock.now()
+        scope {
+            let worker = fork { try d.serve { slot => try run_script(slot, script) } }
+            defer {
+                d.stop()
+                assert (std.tasks.Task.join_ok(move worker)).is_ok()
+            }
+            while !checked.with({ x => x.load(std.sync.Ordering.SeqCst) }) {
+                assert std.sys.Clock.now() - start < 2_000_000_000
+                std.tasks.sleep(std.time.millis(1))?
+            }
+            trigger_all(["wake"])?
+            change.with { n => n.store(1, std.sync.Ordering.SeqCst) }
+            let done = wait("wake", .Some(2_000))? ?? fail Infrastructure { message: "missing execution" }
+            assert done.status == .Completed
+        }
+        assert std.sys.Clock.now() - start < 5_000_000_000
     }
 }

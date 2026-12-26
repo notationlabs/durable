@@ -198,7 +198,7 @@ priv fn drop_reported(move reported: std.sync.Mutex<Set<str>>) {
 
 /// Delivers one execution after another. The idle slots take turns, so that only one of them
 /// polls.
-priv fn run_slot(d: Dispatcher) needs { Leases, Router, Shutdown, std.tasks.Tasks, std.Log } {
+priv fn run_slot(d: Dispatcher) needs { Leases, Router, Shutdown, std.tasks.Tasks, std.sys.Clock, std.Log } {
     loop {
         let next = if d.manual {
             manual_delivery(d)
@@ -219,7 +219,7 @@ priv fn run_slot(d: Dispatcher) needs { Leases, Router, Shutdown, std.tasks.Task
 
 /// `.None` means that the dispatcher has to stop. What is claimed already is still delivered,
 /// and a slot is waiting for each of these deliveries.
-priv fn wait_for_delivery(d: Dispatcher) -> Option<Delivery> needs { Leases, Shutdown, std.tasks.Tasks, std.Log } {
+priv fn wait_for_delivery(d: Dispatcher) -> Option<Delivery> needs { Leases, Shutdown, std.tasks.Tasks, std.sys.Clock, std.Log } {
     loop {
         if d.ready.with({ mut ready => ready.try_remove(0) }) is .Some(delivery) {
             return .Some(delivery)
@@ -227,6 +227,7 @@ priv fn wait_for_delivery(d: Dispatcher) -> Option<Delivery> needs { Leases, Shu
         if d.is_stopping() {
             return .None
         }
+        let before = Leases.wake_count()
         let claimed = claim_up_to(d.options, std.sync.Atomic.load(d.idle, std.sync.Ordering.SeqCst), d.reported) catch {
             Infrastructure { message } => {
                 std.Log.error("Failed to claim due executions", [.Str("error", message)])
@@ -238,8 +239,14 @@ priv fn wait_for_delivery(d: Dispatcher) -> Option<Delivery> needs { Leases, Shu
         d.enqueue(claimed.deliveries)
         let is_idle = claimed.deliveries.is_empty() && claimed.exhausted.is_empty()
         // An execution that reached the limit used up its place in the claim, so others can be due.
-        if is_idle && (try std.tasks.sleep(std.time.nanos(nanos_of(d.options.poll_ms)))).is_err() {
-            return .None
+        if is_idle {
+            let end = std.u64.saturating_add(std.sys.Clock.now(), nanos_of(d.options.poll_ms))
+            while !d.is_stopping() && before == Leases.wake_count() {
+                let left = std.u64.saturating_sub(end, std.sys.Clock.now())
+                if left == 0 { break }
+                let pause = if before.is_some() { std.num.min(left, 10_000_000) } else { left }
+                let _ = d.stopping.wait_cancel(.Some(pause))
+            }
         }
     }
 }
