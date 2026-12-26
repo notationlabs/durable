@@ -494,8 +494,6 @@ function read(path: string, inOrder: boolean): string[] {
   const lines: string[] = [];
   for (const [table, order] of TABLES) {
     for (const row of db.query<any>(`SELECT * FROM ${table} ORDER BY ${order}`).all() as any[]) {
-      // Only the claim of TypeScript stores these, for a dispatcher that restarts.
-      delete row.lease_duration;
       // Blood can't see which parts of a state a closure reads, so it waits for all of it.
       delete row.read_paths;
       for (const key of Object.keys(row)) row[key] = withoutWhy(withoutStack(row[key]));

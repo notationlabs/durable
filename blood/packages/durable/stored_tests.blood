@@ -197,6 +197,17 @@ test "an expired lease can be taken over, and its holder can't write any more" {
     }
 }
 
+test "a native claim replaces the duration and clears a previous dispatcher's slot" {
+    provide { durable_sqlite.Memory, durable_db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
+        let _ = Executions.trigger(order("x"))?
+        let _ = sql"UPDATE executions SET lease_slot = 7, lease_duration = 2500".exec()?
+        let lease = claim_only()?
+        assert sql"SELECT count(*) FROM executions WHERE lease_duration = 1000 AND lease_slot IS NULL".scalar<u64>()? == 1
+        let _ = Leases.renew(lease, 400)?
+        assert sql"SELECT lease_duration FROM executions".scalar<u64>()? == 1_000
+    }
+}
+
 test "a renewed lease lasts longer" {
     provide { durable_sqlite.Memory, durable_db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
         let _ = Executions.trigger(order("x"))?

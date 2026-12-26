@@ -520,10 +520,10 @@ pub fn save_outcome_at(tx: sql.Tx, rowid: u64, e: ExecutionState) needs { sql.Db
     save_execution_at(tx, rowid, e)?
 }
 
-/// Writes only the columns that `ExecutionState.claim` changes for a leased execution,
-/// avoiding unnecessary index writes on `status`, `workflow_id`, and `divergence_code`.
-pub fn save_claimed_at(tx: sql.Tx, rowid: u64, e: ExecutionState) needs { sql.Db } fails { sql.Error } {
-    let _ = tx.exec(sql"UPDATE executions SET due_at = ${e.due_at}, claimed_due_at = ${e.claimed_due_at}, lease_token = ${e.lease_token}, lease_expires_at = ${e.lease_expires_at}, unacknowledged_delivery_count = ${e.unacknowledged}, expired_delivery_count = ${e.expired}, redeliver_at = ${e.redeliver_at}, next_claim_at = ${e.next_claim_at()} WHERE rowid = $rowid")?
+/// A native claim has no dispatcher slot. Clear any previous slot and record
+/// the new duration in the same write as the token, as TypeScript does.
+pub fn save_claimed_at(tx: sql.Tx, rowid: u64, e: ExecutionState, duration: u64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"UPDATE executions SET due_at = ${e.due_at}, claimed_due_at = ${e.claimed_due_at}, lease_token = ${e.lease_token}, lease_expires_at = ${e.lease_expires_at}, lease_slot = NULL, lease_duration = $duration, unacknowledged_delivery_count = ${e.unacknowledged}, expired_delivery_count = ${e.expired}, redeliver_at = ${e.redeliver_at}, next_claim_at = ${e.next_claim_at()} WHERE rowid = $rowid")?
 }
 
 /// Writes only the columns that `ExecutionState.renew` changes.

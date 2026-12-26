@@ -507,8 +507,6 @@ const normal = (row: Record<string, unknown>) =>
 function read(path: string): Rows {
   const db = createSqliteDb({ path });
   const execution = normal(db.query<any>("SELECT * FROM executions").get()!);
-  // Only the claim of TypeScript stores these, for a dispatcher that restarts.
-  delete execution.lease_duration;
   const steps = db
     .query<any>("SELECT * FROM step_responses ORDER BY execution_id, step_key, step_attempt")
     .all()
