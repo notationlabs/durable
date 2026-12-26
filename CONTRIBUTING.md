@@ -1,6 +1,6 @@
 ## Contributing to Durable
 
-This repository is a TypeScript monorepo using pnpm workspaces and Bun. It contains the core SDK, runtimes, server integrations, examples, and tests.
+The TypeScript packages use pnpm workspaces and Bun. [Durable for Blood](blood/README.md) shares the execution format. Its compiler reads `workspace.blood` and `package.lock` at the repository root so a Git dependency can resolve sibling packages.
 
 ### Before You Start
 
@@ -38,6 +38,7 @@ Each folder in `packages/` is a private workspace package named `@durable/<folde
 - `test/` – Integration tests with Vitest
 - `bench/cloudflare/` – A benchmark of the four destinations and Cloudflare Workflows on deployed Workers. You run it by hand. It is not part of CI.
 - `probes/cloudflare/` – Probes of Cloudflare's own behaviour, with dated results. They are not tests of this repository and are not part of CI. `probes/cloudflare/README.md` lists them.
+- `blood/` – The Blood libraries, examples, probes and documentation. Run the [local release checks](blood/README.md#check-a-release-locally) when changing the execution format or the contract between the two languages.
 - `docs/` – The documentation, published at notation.dev/durable. `docs/site.ts` declares the sidebar. The `internals` category is for contributors, and `site.ts` marks it private.
 
 Workspace configuration is in `pnpm-workspace.yaml`.

@@ -102,7 +102,7 @@ function checkRefused() {
   const copy = mkdtempSync(join(tmpdir(), "durable-docs-"));
   cpSync(join(workspace, "packages"), join(copy, "packages"), { recursive: true });
   // The same grants for Blood's own packages.
-  const manifest = readFileSync(join(workspace, "workspace.blood"), "utf8");
+  const manifest = readFileSync(join(workspace, "..", "workspace.blood"), "utf8");
   writeFileSync(join(copy, "workspace.blood"), manifest.replace(/members: \[.*\]/, 'members: ["packages/*", "refused"]'));
   mkdirSync(join(copy, "refused"));
   const cases = readdirSync(join(docs, "refused")).filter((file) => file.endsWith(".blood"));

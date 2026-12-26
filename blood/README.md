@@ -8,7 +8,7 @@ Read [Moving from TypeScript](docs/core/moving-from-typescript.md) before moving
 
 ## Run a workflow
 
-Use Blood 0.0.23 and Clang 16 or newer. Blood is pre-alpha. Work from the `blood` directory in a checkout of Durable. The manifests refer to sibling packages in [workspace.blood](workspace.blood). Keep [package.lock](package.lock) with the workspace.
+Use Blood 0.0.23 and Clang 16 or newer. Blood is pre-alpha. Work from the `blood` directory in a checkout of Durable. The manifests refer to sibling packages in [workspace.blood](../workspace.blood) at the repository root. Keep [package.lock](../package.lock) with the workspace.
 
 ```sh
 export BLOOD_JOBS=4
