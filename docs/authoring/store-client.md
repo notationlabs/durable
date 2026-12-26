@@ -137,6 +137,9 @@ export class CustomStoreClient extends CasStoreClient {
         return { status: "conflict", snapshot: row };
       }
 
+      for (const waiter of this.db.getStoreWaiters(deletion.definition.name, deletion.id)) {
+        this.executions.wakeInTransaction(waiter.executionId);
+      }
       this.db.deleteStoreWaiters(deletion.definition.name, deletion.id);
       this.db.deleteStoreInstance(row.instanceId);
       if (deletion.stepId) {
@@ -167,6 +170,9 @@ export class CustomStoreClient extends CasStoreClient {
 
   async deleteStore(params: { definition: StoreDefinition; id: string }): Promise<void> {
     this.db.transaction(() => {
+      for (const waiter of this.db.getStoreWaiters(params.definition.name, params.id)) {
+        this.executions.wakeInTransaction(waiter.executionId);
+      }
       this.db.deleteStoreByKey(params.definition.name, params.id);
       this.db.deleteStoreWaiters(params.definition.name, params.id);
     });
@@ -182,7 +188,7 @@ A subclass of `CasStoreClient` implements five protected storage primitives and 
 | `insertStore` | Atomically insert a snapshot if missing and return the stored snapshot either way |
 | `getAppliedStoreStep` | Return a recorded `{ result }` receipt for a logical store and `stepId` or `undefined` |
 | `commitStoreMutation` | Check receipts, compare `expected`, write state, record receipt, and wake matching waiters |
-| `commitStoreDeletion` | Check receipts, compare `expected`, delete the store and waiters, and record receipt |
+| `commitStoreDeletion` | Check receipts, compare `expected`, wake all waiters, delete the store and waiters, and record the receipt |
 | `registerWaiter` | Upsert a waiter and wake immediately if the store changed or vanished since `sinceVersion` |
 | `listStores` | Return all existing store IDs for a definition sorted in ascending lexicographical order |
 | `deleteStore` | Delete the store instance and its waiters without creating the store if missing, and wake each waiter |
@@ -259,7 +265,7 @@ Waiters are not deleted when woken or when `HeapClient.writeStep` records an unf
 
 - **`HeapClient.writeStep` with `done: true`** – Deletes waiters for the completed `stepKey` and every step named in `deleteWaitersOf`
 - **`HeapClient.recordCancellation`** – Deletes waiters for every cancelled step recorded in that write
-- **`deleteStore` and `commitStoreDeletion`** – Purges all waiters for that store name and ID
+- **`deleteStore` and `commitStoreDeletion`** – Wake the waiting executions and remove their registrations in the deletion transaction
 - **Forced `ExecutionClient.cancel`** – Purges all waiters held by the force-cancelled execution
 
 ## Synchronous guards and validation errors

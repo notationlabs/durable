@@ -166,7 +166,7 @@ In other places, such a value has these effects:
 | Store state in a workflow | The step records `durable.InvalidValue`, and the store keeps its state |
 | Store state in other code | The update fails with `durable.Infrastructure`, and the store keeps its state |
 | Input of an effect | The step fails with `durable.EffectError`, and `perform` is not called |
-| Result of an effect | The effect stays pending, and is [looked up later](./external-effects.md#results-that-cannot-be-recorded) |
+| Result of an effect | The effect stays pending, and is [looked up later](./external-effects.md#definite-failures-and-uncertain-retries-results-that-cannot-be-recorded) |
 
 An `Option<f64>` is an exception. If its number cannot be recorded, the record has `null`, and the workflow reads `.None`.
 

@@ -1,6 +1,6 @@
 # @notation/durable/http
 
-`@notation/durable/http` builds standard Web `Request` and `Response` `POST` route handlers for triggering, polling, waiting on, listing, and cancelling workflow [executions]{term}.
+`@notation/durable/http` builds standard Web `Request` and `Response` `POST` route handlers for triggering, polling, waiting on, listing, cancelling and clearing divergence on workflow [executions]{term}.
 
 ```ts [src/durable/server.ts]
 import pino from "pino";
@@ -56,7 +56,7 @@ export function createRoutes(params: {
 
 `runtime` and `logger` are required; `basePath` defaults to an empty string and middleware arrays default to empty. `pollInterval` defaults to 25 ms and `maxWait` defaults to 8,000 ms (staying below Bun's 10-second idle timeout), throwing `RangeError` if either is not a positive finite number.
 
-If `middleware` is non-empty and `observationMiddleware` is omitted, `createRoutes` logs a startup warning because observation and cancellation routes remain open to all callers; pass `observationMiddleware: []` when open observation is intentional.
+If `middleware` is non-empty and `observationMiddleware` is omitted, `createRoutes` logs a startup warning because the read routes, `/cancel` and `/clear-divergence` remain open to all callers. Pass `observationMiddleware: []` only if all callers may read and change executions.
 
 ## Routes and schemas
 
@@ -271,25 +271,22 @@ Trigger middleware runs sequentially after body decoding and before admission. `
 
 ## Observation middleware
 
-Observation middleware authorizes observation and cancellation routes after input validation and before reading or mutating any execution record:
+Observation middleware runs after input validation and before reading or changing a record. Authorize `cancel` and `clear-divergence` separately from reads. Clearing a divergence lets the execution run again.
 
 ```ts [@notation/durable/http]
+type ObservedExecution = {
+  executionId: string;
+  load(): Promise<ExecutionRecord | PrunedExecutionRecord | undefined>;
+};
+
 export type ObservationRequest =
-  | {
-      operation: "poll" | "wait" | "events";
-      executionId: string;
-      load(): Promise<ExecutionRecord | undefined>;
-    }
+  | ({ operation: "poll" | "wait" | "events" } & ObservedExecution)
   | {
       operation: "list";
-      filter: { workflowId?: string; status?: ExecutionStatus };
+      filter: { workflowId?: string; status?: ExecutionStatus | "pruned"; diverged?: boolean };
     }
-  | {
-      operation: "cancel";
-      executionId: string;
-      force: boolean;
-      load(): Promise<ExecutionRecord | undefined>;
-    };
+  | ({ operation: "cancel"; force: boolean } & ObservedExecution)
+  | ({ operation: "clear-divergence" } & ObservedExecution);
 
 export type ObservationMiddlewareFunction = (
   req: Request,
@@ -303,7 +300,8 @@ export type ObservationMiddlewareFunction = (
 | `"poll"` | `executionId` and `load` |
 | `"wait"` | `executionId` and `load` |
 | `"events"` | `executionId` and `load` |
-| `"list"` | `filter` with optional `workflowId` and `status` |
+| `"list"` | `filter` with optional `workflowId`, `status` and `diverged` |
 | `"cancel"` | `executionId`, `force`, and `load` |
+| `"clear-divergence"` | `executionId` and `load` |
 
 Functions run in array order. The first denial stops the chain and responds 401 (`UNAUTHORIZED`) or 403 (`FORBIDDEN`). Returning 403 for both unauthorized callers and empty `load()` results avoids leaking whether an execution ID exists.

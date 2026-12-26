@@ -66,7 +66,7 @@ import { SqliteRuntime, createSqliteDb } from "@notation/durable/sqlite/bun";
 const runtime = new SqliteRuntime(createSqliteDb(), { requireStepKeys: true });
 ```
 
-With `requireStepKeys: true`, a keyless step that has no record does not run. The delivery diverges with code `STEP_KEY_REQUIRED`, and the execution is parked as for any [divergence](#what-a-divergence-does). Nothing is recorded for the step, and workflow code does not see an error.
+With `requireStepKeys: true`, a keyless step that has no record does not run. The delivery diverges with code `STEP_KEY_REQUIRED`, and the execution is parked as for any [divergence](#divergence-what-a-divergence-does). Nothing is recorded for the step, and workflow code does not see an error.
 
 To fix it, give the step an explicit key, deploy, and call `clearDivergence`. The next delivery runs the step under its new key.
 
@@ -148,7 +148,7 @@ For order 42, the record now holds:
 | :--- | :--- |
 | `NONDETERMINISTIC_REPLAY` | A recorded step was not requested, a recorded key was requested as another kind of step, or a settled `step.all`, `step.race` or `step.dag` no longer reaches its recorded decision |
 | `STEP_SCHEMA_CHANGED` | A `step.run` schema rejects on replay a value it accepted on the first run |
-| `STEP_KEY_REQUIRED` | A keyless step has no record, and the runtime was created with [`requireStepKeys`](#requirestepkeys) |
+| `STEP_KEY_REQUIRED` | A keyless step has no record, and the runtime was created with [`requireStepKeys`](#step-keys-requirestepkeys) |
 
 `message` says what replay found, such as the recorded step it did not reach, or the error workflow code threw before reaching it. It is stored on the record, so an operator can read it from `list` without the delivery's logs.
 
@@ -187,7 +187,7 @@ const result = await sdk.clearDivergence("order-42");
 // { status: "cleared" }, { status: "not-diverged" }, or undefined for an unknown ID
 ```
 
-The next delivery replays the execution on the code deployed by then. If that code still diverges, the delivery sets `divergence` again with a new `detectedAt`. An execution without a divergence is not changed, and the result is `not-diverged`. The HTTP SDK posts to `/clear-divergence`, and observation middleware authorizes it with `operation: "clear-divergence"` (see [Observation middleware](./http-server.md#observation-middleware)).
+The next delivery replays the execution on the code deployed by then. If that code still diverges, the delivery sets `divergence` again with a new `detectedAt`. An execution without a divergence is not changed, and the result is `not-diverged`. The HTTP SDK posts to `/clear-divergence`, and observation middleware authorizes it with `operation: "clear-divergence"` (see [Observation middleware](./http-server.md#auth-and-execution-privacy-observation-middleware)).
 
 A terminal outcome clears `divergence`, so a forced cancel leaves a `cancelled` execution with no divergence.
 
@@ -202,7 +202,7 @@ Two checks still cover combinators:
 
 **Detection inside an unsettled combinator happens late.** The check runs only at the end of the delivery, so a new branch step may already have run and been recorded. If `place-order` renames a step inside a `step.all` that has not settled, the renamed step runs before the delivery diverges. Gate changes to branches on a [workflow version](#workflow-versions).
 
-`step.patched` cannot be called inside a branch (see [Patches inside combinators](#patches-inside-combinators)).
+`step.patched` cannot be called inside a branch (see [Patches inside combinators](#patches-patches-inside-combinators)).
 
 ## Workflow versions
 
@@ -238,7 +238,7 @@ An execution that was in flight before the upgrade has no recorded version. If i
 
 `step.patched(id)` makes a smaller change than a version. It answers one question: did this execution reach this point before or after the patch was deployed?
 
-The shop wants to email a receipt after the charge. The new step goes between `charge` and `courier`, which would make order 42 diverge (see [Example: a renamed step](#example-a-renamed-step)). With a patch, it does not:
+The shop wants to email a receipt after the charge. The new step goes between `charge` and `courier`, which would make order 42 diverge (see [Example: a renamed step](#divergence-example-a-renamed-step)). With a patch, it does not:
 
 ```ts [src/workflows/place-order.ts]
 yield* step.run("charge", () => payments.charge(orderId));
@@ -304,5 +304,5 @@ Code edits that used to re-run steps silently now park executions. After you dep
 
 - **Records without a kind.** Step records written before this release have no step kind, so the driver does not compare their kind. Code that requests such a record's key as another kind of step, such as `step.delay("charge", ms)` for an old `step.run("charge", ...)` record, does not diverge.
 - **Delays recorded by an earlier release.** An earlier release recorded a delay once, when it started, and read the clock again on every replay. This release reads the clock for such a delay too. If a host's clock reads earlier than the delay's end, and the execution has records after the delay, the delivery diverges. Call `clearDivergence` once the clocks agree.
-- **Executions without a version.** See [Executions from before this release](#executions-from-before-this-release).
+- **Executions without a version.** See [Executions from before this release](#workflow-versions-executions-from-before-this-release).
 - **Shared SQLite files.** Every process that shares a SQLite file must run this release before any execution is parked. A process on an earlier version does not read the divergence, and delivers a parked execution again. See [`@notation/durable/sqlite`](../reference/sqlite.md).

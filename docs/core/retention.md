@@ -103,7 +103,7 @@ type PrunedExecutionRecord = ExecutionTombstone & { status: "pruned" };
 Because the tombstone stays, the execution ID stays in use:
 
 - A trigger with the ID `order-42` throws `ExecutionAdmissionError` with `EXECUTION_ID_CONFLICT`, as it does for any used ID.
-- An [idempotent trigger](./executions.md#chosen-ids-and-idempotent-triggers) with the ID `order-42` throws `ExecutionAdmissionError` with `EXECUTION_PRUNED`. The params it would compare are gone, so it can never return `"existing"`, and it never admits a new execution.
+- An [idempotent trigger](./executions.md#starting-executions-chosen-ids-and-idempotent-triggers) with the ID `order-42` throws `ExecutionAdmissionError` with `EXECUTION_PRUNED`. The params it would compare are gone, so it can never return `"existing"`, and it never admits a new execution.
 
 So a late retry of the trigger for `order-42` cannot charge the card a second time.
 
@@ -186,7 +186,7 @@ try {
 
 An ID that was never admitted still responds `404` `EXECUTION_NOT_FOUND`. The deprecated `/events` route responds with the result or the recorded error, and a pruned execution has neither, so it responds `410`. The HTTP SDK's `waitForResult` throws `ExecutionPrunedError`, and `trigger` throws `ExecutionAdmissionError` with `EXECUTION_PRUNED`.
 
-[Observation middleware](./http-server.md#observation-middleware) receives the tombstone from `load()` for a pruned execution. The tombstone has no `params` or `context`, so a policy that reads them must decide what to do with a tombstone.
+[Observation middleware](./http-server.md#auth-and-execution-privacy-observation-middleware) receives the tombstone from `load()` for a pruned execution. The tombstone has no `params` or `context`, so a policy that reads them must decide what to do with a tombstone.
 
 ## Running the pruner
 
