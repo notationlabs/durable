@@ -97,7 +97,7 @@ test "a worker gives up a call that goes on for too long" {
             // The lease is free again, and the late record of the call was refused.
             let left = Executions.poll("x")? ?? fail Infrastructure { message: "gone" }
             assert left.status == .Admitted && left.details is .Some(d) && d.unacknowledged_deliveries == 1
-            assert Heap.read_steps("x")?.steps.is_empty()
+            assert Heap.inspect("x")?.steps.is_empty()
         }
     }
 }
@@ -149,5 +149,21 @@ test "a dispatcher that stops delivers all that it has claimed" {
             }
             assert ended == Meter.calls() && ended >= 1 && ended <= 7
         }
+    }
+}
+
+test "a stale delivery cannot make its first call after another claim" {
+    provide { durable_sqlite.Memory, TestWorker, Meter.Live, Pump.Quick } {
+        let _ = Executions.trigger(fill_two.trigger(()).with_id("tank"))?
+        let stale = Leases.claim_due(.{ lease_ms: 1_000 })?.deliveries[0].clone()
+        Clock.Control.advance(2_000)
+        let current = Leases.claim_due(.{})?.deliveries[0].clone()
+        let lost = try { let _ = fill_two.deliver(stale)?; false } catch {
+            LeaseLost {} => true,
+            _ => ?,
+        }
+        assert lost && Meter.calls() == 0
+        assert fill_two.deliver(current)? == .Completed("30")
+        assert Meter.calls() == 2
     }
 }

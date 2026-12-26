@@ -247,7 +247,7 @@ priv fn steps_are_deleted() needs { Runtime, Retained } fails { Broken } {
     settle(lease, .Completed("1"))?
     expect_pruned(keep_nothing(), 1)?
     // With an empty answer, the delivery would take the execution for a new one.
-    expect((try durable.Heap.read_steps("a")) is .Err(_), "a late delivery read the steps of a pruned execution as if it had none")?
+    expect((try durable.Heap.inspect("a")) is .Err(_), "a late delivery read the steps of a pruned execution as if it had none")?
     expect_lost(lease)?
     expect_steps("b", [step("1", "1")])?
     expect_all_pruned("a")?
@@ -617,7 +617,7 @@ priv fn pruned_target() needs { Runtime, Retained } fails { Broken } {
 priv fn tombstone_after_restart(mut restart: Restart) needs { Runtime, Retained } fails { Broken } {
     if restart.before is .Some(notes) {
         expect_tombstone("a", notes[0])?
-        expect((try durable.Heap.read_steps("a")) is .Err(_), "a restart brought back the steps of a pruned execution")?
+        expect((try durable.Heap.inspect("a")) is .Err(_), "a restart brought back the steps of a pruned execution")?
         expect_answer(event("a", "workflow"), "EXECUTION_ID_CONFLICT", "a trigger with the ID of a pruned execution")?
         expect_status("b", "suspended")?
         return

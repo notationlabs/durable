@@ -271,7 +271,7 @@ priv fn decide(lease: durable.Lease, record: durable.StepRecord, held: Vec<str>)
 
 /// `want` is in the order of the keys.
 priv fn expect_steps(id: str, want: Vec<durable.StepRecord>) needs { durable.Heap } fails { Broken } {
-    let got = durable.Heap.read_steps(id) catch { e => fail failed(e) }
+    let got = durable.Heap.inspect(id) catch { e => fail failed(e) }
     expect_text(records_text(got.steps), records_text(want), "the steps of `$id`")?
 }
 

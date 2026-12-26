@@ -106,9 +106,19 @@ pub struct Delivery {
 @derive(Copy, Eq)
 pub struct LeaseLost {}
 
+/// Reads records outside a delivery. A workflow uses its lease instead.
+pub fn Heap.inspect(execution_id: str) -> Recorded needs { Heap } fails { Infrastructure } {
+    Heap.read_steps(execution_id, .None) catch {
+        LeaseLost {} => fail Infrastructure { message: "A history read without a lease reported lease loss" },
+        _ => ?,
+    }
+}
+
 /// The step records of executions.
 pub shareable service Heap {
-    fn read_steps(execution_id: str) -> Recorded fails { Infrastructure }
+    /// A delivery supplies its lease. Check it in the same snapshot as the records
+    /// or after reading them, before the workflow can start a new call.
+    fn read_steps(execution_id: str, lease: Option<Lease>) -> Recorded fails { LeaseLost, Infrastructure }
     /// Stores an attempt and returns the stored one, which is an earlier write if there was
     /// one. It never replaces a record. The first write of an execution also stores
     /// `workflow_version`.

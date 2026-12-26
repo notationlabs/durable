@@ -4,7 +4,7 @@ A delivery reconstructs local values by running the function again. A worker nee
 
 ## Loading a delivery
 
-`Heap.read_steps` reads a consistent snapshot. `Replay.new` in `packages/durable/step.blood` indexes records by the author's key. It also builds an `unconsumed` set. A step removes its key from that set when the current code encounters the record.
+`Heap.read_steps` loads the records and verifies the delivery’s lease before the runner enters workflow code. `Replay.new` in `packages/durable/step.blood` indexes records by the author's key. It also builds an `unconsumed` set. A step removes its key from that set when the current code encounters the record.
 
 `Replay.request` checks whether a key belongs to the same operation. A duplicate use in one run or a change of step kind can indicate divergence. A record from an older TypeScript runtime can lack the kind. The response still has to fit the operation and the result type.
 

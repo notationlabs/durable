@@ -47,8 +47,8 @@ pub layer Stored: Executions, Leases, Heap, Pruning needs { durable_db.Connectio
         provide { durable_db.Over } { store_outcome(lease, outcome)? }
     }
 
-    fn read_steps(execution_id: str) -> Recorded fails { Infrastructure } {
-        provide { durable_db.Over } { read_latest_steps(execution_id)? }
+    fn read_steps(execution_id: str, lease: Option<Lease>) -> Recorded fails { LeaseLost, Infrastructure } {
+        provide { durable_db.Over } { read_latest_steps(execution_id, lease)? }
     }
     fn write_step(lease: Lease, record: StepRecord, workflow_version: u64) -> StepRecord fails { LeaseLost, Infrastructure } {
         provide { durable_db.Over } { store_step(lease, record, workflow_version)? }
@@ -533,18 +533,26 @@ priv fn store_outcome(lease: Lease, outcome: RunOutcome) needs { sql.Db, Clock }
 
 @derive(Copy, sql.Row)
 priv struct MetaRow {
+    lease_token: u64
+    lease_expires_at: Option<StoredMs>
     pruned_at: Option<StoredMs>
     workflow_version: Option<u64>
 }
 
-priv fn read_latest_steps(execution_id: str) -> Recorded needs { sql.Db } fails { Infrastructure } {
+priv fn read_latest_steps(execution_id: str, lease: Option<Lease>) -> Recorded needs { sql.Db } fails { LeaseLost, Infrastructure } {
     let (found, rows) = try {
         sql.tx { tx =>
-            let found = tx.query_opt<MetaRow>(sql"SELECT pruned_at, workflow_version FROM executions WHERE execution_id = $execution_id")?
+            let found = tx.query_opt<MetaRow>(sql"SELECT lease_token, lease_expires_at, pruned_at, workflow_version FROM executions WHERE execution_id = $execution_id")?
             let rows = tx.query_as<StepRow>(sql"SELECT step_key, step_kind, step_attempt, step_done, step_response FROM step_responses WHERE execution_id = $execution_id ORDER BY step_key, step_attempt")?
             (move found, move rows)
         }?
     } catch { e => fail storage_failed(e) }
+    if lease is .Some(l) {
+        let held = found ?? fail LeaseLost {}
+        if l.execution_id != execution_id || held.lease_token != l.token || held.lease_expires_at.is_none() {
+            fail LeaseLost {}
+        }
+    }
     let recorded = Recorded {}
     if found is .Some(e) {
         // A late delivery would take an empty history for a new execution, and repeat

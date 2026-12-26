@@ -51,10 +51,18 @@ fn list(v: std.json.Value) -> Vec<std.json.Value> fails { durable.Infrastructure
 }
 
 fn ask(client: str, method: str, argument: str) -> std.json.Value needs { Connection } fails { durable.Infrastructure } {
+    invoke(client, method, argument) catch {
+        durable.LeaseLost {} => fail problem("$client.$method reported a lost lease"),
+        _ => ?,
+    }
+}
+
+priv fn invoke(client: str, method: str, argument: str) -> std.json.Value needs { Connection } fails { durable.Infrastructure, durable.LeaseLost } {
     let reply = Connection.call(client, method, "[$argument]")?
     if !reply.ok {
         let text = reply.error ?? "missing runtime error"
         let error = durable.Thrown.decode(text) ?? fail problem("$client.$method failed")
+        if error.name == "LeaseLostError" { fail durable.LeaseLost {} }
         fail problem("$client.$method: ${error.message}")
     }
     let text = reply.value ?? fail problem("missing runtime result")
@@ -62,7 +70,7 @@ fn ask(client: str, method: str, argument: str) -> std.json.Value needs { Connec
 }
 
 fn fenced(client: str, method: str, argument: str) -> std.json.Value needs { Connection } fails { durable.Infrastructure, durable.LeaseLost } {
-    let result = ask(client, method, argument)?
+    let result = invoke(client, method, argument)?
     if opt_text(result, "status") == .Some("lost") { fail durable.LeaseLost {} }
     result
 }

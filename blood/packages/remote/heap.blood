@@ -1,7 +1,7 @@
 namespace durable_remote
 
 pub layer Heap: durable.Heap needs { Connection } {
-    fn read_steps(execution_id: str) -> durable.Recorded fails { durable.Infrastructure } {
+    fn read_steps(execution_id: str, lease: Option<durable.Lease>) -> durable.Recorded fails { durable.Infrastructure, durable.LeaseLost } {
         let records = durable.Recorded {}
         let copy = ask("heap", "readSteps", q(execution_id))?
         let fields = if opt_text(copy, "$$type") == .Some("object") { field(copy, "value")? } else { copy.clone() }
@@ -16,13 +16,28 @@ pub layer Heap: durable.Heap needs { Connection } {
                 records.steps.push(read_step(key, values.get(i))?)
             }
         }
-        // A tombstone has no steps. Treating it as a fresh execution could repeat calls.
-        let found = get(execution_id) catch {
-            durable.ExecutionPruned { .. } => fail problem("execution was pruned"),
-            _ => ?,
+        if lease is .Some(held) {
+            // Validate the lease last. Another worker can take over or prune
+            // the execution while the copy is in transit.
+            let history = fenced("heap", "readHistory", "{\"executionId\":${q(execution_id)},\"lease\":${lease_json(held)}}")?
+            let names = list(field(history, "stepKeys")?)?
+            let keys: Set<str> = Set.new()
+            for name in names {
+                let _ = keys.insert(name.as_str() ?? fail problem("invalid history key"))
+            }
+            if keys.len() != records.steps.len() || !records.steps.all({ r => keys.contains(r.key) }) {
+                fail problem("the step records changed while reading history")
+            }
+            if maybe(history, "workflowVersion") is .Some(version) {
+                records.workflow_version = .Some(version.as_u64() ?? fail problem("invalid workflow version"))
+            }
+        } else {
+            let found = get(execution_id) catch {
+                durable.ExecutionPruned { .. } => fail problem("execution was pruned"),
+                _ => ?,
+            }
+            if found is .Some(e) { records.workflow_version = e.workflow_version }
         }
-        let e = found ?? fail problem("unknown execution")
-        records.workflow_version = e.workflow_version
         records
     }
     fn write_step(lease: durable.Lease, record: durable.StepRecord, workflow_version: u64) -> durable.StepRecord fails { durable.LeaseLost, durable.Infrastructure } {

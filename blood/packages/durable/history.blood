@@ -45,7 +45,7 @@ pub fn History.write(mut h: History, record: StepRecord, workflow_version: u64) 
 }
 
 pub layer History.Store(move history: std.sync.Shared<std.sync.Mutex<History>>): Heap, Clock {
-    fn read_steps(_execution_id: str) -> Recorded {
+    fn read_steps(_execution_id: str, _lease: Option<Lease>) -> Recorded {
         std.sync.Shared.with_mutex(history) { mut h => Recorded { steps: h.records.clone(), workflow_version: h.workflow_version } }
     }
 

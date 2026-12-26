@@ -20,9 +20,9 @@ pub layer Shutdown.Never: Shutdown {
 pub layer Step.HandsOver: Step needs { Step, Clock, Shutdown } {
     let has_run: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
 
-    fn start(delivery: Delivery, version: u64) {
+    fn start(delivery: Delivery, version: u64) fails { LeaseLost, Infrastructure } {
         has_run.store(false, std.sync.Ordering.SeqCst)
-        Step.start(delivery, version)
+        Step.start(delivery, version)?
     }
     fn begin(kind: str, key: str) -> Begun fails { WorkflowCancelled, Stopped } {
         // A graph thread can move on to a dependent node without calling next_move.

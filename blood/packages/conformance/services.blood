@@ -81,7 +81,7 @@ pub layer Peer.Outer: Peer needs { durable.Executions, durable.Leases, durable.H
     fn clear_divergence(execution_id: str) -> Option<bool> fails { durable.Infrastructure } { durable.Executions.clear_divergence(execution_id)? }
     fn cancel(execution_id: str, options: durable.CancelOptions) -> Option<durable.Execution> fails { durable.ExecutionPruned, durable.Infrastructure } { durable.Executions.cancel(execution_id, options)? }
     fn claim_due(request: durable.ClaimRequest) -> durable.Claimed fails { durable.Infrastructure } { durable.Leases.claim_due(request)? }
-    fn read_steps(execution_id: str) -> durable.Recorded fails { durable.Infrastructure } { durable.Heap.read_steps(execution_id)? }
+    fn read_steps(execution_id: str) -> durable.Recorded fails { durable.Infrastructure } { durable.Heap.inspect(execution_id)? }
     fn write_step(lease: durable.Lease, record: durable.StepRecord, workflow_version: u64) -> durable.StepRecord fails { durable.LeaseLost, durable.Infrastructure } { durable.Heap.write_step(lease, record, workflow_version)? }
     fn write_cancellation(lease: durable.Lease, records: Vec<durable.StepRecord>, workflow_version: u64) -> Vec<durable.StepRecord> fails { durable.LeaseLost, durable.Infrastructure } { durable.Heap.write_cancellation(lease, records, workflow_version)? }
     fn read_store(key: durable.StoreKey) -> Option<durable.StoredState> fails { durable.Infrastructure } { durable.Stores.read(key)? }

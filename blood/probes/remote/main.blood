@@ -18,9 +18,14 @@ priv fn exercise() needs { durable_remote.Connection, durable.Executions, durabl
     assert renewed.expires_at > durable.Clock.now()
     let record = durable.StepRecord { key: "pack", kind: .Some("run"), attempt: 0, done: true, response: "{\"result\":3,\"type\":\"step-result\"}" }
     assert durable.Heap.write_step(renewed, record, 2)? == record
-    let history = durable.Heap.read_steps("order")?
+    let history = durable.Heap.read_steps("order", .Some(renewed.clone()))?
     assert history.steps == [record] && history.workflow_version == .Some(2)
     durable.Leases.acknowledge(renewed, .Completed("3"))?
+    let stale = try { let _ = durable.Heap.read_steps("order", .Some(renewed.clone()))?; false } catch {
+        durable.LeaseLost {} => true,
+        _ => ?,
+    }
+    assert stale
     let order = durable.Executions.poll("order")? ?? fail durable.Infrastructure { message: "missing order" }
     assert order.outcome == .Some(durable.RunOutcome.Completed("3"))
     let lost = try { durable.Leases.release(renewed)?; false } catch {

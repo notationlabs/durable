@@ -132,11 +132,11 @@ test "a late delivery of a pruned execution doesn't begin again" {
         let _ = Heap.write_step(lease, record, 1)?
         let _ = Executions.cancel("x", .{ force: true })?
         assert Pruning.prune(keep_none(), 10)?.pruned == 1
-        assert (try Heap.read_steps("x")) is .Err(_)
+        assert (try Heap.inspect("x")) is .Err(_)
         let late: Option<StepRecord> = try Heap.write_step(lease, record, 1)
         assert late.is_none()
         // An execution without steps, or an ID that was never used, has none.
-        assert Heap.read_steps("y")?.steps.is_empty()
+        assert Heap.inspect("y")?.steps.is_empty()
     }
 }
 

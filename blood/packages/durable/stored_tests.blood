@@ -172,11 +172,19 @@ test "an expired lease can be taken over, and its holder can't write any more" {
         Clock.Control.advance(1_000)
         assert status_of("x")? == "admitted"
         // The lease is still current, because nobody claimed the execution since.
+        assert Heap.read_steps("x", .Some(first.clone()))?.steps.len() == 1
         let _ = write(first, step("2", 1, true, "b"))?
         assert claim(10)?.is_empty()
         Clock.Control.advance(1_000)
         let second = claim_only()?
         assert second.token == 2
+        assert Heap.read_steps("x", .Some(second.clone()))?.steps.len() == 2
+        let other = Lease { execution_id: "elsewhere", ..second.clone() }
+        let wrong = try { let _ = Heap.read_steps("x", .Some(other.clone()))?; false } catch {
+            LeaseLost {} => true,
+            _ => ?,
+        }
+        assert wrong
 
         let refused: u64 = 0
         try { let _ = write(first, step("3", 1, true, "stale"))? } catch { LeaseLost {} => refused += 1, _ => ? }
@@ -184,7 +192,7 @@ test "an expired lease can be taken over, and its holder can't write any more" {
         try { Leases.release(first)? } catch { LeaseLost {} => refused += 1, _ => ? }
         try { Leases.acknowledge(first, .Completed("0"))? } catch { LeaseLost {} => refused += 1, _ => ? }
         assert refused == 4
-        assert [r.response.clone() for r in Heap.read_steps("x")?.steps] == ["a", "b"]
+        assert [r.response.clone() for r in Heap.inspect("x")?.steps] == ["a", "b"]
         Leases.acknowledge(second, .Completed("1"))?
     }
 }
@@ -275,10 +283,10 @@ test "a step record is never replaced, and the latest attempt is read" {
         let _ = write(lease, step("a", 0, true, "two"))?
         assert write(lease, step("a", 0, true, "other"))?.response == "two"
         let _ = write(lease, step("b", 1, true, "one"))?
-        let recorded = Heap.read_steps("x")?
+        let recorded = Heap.inspect("x")?
         assert recorded.steps == [step("a", 0, true, "two"), step("b", 1, true, "one")]
         assert recorded.workflow_version == .Some(3)
-        assert Heap.read_steps("y")?.steps.is_empty()
+        assert Heap.inspect("y")?.steps.is_empty()
         // The first write decides the version.
         let _ = Heap.write_step(lease, step("c", 0, true, "three"), 4)?
         assert (Executions.poll("x")? ?? fail Infrastructure { message: "gone" }).workflow_version == .Some(3)
@@ -319,11 +327,11 @@ test "a file from the first version of the TypeScript runtime gets the missing c
         let _ = sql"INSERT INTO step_responses (execution_id, step_key, step_attempt, step_done, step_response) VALUES ('old', 'a', 0, 1, 'one')".exec()?
         provide { Stored } {
             assert status_of("old")? == "suspended"
-            assert Heap.read_steps("old")?.steps[0].kind.is_none()
+            assert Heap.inspect("old")?.steps[0].kind.is_none()
             let _ = write(claim_only()?, step("b", 0, true, "two"))?
         }
         // The columns are there now.
-        provide { Stored } { assert Heap.read_steps("old")?.steps.len() == 2 }
+        provide { Stored } { assert Heap.inspect("old")?.steps.len() == 2 }
     }
 }
 
@@ -435,7 +443,7 @@ test "an ignored insert without an existing row cannot acknowledge a trigger or 
             _ => ?,
         }
         assert refused
-        assert Heap.read_steps("x")?.steps.is_empty()
+        assert Heap.inspect("x")?.steps.is_empty()
         sql.exec_script("DROP TRIGGER skip_step")?
         assert write(lease, record)? == record
         assert write(lease, step("a", 0, true, "two"))? == record
