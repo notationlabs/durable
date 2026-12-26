@@ -443,7 +443,7 @@ priv fn store_child(lease: Lease, step_key: str, child: ChildRequest) -> Started
             if !insert_execution(tx, e)? {
                 fail Infrastructure { message: "execution \"$id\" already exists" }
             }
-            let _ = tx.exec(sql"INSERT INTO start_requests (caller_execution_id, step_key, workflow_id, params, detached, execution_id) VALUES (${lease.execution_id}, $step_key, ${child.workflow_id}, $params, ${child.detached}, $id)")?
+            write_one_row(tx, sql"INSERT INTO start_requests (caller_execution_id, step_key, workflow_id, params, detached, execution_id) VALUES (${lease.execution_id}, $step_key, ${child.workflow_id}, $params, ${child.detached}, $id)")?
             .Child(id.clone())
         }?
     } catch {
@@ -461,7 +461,10 @@ priv fn look_at_target(join: JoinRequest) -> JoinTarget needs { sql.Db } fails {
             if target.outcome is .Some(text) {
                 return .Ended(outcome_of(text) ?? fail sql.Error.Decode)
             }
-            let _ = tx.exec(sql"INSERT INTO join_waiters (target_execution_id, execution_id, step_key) VALUES (${join.target}, ${join.execution_id}, ${join.step_key}) ON CONFLICT (target_execution_id, execution_id, step_key) DO NOTHING")?
+            let inserted = tx.exec(sql"INSERT INTO join_waiters (target_execution_id, execution_id, step_key) VALUES (${join.target}, ${join.execution_id}, ${join.step_key}) ON CONFLICT (target_execution_id, execution_id, step_key) DO NOTHING")?
+            if inserted == 0 {
+                let _ = tx.scalar<i64>(sql"SELECT 1 FROM join_waiters WHERE target_execution_id = ${join.target} AND execution_id = ${join.execution_id} AND step_key = ${join.step_key}")?
+            }
             .Active
         }?
     } catch { e => fail storage_failed(e) }

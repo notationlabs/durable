@@ -497,6 +497,12 @@ priv fn extras_of(e: ExecutionState) -> Extras {
     out
 }
 
+// A trigger can ignore a write without a SQLite error. A required change
+// must roll back with the rest of the transaction if it didn't happen.
+priv fn write_one_row(tx: sql.Tx, query: sql.Query) needs { sql.Db } fails { sql.Error } {
+    if tx.exec(query)? != 1 { fail sql.Error.Internal }
+}
+
 /// Writes what can change of an execution, which has to exist.
 pub fn save_execution(tx: sql.Tx, e: ExecutionState) needs { sql.Db } fails { sql.Error } {
     let rowid = tx.scalar<u64>(sql"SELECT rowid FROM executions WHERE execution_id = ${e.execution_id}")?
@@ -506,7 +512,7 @@ pub fn save_execution(tx: sql.Tx, e: ExecutionState) needs { sql.Db } fails { sq
 /// Writes what can change of an execution at its known `rowid`.
 pub fn save_execution_at(tx: sql.Tx, rowid: u64, e: ExecutionState) needs { sql.Db } fails { sql.Error } {
     let x = extras_of(e)
-    let _ = tx.exec(sql"UPDATE executions SET status = ${e.status.as_str()}, outcome = ${e.outcome}, updated_at = ${e.updated_at}, due_at = ${e.due_at}, claimed_due_at = ${e.claimed_due_at}, lease_token = ${e.lease_token}, lease_expires_at = ${e.lease_expires_at}, unacknowledged_delivery_count = ${e.unacknowledged}, expired_delivery_count = ${e.expired}, redeliver_at = ${e.redeliver_at}, next_claim_at = ${e.next_claim_at()}, workflow_version = ${e.workflow_version}, cancellation_reason = ${x.reason}, cancellation_source = ${x.source}, cancellation_forced = ${x.forced}, cancellation_requested_at = ${x.requested_at}, cancellation_delivered_at = ${x.delivered_at}, divergence_code = ${x.code}, divergence_step_key = ${x.step_key}, divergence_message = ${x.message}, divergence_detected_at = ${x.detected_at} WHERE rowid = $rowid")?
+    write_one_row(tx, sql"UPDATE executions SET status = ${e.status.as_str()}, outcome = ${e.outcome}, updated_at = ${e.updated_at}, due_at = ${e.due_at}, claimed_due_at = ${e.claimed_due_at}, lease_token = ${e.lease_token}, lease_expires_at = ${e.lease_expires_at}, unacknowledged_delivery_count = ${e.unacknowledged}, expired_delivery_count = ${e.expired}, redeliver_at = ${e.redeliver_at}, next_claim_at = ${e.next_claim_at()}, workflow_version = ${e.workflow_version}, cancellation_reason = ${x.reason}, cancellation_source = ${x.source}, cancellation_forced = ${x.forced}, cancellation_requested_at = ${x.requested_at}, cancellation_delivered_at = ${x.delivered_at}, divergence_code = ${x.code}, divergence_step_key = ${x.step_key}, divergence_message = ${x.message}, divergence_detected_at = ${x.detected_at} WHERE rowid = $rowid")?
 }
 
 /// Writes an execution whose `cancellation` and `divergence` columns were not cleared.
@@ -514,7 +520,7 @@ pub fn save_execution_at(tx: sql.Tx, rowid: u64, e: ExecutionState) needs { sql.
 /// when both remain `.None`.
 pub fn save_outcome_at(tx: sql.Tx, rowid: u64, e: ExecutionState) needs { sql.Db } fails { sql.Error } {
     if e.cancellation.is_none() && e.divergence.is_none() {
-        let _ = tx.exec(sql"UPDATE executions SET status = ${e.status.as_str()}, outcome = ${e.outcome}, updated_at = ${e.updated_at}, due_at = ${e.due_at}, claimed_due_at = ${e.claimed_due_at}, lease_token = ${e.lease_token}, lease_expires_at = ${e.lease_expires_at}, unacknowledged_delivery_count = ${e.unacknowledged}, expired_delivery_count = ${e.expired}, redeliver_at = ${e.redeliver_at}, next_claim_at = ${e.next_claim_at()}, workflow_version = ${e.workflow_version} WHERE rowid = $rowid")?
+        write_one_row(tx, sql"UPDATE executions SET status = ${e.status.as_str()}, outcome = ${e.outcome}, updated_at = ${e.updated_at}, due_at = ${e.due_at}, claimed_due_at = ${e.claimed_due_at}, lease_token = ${e.lease_token}, lease_expires_at = ${e.lease_expires_at}, unacknowledged_delivery_count = ${e.unacknowledged}, expired_delivery_count = ${e.expired}, redeliver_at = ${e.redeliver_at}, next_claim_at = ${e.next_claim_at()}, workflow_version = ${e.workflow_version} WHERE rowid = $rowid")?
         return
     }
     save_execution_at(tx, rowid, e)?
@@ -523,12 +529,12 @@ pub fn save_outcome_at(tx: sql.Tx, rowid: u64, e: ExecutionState) needs { sql.Db
 /// A native claim has no dispatcher slot. Clear any previous slot and record
 /// the new duration in the same write as the token, as TypeScript does.
 pub fn save_claimed_at(tx: sql.Tx, rowid: u64, e: ExecutionState, duration: u64) needs { sql.Db } fails { sql.Error } {
-    let _ = tx.exec(sql"UPDATE executions SET due_at = ${e.due_at}, claimed_due_at = ${e.claimed_due_at}, lease_token = ${e.lease_token}, lease_expires_at = ${e.lease_expires_at}, lease_slot = NULL, lease_duration = $duration, unacknowledged_delivery_count = ${e.unacknowledged}, expired_delivery_count = ${e.expired}, redeliver_at = ${e.redeliver_at}, next_claim_at = ${e.next_claim_at()} WHERE rowid = $rowid")?
+    write_one_row(tx, sql"UPDATE executions SET due_at = ${e.due_at}, claimed_due_at = ${e.claimed_due_at}, lease_token = ${e.lease_token}, lease_expires_at = ${e.lease_expires_at}, lease_slot = NULL, lease_duration = $duration, unacknowledged_delivery_count = ${e.unacknowledged}, expired_delivery_count = ${e.expired}, redeliver_at = ${e.redeliver_at}, next_claim_at = ${e.next_claim_at()} WHERE rowid = $rowid")?
 }
 
 /// Writes only the columns that `ExecutionState.renew` changes.
 pub fn save_renewed_at(tx: sql.Tx, rowid: u64, e: ExecutionState) needs { sql.Db } fails { sql.Error } {
-    let _ = tx.exec(sql"UPDATE executions SET lease_expires_at = ${e.lease_expires_at}, next_claim_at = ${e.next_claim_at()} WHERE rowid = $rowid")?
+    write_one_row(tx, sql"UPDATE executions SET lease_expires_at = ${e.lease_expires_at}, next_claim_at = ${e.next_claim_at()} WHERE rowid = $rowid")?
 }
 
 @derive(Copy, sql.Row)
@@ -615,7 +621,7 @@ pub fn write_step_checked(tx: sql.Tx, id: str, held: LeaseStepRow, record: StepR
         let ver = held.workflow_version ?? workflow_version
         let unack = if record.done { 0u64 } else { held.unacknowledged_delivery_count }
         let exp = if record.done { 0u64 } else { held.expired_delivery_count }
-        let _ = tx.exec(sql"UPDATE executions SET workflow_version = $ver, unacknowledged_delivery_count = $unack, expired_delivery_count = $exp WHERE rowid = ${held.row}")?
+        write_one_row(tx, sql"UPDATE executions SET workflow_version = $ver, unacknowledged_delivery_count = $unack, expired_delivery_count = $exp WHERE rowid = ${held.row}")?
     }
     if record.done {
         remove_step_waiters(tx, id, record)?
@@ -678,7 +684,7 @@ priv fn remove_join_waiters(tx: sql.Tx, execution_id: str, key: Option<str>) nee
         tx.query_as<WaiterRow>(sql"SELECT step_key, target_execution_id AS target FROM join_waiters WHERE execution_id = $execution_id")?
     }
     for w in rows {
-        let _ = tx.exec(sql"DELETE FROM join_waiters WHERE target_execution_id = ${w.target} AND execution_id = $execution_id AND step_key = ${w.step_key}")?
+        write_one_row(tx, sql"DELETE FROM join_waiters WHERE target_execution_id = ${w.target} AND execution_id = $execution_id AND step_key = ${w.step_key}")?
     }
 }
 
@@ -689,7 +695,7 @@ priv fn remove_effect_waiters(tx: sql.Tx, execution_id: str, key: Option<str>) n
         tx.query_as<WaiterRow>(sql"SELECT step_key, effect_id AS target FROM effect_waiters WHERE execution_id = $execution_id")?
     }
     for w in rows {
-        let _ = tx.exec(sql"DELETE FROM effect_waiters WHERE effect_id = ${w.target} AND execution_id = $execution_id AND step_key = ${w.step_key}")?
+        write_one_row(tx, sql"DELETE FROM effect_waiters WHERE effect_id = ${w.target} AND execution_id = $execution_id AND step_key = ${w.step_key}")?
     }
 }
 
@@ -700,7 +706,7 @@ priv fn remove_store_waiters(tx: sql.Tx, execution_id: str, key: Option<str>) ne
         tx.query_as<StoreWaiterRow>(sql"SELECT step_key, store_name, store_id FROM store_waiters WHERE execution_id = $execution_id")?
     }
     for w in rows {
-        let _ = tx.exec(sql"DELETE FROM store_waiters WHERE store_name = ${w.store_name} AND store_id = ${w.store_id} AND execution_id = $execution_id AND step_key = ${w.step_key}")?
+        write_one_row(tx, sql"DELETE FROM store_waiters WHERE store_name = ${w.store_name} AND store_id = ${w.store_id} AND execution_id = $execution_id AND step_key = ${w.step_key}")?
     }
 }
 
@@ -729,14 +735,14 @@ pub fn wake_execution(tx: sql.Tx, execution_id: str, at: u64, now: u64) -> bool 
     if !e.wake(at, now) {
         return false
     }
-    let _ = tx.exec(sql"UPDATE executions SET due_at = ${e.due_at}, updated_at = ${e.updated_at}, next_claim_at = ${e.next_claim_at()} WHERE rowid = $rowid")?
+    write_one_row(tx, sql"UPDATE executions SET due_at = ${e.due_at}, updated_at = ${e.updated_at}, next_claim_at = ${e.next_claim_at()} WHERE rowid = $rowid")?
     true
 }
 
 /// Does what `ExecutionState.wake` does.
 priv fn wake_unread(tx: sql.Tx, execution_id: str, at: u64, now: u64) -> bool needs { sql.Db } fails { sql.Error } {
     let row = tx.query_opt<RowidRow>(sql"SELECT rowid AS row FROM executions WHERE execution_id = $execution_id AND ${is_active()}")? ?? return false
-    let _ = tx.exec(sql"UPDATE executions SET due_at = min(coalesce(due_at, $at), $at), updated_at = $now WHERE rowid = ${row.row}")?
+    write_one_row(tx, sql"UPDATE executions SET due_at = min(coalesce(due_at, $at), $at), updated_at = $now WHERE rowid = ${row.row}")?
     // While there is a lease, the time of the next claim only depends on the lease.
     let _ = tx.exec(sql"UPDATE executions SET next_claim_at = max(due_at, coalesce(redeliver_at, 0)) WHERE rowid = ${row.row} AND lease_expires_at IS NULL AND divergence_code IS NULL")?
     true
@@ -808,10 +814,10 @@ priv fn cancel_unread(tx: sql.Tx, execution_id: str, request: CancelRequest, now
     }
     let reason = if row.is_requested { row.reason.clone() } else { request.reason.clone() }
     let source = if row.is_requested { row.source.clone() } else { request.source.clone() }
-    let _ = tx.exec(sql"UPDATE executions SET cancellation_reason = $reason, cancellation_source = $source, cancellation_forced = ${request.force}, cancellation_requested_at = coalesce(cancellation_requested_at, $now) WHERE rowid = ${row.row}")?
+    write_one_row(tx, sql"UPDATE executions SET cancellation_reason = $reason, cancellation_source = $source, cancellation_forced = ${request.force}, cancellation_requested_at = coalesce(cancellation_requested_at, $now) WHERE rowid = ${row.row}")?
     if request.force {
         let outcome = outcome_text(.Cancelled { reason: reason.clone(), source: source.clone() })
-        let _ = tx.exec(sql"UPDATE executions SET status = 'cancelled', outcome = $outcome, updated_at = $now, due_at = NULL, claimed_due_at = NULL, lease_token = lease_token + 1, lease_expires_at = NULL, unacknowledged_delivery_count = 0, expired_delivery_count = 0, redeliver_at = NULL, next_claim_at = NULL, divergence_code = NULL, divergence_step_key = NULL, divergence_message = NULL, divergence_detected_at = NULL WHERE rowid = ${row.row}")?
+        write_one_row(tx, sql"UPDATE executions SET status = 'cancelled', outcome = $outcome, updated_at = $now, due_at = NULL, claimed_due_at = NULL, lease_token = lease_token + 1, lease_expires_at = NULL, unacknowledged_delivery_count = 0, expired_delivery_count = 0, redeliver_at = NULL, next_claim_at = NULL, divergence_code = NULL, divergence_step_key = NULL, divergence_message = NULL, divergence_detected_at = NULL WHERE rowid = ${row.row}")?
         announce_end(tx, execution_id, now)?
     } else {
         let _ = wake_unread(tx, execution_id, now, now)?

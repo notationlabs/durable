@@ -120,7 +120,7 @@ priv fn insert_store(tx: sql.Tx, key: StoreKey, first: StoredState) -> bool need
     if tx.query_opt<StoreRow>(store_query(key))?.is_some() {
         return false
     }
-    let _ = tx.exec(sql"INSERT INTO stores (instance_id, store_name, store_id, version, state) VALUES (${first.instance}, ${key.name}, ${key.id}, ${first.version}, ${first.state})")?
+    write_one_row(tx, sql"INSERT INTO stores (instance_id, store_name, store_id, version, state) VALUES (${first.instance}, ${key.name}, ${key.id}, ${first.version}, ${first.state})")?
     true
 }
 
@@ -137,7 +137,7 @@ priv fn change_store(tx: sql.Tx, key: StoreKey, seen: StoredState, change: Store
     match change {
         .Keep | .Watch => (),
         .Replace(state) => {
-            let _ = tx.exec(sql"UPDATE stores SET state = $state, version = version + 1 WHERE rowid = ${found.row}")?
+            write_one_row(tx, sql"UPDATE stores SET state = $state, version = version + 1 WHERE rowid = ${found.row}")?
             wake_store_waiters(tx, key, found, state, now)?
         },
         .Delete => delete_store(tx, key, found, now)?,
@@ -225,9 +225,9 @@ priv fn differs_at(old: std.json.Value, new: std.json.Value, path: std.json.Valu
 
 /// Deletes the store and its waiters, and wakes what waited, so that it makes a new store.
 priv fn delete_store(tx: sql.Tx, key: StoreKey, found: StoreRow, now: u64) needs { sql.Db } fails { sql.Error } {
-    let _ = tx.exec(sql"DELETE FROM stores WHERE rowid = ${found.row}")?
+    write_one_row(tx, sql"DELETE FROM stores WHERE rowid = ${found.row}")?
     for w in store_watchers(tx, key)? {
-        let _ = tx.exec(sql"DELETE FROM store_waiters WHERE store_name = ${key.name} AND store_id = ${key.id} AND execution_id = ${w.execution_id} AND step_key = ${w.step_key}")?
+        write_one_row(tx, sql"DELETE FROM store_waiters WHERE store_name = ${key.name} AND store_id = ${key.id} AND execution_id = ${w.execution_id} AND step_key = ${w.step_key}")?
         let _ = wake_execution(tx, w.execution_id, now, now)?
     }
 }
@@ -274,6 +274,9 @@ priv fn write_store_step(
                 // Another client can have committed the receipt since the read.
                 let inserted = tx.exec(sql"INSERT INTO store_applied_steps (store_name, store_id, execution_id, step_key, result) VALUES (${key.name}, ${key.id}, $id, ${step.record.key}, $result) ON CONFLICT (store_name, store_id, execution_id, step_key) DO NOTHING")?
                 if inserted == 0 {
+                    if tx.query_opt<ReceiptRow>(receipt_query(key, id, step.record.key))?.is_none() {
+                        fail sql.Error.Internal
+                    }
                     return false
                 }
             }
@@ -281,7 +284,7 @@ priv fn write_store_step(
                 fail StoreMoved {}
             }
             if change is .Watch {
-                let _ = tx.exec(sql"INSERT INTO store_waiters (workflow_id, execution_id, step_key, store_name, store_id, since_version, read_paths) VALUES ($workflow_id, $id, ${step.record.key}, ${key.name}, ${key.id}, ${seen.version}, $WHOLE_STATE) ON CONFLICT (store_name, store_id, execution_id, step_key) DO UPDATE SET since_version = excluded.since_version, read_paths = excluded.read_paths")?
+                write_one_row(tx, sql"INSERT INTO store_waiters (workflow_id, execution_id, step_key, store_name, store_id, since_version, read_paths) VALUES ($workflow_id, $id, ${step.record.key}, ${key.name}, ${key.id}, ${seen.version}, $WHOLE_STATE) ON CONFLICT (store_name, store_id, execution_id, step_key) DO UPDATE SET since_version = excluded.since_version, read_paths = excluded.read_paths")?
             }
             let _ = write_step_checked(tx, id, held, step.record, step.workflow_version)?
             true

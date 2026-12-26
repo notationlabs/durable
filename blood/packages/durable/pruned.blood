@@ -133,9 +133,9 @@ priv fn prune_in(tx: sql.Tx, retain: Retention, execution_id: str) -> bool needs
     e.prune(now)
     save_execution(tx, e)?
     let own_stores = retain.policy_for(e.workflow_id).prune_own_stores
-    let _ = tx.exec(sql"UPDATE executions SET params = '', context = '', parent_execution_id = NULL, parent_step_key = NULL, parent_detached = 0, pruned_at = $now, prune_cleanup_pending = 0, prune_execution_stores = $own_stores WHERE rowid = ${rowid_of(tx, execution_id)?}")?
+    write_one_row(tx, sql"UPDATE executions SET params = '', context = '', parent_execution_id = NULL, parent_step_key = NULL, parent_detached = 0, pruned_at = $now, prune_cleanup_pending = 0, prune_execution_stores = $own_stores WHERE rowid = ${rowid_of(tx, execution_id)?}")?
     for w in tx.query_as<WaiterRow>(sql"SELECT step_key, execution_id AS target FROM join_waiters WHERE target_execution_id = $execution_id")? {
-        let _ = tx.exec(sql"DELETE FROM join_waiters WHERE target_execution_id = $execution_id AND execution_id = ${w.target} AND step_key = ${w.step_key}")?
+        write_one_row(tx, sql"DELETE FROM join_waiters WHERE target_execution_id = $execution_id AND execution_id = ${w.target} AND step_key = ${w.step_key}")?
     }
     delete_left(tx, execution_id, own_stores, now)?
     true
@@ -151,7 +151,7 @@ priv struct PendingRow {
 priv fn finish_in(tx: sql.Tx, execution_id: str) -> bool needs { sql.Db, Clock } fails { sql.Error } {
     let pending = tx.query_opt<PendingRow>(sql"SELECT rowid AS row, prune_execution_stores FROM executions WHERE execution_id = $execution_id AND prune_cleanup_pending = 1")? ?? return false
     delete_left(tx, execution_id, pending.prune_execution_stores, Clock.now())?
-    let _ = tx.exec(sql"UPDATE executions SET prune_cleanup_pending = 0 WHERE rowid = ${pending.row}")?
+    write_one_row(tx, sql"UPDATE executions SET prune_cleanup_pending = 0 WHERE rowid = ${pending.row}")?
     true
 }
 
@@ -180,13 +180,13 @@ priv struct AppliedRow {
 /// Deletes what the other tables have of a pruned execution.
 priv fn delete_left(tx: sql.Tx, execution_id: str, own_stores: bool, now: u64) needs { sql.Db } fails { sql.Error } {
     for s in tx.query_as<AttemptRow>(sql"SELECT step_key, step_attempt FROM step_responses WHERE execution_id = $execution_id")? {
-        let _ = tx.exec(sql"DELETE FROM step_responses WHERE execution_id = $execution_id AND step_key = ${s.step_key} AND step_attempt = ${s.step_attempt}")?
+        write_one_row(tx, sql"DELETE FROM step_responses WHERE execution_id = $execution_id AND step_key = ${s.step_key} AND step_attempt = ${s.step_attempt}")?
     }
     for s in tx.query_as<KeyRow>(sql"SELECT step_key FROM start_requests WHERE caller_execution_id = $execution_id")? {
-        let _ = tx.exec(sql"DELETE FROM start_requests WHERE caller_execution_id = $execution_id AND step_key = ${s.step_key}")?
+        write_one_row(tx, sql"DELETE FROM start_requests WHERE caller_execution_id = $execution_id AND step_key = ${s.step_key}")?
     }
     for s in tx.query_as<AppliedRow>(sql"SELECT store_name, store_id, step_key FROM store_applied_steps WHERE execution_id = $execution_id")? {
-        let _ = tx.exec(sql"DELETE FROM store_applied_steps WHERE store_name = ${s.store_name} AND store_id = ${s.store_id} AND execution_id = $execution_id AND step_key = ${s.step_key}")?
+        write_one_row(tx, sql"DELETE FROM store_applied_steps WHERE store_name = ${s.store_name} AND store_id = ${s.store_id} AND execution_id = $execution_id AND step_key = ${s.step_key}")?
     }
     remove_waiters(tx, execution_id, .None)?
     if own_stores {
@@ -205,11 +205,11 @@ priv struct OwnWaiterRow {
 /// the executions that wait for a change of them.
 priv fn delete_own_stores(tx: sql.Tx, execution_id: str, now: u64) needs { sql.Db } fails { sql.Error } {
     for w in tx.query_as<OwnWaiterRow>(sql"SELECT execution_id, step_key, store_name FROM store_waiters WHERE store_id = $execution_id")? {
-        let _ = tx.exec(sql"DELETE FROM store_waiters WHERE store_name = ${w.store_name} AND store_id = $execution_id AND execution_id = ${w.execution_id} AND step_key = ${w.step_key}")?
+        write_one_row(tx, sql"DELETE FROM store_waiters WHERE store_name = ${w.store_name} AND store_id = $execution_id AND execution_id = ${w.execution_id} AND step_key = ${w.step_key}")?
         let _ = wake_execution(tx, w.execution_id, now, now)?
     }
     for row in tx.query_as<RowidRow>(sql"SELECT rowid AS row FROM stores WHERE store_id = $execution_id")? {
-        let _ = tx.exec(sql"DELETE FROM stores WHERE rowid = ${row.row}")?
+        write_one_row(tx, sql"DELETE FROM stores WHERE rowid = ${row.row}")?
     }
 }
 
