@@ -470,7 +470,7 @@ priv fn claim_execution(tx: sql.Tx, rowid: u64, found: ExecutionState, request: 
     let e = found.clone()
     match e.claim(now, request.lease_ms, request.max_expired_deliveries) {
         .Leased(lease) => {
-            save_claimed_at(tx, rowid, e)?
+            save_claimed_at(tx, rowid, e, request.lease_ms)?
             claimed.deliveries.push(Delivery {
                 workflow_id: e.workflow_id.clone(),
                 lease: lease.clone(),
