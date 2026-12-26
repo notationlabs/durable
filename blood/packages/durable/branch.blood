@@ -131,6 +131,9 @@ struct Branch {
     /// Whether the branch looks again at something that it waited for in an earlier delivery.
     /// It counts as a replay, so that a wait that is over wins against a delay.
     priv looks: bool = false
+    /// A new store call can finish alongside an earlier wait, but only the earlier
+    /// wait can beat a delay that already elapsed.
+    priv started_late: bool = false
     priv end: Trail = Trail {}
     priv held: Vec<str> = []
     priv is_broken: bool = false
@@ -325,7 +328,7 @@ fn Group.verdict(g: Group) -> Option<Verdict> {
             .Returned => {
                 returned += 1
                 if g.is_before(i, first) { first = .Some(i) }
-                if !g.branches[i].end.after_delay && g.is_before(i, first_in_time) { first_in_time = .Some(i) }
+                if !g.branches[i].end.after_delay && !g.branches[i].started_late && g.is_before(i, first_in_time) { first_in_time = .Some(i) }
             },
             .Raised => {
                 raised += 1
@@ -434,6 +437,8 @@ pub struct Call {
     pub passed: u64
     /// This call checks an existing wait before the branch can do more work.
     pub checks_wait: bool = false
+    /// The race has a winner. The store call may finish, but must not register a new waiter.
+    pub skip_watch: bool = false
     /// Replaying a passed delay reaches the next step before replaying a callback.
     pub replayed_delay: bool = false
     /// Whether the call has got past the point where a decision could still stop it. Only the
@@ -943,23 +948,10 @@ fn Replay.close(mut r: Replay, now: u64, opened: Opened, has_raised: bool) -> Cl
     let reached: Option<Verdict> = if r.chosen.lookup(key) is .Some(v) { .Some(v) } else { r.groups[group].verdict() }
     // A failure doesn't wait for a branch that looks again, because it can't be undone.
     let is_replaying = !(reached is .Some(.Rejected { .. })) && r.groups[group].branches.any({ b => b.looks && b.status is .Waits(.Call) })
+    if !(waits is .Some(.Parked)) && reached is .Some(.Won(i)) && r.groups[group].branches[i].end.after_delay {
+        if r.starts_before_decision(group, i, is_replaying) { r.wait(.Call)? }
+    }
     if !(waits is .Some(.Parked)) && !is_replaying && reached is .Some(verdict) {
-        // A sibling can start while TypeScript records that the winning delay
-        // elapsed. Save its result, but hold the losing branch at that call.
-        if verdict is .Won(i) && r.groups[group].branches[i].end.after_delay {
-            let passed = r.groups[group].branches[i].end.passed
-            let starts = false
-            for c in r.wanted {
-                if c.path[c.path.len() - 1].key != key { continue }
-                if c.kind == "delay" {
-                    starts = true
-                } else if c.is_local() && c.passed < passed && !r.records.contains(c.key) {
-                    let _ = r.groups[group].held.insert(c.key.clone())
-                    starts = true
-                }
-            }
-            if starts { r.wait(.Call)? }
-        }
         // Nothing may start to wait for something after the decision removed the waiters.
         if r.flying.any({ c => c.is_in(key) && !c.is_local() }) {
             // What these calls return comes too late.
@@ -977,6 +969,36 @@ fn Replay.close(mut r: Replay, now: u64, opened: Opened, has_raised: bool) -> Cl
     }
     r.wait(waits ?? .Stopped)?
     .Stops
+}
+
+/// A sibling can start while TypeScript records that a delay elapsed. If a
+/// previous store wait is still being checked, the race waits for both reads.
+/// Otherwise the decision holds the sibling at its first call, even if it returns.
+fn Replay.starts_before_decision(mut r: Replay, group: u64, winner: u64, checking: bool) -> bool {
+    let passed = r.groups[group].branches[winner].end.passed
+    let starts = false
+    for i in 0..r.wanted.len() {
+        let c = r.wanted[i].clone()
+        let last = c.path[c.path.len() - 1].clone()
+        if last.key != r.groups[group].step.key { continue }
+        if c.kind == "delay" {
+            starts = true
+            continue
+        }
+        if c.passed >= passed || r.records.contains(c.key) { continue }
+        let store = c.kind == "store.when" || c.kind == "store.take"
+        if checking {
+            if store {
+                r.groups[group].branches[last.branch].looks = true
+                r.groups[group].branches[last.branch].started_late = true
+            }
+        } else if c.is_local() || store {
+            let _ = r.groups[group].held.insert(c.key.clone())
+            r.wanted[i].skip_watch = store
+            starts = true
+        }
+    }
+    starts
 }
 
 /// Lets the workflow go on after the decision was recorded, if the step is fulfilled or

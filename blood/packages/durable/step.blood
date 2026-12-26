@@ -712,6 +712,9 @@ pub layer Step.Live: Step needs { Heap, Clock } {
         std.sync.Shared.with_mutex(state) { mut r =>
             r.focus()
             r.assert_can_write()?
+            if !done && r.run.call is .Some(call) && call.skip_watch {
+                r.land()?
+            }
             let write = StepWrite { lease: r.delivery.lease.clone(), record: step_record(step, done, response), workflow_version: r.version }
             r.run.prepared = .Some(write.record.clone())
             write
