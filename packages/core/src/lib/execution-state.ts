@@ -27,7 +27,7 @@ import {
   encodeThrownValue,
   isPlainObject,
 } from "../base/durable-value";
-import { DeliveryLimitError, isTerminalExecutionStatus } from "../base/execution";
+import { DeliveryLimitError, LeaseLostError, isTerminalExecutionStatus } from "../base/execution";
 import { WORKFLOW_RESULT_STEP_KEY, WorkflowValueError } from "../base/errors";
 import { ReadOnlyMap } from "../utils/map";
 
@@ -1203,15 +1203,18 @@ export function matchStartRequest(
 }
 
 /**
- * Throws a plain `Error` when the caller of a start does not exist or was
- * pruned. Adapters call it before they look up a recorded start request, in
- * the same atomic step, so a start from a pruned caller throws whether or not
- * its cleanup has deleted the caller's start requests yet.
+ * Check the caller and any delivery lease before looking up the request in
+ * the start transaction. A cancellation or takeover can occur after the
+ * workflow asks to start a child and before the request reaches storage.
  */
 export function assertStartCaller(
   caller: ExecutionState | undefined,
-  callerExecutionId: string
+  callerExecutionId: string,
+  lease?: ExecutionLease
 ): asserts caller is ExecutionState {
+  if (lease && (!caller || !isLeaseCurrent(caller, lease))) {
+    throw new LeaseLostError(callerExecutionId);
+  }
   if (!caller) {
     throw new Error(
       `Cannot start a workflow from execution "${callerExecutionId}": it does not exist`

@@ -164,7 +164,7 @@ function createWorkflowGenerator<
     const { executionId } = deliveryEvent;
     // The steps the history recorded before this delivery that replay has
     // not requested yet. A key is deleted once it is requested.
-    const history = await infrastructure(() => heapClient.readHistory({ executionId }));
+    const history = await infrastructure(() => heapClient.readHistory({ executionId, lease }));
     const unconsumedSteps = new Set(history.stepKeys);
     const recordedVersion = history.workflowVersion;
     // An execution with history but no recorded version was first delivered
@@ -175,6 +175,7 @@ function createWorkflowGenerator<
     const stepRunner = createStepRunner({ event, clock, madeSteps });
     const workflowIterator = workflowFn(stepRunner, event, logger);
     const clients: RuntimeClients = {
+      lease,
       stores: storeClient,
       executions: executionClient,
       joins: joinClient,
@@ -447,13 +448,17 @@ function createWorkflowGenerator<
           );
         }
         stepKinds.set(stepKey, requested.kind);
-        unconsumedSteps.delete(stepKey);
+        const inHistory = unconsumedSteps.delete(stepKey);
         branch.reach(stepKey);
         if (!isCombinator && branch.holds(stepKey)) return { status: "stopped" };
         // The first run resumed the branch past this step before the decision.
         const passed = !isCombinator && branch.limited;
 
         let cached = await infrastructure(() => heapClient.readStep({ executionId, stepKey }));
+        // Pruning can remove a step between reading its key and reading its response.
+        if (inHistory && !cached) {
+          throw new InfrastructureError(new Error(`Recorded step "${stepKey}" disappeared during replay`));
+        }
 
         const recordedKind = cached?.meta.kind;
         if (recordedKind !== undefined && recordedKind !== requested.kind) {

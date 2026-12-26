@@ -61,9 +61,10 @@ export class SqliteHeapClient implements HeapClient {
     return toHeapRecord(result);
   }
 
-  async readHistory(params: { executionId: string }) {
+  async readHistory(params: { executionId: string; lease?: ExecutionLease }) {
     const stepKeys = this.stepResponsesDao.listStepKeys(params.executionId);
-    const workflowVersion = this.executionsDao.getWorkflowVersion(params.executionId);
+    // Check the lease last. A concurrent prune could have deleted the keys.
+    const workflowVersion = this.executionsDao.getWorkflowVersion(params.executionId, params.lease);
     return workflowVersion !== undefined ? { stepKeys, workflowVersion } : { stepKeys };
   }
 

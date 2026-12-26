@@ -1,8 +1,9 @@
-import type {
-  ExecutionLease,
-  HeapClient,
-  HeapRecord,
-  LeaseLost,
+import {
+  LeaseLostError,
+  type ExecutionLease,
+  type HeapClient,
+  type HeapRecord,
+  type LeaseLost,
 } from "@durable/core";
 
 export class MemoryHeapClient implements HeapClient {
@@ -66,7 +67,13 @@ export class MemoryHeapClient implements HeapClient {
     return clone(attempts[0]);
   }
 
-  async readHistory(params: { executionId: string }) {
+  async readHistory(params: { executionId: string; lease?: ExecutionLease }) {
+    if (
+      params.lease &&
+      (params.executionId !== params.lease.executionId || !this.isLeaseCurrent(params.lease))
+    ) {
+      throw new LeaseLostError(params.executionId);
+    }
     const stepKeys = [...(this.stepKeys.get(params.executionId) ?? [])];
     const workflowVersion = this.readWorkflowVersion?.(params.executionId);
     return workflowVersion !== undefined ? { stepKeys, workflowVersion } : { stepKeys };

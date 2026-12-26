@@ -2,13 +2,7 @@ namespace durable_remote
 
 pub layer Heap: durable.Heap needs { Connection } {
     fn read_steps(execution_id: str) -> durable.Recorded fails { durable.Infrastructure } {
-        // A tombstone has no steps. Treating it as a fresh execution could repeat calls.
-        let found = get(execution_id) catch {
-            durable.ExecutionPruned { .. } => fail problem("execution was pruned"),
-            _ => ?,
-        }
-        let e = found ?? fail problem("unknown execution")
-        let records = durable.Recorded { workflow_version: e.workflow_version }
+        let records = durable.Recorded {}
         let copy = ask("heap", "readSteps", q(execution_id))?
         let fields = if opt_text(copy, "$$type") == .Some("object") { field(copy, "value")? } else { copy.clone() }
         let .Object { keys, values } = fields else { fail problem("invalid step records") }
@@ -22,6 +16,13 @@ pub layer Heap: durable.Heap needs { Connection } {
                 records.steps.push(read_step(key, values.get(i))?)
             }
         }
+        // A tombstone has no steps. Treating it as a fresh execution could repeat calls.
+        let found = get(execution_id) catch {
+            durable.ExecutionPruned { .. } => fail problem("execution was pruned"),
+            _ => ?,
+        }
+        let e = found ?? fail problem("unknown execution")
+        records.workflow_version = e.workflow_version
         records
     }
     fn write_step(lease: durable.Lease, record: durable.StepRecord, workflow_version: u64) -> durable.StepRecord fails { durable.LeaseLost, durable.Infrastructure } {

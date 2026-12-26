@@ -239,6 +239,8 @@ export type WorkflowStartErrorCode =
   | "START_REQUEST_MISMATCH";
 
 export type ExecutionStartRequest = {
+  /** A delivery supplies its current lease. The token is not part of the request ID. */
+  lease?: ExecutionLease;
   /** Identifies the request: the calling execution and its step key. */
   requestId: { executionId: string; stepKey: string };
   workflowId: string;
@@ -338,7 +340,8 @@ export interface ExecutionClient {
    * start request, all-or-nothing. A repeated request returns the first
    * target's ID if its workflow ID and canonical params match, and
    * `START_REQUEST_MISMATCH` otherwise, whatever the target's status. Invalid
-   * params return `INVALID_START_PARAMETERS` and admit nothing. Not fenced.
+   * params return `INVALID_START_PARAMETERS` and admit nothing. Check a supplied
+   * lease in the same transaction, before looking up the request ID.
    */
   start(request: ExecutionStartRequest): Promise<ExecutionStartResult>;
 

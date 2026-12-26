@@ -114,11 +114,12 @@ Assign a strictly increasing `admissionSequence` – such as Postgres `BIGSERIAL
 
 Inside one atomic transaction:
 
-1. Look up an existing `StartRequestState` for the caller execution and step key. If found, `matchStartRequest` returns `"accepted"` with the stored child ID when target workflow, canonical parameters, and detached mode match, or `START_REQUEST_MISMATCH` otherwise.
-2. Load the caller state (throwing if absent) and construct the child execution and start record with `createStartedExecution`, regenerating the child ID if it collides.
-3. Insert both records together.
+1. Load the caller under the write lock and call `assertStartCaller(caller, start.callerExecutionId, request.lease)`. A delivery includes its lease. A stale token must prevent the start, including a detached start.
+2. Look up an existing `StartRequestState` for the caller execution and step key. If found, `matchStartRequest` returns `"accepted"` with the stored child ID when target workflow, canonical parameters, and detached mode match, or `START_REQUEST_MISMATCH` otherwise.
+3. Construct the child execution and start record with `createStartedExecution`, regenerating the child ID if it collides.
+4. Insert both records together.
 
-`createStartedExecution` copies the parent's encoded context, attaches the parent reference, and propagates any undelivered parent cancellation request to [non-detached children]{term="detached child"} immediately. Child starts are unfenced.
+`createStartedExecution` copies the parent's encoded context, attaches the parent reference, and propagates any undelivered parent cancellation request to [non-detached children]{term="detached child"} immediately. The lease is excluded from the request identity so a new delivery can recover an earlier start.
 
 ## Cursor pagination
 

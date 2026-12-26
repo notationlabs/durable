@@ -48,7 +48,7 @@ pub layer Steps(lease_ms: u64): durable.StoreSteps, durable.EffectSteps, durable
     fn start(lease: durable.Lease, step_key: str, child: durable.ChildRequest) -> durable.Started fails { durable.LeaseLost, durable.Infrastructure } {
         let _ = durable.Leases.renew(lease, lease_ms)?
         let target = "\"workflowId\":${q(child.workflow_id)},\"params\":${record(child.params)?},\"detached\":${child.detached}"
-        let row = ask("executions", "start", "{\"requestId\":${identity(lease.execution_id, step_key)},$target}")?
+        let row = ask("executions", "start", "{\"lease\":${lease_json(lease)},\"requestId\":${identity(lease.execution_id, step_key)},$target}")?
         if string(row, "status")? == "accepted" { return .Child(string(row, "executionId")?) }
         let message = string(row, "message")?
         if string(row, "code")? == "START_REQUEST_MISMATCH" {

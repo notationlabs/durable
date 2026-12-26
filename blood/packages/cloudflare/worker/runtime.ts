@@ -177,13 +177,15 @@ export class Runtime {
 
   async #readSteps() {
     const { heapClient, lease: { executionId } } = this.#params;
-    const history = await heapClient.readHistory({ executionId });
+    const history = await heapClient.readHistory({ executionId, lease: this.#params.lease });
     this.#version = history.workflowVersion;
     const records = await Promise.all(
       history.stepKeys.map((stepKey) => heapClient.readStep({ executionId, stepKey }))
     );
     history.stepKeys.forEach((key, i) => {
-      if (records[i]) this.#records.set(key, fromHeap(key, records[i]));
+      const record = records[i];
+      if (!record) throw new Error(`Recorded step "${key}" disappeared during replay`);
+      this.#records.set(key, fromHeap(key, record));
     });
     return this.#steps();
   }
@@ -413,6 +415,7 @@ export class Runtime {
       this.#assertRunning();
       const params = decode(child.params);
       const started = await this.#params.executionClient.start({
+        lease: this.#params.lease,
         requestId: { executionId: this.#params.lease.executionId, stepKey: child.step_key },
         workflowId: child.workflow_id,
         ...(params === undefined ? {} : { params }),

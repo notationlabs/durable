@@ -1,11 +1,12 @@
 import type {
   ExecutionDivergenceState,
+  ExecutionLease,
   ExecutionState,
   PreparedExecutionListRequest,
   RetentionOptions,
   SequencedExecutionState,
 } from "@durable/core";
-import { nextClaimAt } from "@durable/core";
+import { LeaseLostError, nextClaimAt } from "@durable/core";
 import type { SqliteDriver, SqliteParameters } from "../sqlite-driver";
 import { runTransaction } from "../sqlite-transaction";
 
@@ -175,12 +176,20 @@ export class ExecutionsDao {
     `);
   }
 
-  getWorkflowVersion(executionId: string): number | undefined {
+  getWorkflowVersion(executionId: string, lease?: ExecutionLease): number | undefined {
     const row = this.db
-      .query<{ workflow_version: number | null }>(
-        `SELECT workflow_version FROM executions WHERE execution_id = $executionId`
+      .query<Pick<ExecutionRow, "workflow_version" | "lease_token" | "lease_expires_at">>(
+        `SELECT workflow_version, lease_token, lease_expires_at FROM executions WHERE execution_id = $executionId`
       )
       .get({ $executionId: executionId });
+    if (
+      lease &&
+      (lease.executionId !== executionId ||
+        row?.lease_expires_at == null ||
+        Number(row.lease_token) !== lease.token)
+    ) {
+      throw new LeaseLostError(executionId);
+    }
     return toNumberOrNull(row?.workflow_version ?? null) ?? undefined;
   }
 
