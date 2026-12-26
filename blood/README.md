@@ -11,10 +11,10 @@ Read [Moving from TypeScript](docs/core/moving-from-typescript.md) before moving
 Use Blood 0.0.23 and Clang 16 or newer. Blood is pre-alpha. Work from the `blood` directory in a checkout of Durable. The manifests refer to sibling packages in [workspace.blood](../workspace.blood) at the repository root. Keep [package.lock](../package.lock) with the workspace.
 
 ```sh
-export BLOOD_JOBS=4
+export BLOOD_JOBS=1
 blood pkg fetch
 out=$(mktemp -d)
-nice -n 10 blood build quickstart.main -o "$out/quickstart"
+nice -n 19 blood build quickstart.main -o "$out/quickstart"
 (cd "$out" && ./quickstart)
 ```
 

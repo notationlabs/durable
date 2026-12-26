@@ -3,9 +3,9 @@
 The pair in `probes/speed` isolates the runtime by using activities with almost no work of their own. It runs both implementations on local SQLite files. Build the Blood binary before timing it.
 
 ```sh
-export BLOOD_JOBS=4
-nice -n 10 blood build speed.main -o /tmp/durable-speed
-nice -n 10 node probes/speed/measure.mjs /tmp/durable-speed --rounds=5
+export BLOOD_JOBS=1
+nice -n 19 blood build speed.main --release -o /tmp/durable-speed
+nice -n 19 node probes/speed/measure.mjs /tmp/durable-speed --rounds=5
 ```
 
 The script alternates the order of the two programs. It writes each sample to standard error and a table of medians to standard output. A ratio above 1 means Blood ran faster. Append scenario names to run a subset. Use `--old=N` for the number of prior executions, `--long=N` for the replay length and `--nodes=N` for the smaller graph. Choose a multiple of five with at least 40 nodes.
