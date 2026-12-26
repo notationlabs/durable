@@ -127,7 +127,7 @@ pub struct NoCourier {
 ```
 
 - **`Date`, `Map`, `Set` and `bigint`** have [types of their own](./step-values.md#durable-types-values-that-typescript-records), such as `durable.Date`.
-- **Optional fields** can use `durable.Optional<T>` to preserve an omitted field, `undefined` and `null` separately. Give a struct field a default of `.Missing` when it can be omitted. Use `Option<T>` for a nullable value that cannot be `undefined`. See [Step Values](./step-values.md#values-that-typescript-records).
+- **Optional fields** can use `durable.Optional<T>` to preserve an omitted field, `undefined` and `null` separately. Give a struct field a default of `.Missing` when it can be omitted. Use `Option<T>` for a nullable value that cannot be `undefined`.
 - **A union of strings** is an enum with `@std.Json(rename_all: "lowercase")`.
 - **A union of objects**, such as `{ type: "paid", chargeId: string }`, has no matching enum, because Blood writes an enum with fields in another shape. Use a struct with the field `type` and an `Option` for each of the other fields.
 - **An error** is a type with `durable.Failure`. Blood compares the recorded name and reads the other fields. `durable.Thrown` accepts any error, such as a `TypeError`.
