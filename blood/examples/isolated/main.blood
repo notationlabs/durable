@@ -9,11 +9,16 @@ priv service Job {
     fn run(name: str) -> str
 }
 
-priv layer Job.Live: Job needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+priv layer Job.Live: Job needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, durable.Shutdown } {
     fn run(name: str) -> str {
+        if name.len > 4_096 { return name.clone() }
         std.sys.Stdio.eprintln("started $name in pid ${std.sys.Process.pid()}")
         if name == "crash" { std.sys.Process.exit(2) }
-        if name == "slow" { std.sys.Clock.sleep(std.time.millis(60_000)) }
+        if name == "stop" {
+            while !durable.Shutdown.is_requested() { std.sys.Clock.sleep(std.time.millis(5)) }
+            std.sys.Stdio.eprintln("received shutdown")
+        }
+        if name == "slow" || name == "stuck" || name == "orphan" { std.sys.Clock.sleep(std.time.millis(60_000)) }
         "done $name"
     }
 }
@@ -33,7 +38,8 @@ priv fn serve(worker: durable.Dispatcher, options: durable_host.ProcessOptions) 
 
 priv fn follow(name: str) needs { durable_db.Connection, durable_host.Live } fails { durable.TriggerError, durable.Infrastructure, durable.ExecutionPruned, std.tasks.Cancelled } {
     provide { durable.Client } {
-        let outcome = durable.trigger_and_wait(run_job.trigger(name).once(name))?
+        let input = if name == "large" { std.text.repeat("line\n", 50_000) } else { name.clone() }
+        let outcome = durable.trigger_and_wait(run_job.trigger(input).once(name))?
         std.sys.Stdio.write_out("${durable.outcome_text(outcome)}\n") catch {
             _ => fail durable.Infrastructure { message: "cannot print the outcome" },
         }
@@ -51,14 +57,27 @@ pub fn main() fails { durable.Infrastructure, durable.TriggerError, durable.Exec
                 }
                 return
             }
+            if args[1].starts_with("--cancel=") {
+                provide { durable.Client } {
+                    let _ = durable.Executions.cancel(args[1][9..].clone(), .{ force: true })?
+                }
+                return
+            }
             let options = durable_host.ProcessOptions {
                 program: std.sys.Process.self_path()?,
                 args: [args[0].clone(), "--listen"],
-                timeout_ms: .Some(1_000),
+                abort_grace_ms: 300,
+                timeout_ms: .Some(if args[1] == "slow" { 1_000 } else { 30_000 }),
             }
+            let dispatcher = durable.Dispatcher.new(.{ concurrency: 1, lease_ms: 300, max_expired_deliveries: .Some(1) })
+            defer durable.Dispatcher.close(move dispatcher)
             race {
-                follow(args[1])?,
-                durable.work(.{ concurrency: 1, lease_ms: 300, max_expired_deliveries: .Some(1) }) { worker => try serve(worker, options) }?,
+                {
+                    follow(args[1])?
+                    dispatcher.stop()
+                    dispatcher.drain()?
+                },
+                dispatcher.serve { worker => try serve(worker, options) }?,
             }
         }
     }

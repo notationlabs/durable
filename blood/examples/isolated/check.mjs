@@ -20,14 +20,35 @@ function run(job) {
   return { outcome: JSON.parse(child.stdout), log: child.stderr };
 }
 
-async function orphan() {
-  const parent = spawn(program, [join(dir, "orphan.db"), "slow"], { timeout: 10_000, killSignal: "SIGKILL" });
+async function interrupt(job) {
+  const parent = spawn(program, [join(dir, "jobs.db"), job], { timeout: 10_000, killSignal: "SIGKILL" });
   const ended = once(parent, "exit");
+  let log = "";
+  let output = "";
+  parent.stdout.on("data", chunk => { output += chunk; });
+  parent.stderr.on("data", chunk => { log += chunk; });
+  const closed = once(parent, "close");
   const [line] = await once(parent.stderr, "data");
-  const pid = Number(/started slow in pid (\d+)/.exec(line.toString())?.[1]);
+  const pid = Number(/started \w+ in pid (\d+)/.exec(line.toString())?.[1]);
   assert.ok(Number.isInteger(pid) && pid !== parent.pid, line.toString());
-  parent.kill("SIGKILL");
-  await ended;
+  if (job === "orphan") {
+    parent.kill("SIGKILL");
+    await ended;
+  } else {
+    const cancel = spawnSync(program, [join(dir, "jobs.db"), "--cancel=" + job], {
+      timeout: 5_000,
+      killSignal: "SIGKILL",
+      encoding: "utf8",
+    });
+    assert.equal(cancel.status, 0, cancel.stderr);
+    const [status] = await closed;
+    assert.equal(status, 0, log);
+    assert.equal(JSON.parse(output).status, "cancelled");
+    assert.match(log, /Lease was lost/);
+    if (job === "stop") {
+      assert.match(log, /received shutdown/);
+    }
+  }
   for (let i = 0; i < 100; i++) {
     try {
       process.kill(pid, 0);
@@ -51,8 +72,11 @@ try {
   const timeout = run("slow");
   assert.equal(timeout.outcome.error.code, "DELIVERY_LIMIT_REACHED");
   assert.match(timeout.log, /delivery timed out/);
-  await orphan();
-  console.log("ok replay, crash, timeout and parent disconnect");
+  assert.deepEqual(run("large").outcome, { status: "completed", result: "line\n".repeat(50_000) });
+  await interrupt("orphan");
+  await interrupt("stuck");
+  await interrupt("stop");
+  console.log("ok replay, crash, timeout, large messages, parent disconnect and forced cancellations");
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

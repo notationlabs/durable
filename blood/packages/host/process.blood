@@ -5,7 +5,7 @@ pub struct ProcessOptions {
     pub program: str
     pub args: Vec<str> = []
     pub handshake_ms: u64 = 5_000
-    /// How long to wait after a renewal proves the worker lost its lease.
+    /// After lease loss, give the child this long to exit on SIGTERM. Zero kills it at once.
     pub abort_grace_ms: u64 = 0
     /// Limits the delivery even if the parent can still renew its lease.
     pub timeout_ms: Option<u64> = .None
@@ -51,7 +51,7 @@ priv fn invoke(worker: durable.Dispatcher, options: ProcessOptions, delivery: du
         fail durable.Infrastructure { message: "the worker did not send the expected greeting" }
     }
     let message = "${std.json.encode(delivery)}\n"
-    send(mut child, message, deadline)?
+    send(mut child, message, deadline, worker, delivery.lease)?
     let until = options.timeout_ms.map { move ms => after(ms) }
     let text = line(mut child, worker, delivery.lease, options, until, true) catch {
         durable.LeaseLost {} => fail durable.LeaseLost {},
@@ -82,9 +82,10 @@ priv fn after(ms: u64) -> u64 needs { std.sys.Clock } {
     std.u64.saturating_add(std.sys.Clock.now(), durable.nanos_of(ms))
 }
 
-priv fn send(mut child: std.sys.IoChild, bytes: [u8], deadline: u64) needs { std.sys.Clock } fails { durable.Infrastructure } {
+priv fn send(mut child: std.sys.IoChild, bytes: [u8], deadline: u64, worker: durable.Dispatcher, lease: durable.Lease) needs { std.sys.Clock } fails { durable.Infrastructure, durable.LeaseLost } {
     let sent: u64 = 0
     while sent < bytes.len {
+        if !worker.is_active(lease) { fail durable.LeaseLost {} }
         if std.sys.Clock.now() >= deadline {
             fail durable.Infrastructure { message: "worker timed out reading a delivery" }
         }
@@ -117,7 +118,7 @@ priv fn line(
         if deadline is .Some(at) && std.sys.Clock.now() >= at {
             fail durable.Infrastructure { message: if running { "worker delivery timed out" } else { "worker handshake timed out" } }
         }
-        if running && !stopping && durable.Shutdown.is_requested() {
+        if running && !stopping && (abort_at.is_some() || durable.Shutdown.is_requested()) {
             stopping = true
             // The child can have exited since the last read. Its final reply may
             // still be in the pipe.
