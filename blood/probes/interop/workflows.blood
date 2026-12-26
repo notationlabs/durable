@@ -60,7 +60,7 @@ fn order(
         Customer {
             id: customer.clone(),
             score: 0.1 + 0.2,
-            big: durable.BigInt { value: 9_007_199_254_740_993 },
+            big: durable.BigInt { value: std.bigint.BigInt.from_u64(3).pow(65) },
             born: durable.Date { ms: 951_782_400_123 },
             tags: durable.Values { values: ["é", "😀", "\u{ffff}"] },
             limits: durable.Entries { entries: [("day", 1e21), ("hour", 5e-7)] },

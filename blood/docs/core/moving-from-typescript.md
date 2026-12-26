@@ -179,7 +179,7 @@ A TypeScript worker can continue the executions that Blood has started or contin
 ## Current limits
 
 - **Cloudflare** – The dispatcher on Cloudflare stays in TypeScript. [Cloudflare Execution](../environments/cloudflare-execution.md) explains how it runs workflows in Blood. A native worker can share the same [`RuntimeObject`](../environments/cloudflare-coordination.md) as a TypeScript process.
-- **Numbers** – A `durable.BigInt` has 64 bits. Times are whole milliseconds. Blood rounds up a fraction that TypeScript has recorded, so a delay or a retry can end up to a millisecond later.
+- **Numbers** – Use `durable.BigInt` to preserve a JavaScript bigint of any size. Times are whole milliseconds. Blood rounds up a fraction that TypeScript has recorded, so a delay or a retry can end up to a millisecond later.
 - **Deep values** – Blood cannot read a recorded value with more than 128 levels of lists and objects inside each other, and does not record more than 120.
 - **Text** – Blood cannot read text with half of a surrogate pair, because a `str` is valid Unicode.
 - **Branches** – TypeScript enters the losing branches of a `race` again on a replay, and Blood does not. Do not rely on variables that a losing branch changes.

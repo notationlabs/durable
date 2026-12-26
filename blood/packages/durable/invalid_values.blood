@@ -75,8 +75,12 @@ priv fn json_of<T: std.Json>(value: T) -> str {
 
 /// Whether `s` is a plain JSON integer within JavaScript's safe range (<= 15 digits, not `-0`).
 priv fn is_safe_plain_int(s: str) -> bool {
+    s.len() <= 15 && is_decimal_integer(s)
+}
+
+priv fn is_decimal_integer(s: str) -> bool {
     let b: [u8] = s
-    if b.len == 0 || b.len > 15 { return false }
+    if b.len == 0 { return false }
     let start: u64 = 0
     if b[0] == '-' {
         if b.len == 1 || b[1] == '0' { return false }

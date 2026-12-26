@@ -88,4 +88,4 @@ Derive `durable.Child` alongside `durable.Workflow` to generate `f.start`, `f.jo
 
 ## Values
 
-Use `std.Json` for records and `durable.Failure` for typed errors. `durable.Date`, `BigInt`, `Entries` and `Values` represent JavaScript dates, signed 64-bit bigints, maps and sets. See [Step Values](../core/step-values.md) for limits, field names and the difference between `null` and `undefined`.
+Use `std.Json` for records and `durable.Failure` for typed errors. `durable.Date`, `BigInt`, `Entries` and `Values` represent JavaScript dates, arbitrary-precision bigints, maps and sets. See [Step Values](../core/step-values.md) for limits, field names and the difference between `null` and `undefined`.

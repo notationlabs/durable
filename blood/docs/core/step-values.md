@@ -79,8 +79,10 @@ A Blood worker can read the records of a TypeScript worker, and the other way ro
 | `Date` | `durable.Date` | `ms`, the milliseconds since the epoch |
 | `Map` | `durable.Entries<K, V>` | `entries`, the pairs in their order |
 | `Set` | `durable.Values<T>` | `values`, in their order |
-| `bigint` | `durable.BigInt` | `value`, an `i64` |
+| `bigint` | `durable.BigInt` | `value`, a `std.bigint.BigInt` |
 | `undefined` or `null` | `Option<T>` | Both are `.None` |
+
+Use `durable.BigInt.from_i64(7)` for a small bigint or `durable.BigInt.parse("18446744073709551616")?` for a decimal string. The `value` field supports arbitrary-precision arithmetic. An ordinary `u64` or `i64` produces a JavaScript number when it fits the safe integer range and a bigint outside it.
 
 Use these types when both languages share an execution or a store. For a workflow that only Blood runs, the types in the first table are enough.
 
