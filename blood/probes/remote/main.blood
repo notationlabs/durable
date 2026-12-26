@@ -56,6 +56,11 @@ pub fn main() -> u8 {
                 false
             } catch { durable.Infrastructure { .. } => true }
             assert refused
+            let old = try {
+                provide { durable_remote.Connect(.{ url: "${config.url}/old", ..config.clone() }) } { false }
+            } catch { durable.Infrastructure { message } => message.contains("Upgrade the state Worker") }
+            assert old
+            std.sys.Stdio.eprintln("ok refused a runtime without delivery lease checks")
             provide {
                 durable_remote.Connect(config.clone()), durable_remote.Client,
                 durable.Step.Live, durable_remote.Steps(30_000),

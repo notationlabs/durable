@@ -32,6 +32,7 @@ pub struct Reply {
 priv struct Message {
     type: str
     protocol: Option<u64> = .None
+    capabilities: Vec<str> = []
     message: Option<str> = .None
     now: Option<u64> = .None
     id: Option<str> = .None
@@ -163,6 +164,13 @@ priv fn connect(mut s: Session, options: Options) needs { Network } fails { dura
     let first = receive(mut socket, until(options.heartbeat_ms))?
     if first.type != "hello" || first.protocol != .Some(1) {
         let reason = first.message ?? "the runtime refused protocol version 1"
+        s.stopped = .Some(reason.clone())
+        fail problem(reason)
+    }
+    // Older objects accept protocol 1 but ignore leases on history reads,
+    // store changes and child starts.
+    if !first.capabilities.contains("delivery-leases") {
+        let reason = "Upgrade the state Worker before connecting Blood. The runtime does not check delivery leases."
         s.stopped = .Some(reason.clone())
         fail problem(reason)
     }

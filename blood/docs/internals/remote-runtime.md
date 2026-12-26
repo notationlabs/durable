@@ -4,7 +4,7 @@ The native client in `packages/remote` speaks the same protocol as the TypeScrip
 
 ## Connection
 
-`socket.blood` converts the URL to a WebSocket URL, adds `?protocol=1` and authenticates with a bearer token. The first message must be a `hello` with the protocol number and the object's time. The client adds elapsed monotonic time to that timestamp to estimate the time of a delay. The object decides when a lease expires.
+`socket.blood` converts the URL to a WebSocket URL, adds `?protocol=1` and authenticates with a bearer token. The first message must be a `hello` with the protocol number, the object's time and `delivery-leases` in its capabilities. This check also runs on reconnect. Version 0.12.0 speaks protocol 1 but ignores delivery leases on several writes. The client adds elapsed monotonic time to that timestamp to estimate the time of a delay. The object decides when a lease expires.
 
 The connection serializes calls under a mutex. A request contains a unique call ID, client name, method and a string containing the durable encoding of the argument array. A reply echoes the ID. A `wake` can arrive between any pair of messages. A short read between polls detects wakes when no call is running.
 

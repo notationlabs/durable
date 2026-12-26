@@ -40,7 +40,7 @@ export type ProcessMessage = CallMessage | ConfirmMessage;
 
 export type ObjectMessage =
   /** The first message on an accepted socket. `now` is the object's clock. */
-  | { type: "hello"; protocol: number; now: number }
+  | { type: "hello"; protocol: number; now: number; capabilities: string[] }
   /** The only message on a refused socket. The object then closes it. */
   | { type: "refused"; protocol: number; message: string }
   | { type: "reply"; id: string; reply: RuntimeReply }
