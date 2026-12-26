@@ -26,6 +26,17 @@ priv fn nan() -> f64 { std.f64.NAN }
 
 priv fn why<T: std.Json>(value: T) -> str { problem_in(encode_value(value)) ?? "fine" }
 
+test "a non-finite optional number is not an explicit null" {
+    assert why(Optional<f64>.Value(nan())) == "it is not a finite number"
+    assert why(Optional<f32>.Value(std.f32.INFINITY)) == "it is not a finite number"
+    let readings: Vec<Optional<f64>> = [.Null, .Value(2.5), .Value(std.f64.INFINITY)]
+    assert why(readings) == "the value at \"[2]\" is not a finite number"
+    assert encode_value(Optional<f64>.Null) == "null"
+    assert encode_value(Optional<u64>.Value(1234)) == "1234"
+    assert encode_value(Optional<bool>.Value(true)) == "true"
+    assert encode_value(Optional<str>.Value("ok")) == "\"ok\""
+}
+
 test "the reason says what is wrong, and where" {
     assert why(1.5f64) == "fine"
     assert why(nan()) == "it is not a finite number"
