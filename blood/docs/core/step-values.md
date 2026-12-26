@@ -175,7 +175,7 @@ In other places, such a value has these effects:
 | Input of an effect | The step fails with `durable.EffectError`, and `perform` is not called |
 | Result of an effect | The effect stays pending, and is [looked up later](./external-effects.md#definite-failures-and-uncertain-retries-results-that-cannot-be-recorded) |
 
-An `Option<f64>` is an exception. If its number cannot be recorded, the record has `null`, and the workflow reads `.None`.
+Use `durable.Optional<f64>` or `durable.Optional<f32>` when a nullable number must be finite. A non-finite `.Value` fails the step, and an explicit `.Null` stays null. Blood’s built-in `Option<f64>` and `Option<f32>` write non-finite numbers as `null` and read them back as `.None`.
 
 ## Decode-copy guarantees
 

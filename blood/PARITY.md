@@ -26,7 +26,7 @@ Start with [Moving from TypeScript](docs/core/moving-from-typescript.md). A runn
 | The result or error that a caller receives | `sync_contact.result(outcome)?` | Works |
 | Custom errors with `registerErrorClass` | `fails`, and `@derive(durable.Failure)` | Works, with nothing to register. `@durable.Failure(name: "..")` sets the recorded name |
 | Durable values | Types with `std.Json` | Works. A type without it doesn't compile |
-| `INVALID_STEP_VALUE` | The failure `durable.InvalidValue` | Works. Inside an `Option`, a `NaN` or an infinite number becomes `null` without an error |
+| `INVALID_STEP_VALUE` | The failure `durable.InvalidValue` | Use `durable.Optional<f64>` or `durable.Optional<f32>` to reject non-finite numbers in a nullable field. Blood’s built-in `Option` writes them as `null` without an error |
 | `bigint` | `durable.BigInt` | Works with arbitrary precision. Use `.from_i64` or `.parse`. An ordinary integer beyond the JavaScript safe range also writes a bigint |
 | `undefined` and `null` | `durable.Optional<T>` | Works. Use `.Missing` as the default for an omitted struct field, `.Undefined`, `.Null` or `.Value(v)`. For a value that can be null but never undefined, `Option<T>` writes `.None` as null |
 | `stack`, `cause` and `errors` of an error | A failure of Blood has none. A `durable.Thrown` keeps those that TypeScript recorded | Different |
