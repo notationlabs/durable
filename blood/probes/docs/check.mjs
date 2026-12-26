@@ -81,9 +81,9 @@ async function checkPages(page) {
   console.log("Checked HTML and Markdown", counts);
 }
 
-// Scrolling swaps the tabs for compact buttons. Only the active switch can receive clicks.
-async function switchFor(page, language) {
-  const handle = await page.waitForFunction(({ menu, language }) => {
+// The outgoing links can still receive clicks during the first frame of a scroll.
+async function switchFor(page, language, compact = false) {
+  const handle = await page.waitForFunction(({ menu, language, compact }) => {
     if (document.documentElement.scrollWidth > innerWidth) return false;
     const navs = [...document.querySelectorAll(menu)];
     const reachable = navs.filter((nav) => {
@@ -94,9 +94,10 @@ async function switchFor(page, language) {
       });
     });
     if (reachable.length !== 1) return false;
+    if (reachable[0].matches(".docs-nav-language-logos, .docs-header-languages") !== compact) return false;
     const selected = reachable[0].querySelector("a[aria-current]");
     return selected?.textContent.trim() === language && navs.indexOf(reachable[0]) + 1;
-  }, { menu, language });
+  }, { menu, language, compact });
   const index = await handle.jsonValue();
   await handle.dispose();
   return page.locator(menu).nth(index - 1);
@@ -112,15 +113,18 @@ async function navigate(page, width) {
   await page.goto(blood, { waitUntil: "networkidle" });
   await example("deploy_site");
   await switchFor(page, "Blood");
+  await page.mouse.move(width / 2, 400);
   await page.evaluate(() => scrollTo(0, 620));
   await page.waitForFunction(() => scrollY > 200);
-  const compact = await switchFor(page, "Blood");
+  const compact = await switchFor(page, "Blood", true);
   await compact.getByRole("link", { name: "TypeScript" }).click();
   await page.waitForURL(steps);
   await example("deploySite");
   await page.waitForFunction(() => scrollY === 0);
   const tabs = await switchFor(page, "TypeScript");
-  await tabs.getByRole("link", { name: "Blood" }).focus();
+  const link = tabs.getByRole("link", { name: "Blood" });
+  await link.focus();
+  assert.ok(await link.evaluate((a) => document.activeElement === a), "Blood link lost keyboard focus");
   await page.keyboard.press("Enter");
   await page.waitForURL(blood);
   await example("deploy_site");
