@@ -35,3 +35,19 @@ test "a worker whose execution was cancelled by force starts no child" {
         assert is_lost && Executions.list(.{})?.executions.len() == 1
     }
 }
+
+test "an ignored start request leaves no child behind" {
+    provide { durable_sqlite.Memory, durable_db.Over, TestWorker } {
+        let lease = claimed_parent()?
+        sql.exec_script("CREATE TRIGGER skip BEFORE INSERT ON start_requests BEGIN SELECT RAISE(IGNORE); END;")?
+        let refused = try {
+            let _ = Children.start(lease, "s", CHILD)?
+            false
+        } catch { Infrastructure { .. } => true, _ => ? }
+        assert refused && Executions.list(.{})?.executions.len() == 1
+        sql.exec_script("DROP TRIGGER skip")?
+        let .Child(id) = Children.start(lease, "s", CHILD)? else { fail Infrastructure { message: "no child" } }
+        assert Children.start(lease, "s", CHILD)? is .Child(again) && again == id
+        assert Executions.list(.{})?.executions.len() == 2
+    }
+}
