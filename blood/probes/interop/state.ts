@@ -1,8 +1,9 @@
 /**
  * The steps that write state of their own, in TypeScript and in Blood on the same database
  * file: stores, effects and children. Like interop.ts, it delivers one step at a time and
- * changes the language at every point. The rows of all tables have to be the same in the
- * end, and so do the calls. From the repository root:
+ * changes the language at every point. Compare all final rows and calls. For a graph whose
+ * race can start in different orders, also check each handoff against the records already
+ * saved on that path. From the repository root:
  *
  *   (cd blood && blood build interop.state.main -o /tmp/interop-state)
  *   bun blood/probes/interop/state.ts /tmp/interop-state [PATTERN OF A NAME]
@@ -28,6 +29,7 @@ import {
 import { createSqliteDb } from "../../../packages/sqlite-runtime/src/bun";
 import { SqliteRuntime } from "../../../packages/sqlite-runtime/src/index";
 import { binary, bloodRouter, only, finishScene } from "./side";
+import { GraphHistory } from "./graph_history";
 import { branchScenes, branchWorkflows } from "./state_branches";
 
 const quiet = { info() {}, warn() {}, debug() {}, error: () => {} } as any;
@@ -532,7 +534,7 @@ type Scene = {
 
 type Plan = { first: Language; language: (delivery: number) => Language };
 
-async function play(scene: Scene, plan: Plan): Promise<{ lines: string[]; deliveries: number }> {
+async function play(scene: Scene, plan: Plan, history?: GraphHistory): Promise<{ lines: string[]; deliveries: number }> {
   const dir = mkdtempSync(join(tmpdir(), "durable-interop-"));
   const path = join(dir, "x.db");
   callsPath = join(dir, "calls");
@@ -548,10 +550,15 @@ async function play(scene: Scene, plan: Plan): Promise<{ lines: string[]; delive
       for (const what of happenings) await happen(language, path, now, what);
       for (const what of happenings) if ("passes" in what) now += what.passes;
       const db = createSqliteDb({ path });
-      const due = db
-        .query<any>("SELECT execution_id, next_claim_at FROM executions WHERE next_claim_at IS NOT NULL ORDER BY next_claim_at, rowid LIMIT 1")
-        .get();
-      db.close();
+      let due: { execution_id: string; next_claim_at: number } | undefined;
+      try {
+        due = db.query<{ execution_id: string; next_claim_at: number }>(
+          "SELECT execution_id, next_claim_at FROM executions WHERE next_claim_at IS NOT NULL ORDER BY next_claim_at, rowid LIMIT 1"
+        ).get();
+        history?.observe(db, deliveries, due?.execution_id, readFileSync(callsPath, "utf8"));
+      } finally {
+        db.close();
+      }
       if (!due) {
         if (lastly.length === 0) break;
         for (const [i, what] of lastly.entries()) await happen(plan.language(deliveries + i), path, now, what);
@@ -929,11 +936,58 @@ async function shareFile(count: number) {
   }
 }
 
+/** Switch workers before and after the decision, checking the saved steps at every handoff. */
+async function checkGraphHandoffs() {
+  let count = 0;
+  for (const crash of [0, 1, 2, 3, 4, 5, 6]) {
+    for (const approves of [false, true]) {
+      const name = `a graph handoff after a crash in delivery ${crash}${approves ? " with approval" : ""}`;
+      if (only && !new RegExp(only).test(name)) continue;
+      const scene: Scene = {
+        name,
+        starts: one("news", { script: "uuuuuu", patience: 200 }),
+        before: { [crash]: [{ dies: true }], [crash + 1]: approves ? [approve] : [] },
+        ends: "completed",
+      };
+      const start = count;
+      async function run(first: Language, language: Plan["language"], description: string) {
+        const history = new GraphHistory(crash, approves);
+        try {
+          const result = await play(scene, { first, language }, history);
+          if (history.decidedAt === undefined || history.decidedAt >= result.deliveries) {
+            throw new Error("The graph needs a delivery after the race decision");
+          }
+          count++;
+          return { ...result, decidedAt: history.decidedAt };
+        } catch (error) {
+          throw new Error(`${name}, ${description}: ${error}`, { cause: error });
+        }
+      }
+      for (const first of ["ts", "blood"] as const) {
+        const base = await run(first, () => first, first);
+        await run(first, (i) => (i % 2 ? other(first) : first), `alternating from ${first}`);
+        for (let n = 1; n < base.deliveries; n++) {
+          const what = `${n} deliveries in ${first}`;
+          const got = await run(first, (i) => (i < n ? first : other(first)), what);
+          if (n >= base.decidedAt && JSON.stringify(got.lines) !== JSON.stringify(base.lines)) {
+            throw new Error(`${name}, ${what}: replay after the decision changed the records or calls`);
+          }
+        }
+      }
+      await finishScene?.();
+      console.log(`ok ${name}: ${count - start} runs`);
+    }
+  }
+  return count;
+}
+
 /** Makes all comparisons, and returns how many of them are different. */
 export async function main(): Promise<number> {
   for (const scene of [...scenes, ...branchScenes(START)]) await compareAll(scene);
   if (binary) await shareFile(100);
-  if (!runs) {
+  const handoffs = await checkGraphHandoffs();
+  if (handoffs) console.log(`Checked ${handoffs} graph runs against their saved history`);
+  if (!runs && !handoffs) {
     throw new Error(`No comparisons matched "${only ?? ""}"`);
   }
   console.log(`${runs} runs compared, ${failures} different`);
