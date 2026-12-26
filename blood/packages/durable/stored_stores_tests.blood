@@ -427,3 +427,29 @@ test "a typed application key and a numeric property wake only the paths that ch
     assert !has_changed("[[\"length\"]]", "[1]", "[2]")
     assert has_changed("[[\"length\"]]", "[1]", "[1,2]")
 }
+
+test "an ignored store write leaves no receipt or step" {
+    provide { StoreWorker, durable_db.Over } {
+        start_workflow("x", "takes", takes_item.params("q"))?
+        put_item("q", "a")?
+        let key = store_key<Queue>("q")
+        let seen = Stores.read(key)? ?? fail Infrastructure { message: "no store" }
+        let lease = claim_only()?
+        for ignore in [
+            "CREATE TRIGGER skip BEFORE UPDATE ON stores BEGIN SELECT RAISE(IGNORE); END;",
+            "CREATE TRIGGER skip BEFORE INSERT ON store_applied_steps BEGIN SELECT RAISE(IGNORE); END;",
+        ] {
+            sql.exec_script(ignore)?
+            let refused = try {
+                let _ = StoreSteps.write(taken(lease), "takes", key, seen, .Replace("{}"), .Some("1"))?
+                false
+            } catch { Infrastructure { .. } => true, _ => ? }
+            assert refused
+            assert Heap.inspect("x")?.steps.is_empty()
+            assert StoreSteps.receipt(key, "x", "take")?.is_none()
+            assert Stores.store<Queue>("q").get()?.state.items == ["a"]
+            sql.exec_script("DROP TRIGGER skip")?
+        }
+        assert StoreSteps.write(taken(lease), "takes", key, seen, .Replace("{}"), .Some("1"))?
+    }
+}

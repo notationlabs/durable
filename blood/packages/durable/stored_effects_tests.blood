@@ -115,3 +115,14 @@ test "a worker that lost its lease makes no call" {
         assert refused
     }
 }
+
+test "an ignored settlement leaves the effect pending" {
+    provide { durable_sqlite.Memory, durable_db.Over, TestWorker } {
+        assert EffectSteps.begin(REQUEST)? is .New
+        sql.exec_script("CREATE TRIGGER skip BEFORE UPDATE ON effects BEGIN SELECT RAISE(IGNORE); END;")?
+        assert (try EffectSteps.settle(REQUEST, .Settled("1"))).is_err()
+        assert effect_now("e")?.outcome.is_none()
+        sql.exec_script("DROP TRIGGER skip")?
+        assert EffectSteps.settle(REQUEST, .Settled("1"))? == EffectOutcome.Settled("1")
+    }
+}

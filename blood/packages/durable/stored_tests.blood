@@ -496,3 +496,23 @@ test "adding to a context preserves tagged values from earlier entries" {
         assert view.details is .Some(d) && d.context_keys() == event.context_keys()
     }
 }
+
+test "an ignored claim or acknowledgement cannot complete a delivery" {
+    provide { durable_sqlite.Memory, durable_db.Over, TestWorker } {
+        let _ = Executions.trigger(order("x"))?
+        let ignore = "CREATE TRIGGER skip BEFORE UPDATE ON executions BEGIN SELECT RAISE(IGNORE); END;"
+        sql.exec_script(ignore)?
+        assert (try claim(1)).is_err()
+        sql.exec_script("DROP TRIGGER skip")?
+        let lease = claim_only()?
+        sql.exec_script(ignore)?
+        let refused = try {
+            Leases.acknowledge(lease, .Completed("1"))?
+            false
+        } catch { Infrastructure { .. } => true, _ => ? }
+        assert refused && status_of("x")? == "running"
+        sql.exec_script("DROP TRIGGER skip")?
+        Leases.acknowledge(lease, .Completed("1"))?
+        assert status_of("x")? == "completed"
+    }
+}
