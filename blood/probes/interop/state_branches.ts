@@ -201,8 +201,28 @@ export function branchScenes(START: number): any[] {
     {
       name: "a race of waits handed over after every step",
       starts: one("firstOf"),
-      ends: "completed",
+      ends: "0 undefined",
     },
+    ...[0, 1, 2, 3].flatMap((n) => [
+      {
+        name: `a crash in delivery ${n} while registering two store waits`,
+        starts: one("firstOf"),
+        before: { [n]: [{ dies: true }] },
+        ends: "0 undefined",
+      },
+      {
+        name: `approval after a crash in delivery ${n} while registering two store waits`,
+        starts: one("firstOf"),
+        before: { [n]: [{ dies: true }], [n + 1]: [approve] },
+        ends: n === 1 ? "0 undefined" : "1 true",
+      },
+      {
+        name: `an item after a crash in delivery ${n} while registering two store waits`,
+        starts: one("firstOf"),
+        before: { [n]: [{ dies: true }], [n + 1]: [push("a")] },
+        ends: n === 1 || n === 2 ? "0 undefined" : "2 a",
+      },
+    ]),
     whole({ name: "a race of waits that a delay wins", starts: one("firstOf"), ends: '\\"0 undefined\\"' }),
     whole({ name: "a race of waits that a store ends", starts: one("firstOf"), before: { 1: [approve] }, ends: '\\"1 true\\"' }),
     whole({ name: "a race of waits that an item ends", starts: one("firstOf"), before: { 1: [push("a")] }, ends: '\\"2 a\\"' }),
