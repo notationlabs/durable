@@ -51,7 +51,7 @@ priv fn waits(steps: u64) -> u64 needs { Work, durable.Step } fails { durable.Wo
     for i in 0..steps {
         sum += durable.Step.run("call-$i") { Work.call(i) }?
     }
-    durable.Step.delay("wait", 1)?
+    durable.Step.delay("wait", 50)?
     sum
 }
 
@@ -78,8 +78,9 @@ priv struct Payment {
 /// Makes effects, which have a record of their own.
 @derive(durable.Workflow)
 priv fn effects(run: str, count: u64) needs { Bank, durable.Step, durable.EffectSteps } fails { durable.EffectError, durable.WorkflowCancelled, durable.Stopped } {
+    let id = durable.Step.event().execution_id
     for n in 0..count {
-        let request = durable.EffectRequest { effect_id: "pay:$run:$n", operation: "pay", input: Payment { n }, retry_in_ms: 60_000 }
+        let request = durable.EffectRequest { effect_id: "pay:$run:$id:$n", operation: "pay", input: Payment { n }, retry_in_ms: 60_000 }
         let _ = durable.Step.effect("pay-$n", request, { id => Bank.find(id) }, { id => Bank.pay(id, n) })?
     }
 }
@@ -102,8 +103,11 @@ priv fn graph(nodes: u64, width: u64) needs { Work, durable.Step, durable.Branch
 
 /// The deliveries of a scenario.
 priv struct Tally {
-    /// How many executions have ended.
+    /// Only an acknowledged completion counts towards throughput.
     priv ended: u64 = 0
+    priv failed: bool = false
+    priv deliveries: u64 = 0
+    priv first_ns: u64 = 0
     priv first_at: u64 = 0
     priv last_at: u64 = 0
     /// How long the last delivery took.
@@ -129,13 +133,26 @@ priv layer Workflows(tally: std.sync.Mutex<Tally>): durable.Router needs { Work,
         let now = std.sys.Clock.now()
         tally.with { mut t =>
             t.last_ns = now - began
-            t.last_at = now
-            if !(outcome is .Suspended(_)) {
-                t.ended += 1
-            }
+            if t.deliveries == 0 { t.first_ns = t.last_ns }
+            t.deliveries += 1
         }
         outcome
     }
+}
+
+priv layer CountCommits(tally: std.sync.Mutex<Tally>): durable.Leases needs { durable.Leases, std.sys.Clock } {
+    fn acknowledge(lease: durable.Lease, outcome: durable.RunOutcome) fails { durable.LeaseLost, durable.Infrastructure } {
+        durable.Leases.acknowledge(lease, outcome)?
+        tally.with { mut t =>
+            if outcome is .Completed(_) {
+                t.ended += 1
+                t.last_at = std.sys.Clock.now()
+            } else if !(outcome is .Suspended(_)) {
+                t.failed = true
+            }
+        }
+    }
+    ..
 }
 
 /// Runs one thread of the dispatcher on the connection that all of them share.
@@ -154,6 +171,7 @@ priv fn serve(
         durable.EffectSteps.Stored,
         Bank.Idle,
         Workflows(tally),
+        CountCommits(tally),
     } {
         dispatcher.run()?
     }
@@ -190,15 +208,15 @@ priv fn serve_all(
 
 /// Returns an empty text when `count` executions have ended.
 priv fn wait_for(tally: std.sync.Mutex<Tally>, count: u64) -> str needs { std.tasks.Tasks } {
-    while tally.with({ mut t => t.ended }) < count {
+    loop {
+        let (ended, failed) = tally.with { mut t => (t.ended, t.failed) }
+        if failed { return "a measured execution did not complete successfully" }
+        if ended == count { return "" }
+        if ended > count { return "unexpected extra completion" }
         if (try std.tasks.sleep(std.time.millis(1))).is_err() {
             return "stopped"
         }
     }
-    // An execution is counted before its outcome is recorded, and the end of this function
-    // cancels the tasks that record it.
-    let _ = try std.tasks.sleep(std.time.millis(100))
-    ""
 }
 
 priv fn trigger_all(
@@ -206,17 +224,20 @@ priv fn trigger_all(
     workflow: str,
     params: str,
     count: u64,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { durable.Infrastructure, durable.TriggerError, sql.Error } {
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { durable.Infrastructure, durable.TriggerError, sql.Error } {
     provide { durable_sqlite.File(file, .{}), durable.Clock.System, durable.Stored } {
+        let began = std.sys.Clock.now()
         for _ in 0..count {
             let _ = durable.Executions.trigger(.{ workflow_id: workflow.clone(), params: params.clone() })?
         }
+        std.sys.Clock.now() - began
     }
 }
 
 priv struct Measured {
     priv trigger_ms: f64
     priv run_ms: f64
+    priv first_ms: f64
     /// How long the last delivery took.
     priv last_ms: f64
 }
@@ -232,9 +253,7 @@ priv fn run(
     workers: u64,
     shares: bool = true,
 ) -> Measured needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { durable.Infrastructure, durable.TriggerError, sql.Error } {
-    let began = std.sys.Clock.now()
-    trigger_all(file, workflow, params, count)?
-    let triggered = std.sys.Clock.now()
+    let trigger_ns = trigger_all(file, workflow, params, count)?
     let tally: std.sync.Mutex<Tally> = std.sync.Mutex.new(Tally {})
     let dispatcher = durable.Dispatcher.new(.{ concurrency: workers })
     let said = race { wait_for(tally, count), serve_all(file, shares, dispatcher, tally) }
@@ -243,7 +262,16 @@ priv fn run(
     if !said.is_empty() {
         fail durable.Infrastructure { message: said }
     }
-    Measured { trigger_ms: ms_of(triggered - began), run_ms: ms_of(t.last_at - t.first_at), last_ms: ms_of(t.last_ns) }
+    let expected = if workflow == "waits" { 2u64 } else { count }
+    if t.ended != count || t.deliveries != expected {
+        fail durable.Infrastructure { message: "$workflow: expected $expected deliveries, got ${t.deliveries}" }
+    }
+    Measured {
+        trigger_ms: ms_of(trigger_ns),
+        run_ms: ms_of(t.last_at - t.first_at),
+        first_ms: ms_of(t.first_ns),
+        last_ms: ms_of(t.last_ns),
+    }
 }
 
 /// What a program leaves in its file after `count` finished executions of three steps.
@@ -345,7 +373,7 @@ priv fn measure(
         say("open: open the file, $label", open_ms(file)?, "ms")
     }
     if a.wants("commit") {
-        say("commit: write one row in a transaction, $label", commit_ms(file, 200)? / 200.0, "ms")
+        say("commit: write one row in a transaction, $label", commit_ms(file, 200)? * 1000.0 / 200.0, "µs")
     }
     if a.wants("chain") {
         let m = run(file, "chain", chain.params(100), 2, 1)?
@@ -357,18 +385,24 @@ priv fn measure(
         say("burst: 1 step, 10 at a time, $label", per_s(200, m.run_ms), "executions/s")
         let shared = run(file, "chain", chain.params(1), 100, 4)?
         say("burst: 1 step, 4 at a time, $label", per_s(100, shared.run_ms), "executions/s")
-        let alone = run(file, "chain", chain.params(1), 100, 4, false)?
-        say("burst: 1 step, 4 connections, $label", per_s(100, alone.run_ms), "executions/s")
         let three = run(file, "chain", chain.params(3), 100, 10)?
         say("burst: 3 steps, 10 at a time, $label", per_s(100, three.run_ms), "executions/s")
     }
     if a.wants("stores") {
         let m = run(file, "stores", stores.params(20), 2, 1)?
         say("stores: updates of a store, $label", per_s(40, m.run_ms), "updates/s")
+        let many = run(file, "stores", stores.params(20), 20, 10)?
+        say("stores: 10 executions at a time, $label", per_s(400, many.run_ms), "updates/s")
     }
     if a.wants("effects") {
         let m = run(file, "effects", effects.params(label, 20), 1, 1)?
         say("effects: effects one after another, $label", per_s(20, m.run_ms), "effects/s")
+        let many = run(file, "effects", effects.params(label, 20), 20, 10)?
+        say("effects: 10 executions at a time, $label", per_s(400, many.run_ms), "effects/s")
+    }
+    if a.wants("burst") {
+        let alone = run(file, "chain", chain.params(1), 100, 4, false)?
+        say("burst: 1 step, 4 connections, $label", per_s(100, alone.run_ms), "executions/s")
     }
 }
 
@@ -380,13 +414,13 @@ priv fn measure_all(dir: str, a: Args) needs { std.tasks.Tasks, std.sys.Fs, std.
     }
     if a.wants("long") {
         let m = run("$dir/long.db", "waits", waits.params(a.long), 1, 1)?
-        say("long: ${a.long} steps", per_s(a.long, m.run_ms - m.last_ms), "steps/s")
+        say("long: ${a.long} steps", per_s(a.long, m.first_ms), "steps/s")
         say("long: replay them in the second delivery", m.last_ms, "ms")
     }
     if a.wants("graph") {
         for nodes in [a.nodes, a.nodes * 4] {
             let m = run("$dir/graph-$nodes.db", "graph", graph.params(nodes, 40), 1, 1)?
-            say("graph: $nodes nodes in chains of ${nodes / 40}", per_s(nodes, m.run_ms), "nodes/s")
+            say("graph: $nodes nodes in 40 chains", per_s(nodes, m.run_ms), "nodes/s")
             let wide = run("$dir/wide-$nodes.db", "graph", graph.params(nodes, nodes / 5), 1, 1)?
             say("graph: $nodes nodes in chains of 5", per_s(nodes, wide.run_ms), "nodes/s")
         }

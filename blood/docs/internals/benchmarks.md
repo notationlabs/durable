@@ -5,20 +5,25 @@ The pair in `probes/speed` isolates the runtime by using activities with almost 
 ```sh
 export BLOOD_JOBS=4
 nice -n 10 blood build speed.main -o /tmp/durable-speed
-nice -n 10 /tmp/durable-speed
-nice -n 10 bun probes/speed/compare.ts
+nice -n 10 node probes/speed/measure.mjs /tmp/durable-speed --rounds=5
 ```
 
-Pass the same scenario names to both programs to run a subset. Use `--old=N` for the number of prior executions, `--long=N` for the replay length and `--nodes=N` for the smaller graph.
+The script alternates the order of the two programs. It writes each sample to standard error and a table of medians to standard output. A ratio above 1 means Blood ran faster. Append scenario names to run a subset. Use `--old=N` for the number of prior executions, `--long=N` for the replay length and `--nodes=N` for the smaller graph.
 
 | Scenario | Measurement |
 | --- | --- |
 | `commit` | Time to save a row in its own transaction |
 | `chain` | Throughput of steps that run one after another |
 | `burst` | Admission and processing of independent executions at bounded concurrency |
-| `stores`, `effects` | Sequential updates or effects |
+| `stores`, `effects` | Sequential updates or effects, then ten executions at a time with independent stores and effect IDs |
 | `long` | First pass through a long history and the time to replay it in a second delivery |
 | `graph` | Nodes per second with a fixed number of chains or fixed chain length |
+
+## Timing boundaries
+
+Admission timing starts after the database opens. Processing throughput runs from the first workflow entry through the final committed acknowledgement. A failed execution or an unexpected delivery count fails the benchmark. Each store execution updates its own counter. Each effect uses the execution ID to distinguish independent payments.
+
+For `long`, the probe records the time inside each of two deliveries separately. The first delivery writes the steps and suspends on a delay. The second replays the history. The two measurements exclude time spent asleep, dispatcher polling and the final acknowledgement.
 
 ## Interpreting a comparison
 
