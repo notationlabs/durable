@@ -580,6 +580,9 @@ fn Replay.limit(r: Replay, key: str) -> Limit {
     let out: Limit = .Free
     for o in r.run.opened {
         let branch = o.branch ?? continue
+        if r.run.call.is_none() && o.mode is .Goes && r.groups[o.group].held.contains(key) {
+            return .At
+        }
         let decided = r.groups[o.group].decided_on() ?? continue
         if !(o.mode is .Ended) || decided == branch {
             continue
@@ -940,11 +943,23 @@ fn Replay.close(mut r: Replay, now: u64, opened: Opened, has_raised: bool) -> Cl
     let reached: Option<Verdict> = if r.chosen.lookup(key) is .Some(v) { .Some(v) } else { r.groups[group].verdict() }
     // A failure doesn't wait for a branch that looks again, because it can't be undone.
     let is_replaying = !(reached is .Some(.Rejected { .. })) && r.groups[group].branches.any({ b => b.looks && b.status is .Waits(.Call) })
-    // A new delay in another branch starts while TypeScript is recording
-    // that the winning delay elapsed. Give it its turn before deciding.
-    let starts_delay = reached is .Some(.Won(i)) && r.groups[group].branches[i].end.after_delay
-        && r.wanted.any({ c => c.kind == "delay" && c.path[c.path.len() - 1].key == key })
-    if !(waits is .Some(.Parked)) && !is_replaying && !starts_delay && reached is .Some(verdict) {
+    if !(waits is .Some(.Parked)) && !is_replaying && reached is .Some(verdict) {
+        // A sibling can start while TypeScript records that the winning delay
+        // elapsed. Save its result, but hold the losing branch at that call.
+        if verdict is .Won(i) && r.groups[group].branches[i].end.after_delay {
+            let passed = r.groups[group].branches[i].end.passed
+            let starts = false
+            for c in r.wanted {
+                if c.path[c.path.len() - 1].key != key { continue }
+                if c.kind == "delay" {
+                    starts = true
+                } else if c.is_local() && c.passed < passed && !r.records.contains(c.key) {
+                    let _ = r.groups[group].held.insert(c.key.clone())
+                    starts = true
+                }
+            }
+            if starts { r.wait(.Call)? }
+        }
         // Nothing may start to wait for something after the decision removed the waiters.
         if r.flying.any({ c => c.is_in(key) && !c.is_local() }) {
             // What these calls return comes too late.
