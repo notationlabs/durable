@@ -56,6 +56,7 @@ Start with [Moving from TypeScript](docs/core/moving-from-typescript.md). A runn
 | `WorkflowRaceError`, `ALL_BRANCHES_FAILED` | `durable.AllBranchesFailed`, with `errors` | Works. An error that no step recorded has no details |
 | `step.dag` with `node(id, deps, run)` | `durable.Step.graph(key) { g => .. }?` with `g.node(id)`, `g.after(id, dep)`, `g.after2`, `g.after3` and `g.after_all`, or `graph_of` for nodes that are data | Works. A node can depend on up to three types |
 | A store or join wait already recorded before a delay elapsed | The same priority on replay | Works when the wait completes its branch. A new wait or a pending effect can still lose. See [race priority](docs/core/concurrent-steps.md#delay-and-wait-race-priority) |
+| Order of competing calls | A worker can start a different branch first | Different. Scheduling can affect an undecided race. Preserve branch order when moving a workflow. Both workers reuse a recorded winner by index |
 | Abandoned branches | Decisions record reached keys and held steps | Works. A losing race branch replays to its held step. Waiters are removed with the decision. An external call already in flight may still finish |
 | Unique step keys in branches | The same | Works |
 

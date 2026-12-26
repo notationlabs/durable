@@ -146,13 +146,15 @@ Use `Step.delay` in [steps.blood](packages/durable/steps.blood) as a small examp
 
 A workflow can run several times in a delivery, also on different threads. Services shared by branches must be `shareable`. Code after a call that records a result may never run in the task that made the call. Store the entire result the workflow needs in its record.
 
-Waits for a store, join or effect use `Response.Wait`. The runner looks again at outstanding waits when the execution resumes. The combinator must account for a recheck before it lets an elapsed delay win. See `Replay.want` and `Replay.close`.
+Waits for a store, join or effect use `Response.Wait`. The runner looks again at outstanding waits when the execution resumes. A race gives a previously recorded store wait or join a chance to finish its branch before an elapsed delay wins. A pending effect has no such priority. See `Replay.want` and `Replay.close`.
 
 When a call could still register a waiter, the engine waits for that call before committing a decision. This prevents registration after waiter cleanup. `Heap.write_decision` saves the decision and removes the waiters of held steps. Add a shared workflow to [probes/interop](probes/interop) covering `all`, a losing race branch, cancellation and a crash.
 
 ### How branches affect the checker
 
 The checker represents a point in the middle of a delivery with its records, pending calls and the ordering of results that can still affect a decision. It tries each possible next result and lets the main run continue. A crash can separate an activity from its step record, including an activity that loses a race. An update in one branch can wake a wait in another. Keep both transitions in the model.
+
+A losing store wait can return without writing a record. Discard its trial answers when the call ends. Reusing them in a sibling can make the checker report a change of code in a workflow that never changed.
 
 A step that depends entirely on a saved record needs no simulated service. For outside work, the checker layer calls `ask_call(call, idempotent, outcomes)`. Store any simulated state in `World` so the checker can revisit a point. Register the wake with `World.wait`. Use `Question.leaves` to distinguish the state left by different outcomes. See [checked_children.blood](packages/durable/checked_children.blood).
 

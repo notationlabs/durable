@@ -2,7 +2,7 @@
 
 A workflow can keep running while you move it between TypeScript and Blood. Both workers use the same execution IDs, SQLite tables, step records and durable value encoding. A TypeScript dispatcher can also run Blood workflows as WebAssembly, and a native program can use the storage of a Cloudflare `RuntimeObject`.
 
-Keep the same workflow ID and version, parameter and result shapes, error names, store names and explicit step keys. A completed step returns its recorded value. If a worker died after making a call but before recording the result, the next worker can repeat the call. Give an external operation a stable idempotency key.
+Keep the same workflow ID and version, parameter and result shapes, error names, store names, branch order and explicit step keys. A completed step returns its recorded value. If a worker died after making a call but before recording the result, the next worker can repeat the call. Give an external operation a stable idempotency key.
 
 Read [Moving from TypeScript](docs/core/moving-from-typescript.md) before moving a live workflow. [Parity](PARITY.md) covers the API differences. [Findings](FINDINGS.md) records test results and limits.
 
@@ -32,7 +32,7 @@ The [quickstart](docs/core/quickstart.md) prints two emails three seconds apart 
 
 ## Check a release locally
 
-The cutover example installs the published TypeScript v0.12.0 package. The rest of the cross-language checks use TypeScript from the same checkout. Use the repository’s pnpm version, Node with `node:sqlite`, Bun, npm and the `sqlite3` command. The Cloudflare checks run local workerd processes.
+The cutover example installs the published TypeScript v0.12.0 package. The rest of the cross-language checks use TypeScript from the same checkout. Use the repository’s pnpm version, Node with `node:sqlite`, Bun, npm and the `sqlite3` command. The Cloudflare checks run local workerd processes. We used Clang and `wasm-ld` 19.1.7 on Linux. Set `BLOOD_CC` and `BLOOD_WASM_LD` if the compiler and linker are outside your search path.
 
 From the repository root, prepare the dependencies and the local runtime.
 
