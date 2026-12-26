@@ -197,6 +197,8 @@ A forced cancellation performs these actions in one atomic operation:
 
 No workflow cleanup code runs, and `delivered_at` remains `.None`. Forced cancellation propagates to all non-terminal, non-detached descendants.
 
+An activity that has already started can still finish. For example, the payment provider can accept a charge after the execution becomes `cancelled`. Check the provider’s records before issuing a refund or retrying the charge. Use the same idempotency key for every attempt at the charge.
+
 ## Repeated cancel calls
 
 | Request | Behavior |
