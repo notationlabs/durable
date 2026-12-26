@@ -1,0 +1,11 @@
+{
+  "name": "durable-blood-docs-probe",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node check.mjs"
+  },
+  "devDependencies": {
+    "playwright": "1.65.1"
+  }
+}

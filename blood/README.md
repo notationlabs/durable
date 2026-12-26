@@ -61,3 +61,17 @@ The recovery suite needs concurrent writers. It uses four processes with two wri
 | `recovery` | Concurrent SQLite writes, process death, graceful shutdown and child process isolation. The scripts signal only their own test processes |
 
 Run [benchmarks](docs/internals/benchmarks.md) separately on an idle machine. The [design](PLAN.md) explains what a storage adapter and the replay engine must preserve. For a new runtime, start with the [storage contracts](docs/authoring/runtimes.md) and [conformance suites](docs/reference/conformance.md).
+
+## Check the language switch
+
+Build a local preview of the site with the [matching docs framework](FINDINGS.md#release-order). The browser check takes its page list from [the site navigation](../docs/site.ts). It requests each HTML and Markdown page, checks links and headings, then tests switching after scrolling, keyboard selection, reload, Back and the remembered language. The three browsers run one at a time at four viewport widths.
+
+Use Node 24 or newer in `blood/probes/docs`. Supply the origin of the preview without the `/durable` path.
+
+```sh
+npm ci --ignore-scripts
+npx playwright install chromium firefox webkit
+npm test -- http://127.0.0.1:3988
+```
+
+Run this check with each header layout. Append `--internals` for a preview that includes the private pages.
