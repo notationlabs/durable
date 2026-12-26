@@ -219,7 +219,7 @@ priv fn run_slot(d: Dispatcher) needs { Leases, Router, Shutdown, std.tasks.Task
 
 /// `.None` means that the dispatcher has to stop. What is claimed already is still delivered,
 /// and a slot is waiting for each of these deliveries.
-priv fn wait_for_delivery(d: Dispatcher) -> Option<Delivery> needs { Leases, Shutdown, std.tasks.Tasks, std.sys.Clock, std.Log } {
+priv fn wait_for_delivery(d: Dispatcher) -> Option<Delivery> needs { Leases, Shutdown, std.sys.Clock, std.Log } {
     loop {
         if d.ready.with({ mut ready => ready.try_remove(0) }) is .Some(delivery) {
             return .Some(delivery)

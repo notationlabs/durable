@@ -201,7 +201,7 @@ fn releases_both(_p: ()) needs { Step, Branches, Bank } fails { WorkflowCancelle
         AllBranchesFailed { .. } => {
             let _ = Step.all2("release", { => release("a")? }, { => release("b")? })?
         },
-        Refused {} => (),
+        Refused {} => return,
         _ => ?,
     }
 }
