@@ -10,7 +10,6 @@
  * The workflows are also in state.blood. Those with branches are in state_branches.ts and
  * state_branches.blood.
  */
-import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -311,11 +310,6 @@ const router = createWorkflowRouter({
 // The rows depend on which branch is first at a store, so only one runs at a time.
 const wasm = bloodRouter?.({ call, change: () => "" }, 1);
 
-function blood(...args: string[]) {
-  const done = spawnSync(binary!, args, { encoding: "utf8" });
-  if (done.status !== 0) throw new Error(`blood ${args.join(" ")}: status ${done.status} ${done.stderr}`);
-}
-
 /** One language's view of the file. It closes the connection after each use. */
 async function withTypescript<T>(path: string, now: number, body: (runtime: any) => Promise<T>, retain?: unknown) {
   const db = createSqliteDb({ path });
@@ -329,7 +323,7 @@ async function withTypescript<T>(path: string, now: number, body: (runtime: any)
 type Start = { workflowId: string; id: string; params?: Record<string, unknown> };
 
 async function trigger(language: Language, path: string, start: Start, now = START) {
-  if (language === "blood" && binary) return blood("trigger", path, String(now), start.workflowId, start.id, start.params ? JSON.stringify(start.params) : '{"$type":"undefined"}');
+  if (language === "blood" && binary) return binary.run("trigger", path, String(now), start.workflowId, start.id, start.params ? JSON.stringify(start.params) : '{"$type":"undefined"}');
   await withTypescript(path, now, (runtime) =>
     createLocalSdk<any>(runtime as Runtime).trigger({ workflowId: start.workflowId, params: start.params, executionId: start.id } as any)
   );
@@ -382,7 +376,7 @@ type Happening =
 
 async function happen(language: Language, path: string, now: number, what: Happening) {
   if ("store" in what) {
-    if (language === "blood" && binary) return blood("store", path, String(now), what.store, what.id, what.arg ?? "");
+    if (language === "blood" && binary) return binary.run("store", path, String(now), what.store, what.id, what.arg ?? "");
     return withTypescript(path, now, (runtime) => outside[what.store]!(runtime, what.id, what.arg ?? ""));
   }
   if ("starts" in what) return trigger(language, path, what.starts, now);
@@ -391,7 +385,7 @@ async function happen(language: Language, path: string, now: number, what: Happe
     const workflowId = "prunes" in what ? what.prunes : what.prunesHalf;
     if (language === "blood" && binary && "prunes" in what) {
       const periods = [completed, failed, cancelled].map((period) => String(period ?? "-"));
-      return blood("prune", path, String(now), workflowId, ...periods, String(pruneExecutionStores ?? false));
+      return binary.run("prune", path, String(now), workflowId, ...periods, String(pruneExecutionStores ?? false));
     }
     const retain = { workflows: { [workflowId]: { completed, failed, cancelled, pruneExecutionStores } } };
     return withTypescript(
@@ -406,23 +400,23 @@ async function happen(language: Language, path: string, now: number, what: Happe
     );
   }
   if ("looksAt" in what) {
-    if (language === "blood" && binary) return blood("look", path, callsPath, String(now), what.looksAt, what.workflowId);
+    if (language === "blood" && binary) return binary.run("look", path, callsPath, String(now), what.looksAt, what.workflowId);
     return withTypescript(path, now, async (runtime) => void call(await whatIsLeft(runtime, what.looksAt, what.workflowId)));
   }
   if ("begins" in what) {
-    if (language === "blood" && binary) return blood("begin", path, String(now), what.begins, String(what.amount));
+    if (language === "blood" && binary) return binary.run("begin", path, String(now), what.begins, String(what.amount));
     return withTypescript(path, now, (runtime) =>
       runtime.effects.begin({ effectId: `pay-${what.begins}`, operation: PAY, input: { amount: what.amount }, executionId: "x", stepKey: "pay" })
     );
   }
   if ("settles" in what) {
-    if (language === "blood" && binary) return blood("settle", path, String(now), what.settles, what.paid);
+    if (language === "blood" && binary) return binary.run("settle", path, String(now), what.settles, what.paid);
     return withTypescript(path, now, (runtime) =>
       runtime.effects.settle({ effectId: `pay-${what.settles}`, operation: PAY, status: "settled", result: receipt(what.paid) })
     );
   }
   if ("cancel" in what) {
-    if (language === "blood" && binary) return blood("cancel", path, String(now), what.cancel, String(what.force ?? false));
+    if (language === "blood" && binary) return binary.run("cancel", path, String(now), what.cancel, String(what.force ?? false));
     return withTypescript(path, now, (runtime) => runtime.executions.cancel({ executionId: what.cancel, reason: "stop", force: what.force }));
   }
 }
@@ -432,9 +426,9 @@ async function deliver(language: Language, path: string, now: number, id: string
   const child = happenings.flatMap((what) => ("startsAndDies" in what ? [what.startsAndDies] : []))[0];
   const late = happenings.flatMap((what) => ("cancelsLate" in what ? [what] : []))[0];
   if (language === "blood" && binary) {
-    if (child) return blood("start", path, callsPath, String(now), id, child.stepKey, child.workflowId, child.how);
-    if (late) return blood("late", path, callsPath, String(now), id);
-    return blood(how === "runs" ? "deliver" : "claim", path, callsPath, String(now), id, String(whole));
+    if (child) return binary.run("start", path, callsPath, String(now), id, child.stepKey, child.workflowId, child.how);
+    if (late) return binary.run("late", path, callsPath, String(now), id);
+    return binary.run(how === "runs" ? "deliver" : "claim", path, callsPath, String(now), id, String(whole));
   }
   await withTypescript(path, now, async (runtime) => {
     const [lease] = await runtime.executions.claimDue({ limit: 1, duration: 30_000, filter: { executionIds: [id] } });
@@ -897,38 +891,39 @@ async function shareFile(count: number) {
   const dir = mkdtempSync(join(tmpdir(), "durable-interop-"));
   const path = join(dir, "x.db");
   const db = createSqliteDb({ path });
-  const runtime = new SqliteRuntime(db) as any;
-  const sdk = createLocalSdk<any>(runtime as Runtime);
-  for (let i = 0; i < count; i++) await sdk.trigger({ workflowId: "sharesState", executionId: `x${i}` } as any);
-  const worker = spawn(binary!, ["work", path, "60000"], { stdio: ["ignore", "ignore", "inherit"] });
-  const exited = new Promise((resolve) => worker.on("exit", resolve));
-  const runner = new WorkflowRunner(runtime as Runtime, { router: router as any, logger: quiet });
-  const rows = (sql: string) => db.query<any>(sql).all() as any[];
-  const until = Date.now() + 60_000;
-  while (Date.now() < until && rows("SELECT 1 FROM executions WHERE status <> 'completed'").length > 0) {
-    for (const lease of await runtime.executions.claimDue({ limit: 1, duration: 30_000 })) {
-      const { workflowId, executionId, params, context } = await runtime.executions.get(lease.executionId);
-      const outcome = await runner.run({ workflowId, executionId, params, context }, { lease, signal: new AbortController().signal });
-      await runtime.executions.acknowledge({ lease, outcome });
-    }
-    await new Promise((resolve) => setTimeout(resolve, 2));
+  try {
+    const runtime = new SqliteRuntime(db) as any;
+    const sdk = createLocalSdk<any>(runtime as Runtime);
+    for (let i = 0; i < count; i++) await sdk.trigger({ workflowId: "sharesState", executionId: `x${i}` } as any);
+    const runner = new WorkflowRunner(runtime as Runtime, { router: router as any, logger: quiet });
+    const rows = (sql: string) => db.query<any>(sql).all() as any[];
+    await binary.work(path, 60_000, async () => {
+      const until = Date.now() + 60_000;
+      while (Date.now() < until && rows("SELECT 1 FROM executions WHERE status <> 'completed'").length > 0) {
+        for (const lease of await runtime.executions.claimDue({ limit: 1, duration: 30_000 })) {
+          const { workflowId, executionId, params, context } = await runtime.executions.get(lease.executionId);
+          const outcome = await runner.run({ workflowId, executionId, params, context }, { lease, signal: new AbortController().signal });
+          await runtime.executions.acknowledge({ lease, outcome });
+        }
+        await new Promise((resolve) => setTimeout(resolve, 2));
+      }
+    });
+    const ended = rows("SELECT status, outcome, divergence_message FROM executions WHERE workflow_id = 'sharesState'");
+    const results = ended.map((row) => (row.status === "completed" ? JSON.parse(row.outcome).result : `${row.status} ${row.divergence_message}`) as string);
+    const children = rows("SELECT 1 FROM executions WHERE workflow_id = 'doWork' AND status = 'completed'").length;
+    const waiters = rows("SELECT execution_id FROM store_waiters UNION ALL SELECT execution_id FROM join_waiters").length;
+    const intact = Object.values(rows("PRAGMA integrity_check")[0])[0];
+    runs++;
+    const mixed = results.filter((text) => text.slice(0, 3).includes("t") && text.slice(0, 3).includes("b")).length;
+    const right = results.every((text) => /^[tb]{3} x ok 951782400123 0 0 2$/.test(text));
+    const ok = results.length === count && right && children === count && waiters === 0 && intact === "ok" && mixed > 0;
+    if (!ok) failures++;
+    console.log(`${ok ? "ok" : "FAIL"} ${name}: ${count} executions, ${mixed} of them run by both languages, ${children} children, ${waiters} waiters left, integrity ${intact}`);
+    if (!ok) console.log([...new Set(results)].join("\n"));
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
   }
-  worker.kill();
-  await exited;
-  const ended = rows("SELECT status, outcome, divergence_message FROM executions WHERE workflow_id = 'sharesState'");
-  const results = ended.map((row) => (row.status === "completed" ? JSON.parse(row.outcome).result : `${row.status} ${row.divergence_message}`) as string);
-  const children = rows("SELECT 1 FROM executions WHERE workflow_id = 'doWork' AND status = 'completed'").length;
-  const waiters = rows("SELECT execution_id FROM store_waiters UNION ALL SELECT execution_id FROM join_waiters").length;
-  const intact = Object.values(rows("PRAGMA integrity_check")[0])[0];
-  db.close();
-  rmSync(dir, { recursive: true, force: true });
-  runs++;
-  const mixed = results.filter((text) => text.slice(0, 3).includes("t") && text.slice(0, 3).includes("b")).length;
-  const right = results.every((text) => /^[tb]{3} x ok 951782400123 0 0 2$/.test(text));
-  const ok = right && children === count && waiters === 0 && intact === "ok" && mixed > 0;
-  if (!ok) failures++;
-  console.log(`${ok ? "ok" : "FAIL"} ${name}: ${count} executions, ${mixed} of them run by both languages, ${children} children, ${waiters} waiters left, integrity ${intact}`);
-  if (!ok) console.log([...new Set(results)].join("\n"));
 }
 
 /** Makes all comparisons, and returns how many of them are different. */

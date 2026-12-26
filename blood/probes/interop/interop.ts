@@ -9,7 +9,6 @@
  *
  * The workflows are also in workflows.blood.
  */
-import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -417,11 +416,6 @@ const router = createWorkflowRouter({
 
 const wasm = bloodRouter?.({ call, change: () => (existsSync(`${callsPath}.change`) ? readFileSync(`${callsPath}.change`, "utf8") : "") }, 6);
 
-function blood(...args: string[]) {
-  const done = spawnSync(binary!, args, { encoding: "utf8" });
-  if (done.status !== 0) throw new Error(`blood ${args.join(" ")}: status ${done.status} ${done.stderr}`);
-}
-
 /** One language's view of the file. It closes the connection after each use. */
 async function withTypescript<T>(path: string, now: number, body: (runtime: SqliteRuntime) => Promise<T>) {
   const db = createSqliteDb({ path });
@@ -436,7 +430,7 @@ async function trigger(language: Language, path: string, workflowId: string) {
   const fromBlood = language === "blood" && binary !== undefined;
   const isOrder = workflowId === "placeOrder";
   if (fromBlood) {
-    blood("trigger", path, String(START), workflowId, "x");
+    binary.run("trigger", path, String(START), workflowId, "x");
     if (!isOrder) return;
   }
   const params = isOrder ? { customerId: "c-1", itemCount: 2, gift: undefined } : undefined;
@@ -449,23 +443,23 @@ async function trigger(language: Language, path: string, workflowId: string) {
     }
   });
   if (binary && language === "ts" && isOrder) {
-    blood("repeat", path, String(START), workflowId, "x");
+    binary.run("repeat", path, String(START), workflowId, "x");
   }
 }
 
 async function cancel(language: Language, path: string, now: number) {
-  if (language === "blood" && binary) return blood("cancel", path, String(now), "x");
+  if (language === "blood" && binary) return binary.run("cancel", path, String(now), "x");
   await withTypescript(path, now, (runtime) => runtime.executions.cancel({ executionId: "x", reason: "no longer needed" }));
 }
 
 /** Takes the lease of an execution and dies, so that the lease has to expire. */
 async function claim(language: Language, path: string, now: number) {
-  if (language === "blood" && binary) return blood("claim", path, callsPath, String(now));
+  if (language === "blood" && binary) return binary.run("claim", path, callsPath, String(now));
   await withTypescript(path, now, (runtime) => runtime.executions.claimDue({ limit: 1, duration: 30_000 }));
 }
 
 async function deliver(language: Language, path: string, now: number) {
-  if (language === "blood" && binary) return blood("deliver", path, callsPath, String(now));
+  if (language === "blood" && binary) return binary.run("deliver", path, callsPath, String(now));
   await withTypescript(path, now, (runtime) => deliverDue(runtime, now, language === "blood" ? wasm : router));
 }
 
@@ -597,30 +591,31 @@ async function shareFile(workflowId: string) {
   const path = join(dir, "x.db");
   const count = 40;
   const db = createSqliteDb({ path });
-  const runtime = new SqliteRuntime(db);
-  const sdk = createLocalSdk<any>(runtime as unknown as Runtime);
-  for (let i = 0; i < count; i++) await sdk.trigger({ workflowId, executionId: `x${i}` } as any);
-  const worker = spawn(binary!, ["work", path, "15000"], { stdio: ["ignore", "ignore", "inherit"] });
-  const exited = new Promise<number | null>((resolve) => worker.on("exit", resolve));
-  const rows = () => db.query<any>("SELECT status, outcome FROM executions").all() as any[];
-  const until = Date.now() + 60_000;
-  while (Date.now() < until && rows().some((row) => row.status !== "completed")) {
-    await deliverDue(runtime, Date.now());
-    await new Promise((resolve) => setTimeout(resolve, 2));
+  try {
+    const runtime = new SqliteRuntime(db);
+    const sdk = createLocalSdk<any>(runtime as unknown as Runtime);
+    for (let i = 0; i < count; i++) await sdk.trigger({ workflowId, executionId: `x${i}` } as any);
+    const rows = () => db.query<any>("SELECT status, outcome FROM executions").all() as any[];
+    await binary.work(path, 15_000, async () => {
+      const until = Date.now() + 60_000;
+      while (Date.now() < until && rows().some((row) => row.status !== "completed")) {
+        await deliverDue(runtime, Date.now());
+        await new Promise((resolve) => setTimeout(resolve, 2));
+      }
+    });
+    const results = rows().map((row) => (row.status === "completed" ? JSON.parse(row.outcome).result : row.status) as string);
+    const steps = db.query<any>("SELECT count(*) AS n FROM step_responses WHERE step_kind = 'run'").get()!.n;
+    const intact = Object.values(db.query<any>("PRAGMA integrity_check").get()!)[0];
+    runs++;
+    const mixed = results.filter((who) => who.includes("t") && who.includes("b")).length;
+    const ok = results.length === count && results.every((who) => /^[tb]{6}$/.test(who)) && Number(steps) === count * 6 && intact === "ok" && mixed > 0;
+    if (!ok) failures++;
+    console.log(`${ok ? "ok" : "FAIL"} two workers at once, ${workflowId}: ${count} executions, ${mixed} of them run by both languages, ${steps} steps, integrity ${intact}`);
+    if (!ok) console.log(results.join(" "));
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
   }
-  worker.kill();
-  await exited;
-  const results = rows().map((row) => (row.status === "completed" ? JSON.parse(row.outcome).result : row.status) as string);
-  const steps = db.query<any>("SELECT count(*) AS n FROM step_responses WHERE step_kind = 'run'").get()!.n;
-  const intact = Object.values(db.query<any>("PRAGMA integrity_check").get()!)[0];
-  db.close();
-  rmSync(dir, { recursive: true, force: true });
-  runs++;
-  const mixed = results.filter((who) => who.includes("t") && who.includes("b")).length;
-  const ok = results.every((who) => /^[tb]{6}$/.test(who)) && Number(steps) === count * 6 && intact === "ok" && mixed > 0;
-  if (!ok) failures++;
-  console.log(`${ok ? "ok" : "FAIL"} two workers at once, ${workflowId}: ${count} executions, ${mixed} of them run by both languages, ${steps} steps, integrity ${intact}`);
-  if (!ok) console.log(results.join(" "));
 }
 
 /** Makes all comparisons, and returns how many of them are different. */
