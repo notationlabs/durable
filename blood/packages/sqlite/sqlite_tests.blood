@@ -359,7 +359,7 @@ test "a deferred constraint at the outer commit rejects every member and leaves 
         assert std.sync.Channel.try_recv(done) is .Err(_)
         let failed = try commit_in_pool(pool, id)
         assert failed.is_err()
-        let previous = std.sync.Channel.try_recv(done) ?? fail sql.Error.Internal
+        let .Ok(previous) = std.sync.Channel.try_recv(done) else { fail sql.Error.Internal }
         assert previous == failed
         assert row_count(pool)? == 0
         // This insert would collide if the failing writer had left a row.
