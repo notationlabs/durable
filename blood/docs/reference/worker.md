@@ -66,7 +66,7 @@ In the child, provide the workflow layers, call `durable_host.listen()?` once, a
 | `program` | Required | Path to the worker executable |
 | `args` | `[]` | Arguments passed directly to the child |
 | `handshake_ms` | `5_000` | Limit for receiving the greeting and sending the delivery |
-| `abort_grace_ms` | `0` | Time allowed after a renewal reports lease loss before the parent ends the child |
+| `abort_grace_ms` | `0` | After lease loss, allow this long for the child to exit on SIGTERM. Zero ends the child immediately. |
 | `timeout_ms` | `.None` | Optional time limit after the child receives the delivery |
 
 If a child exits without replying, the parent leaves the lease to expire. Set `max_expired_deliveries` to bound repeated crashes. An external operation may already have happened even if its step has no record. Use [external effects](../core/external-effects.md) for operations that must survive that gap.

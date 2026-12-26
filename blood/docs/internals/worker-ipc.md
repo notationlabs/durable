@@ -19,7 +19,7 @@ Keep both endpoints on the same protocol version. A TypeScript worker process us
 | Startup or greeting fails | The parent reports an infrastructure failure. The dispatcher can release the lease. |
 | Child disappears during a delivery or sends an invalid reply | `Dispatcher.abandon` removes the lease from renewal. The execution can be claimed after expiry and the redelivery delay. |
 | Parent disappears | EOF before the reply makes the watcher exit with `durable_host.ORPHANED`, status 75. |
-| Renewal loses the lease | The parent stops accepting an outcome for that token and ends the child after `abort_grace_ms`. |
+| Renewal loses the lease | The parent discards the outcome and ends the child immediately. A positive `abort_grace_ms` gives the child that long to respond to SIGTERM first. |
 | System shutdown | The parent sends SIGTERM to a running child. A child using `durable.Worker` can finish its current call and hand the work back. |
 
 The child writes step records directly. A child that dies after writing a step and before replying leaves a record for the next delivery. An external call made just before a crash may have no such record.
@@ -33,4 +33,4 @@ blood build isolated.main -o /tmp/isolated
 node examples/isolated/check.mjs /tmp/isolated
 ```
 
-The test exercises replay, an abnormal child exit, a delivery timeout and the death of the parent. It starts only local processes and uses temporary SQLite files.
+The test exercises replay, messages larger than a pipe buffer, an abnormal child exit, a delivery timeout, force cancellation and the death of the parent. It starts only local processes and uses temporary SQLite files.
