@@ -180,7 +180,7 @@ test "an expired lease can be taken over, and its holder can't write any more" {
         assert second.token == 2
         assert Heap.read_steps("x", .Some(second.clone()))?.steps.len() == 2
         let other = Lease { execution_id: "elsewhere", ..second.clone() }
-        let wrong = try { let _ = Heap.read_steps("x", .Some(other.clone()))?; false } catch {
+        let wrong = try { let _ = Heap.read_steps("x", .Some(other))?; false } catch {
             LeaseLost {} => true,
             _ => ?,
         }
