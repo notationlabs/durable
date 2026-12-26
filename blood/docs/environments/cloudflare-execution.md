@@ -137,7 +137,7 @@ Wrangler runs `npm run build` before it starts or deploys the Worker, which runs
 blood build signup_worker --target wasm32-unknown-unknown --emit cdylib -o build/signup.wasm
 ```
 
-The example installs the bridge from `blood/packages/cloudflare/worker` and the TypeScript runtime from `packages/durable`. Use the same checkout for both. The bridge passes the delivery lease when it reads history or starts a child.
+The example installs the bridge from `blood/packages/cloudflare/worker` and the TypeScript runtime from `packages/durable`. Use the same checkout for both. The bridge passes the delivery lease when it reads history, changes a store, registers a store waiter or starts a child.
 
 ### Run it
 

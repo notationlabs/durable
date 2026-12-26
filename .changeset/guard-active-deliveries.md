@@ -7,6 +7,8 @@ Deliveries now supply their lease when starting a child and reading replay histo
 
 Workflow store writes and waiter registrations also check the lease inside their transaction. A delivery that loses its lease can no longer modify a store after a forced cancellation. External store clients continue to work without a lease.
 
+Update the state Worker before moving clients to the new release. Its WebSocket greeting now advertises `delivery-leases` so native Blood workers can detect an older runtime.
+
 Concurrent waits can now register even when every delivery starts past its handover deadline. Rechecking the first wait no longer prevents a sibling branch from making progress.
 
 The HTTP client exports `ExecutionPrunedError`. The deprecated `/events` route omits the server stack when it returns a cancellation.

@@ -12,7 +12,9 @@ A TypeScript process using `connectRemoteRuntime` can share this object. For wor
 
 Use the same [state Worker](../../../docs/environments/cloudflare-coordination.md#set-up-the-worker) as a TypeScript program. It exports a subclass of `RuntimeObject()` and uses `runtimeFetch` to authenticate requests and route each deployment to its own object. Configure a SQLite Durable Object binding and keep the bearer token in a secret.
 
-If you already have a state Worker, keep the Worker, the binding and the deployment ID. For example, `https://state.example.com/shop` and `https://state.example.com/staging` select different objects. An empty object at a different URL has no record of the work that already ran.
+Update the state Worker to the matching TypeScript release first. Keep the same Worker, binding and deployment ID. The Blood client refuses a connection to an older runtime that would ignore delivery leases on replay, store writes and child starts.
+
+Keep the same URL when switching languages. For example, `https://state.example.com/shop` and `https://state.example.com/staging` select different objects. An empty object at a different URL has no record of the work that already ran.
 
 ## Connect the program
 

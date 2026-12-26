@@ -33,7 +33,7 @@ Every message except heartbeat frames is JSON text, typed in `runtime-protocol.t
 
 | Message | Direction and meaning |
 | :--- | :--- |
-| `hello` | Object to process: first message on accept carrying the object's `now` clock |
+| `hello` | Reports the object's `now` clock, protocol and capabilities to the process |
 | `refused` | Object to process: sent before closing with code `4000` on protocol mismatch |
 | `call` | Process to object: runtime call with unique `id`, `client`, `method`, `args`, and optional `confirm` IDs |
 | `reply` | Object to process: result or encoded error for the matching call `id` |
@@ -41,6 +41,8 @@ Every message except heartbeat frames is JSON text, typed in `runtime-protocol.t
 | `wake` | Object to process: list of execution IDs that became claimable |
 | `ping` | Process to object: heartbeat answered automatically via `setWebSocketAutoResponse` |
 | `pong` | Object to process: automatic heartbeat response without waking from hibernation |
+
+Update the state Worker before switching clients. The `delivery-leases` capability tells a native Blood worker that the object checks a delivery’s lease during replay, child starts, store writes and waiter registration. The Blood client requires it on every connection. Keep the same binding and deployment ID to continue running executions.
 
 The client passes `RUNTIME_PROTOCOL` in the `protocol` query parameter. Increment `RUNTIME_PROTOCOL` only when message shapes or semantics change.
 
