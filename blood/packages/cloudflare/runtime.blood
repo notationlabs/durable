@@ -24,7 +24,7 @@ priv struct WriteCancellation {
 }
 
 priv layer Heap: durable.Heap needs { Host } {
-    fn read_steps(_execution_id: str) -> durable.Recorded fails { durable.Infrastructure } {
+    fn read_steps(_execution_id: str, _lease: Option<durable.Lease>) -> durable.Recorded fails { durable.Infrastructure } {
         let read: Read = look("read-steps", true)?
         durable.Recorded { steps: read.steps.clone(), workflow_version: read.workflow_version }
     }

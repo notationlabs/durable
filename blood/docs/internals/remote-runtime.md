@@ -19,7 +19,7 @@ A retry **by the application** is a new call. If admission may have succeeded, r
 ## A delivery
 
 1. `executions.blood` claims leases and loads the event for each execution. It skips a terminal or pruned execution if cancellation or cleanup won the race.
-2. `heap.blood` loads the step copy. A null entry means that the record exceeded the copy budget. The client reads that record separately before replay.
+2. `heap.blood` loads the step copy. A null entry means that the record exceeded the copy budget. The client reads that record separately. It then calls `heap.readHistory` with the lease and checks that the returned step keys match the copy. A stale lease stops the delivery before replay.
 3. `steps.blood` renews the lease before a store commit, a child start or an external effect call. A child start also passes the lease to the start transaction. The remote API has separate requests for these operations and the heap write.
 4. A store change saves its receipt with the changed state. On replay, the client checks the receipt before running the updater. A wait records its deadline before registering the waiter. The object checks the version again during registration.
 5. The worker acknowledges with the lease. A stale token ends the delivery without replacing the newer worker's outcome.

@@ -109,10 +109,13 @@ pub fn ask_call(call: str, idempotent: bool, outcomes: Vec<Outcome>) -> u64 need
 }
 
 /// Begins a run of the checker, for the code that `durable.Workflow` writes.
-pub fn trial_delivery(given: str, version: u64) -> Delivery needs { Explorer, Step } {
+pub fn trial_delivery(given: str, version: u64) -> Delivery needs { Explorer, Step } fails { Stopped } {
     let delivery = Explorer.delivery(given)
     if Explorer.turn() is .Some(turn) {
-        Step.start(delivery, version)
+        Step.start(delivery, version) catch {
+            LeaseLost {} => fail Stopped {},
+            Infrastructure { .. } => fail Stopped {},
+        }
         Step.resume(turn.progress)
         Step.begin_run(turn.call)
     } else {
@@ -225,7 +228,7 @@ priv fn ended_steps(record: StepRecord) -> Vec<str> {
 pub layer Checker.Trial: Heap, Clock, Explorer, Trials, Worlds {
     let trial: std.sync.Shared<std.sync.Mutex<Trial>> = std.sync.Shared.new_mutex<Trial>(Trial { delivery: no_delivery() })
 
-    fn read_steps(_execution_id: str) -> Recorded {
+    fn read_steps(_execution_id: str, _lease: Option<Lease>) -> Recorded {
         std.sync.Shared.with_mutex(trial) { mut t =>
             Recorded { steps: t.state.records.clone(), workflow_version: t.state.workflow_version }
         }

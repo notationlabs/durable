@@ -15,7 +15,9 @@ pub struct InvalidParams {
 pub const PARAMS_SCHEMA_CHANGED: str = "PARAMS_SCHEMA_CHANGED"
 
 /// Starts a delivery of a workflow whose code declares `version`.
-pub fn start(delivery: Delivery, version: u64) needs { Step } { Step.start(delivery, version) }
+pub fn start(delivery: Delivery, version: u64) needs { Step } fails { LeaseLost, Infrastructure } {
+    Step.start(delivery, version)?
+}
 
 /// Reads an argument of the workflow. If it doesn't fit, an execution that has begun is
 /// parked, because a deploy must have changed the workflow. One without steps fails,

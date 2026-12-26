@@ -43,6 +43,6 @@ A failed initial connection raises `durable.Infrastructure`. After a disconnect 
 
 ## Storage guarantees
 
-A lease token fences child starts, heap writes and acknowledgement on the matching runtime. A store mutation uses a receipt, an effect uses its effect ID, and a child start uses its parent's execution ID and step key. These operations can take separate round trips. The worker can lose its lease between calls. Keep external operations idempotent even if you have only one worker.
+A lease token fences replay, child starts, heap writes and acknowledgement on the matching runtime. A store mutation uses a receipt, an effect uses its effect ID, and a child start uses its parent's execution ID and step key. These operations can take separate round trips. The worker can lose its lease between calls. Keep external operations idempotent even if you have only one worker.
 
 The HTTP client `durable_http.Remote` exposes admission and observation through [HTTP routes](./http.md). Only the runtime connection supplies all the storage services needed by a dispatcher.

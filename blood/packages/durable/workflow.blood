@@ -267,10 +267,11 @@ priv fn workflow_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         }
     }
     let ending = Endings { cancelled: "durable.end_cancelled", stopped: "durable.end_stopped", types: [ret] }
-    add_endings(s, mut b, mut ends, sig, shape, ending)?
-    run = caught(mut b, run, ends)
+    add_endings(s, mut b, mut ends, sig, shape, ending, true)?
     let object = params_object(s, mut b, shape)?
-    run = std.meta.let_expr(mut b, "trial", delivery_ty, generic_call(s, mut b, "durable.trial_delivery", [], [object, version])?, run)
+    let begun = propagate(mut b, generic_call(s, mut b, "durable.trial_delivery", [], [object, version])?)
+    run = std.meta.let_expr(mut b, "trial", delivery_ty, begun, run)
+    run = caught(mut b, run, ends)
     let run_needs = needs.clone()
     run_needs.push(std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.Explorer")?))
     let end_ty = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "durable.End")?, args: [ret] })
@@ -298,7 +299,7 @@ priv fn workflow_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
     let left = Endings { cancelled: "durable.received_cancellation", stopped: "durable.was_stopped", types: [] }
     add_endings(s, mut b, mut arms, sig, shape, left)?
     finished = caught(mut b, finished, arms)
-    let started = generic_call(s, mut b, "durable.start", [], [delivery, version])?
+    let started = propagate(mut b, generic_call(s, mut b, "durable.start", [], [delivery, version])?)
     // The threads of a workflow with branches run it through the layer `Turns`.
     let has_branches = sig.needs.any { need => std.meta.def_info(s, need).path == "durable.Branches" }
     let turns_service = std.meta.declared_use(s, "durable.Turns")?
@@ -421,6 +422,7 @@ priv fn add_endings(
     sig: std.meta.FnSig,
     shape: Shape,
     endings: Endings,
+    starts_trial: bool = false,
 ) fails { std.meta.Refused } {
     let cancelled = std.meta.declared_use(s, "durable.WorkflowCancelled")?
     if sig.fails.any({ f => std.meta.def_info(s, f).path == "durable.WorkflowCancelled" }) {
@@ -428,8 +430,8 @@ priv fn add_endings(
             arms.push(std.meta.arm(mut b, pat, generic_call(s, mut b, endings.cancelled, endings.types, [value])?))
         }
     }
-    // Reading the params raises it too.
-    if !shape.params.is_empty() || sig.fails.any({ f => std.meta.def_info(s, f).path == "durable.Stopped" }) {
+    // Opening a trial and reading the params can also raise Stopped.
+    if starts_trial || !shape.params.is_empty() || sig.fails.any({ f => std.meta.def_info(s, f).path == "durable.Stopped" }) {
         let stopped = std.meta.declared_use(s, "durable.Stopped")?
         let pat = std.meta.push_pat(mut b, .Struct { ty: stopped, fields: [] })
         arms.push(std.meta.arm(mut b, pat, generic_call(s, mut b, endings.stopped, endings.types, [])?))

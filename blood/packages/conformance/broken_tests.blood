@@ -104,8 +104,8 @@ priv layer Hasty: durable.Pruning needs { durable.Pruning, durable_db.Connection
 
 /// Reads no steps where the runtime refuses.
 priv layer Blank: durable.Heap needs { durable.Heap } {
-    fn read_steps(execution_id: str) -> durable.Recorded fails { durable.Infrastructure } {
-        try { durable.Heap.read_steps(execution_id)? } catch { durable.Infrastructure { .. } => durable.Recorded {} }
+    fn read_steps(execution_id: str, lease: Option<durable.Lease>) -> durable.Recorded fails { durable.Infrastructure, durable.LeaseLost } {
+        try { durable.Heap.read_steps(execution_id, lease)? } catch { durable.Infrastructure { .. } => durable.Recorded {}, _ => ? }
     }
     ..
 }

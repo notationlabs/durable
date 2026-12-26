@@ -7,6 +7,8 @@ namespace durable_conformance
 priv enum ReplayCase {
     @std.Name(text: "steps: each step is read once, with its latest attempt, in the order of the keys")
     LatestAttemptIsRead
+    @std.Name(text: "steps: only the current delivery can read history for replay")
+    ReplayNeedsLease
     @std.Name(text: "steps: a record keeps all of its fields, also if it has no kind")
     RecordIsKept
     @std.Name(text: "steps: an execution has only its own steps")
@@ -67,6 +69,7 @@ pub fn Suite.run_replay(mut s: Suite) needs { Runtime } {
 priv fn run_replay_case(case: ReplayCase, mut restart: Restart) needs { Runtime } fails { Broken } {
     match case {
         .LatestAttemptIsRead => latest_attempt_is_read()?,
+        .ReplayNeedsLease => replay_needs_lease()?,
         .RecordIsKept => record_is_kept()?,
         .StepsBelongToExecution => steps_belong_to_execution()?,
         .LostStepIsNotListed => lost_step_is_not_listed()?,
@@ -119,7 +122,7 @@ priv fn expect_no_divergence(id: str) needs { Runtime } fails { Broken } {
 /// Checks the version of the execution, and that its steps are read with the same one.
 priv fn expect_version(e: durable.Execution, want: str) needs { durable.Heap } fails { Broken } {
     expect_text(version_text(e.workflow_version), want, "the workflow version")?
-    let recorded = durable.Heap.read_steps(e.execution_id) catch { why => fail failed(why) }
+    let recorded = durable.Heap.inspect(e.execution_id) catch { why => fail failed(why) }
     expect_text(version_text(recorded.workflow_version), want, "the workflow version that is read with the steps")?
 }
 
@@ -128,6 +131,22 @@ priv fn version_text(version: Option<u64>) -> str { if version is .Some(v) { "$v
 /// Stores a step that is done, from a worker with this version of the workflow.
 priv fn store_versioned(lease: durable.Lease, key: str, workflow_version: u64) needs { Runtime } fails { Broken } {
     store(lease, step(key, "1"), workflow_version)?
+}
+
+priv fn replay_needs_lease() needs { Runtime } fails { Broken } {
+    admit("a")?
+    let lease = claim_one("a")?
+    let recorded = durable.Heap.read_steps("a", .Some(lease.clone())) catch {
+        durable.LeaseLost {} => fail Broken { detail: "a current lease could not read history" },
+        e => fail failed(e),
+    }
+    expect(recorded.steps.is_empty(), "a new execution already has steps")?
+    give_back(lease)?
+    let lost = try { let _ = durable.Heap.read_steps("a", .Some(lease.clone()))?; false } catch {
+        durable.LeaseLost {} => true,
+        e => fail failed(e),
+    }
+    expect(lost, "a released lease could still read history for replay")?
 }
 
 priv fn latest_attempt_is_read() needs { Runtime } fails { Broken } {

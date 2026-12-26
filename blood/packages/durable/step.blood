@@ -84,7 +84,7 @@ pub fn Event.value<T: std.Json>(e: Event, name: str) -> Option<T> { context_valu
 /// operations, which are for a new kind of step and for the code that the derives write.
 pub shareable service Step {
     /// Starts a delivery. `version` is the one that the code declares.
-    fn start(delivery: Delivery, version: u64)
+    fn start(delivery: Delivery, version: u64) fails { LeaseLost, Infrastructure }
     /// Which execution this is.
     fn event() -> Event
     /// Requests the step `key`. It raises `WorkflowCancelled` if the execution received
@@ -595,10 +595,9 @@ fn Replay.finish(mut r: Replay, now: u64, raised: Option<Thrown>) -> Ending {
 pub layer Step.Live: Step needs { Heap, Clock } {
     let state: std.sync.Shared<std.sync.Mutex<Replay>> = std.sync.Shared.new_mutex<Replay>(Replay { delivery: no_delivery() })
 
-    fn start(delivery: Delivery, version: u64) {
-        let fresh = try { Replay.new(delivery, Heap.read_steps(delivery.lease.execution_id)?, version) } catch {
-            Infrastructure { message } => Replay { delivery: delivery.clone(), ended: .Some(.Aborted(message)), job: std.tasks.job_id() },
-        }
+    fn start(delivery: Delivery, version: u64) fails { LeaseLost, Infrastructure } {
+        let recorded = Heap.read_steps(delivery.lease.execution_id, .Some(delivery.lease.clone()))?
+        let fresh = Replay.new(delivery, recorded, version)
         std.sync.Shared.with_mutex(state) { mut r => std.mem.swap(mut r, mut fresh) }
     }
 

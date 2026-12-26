@@ -8,7 +8,11 @@ Implement `durable.Heap`. The SQLite layer is `durable.Stored`.
 
 ## Reading for replay
 
-`read_steps` returns a `Recorded` with the stored workflow version and the latest attempt of every key. Read both from one snapshot. Include unfinished attempts, which carry information such as the next retry time or a wait deadline.
+`read_steps(execution_id, lease)` returns a `Recorded` with the stored workflow version and the latest attempt of every key. Read both from one snapshot. Include unfinished attempts, which carry information such as the next retry time or a wait deadline.
+
+A delivery supplies `.Some(lease)`. Check that the lease belongs to this execution, the token matches and the worker still holds the lease. Expiry alone leaves the token current until another worker claims the execution. Raise `durable.LeaseLost` after release, acknowledgement, forced cancellation or a new claim.
+
+Check the lease in the snapshot or after fetching the records. A check before reading them leaves a window for a prune to erase the history. For an administrative read outside a delivery, `durable.Heap.inspect(execution_id)?` supplies `.None`.
 
 ```blood [contract.blood]
 pub struct StepRecord {
