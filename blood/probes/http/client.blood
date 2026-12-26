@@ -21,7 +21,7 @@ struct CardDeclinedError {
 struct Special {
     at: durable.Date
     big: durable.BigInt
-    gone: Option<u64>
+    gone: durable.Optional<u64>
     map: durable.Entries<str, u64>
     set: durable.Values<u64>
 }
@@ -77,18 +77,18 @@ fn check_all(client: durable_http.Client) needs { http.Client, std.sys.Clock, st
     let exact = start(client, "echo", .Some(durable.encode_value(large)))?
     say(client.wait_for_result<Receipt>(exact)?.total == large.total, "a u64 beyond 2^53 is exact")
 
-    say(client.wait_for_result<Option<u64>>(start(client, "echo", .None)?)? is .None, "a trigger without params has an undefined result")
+    say(client.wait_for_result<durable.Optional<u64>>(start(client, "echo", .None)?)? is .Undefined, "a trigger without params has an undefined result")
 
     let sent = Special {
         at: durable.Date { ms: 1_793_275_200_123 },
-        big: durable.BigInt.from_i64(12),
-        gone: .None,
+        big: durable.BigInt.parse("1234567890123456789012345678901234567890") ?? fail durable_http.RequestError { status: .None, code: .None, message: "invalid test bigint" },
+        gone: .Undefined,
         map: durable.Entries { entries: [("a", 1)] },
         set: durable.Values { values: [3, 1] },
     }
     let special = start(client, "special", .None)?
     let made = client.wait_for_result<Special>(special)?
-    say(made.at == sent.at && made.gone.is_none() && made.map == sent.map && made.set == sent.set, "dates, maps and sets of TypeScript have their types")
+    say(made.at == sent.at && made.gone is .Undefined && made.map == sent.map && made.set == sent.set, "dates, maps and sets of TypeScript have their types")
     say(made.big == durable.BigInt.from_i64(9_007_199_254_740_993), "a bigint of TypeScript is exact")
     let echoed = start(client, "echo", .Some(durable.encode_value(sent)))?
     say(client.wait_for_result<Special>(echoed)? == sent, "TypeScript gives back dates, bigints, maps and sets")
