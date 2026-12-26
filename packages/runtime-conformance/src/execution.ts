@@ -143,9 +143,10 @@ export function registerExecutionClientConformance({
 
   function it(
     title: string,
-    fn: (ctx: TestContext, testContext: { skip(): void }) => Promise<void>
+    fn: (ctx: TestContext, testContext: { skip(): void }) => Promise<void>,
+    options: { timeout?: number } = {}
   ) {
-    test(title, async (testContext) => {
+    test(title, options, async (testContext) => {
       const ctx = await setup();
       try {
         await fn(ctx, testContext);
@@ -2866,6 +2867,7 @@ export function registerExecutionClientConformance({
         expect(await listIds(runtime, { limit: 4 })).toEqual({ ids: ["d", "c", "b", "a"] });
       });
 
+      // A remote adapter commits 1,001 admissions over the socket before the first page.
       it("returns at most 1000 executions per page", async ({ runtime }) => {
         for (let i = 0; i < 1001; i++) {
           await runtime.executions.admit({
@@ -2880,7 +2882,7 @@ export function registerExecutionClientConformance({
         expect(second.ids).toHaveLength(1);
         expect(second.cursor).toBeUndefined();
         expect(new Set([...first.ids, ...second.ids]).size).toBe(1001);
-      });
+      }, { timeout: 20_000 });
 
       it("never repeats an execution, and lists every earlier one, while new executions are admitted", async ({
         runtime,
