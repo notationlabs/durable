@@ -451,7 +451,7 @@ fn Replay.want(mut r: Replay, now: u64, step: OpenStep) fails { Stopped } {
 /// For a run that makes a call.
 fn Replay.begin_call(mut r: Replay, now: u64, call: Call, step: OpenStep) -> Next fails { Stopped } {
     if r.run.in_chain {
-        if r.run.ran_step || r.ended.is_some() || r.is_requested || r.is_abandoned(call) {
+        if !r.allow_chain || r.run.ran_step || r.ended.is_some() || r.is_requested || r.is_abandoned(call) {
             r.land()?
         }
         if r.suspended.contains(step.key) || r.places.contains(step.key) || r.flying.any({ c => c.key == step.key }) || r.wanted.any({ c => c.key == step.key }) {
