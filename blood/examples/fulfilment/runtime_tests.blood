@@ -55,7 +55,7 @@ priv struct Ran {
 }
 
 priv fn count_waits() -> u64 needs { durable_db.Connection } fails { sql.Error } {
-    provide { durable_db.Over } { 
+    provide { durable_db.Over } {
         sql.scalar<i64>("SELECT (SELECT count(*) FROM store_waiters) + (SELECT count(*) FROM join_waiters) + (SELECT count(*) FROM effect_waiters)", [])?.to_u64()
      }
 }
