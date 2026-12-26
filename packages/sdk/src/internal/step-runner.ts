@@ -987,8 +987,8 @@ async function* startTarget(
   const started: RuntimeCallResult<ExecutionStartResult> =
     // The client's failures are never the workflow's to catch: whatever it
     // throws, the delivery ends and the next attempt calls it again.
-    yield new StepRuntimeCall(({ executions }) =>
-      infrastructure(() => executions.start(request))
+    yield new StepRuntimeCall(({ executions, lease }) =>
+      infrastructure(() => executions.start({ ...request, lease }))
     );
 
   if (!started.ok) {

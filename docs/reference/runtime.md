@@ -160,6 +160,7 @@ export type WorkflowStartErrorCode =
   | "START_REQUEST_MISMATCH";
 
 export type ExecutionStartRequest = {
+  lease?: ExecutionLease;
   requestId: { executionId: string; stepKey: string };
   workflowId: string;
   params?: DurableObject;
@@ -263,6 +264,7 @@ export abstract class HeapClient {
 
   abstract readHistory(params: {
     executionId: string;
+    lease?: ExecutionLease;
   }): Promise<{ stepKeys: string[]; workflowVersion?: number }>;
 
   abstract deleteSteps(params: { executionId: string }): Promise<void>;

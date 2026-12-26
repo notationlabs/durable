@@ -145,7 +145,7 @@ export class MemoryExecutionClient implements ExecutionClient {
     const key = startRequestKey(start.callerExecutionId, start.stepKey);
 
     const caller = this.executions.get(start.callerExecutionId);
-    assertStartCaller(caller, start.callerExecutionId);
+    assertStartCaller(caller, start.callerExecutionId, request.lease);
     const recorded = this.startRequests.get(key);
     if (recorded) return matchStartRequest(recorded, start);
 

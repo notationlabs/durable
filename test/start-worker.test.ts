@@ -107,6 +107,7 @@ test("step.start through worker processes and SQLite: the caller records the tar
   expect(starts()).toEqual([
     {
       request: {
+        lease: expect.objectContaining({ executionId: "order-42", token: 1 }),
         requestId: { executionId: "order-42", stepKey: "ship" },
         workflowId: "ship-order",
         params: { orderId: 42 },
@@ -137,7 +138,12 @@ test("a worker that crashes after the target is started, before the step is reco
   // one target.
   const calls = starts();
   expect(calls).toHaveLength(2);
-  expect(calls[1]).toEqual(calls[0]);
+  const { lease: first, ...request } = calls[0].request;
+  const { lease: second, ...repeat } = calls[1].request;
+  expect(second.token).toBeGreaterThan(first.token);
+  expect(second.executionId).toBe(first.executionId);
+  expect(repeat).toEqual(request);
+  expect(calls[1].result).toEqual(calls[0].result);
   expect(calls[0].result).toEqual({ status: "accepted", executionId: shipment });
   expect(shipOrderIds()).toEqual([shipment]);
 
