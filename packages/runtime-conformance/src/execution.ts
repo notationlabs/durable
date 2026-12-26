@@ -2131,6 +2131,23 @@ export function registerExecutionClientConformance({
     });
 
     describe("start", () => {
+      it("rejects a stale caller lease before starting a detached child", async ({ runtime, harness }) => {
+        const caller = await admit(runtime, "caller");
+        const lease = await claimOne(runtime, caller);
+        const peer = (await harness.createPeer?.()) ?? runtime;
+        await peer.executions.cancel({ executionId: caller, force: true });
+        await expect(
+          runtime.executions.start({
+            requestId: { executionId: caller, stepKey: "ship" },
+            lease,
+            workflowId: "ship-order",
+            params: undefined,
+            detached: true,
+          })
+        ).rejects.toMatchObject({ name: "LeaseLostError" });
+        expect(await claimedIds(peer)).toEqual([]);
+      });
+
       it("leaves no trace when a new start fails before it commits", async ({
         runtime,
         harness,
