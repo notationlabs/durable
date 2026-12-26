@@ -37,7 +37,7 @@ The Cloudflare tests use local `workerd`. They cover WebAssembly workflows, disp
 ```sh
 nice -n 10 blood build sqlite_probe.main -o /tmp/sqlite-probe
 nice -n 10 bash probes/sqlite/stress.sh /tmp/sqlite-probe
-FRESH=1 nice -n 10 bash probes/sqlite/stress.sh /tmp/sqlite-probe
+THREADS=4 FRESH=1 nice -n 10 bash probes/sqlite/stress.sh /tmp/sqlite-probe
 nice -n 10 blood build worker.main -o /tmp/ship
 nice -n 10 bash examples/worker/stop.sh /tmp/ship
 nice -n 10 bash examples/worker/kill.sh /tmp/ship
@@ -45,4 +45,4 @@ nice -n 10 blood build isolated.main -o /tmp/isolated
 nice -n 10 node examples/isolated/check.mjs /tmp/isolated
 ```
 
-The SQLite probe compares acknowledgements with rows after abrupt process exits. `FRESH=1` also races creation of the file. The shipping example checks recorded steps and calls separately. A worker can be killed between a successful call and recording its result. That call can run again. The isolation test checks what happens to the parent and child when one exits early.
+The SQLite probe compares every acknowledged counter value, worker ID and sequence number with the saved rows after abrupt process exits. With `THREADS=4`, four tasks per process contend for one connection and can share a commit. `FRESH=1` also races creation of the file. The shipping example checks recorded steps and calls separately. A worker can be killed between a successful call and recording its result. That call can run again. The isolation test checks what happens to the parent and child when one exits early.

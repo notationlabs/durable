@@ -1,49 +1,67 @@
 #!/bin/bash
-# Usage: stress.sh PROBE_BINARY [ROUNDS]
-# In each round, several workers open a new file at the same moment and write to
-# it. Some are killed with SIGKILL and replaced. Then sqlite3 checks the file.
-set -u
+# Usage: THREADS=4 stress.sh PROBE_BINARY [ROUNDS]
+# Every process has one connection. Its threads can share an SQLite commit.
+set -eu -o pipefail
+export LC_ALL=C
 probe=$1
 rounds=${2:-5}
 writes=${WRITES:-300}
+threads=${THREADS:-1}
 bad=0
 for round in $(seq "$rounds"); do
   dir=$(mktemp -d)
   db=$dir/test.db
-  # FRESH=1 leaves the creation of the file to the workers.
-  [ -n "${FRESH:-}" ] || "$probe" "$db" first 1 >"$dir/first.out"
+  if [ -z "${FRESH:-}" ]; then
+    "$probe" "$db" first 1 >"$dir/first.out"
+  fi
   pids=()
   for w in 1 2 3 4; do
-    "$probe" "$db" "w$w" "$writes" >"$dir/w$w.out" 2>"$dir/w$w.err" &
+    "$probe" "$db" "w$w" "$writes" "$threads" >"$dir/w$w.out" 2>"$dir/w$w.err" &
     pids+=($!)
   done
   killed=0
+  failed=0
   for k in 1 2 3 4 5 6; do
     sleep 0.$((RANDOM % 4 + 1))
-    victim=${pids[$((RANDOM % 2))]}
+    index=$((RANDOM % 2))
+    victim=${pids[$index]}
     if kill -9 "$victim" 2>/dev/null; then
-      killed=$((killed + 1))
-      "$probe" "$db" "k$k" 50 >"$dir/k$k.out" 2>"$dir/k$k.err" &
-      pids+=($!)
+      status=0
+      wait "$victim" 2>/dev/null || status=$?
+      if [ "$status" = 137 ]; then
+        killed=$((killed + 1))
+      elif [ "$status" != 0 ]; then
+        failed=$((failed + 1))
+      fi
+      "$probe" "$db" "k$k" 50 "$threads" >"$dir/k$k.out" 2>"$dir/k$k.err" &
+      pids[$index]=$!
     fi
   done
-  wait 2>/dev/null
+  for pid in "${pids[@]}"; do
+    wait "$pid" || failed=$((failed + 1))
+  done
+
   integrity=$(sqlite3 "$db" "PRAGMA integrity_check")
   n=$(sqlite3 "$db" "SELECT n FROM counter")
   rows=$(sqlite3 "$db" "SELECT count(*) FROM log")
   max=$(sqlite3 "$db" "SELECT max(n) FROM log")
-  # Every write that a worker saw commit has to be in the file.
-  acked=$(cat "$dir"/*.out | grep -cE '^[0-9]+$')
-  distinct=$(cat "$dir"/*.out | grep -E '^[0-9]+$' | sort -n | uniq | wc -l | tr -d ' ')
-  missing=$(comm -23 <(cat "$dir"/*.out | grep -E '^[0-9]+$' | sort -u) <(sqlite3 "$db" "SELECT n FROM log" | sort -u) | wc -l | tr -d ' ')
+  cat "$dir"/*.out | sort >"$dir/acked"
+  sqlite3 "$db" "SELECT n,worker,seq FROM log" | sort >"$dir/saved"
+  acked=$(wc -l <"$dir/acked" | tr -d ' ')
+  distinct=$(cut -d '|' -f1 "$dir/acked" | sort -u | wc -l | tr -d ' ')
+  missing=$(comm -23 "$dir/acked" "$dir/saved" | wc -l | tr -d ' ')
   errors=$(cat "$dir"/*.err | sort | uniq -c | tr '\n' ';')
   verdict=ok
-  # Without rows, every worker failed.
-  if [ -z "$n" ] || [ "$integrity" != ok ] || [ "$n" != "$rows" ] || [ "$n" != "$max" ] || [ "$acked" != "$distinct" ] || [ "$missing" != 0 ]; then
+  # The last two processes run to completion. An empty log must never count as a pass.
+  if [ "$failed" != 0 ] || [ -z "$n" ] || [ "$integrity" != ok ] || [ "$n" != "$rows" ] || [ "$n" != "$max" ] || [ "$acked" -lt "$((2 * writes))" ] || [ "$acked" != "$distinct" ] || [ "$missing" != 0 ]; then
     verdict=BROKEN
     bad=1
   fi
-  echo "round $round: $verdict integrity=$integrity counter=$n rows=$rows acked=$acked missing=$missing killed=$killed errors=[$errors]"
-  [ "$verdict" = ok ] && rm -rf "$dir" || echo "  kept $dir"
+  echo "round $round: $verdict threads=$threads integrity=$integrity counter=$n rows=$rows acked=$acked missing=$missing killed=$killed failed=$failed errors=[$errors]"
+  if [ "$verdict" = ok ]; then
+    rm -rf "$dir"
+  else
+    echo "  kept $dir"
+  fi
 done
 exit $bad
