@@ -13,7 +13,6 @@ priv const MOST_STATEMENTS: u64 = 64
 priv linear struct Prepared {
     text: str
     statement: bsqlite.Statement
-    columns: Vec<str>
     last_used: u64
 }
 
@@ -32,7 +31,7 @@ priv fn run_prepared(
     tick += 1
     let idx = find_or_prepare(mut db, mut ready, mut by_text, tick, text)?
     ready.items[idx].last_used = tick
-    let out = try step_all(mut ready.items[idx].statement, mut ready.items[idx].columns, mut db, params, kind)
+    let out = try step_all(mut ready.items[idx].statement, mut db, params, kind)
     let constraint = db.last_constraint_kind()
     // A statement that failed raises its failure again when it is reset.
     let reset = try ready.items[idx].statement.reset(mut db)
@@ -70,7 +69,7 @@ priv fn find_or_prepare(
     }
     let st = db.prepare(text) catch { e => fail sql_error(e, .None) }
     let idx = ready.len_linear()
-    ready.push_linear(Prepared { text: text.clone(), statement: move st, columns: [], last_used: tick })
+    ready.push_linear(Prepared { text: text.clone(), statement: move st, last_used: tick })
     by_text.insert(text.clone(), idx)
     idx
 }
@@ -91,7 +90,6 @@ priv fn evict_at(mut db: bsqlite.Database, mut ready: Vec<Prepared>, mut by_text
 
 priv fn step_all(
     mut st: bsqlite.Statement,
-    mut cached_columns: Vec<str>,
     mut db: bsqlite.Database,
     params: [sql.Val],
     kind: sql.BatchKind,
@@ -106,22 +104,23 @@ priv fn step_all(
         while st.step(mut db)? is .Row {}
         return .Exec { changes: db.changes() }
     }
+    // The first step can recompile a cached query with different result columns.
+    let next = st.step(mut db)?
     let ncol = st.column_count()
-    if cached_columns.len() != ncol.to_u64() {
-        cached_columns.clear()
-        for c in 0..ncol {
-            cached_columns.push(text_of(st.column_name(c)?)?)
-        }
+    let columns: Vec<str> = Vec.with_capacity(ncol.to_u64())
+    for c in 0..ncol {
+        columns.push(text_of(st.column_name(c)?)?)
     }
     let items: Vec<sql.Record> = []
-    while st.step(mut db)? is .Row {
+    while next is .Row {
         let vals: Vec<sql.Val> = Vec.with_capacity(ncol.to_u64())
         for c in 0..ncol {
             vals.push(from_sqlite(st.column(c)?)?)
         }
         items.push(sql.Record { vals: move vals })
+        next = st.step(mut db)?
     }
-    .Rows { rows: sql.Rows { columns: cached_columns.clone(), items: move items } }
+    .Rows { rows: sql.Rows { columns: move columns, items: move items } }
 }
 
 priv fn finish(move p: Prepared, mut db: bsqlite.Database) needs { std.sys.Fs } {

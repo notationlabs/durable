@@ -94,6 +94,18 @@ test "threads that share a connection don't mix their transactions" {
     }
 }
 
+test "a cached query follows new column names and counts after a schema change" {
+    provide { Memory } {
+        let all = "SELECT * FROM t"
+        durable_db.Connection.exec_script("CREATE TABLE t(a INTEGER); INSERT INTO t VALUES (1)")?
+        assert durable_db.Connection.run(.Auto, .Query, all, [])? is .Rows(r) && r.columns == ["a"]
+        durable_db.Connection.exec_script("ALTER TABLE t RENAME COLUMN a TO b")?
+        assert durable_db.Connection.run(.Auto, .Query, all, [])? is .Rows(r) && r.columns == ["b"]
+        durable_db.Connection.exec_script("ALTER TABLE t ADD COLUMN c INTEGER DEFAULT 7")?
+        assert durable_db.Connection.run(.Auto, .Query, all, [])? is .Rows(r) && r.columns == ["b", "c"] && r.items[0].vals == [.Int(1), .Int(7)]
+    }
+}
+
 test "a statement runs again after a failure and after a change of the tables" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("durable-sqlite")?
