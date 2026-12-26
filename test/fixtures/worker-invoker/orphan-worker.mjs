@@ -17,7 +17,9 @@ const router = {
   orphan: workflow(async function* (step, event) {
     yield* step.run("before", () => "written");
     yield* step.run("during", async () => {
-      writeFileSync(event.params.markerPath, String(process.pid));
+      const { markerPath } = event.params;
+      process.once("exit", (code) => writeFileSync(markerPath + ".exit", String(code)));
+      writeFileSync(markerPath, String(process.pid));
       // Gives the test time to kill the runtime process before this step's
       // result is written.
       await new Promise((resolve) => setTimeout(resolve, 600));

@@ -10,7 +10,7 @@ import {
   type DeliveryEvent,
   type WorkflowRunOutcome,
 } from "@durable/core";
-import { createWorkflowInvoker } from "@durable/worker-invoker";
+import { createWorkflowInvoker, WORKER_ORPHANED_EXIT_CODE } from "@durable/worker-invoker";
 import { createWorkflowInvoker as createTestInvoker } from "@durable/test-invoker";
 import { MemoryRuntime } from "@durable/test-runtime";
 import { SqliteRuntime } from "@durable/sqlite-runtime";
@@ -238,12 +238,15 @@ test("a worker whose runtime process dies exits and makes no further fenced writ
       if (Date.now() > deadline) throw new Error("worker never reached its second step");
       await new Promise((r) => setTimeout(r, 10));
     }
-    workerPid = Number(readFileSync(markerPath, "utf8"));
+    const pid = Number(readFileSync(markerPath, "utf8"));
+    expect(Number.isSafeInteger(pid) && pid > 1 && pid !== process.pid && pid !== parent.pid).toBe(true);
+    workerPid = pid;
     parent.kill("SIGKILL");
 
     // Wait past the point where the second step would have been written.
     await new Promise((r) => setTimeout(r, 1_200));
-    expect(isAlive(workerPid)).toBe(false);
+    // A container can keep the PID of an exited worker until PID 1 reaps it.
+    expect(readFileSync(markerPath + ".exit", "utf8")).toBe(String(WORKER_ORPHANED_EXIT_CODE));
 
     const { createSqliteDb } =
       "Bun" in globalThis
@@ -263,16 +266,13 @@ test("a worker whose runtime process dies exits and makes no further fenced writ
     }
   } finally {
     parent.kill("SIGKILL");
-    if (workerPid && isAlive(workerPid)) process.kill(workerPid, "SIGKILL");
+    if (workerPid && !existsSync(markerPath + ".exit")) {
+      try {
+        process.kill(workerPid, "SIGKILL");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+      }
+    }
     rmSync(dir, { recursive: true, force: true });
   }
 });
-
-function isAlive(pid: number) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
