@@ -39,9 +39,9 @@ pub shareable service Connection {
 
 `durable_sqlite.File` is such a layer. A new one has to give these guarantees:
 
-- **A transaction has the connection to itself** – Other threads wait until it ends.
-- **`begin` in the mode for writing takes the write lock at once** – Two processes then cannot both read a lease and take it.
-- **A commit survives a crash** – Durable acts on a commit as soon as `commit` returns.
+- **One transaction uses the connection at a time.** A [group commit](../reference/sqlite.md#transactions-and-group-commit) can pass the connection to another writer before acknowledging the first. Ordinary reads outside the group must wait for the outcome.
+- **A write transaction takes the lock at the start.** Two processes cannot both read the same lease and claim it.
+- **A commit survives a crash.** Durable acts on a commit as soon as `commit` returns successfully. If a shared commit fails, every writer awaiting that commit must receive the error.
 
 ## Using another database
 
