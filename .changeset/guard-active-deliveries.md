@@ -9,6 +9,8 @@ Workflow store writes and waiter registrations also check the lease inside their
 
 Update the state Worker before moving clients to the new release. Its WebSocket greeting now advertises `delivery-leases` so native Blood workers can detect an older runtime.
 
+Store waiters now observe changes to a root array’s length, the presence of a property and selectors on primitive state. Property names containing a zero byte or a large decimal integer stay distinct. Existing waiters with rounded numeric paths can still wake.
+
 Concurrent waits can now register even when every delivery starts past its handover deadline. Rechecking the first wait no longer prevents a sibling branch from making progress.
 
 The HTTP client exports `ExecutionPrunedError`. The deprecated `/events` route omits the server stack when it returns a cancellation.
