@@ -83,6 +83,7 @@ One order ships and the other releases its stock. The test checks that each rese
 | The [workflow version](./replay-stability.md#workflow-versions) | `@durable.Workflow(version: 3)` |
 | The names of the params | `@durable.Workflow(name: "orderId")` |
 | The step keys, and the kind of each step | `durable.Step.run("reserve-stock")` |
+| Branches of `step.race` and `step.all` | Keep the same order, including the order of any list you use to build the branches |
 | The IDs of [patches](./replay-stability.md#patches) | `durable.Step.patched("send-receipt")` |
 | The `name` of each error | `@durable.Failure(name: "NoCourierError")` |
 | Store names and IDs | `@durable.Store(name: "conversation")` and the same argument to `Step.store` |
@@ -91,6 +92,10 @@ One order ships and the other releases its stock. The test checks that each rese
 | The field names of results and states | `@std.Json(rename: "holdId")` |
 
 A rewrite follows the same rules as [any other deploy](./replay-stability.md). If a recorded step is missing in the new code, or its record does not fit the type, the execution is parked with a [divergence](./replay-stability.md#divergence). It continues when you have corrected the code and [cleared the divergence](./replay-stability.md#divergence-clearing-a-divergence).
+
+**Keep the winner at the same index.** Suppose the TypeScript workflow races a payment against a delay and records a win for branch 0. Put the payment first in `durable.Step.race2`, even if both steps have explicit keys. On replay, handle the saved win as `.First`.
+
+Before a worker saves the decision, either branch can still win. A different concurrency limit can change which calls start before a crash. Check [how a wait competes with an elapsed delay](./concurrent-steps.md#delay-and-wait-race-priority) and make external calls safe to retry.
 
 ## Types
 
