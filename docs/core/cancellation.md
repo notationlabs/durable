@@ -14,14 +14,13 @@ export const holdSeats = workflow<{ bookingId: string; seats: string[] }>(
       return await venue.hold(seats);
     });
 
-    yield* step.start("start-reminders", {
-      workflowId: "send-payment-reminders",
-      params: { bookingId },
-    });
-
-    const booking = step.store(Booking, { id: bookingId });
-
     try {
+      yield* step.start("start-reminders", {
+        workflowId: "send-payment-reminders",
+        params: { bookingId },
+      });
+
+      const booking = step.store(Booking, { id: bookingId });
       yield* booking.when("paid", (state) => state.paidAt);
     } catch (err) {
       if (err instanceof WorkflowCancelledError) {
@@ -34,6 +33,8 @@ export const holdSeats = workflow<{ bookingId: string; seats: string[] }>(
   }
 );
 ```
+
+The cancellation handler covers every step after the hold. A request can arrive before `start-reminders` as well as during the wait for payment.
 
 ## Requesting cancellation
 
