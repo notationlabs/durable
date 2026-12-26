@@ -1,0 +1,48 @@
+# Test suites
+
+Run commands from `blood/`. Use the compiler version recorded in `package.lock` and install the TypeScript workspace dependencies at the repository root. Limit parallel jobs on a shared machine.
+
+```sh
+export BLOOD_JOBS=4
+nice -n 10 blood check
+nice -n 10 blood lint
+nice -n 10 blood test
+nice -n 10 bun docs/check.ts refused quickstart
+```
+
+The docs checker matches code excerpts to real files. The last two arguments also check compiler refusals and run the quickstart. The [conformance suites](../authoring/conformance.md) test storage with two connections, reopenings, time changes and injected failures.
+
+## Switch languages during an execution
+
+```sh
+nice -n 10 blood build interop.main -o /tmp/interop
+nice -n 10 bun probes/interop/interop.ts /tmp/interop
+nice -n 10 blood build interop.state.main -o /tmp/interop-state
+nice -n 10 bun probes/interop/state.ts /tmp/interop-state
+```
+
+The probes run both implementations and vary the language between deliveries. They compare calls, outcomes and database rows. A workflow can finish with the right result and still have a broken receipt or a leaked waiter. The mixed-worker cases also check the file with SQLite.
+
+```sh
+nice -n 10 blood build http_probe.server.main -o /tmp/http-server
+nice -n 10 blood build http_probe.client.main -o /tmp/http-client
+nice -n 10 node ../node_modules/tsx/dist/cli.mjs probes/http/interop.ts /tmp/http-server /tmp/http-client
+(cd probes/cloudflare && npm ci && nice -n 10 npm test)
+```
+
+The Cloudflare tests use local `workerd`. They cover WebAssembly workflows, dispatch destinations and a native worker connected to a Durable Object. They cannot establish production resource limits.
+
+## Stop and kill workers
+
+```sh
+nice -n 10 blood build sqlite_probe.main -o /tmp/sqlite-probe
+nice -n 10 bash probes/sqlite/stress.sh /tmp/sqlite-probe
+FRESH=1 nice -n 10 bash probes/sqlite/stress.sh /tmp/sqlite-probe
+nice -n 10 blood build worker.main -o /tmp/ship
+nice -n 10 bash examples/worker/stop.sh /tmp/ship
+nice -n 10 bash examples/worker/kill.sh /tmp/ship
+nice -n 10 blood build isolated.main -o /tmp/isolated
+nice -n 10 node examples/isolated/check.mjs /tmp/isolated
+```
+
+The SQLite probe compares acknowledgements with rows after abrupt process exits. `FRESH=1` also races creation of the file. The shipping example checks recorded steps and calls separately. A worker can be killed between a successful call and recording its result. That call can run again. The isolation test checks what happens to the parent and child when one exits early.
