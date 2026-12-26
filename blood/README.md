@@ -46,7 +46,9 @@ blood pkg fetch
 (cd examples/signup && npm ci)
 ```
 
-Run `BLOOD_JOBS=4 nice -n 10 bash verify.sh` for the full sequence or pass one suite name. Each suite exits on failure. Compiled probe programs go in a temporary directory.
+Run `nice -n 19 bash verify.sh` for the full sequence or pass one suite name. The script runs one suite at a time, stops on failure and defaults to one compiler job. Compiled probe programs go in a temporary directory. On macOS, use `taskpolicy -b nice -n 19 bash verify.sh` to give other applications priority.
+
+The recovery suite needs concurrent writers. It uses four processes with two writers each for group commit, then a single writer per process. On a dedicated machine, set `GROUP_THREADS=4` to increase contention.
 
 | Suite | What it checks |
 | --- | --- |
