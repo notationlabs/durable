@@ -274,6 +274,8 @@ storePathsIntersect(readPaths, statusPaths); // false
 - `waiter.sinceVersion < version`
 - `storePathsIntersect(waiter.readPaths, mutation.changedPaths)` returns `true`
 
+A path is a list of property names and numeric indices. A decimal property such as `"2"` uses the number `2`. Keep leading zeros and values above `Number.MAX_SAFE_INTEGER` as strings. An empty path `[]` refers to the whole state.
+
 `storePathsIntersect` returns `true` when any path in `readPaths` is a prefix of any path in `changedPaths`, or vice versa. Every waiter's wake must be requested inside the same transaction as the state update so a crash can never persist a mutation while losing a wake.
 
 `registerWaiter` must close the race between reading state and recording the waiter. Inside one transaction, upsert the waiter, load the current store row, and wake the waiting execution immediately if the store is absent, recreated with a different `instanceId`, or advanced past `sinceVersion`.
