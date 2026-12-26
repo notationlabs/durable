@@ -542,9 +542,13 @@ priv struct LostRace {}
 
 /// Replay a stopped branch for the values it assigned. Its failure cannot
 /// replace the winner. As for cancellation, the first failure takes precedence.
-priv fn replay_losers(order: Vec<u64>, run: u64 -> () fails E) needs { Step } fails { E, LostRace } {
-    defer run_range(order, 0, order.len(), run)?
-    fail LostRace {}
+priv fn replay_losers(order: Vec<u64>, run: u64 -> () fails E) needs { Step } fails { E } {
+    try {
+        defer run_range(order, 0, order.len(), run)?
+        fail LostRace {}
+    } catch {
+        LostRace {} => return,
+    }
 }
 
 priv fn run_race(key: str, count: u64, run: u64 -> () fails E) needs { Step } fails { E, AllBranchesFailed, WorkflowCancelled, Stopped } {
@@ -563,10 +567,7 @@ priv fn run_race(key: str, count: u64, run: u64 -> () fails E) needs { Step } fa
             // A losing branch can have failed or stopped at a held step. Only
             // the winner supplies the value, so run it last.
             let others = entry.order.filter { i => i != winner }
-            replay_losers(others, run) catch {
-                LostRace {} => (),
-                _ => ?,
-            }
+            replay_losers(others, run)?
             if winner < count { run_range([winner], 0, 1, run)? }
         } else {
             run_range(entry.order, 0, entry.order.len(), run)?
