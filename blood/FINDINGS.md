@@ -21,7 +21,7 @@ The [release checks](README.md#check-a-release-locally) used Blood 0.0.23, Node 
 | HTTP | 17 checks with the TypeScript client and 22 with the Blood client passed, including 100 simultaneous waits. Both servers agreed on 139 request cases and a cancellation during an open `/events` request. |
 | WebAssembly workflows on Durable Objects | 3,863 delivery combinations in 285 scenarios, no differences. Seven checks passed for each of the four dispatch destinations. |
 | Native worker and runtime object | Blood completed a TypeScript execution and TypeScript completed a Blood execution on the same object. Each kept the original step result. A connection dropped after the object committed admission and before it replied. The retry returned the original admission. |
-| Signup Worker | Type check, Wasm build, admission, wait, repeated admission and poll passed. |
+| Signup Worker | Type check, Wasm build, admission, wait, repeated admission and poll passed. Wrangler’s dry run built a bundle of 867.31 KiB, including 617.69 KiB of WebAssembly. |
 | SQLite process deaths | Across 11 rounds, 23 writers were killed. All 34,892 acknowledged writes survived, with no gaps in the surviving writers’ sequences. Every integrity check passed. |
 | Worker shutdown and process isolation | After six worker deaths all four orders completed. The test recorded 20 correct packing labels from 22 calls. Graceful shutdown, replay after a child crash, timeouts, large messages, parent disconnect and force cancellation passed. |
 | Docs framework | 324 tests and the production build passed. A separate site installed the framework from Git and type checked Durable. Chromium, Firefox and WebKit passed with a fixed header and with the dock. All 1,147 public links and 1,284 links with internals enabled resolved. |
@@ -39,6 +39,8 @@ The Node and Bun checks ran on macOS. All 65 test files passed in each run. The 
 | Bun, isolated | 3,292 | 41 |
 | Installed conformance package | 277 | 6 |
 | Cloudflare, five suites on Linux | 823 | 14 |
+
+The test installation also ran in a clean project on Linux. A disposable checkout applied the pending changeset to the runtime and conformance package. Both local tarballs reported `0.12.1`. Their types checked together, the browser client bundled without Node imports and the same 277 checks passed with six skips. The signup example installed and type checked against that runtime. This was a rehearsal. The repository versions are unchanged.
 
 ### What the comparisons check
 
