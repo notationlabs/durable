@@ -761,7 +761,15 @@ priv fn walk<R>(
             return .Broken { rule: why.clone(), story: point.path.story.clone() }
         }
 
-        let after = if seen.writes.is_empty() { point.clone() } else { point.at_state(seen.state) }
+        // A losing store wait can return without writing a record. Its answers
+        // belong to that call alone, even when another branch runs next.
+        let after = if !seen.writes.is_empty() {
+            point.at_state(seen.state)
+        } else if seen.asked.is_some() {
+            point.clone()
+        } else {
+            point.next_delivery()
+        }
         if seen.received { after.cancel = .Delivered }
         if !seen.writes.is_empty() || seen.asked.is_none() {
             after.is_woken = seen.is_woken
