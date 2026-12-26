@@ -440,11 +440,20 @@ fn Replay.want(mut r: Replay, now: u64, step: OpenStep) fails { Stopped } {
     }
     let is_known = r.flying.any({ c => c.key == step.key }) || r.wanted.any({ c => c.key == step.key })
     let top = r.run.top()
-    if !is_known {
-        r.add_wanted(Call { number: 0, key: step.key.clone(), kind: step.kind.clone(), path: r.path(), passed: r.run.frames[top].trail.passed })
-    }
     // An effect that is watched doesn't win against a delay, as in TypeScript.
-    r.run.frames[top].looks = step.unfinished is .Some(.Wait { .. }) && step.kind != "effect"
+    let looks = step.unfinished is .Some(.Wait { .. }) && step.kind != "effect"
+    if !is_known {
+        let early_effect = step.kind == "effect" && step.unfinished is .Some(.Wait { wake_at: .Some(due) }) && due > now
+        r.add_wanted(Call {
+            number: 0,
+            key: step.key.clone(),
+            kind: step.kind.clone(),
+            path: r.path(),
+            passed: r.run.frames[top].trail.passed,
+            checks_wait: looks || early_effect,
+        })
+    }
+    r.run.frames[top].looks = looks
     r.wait(.Call)?
 }
 

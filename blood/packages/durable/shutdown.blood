@@ -45,7 +45,9 @@ pub layer Step.HandsOver: Step needs { Step, Clock, Shutdown } {
                 Step.postpone(call, Clock.now())
                 return Step.next_move(at_once)
             }
-            has_run.store(true, std.sync.Ordering.SeqCst)
+            // If every delivery starts past its deadline, counting the first
+            // pending wait again would keep the next branch from ever running.
+            if !call.checks_wait { has_run.store(true, std.sync.Ordering.SeqCst) }
         }
         next
     }

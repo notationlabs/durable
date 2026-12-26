@@ -603,7 +603,16 @@ function createWorkflowGenerator<
             branch.releaseSlot();
             return { status: "suspended", response: new StepDelay(clock()) };
           }
-          startedLiveStep = true;
+          // A delivery that always starts past its deadline must still reach
+          // the next branch, even if the first wait is still pending.
+          const checkingWait =
+            branch.parent !== undefined &&
+            (recorded instanceof StepStoreWait ||
+              recorded instanceof StepJoinWait ||
+              (recorded instanceof StepEffectWait && recorded.wakeAt > clock()));
+          if (!checkingWait) {
+            startedLiveStep = true;
+          }
         }
         let action: StepAction;
         try {

@@ -406,3 +406,22 @@ test "shutdown during a graph call hands over before the dependent node" {
         assert sorted_keys(h) == "load pipeline save"
     }
 }
+
+@derive(Workflow)
+priv fn both_messages(_p: ()) needs { Step, Mailbox, Branches } fails { WorkflowCancelled, Stopped } {
+    let _ = Step.all2("messages", { => message("store", "first")? }, { => message("join", "second")? })?
+}
+
+test "a handover at the start of every delivery still reaches both waits" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, History.Store(h.share()), Shutdown.Manual, Step.Live, Step.HandsOver, Branches.Limited(1), Mailbox.At(0) } {
+        Shutdown.Control.request()
+        let params = both_messages.params(())
+        assert text(both_messages.deliver(next(h, 7, params))?) == "until 7"
+        assert sorted_keys(h) == "first#0"
+        assert text(both_messages.deliver(next(h, 7, params))?) == "suspended"
+        assert sorted_keys(h) == "first#0 second#0"
+        assert both_messages.deliver(next(h, 60, params))? is .Completed(_)
+    }
+}
