@@ -81,19 +81,23 @@ pub fn RuntimeStore.get<T: Store + std.Json>(s: RuntimeStore<T>) -> Snapshot<T> 
     Snapshot { state: state_of<T>(s.key, found)?, version: found.version, instance: found.instance.clone() }
 }
 
-/// Changes the state, and returns what `change` returned.
+/// Changes the state and returns the value from the successful call to `change`.
 pub fn RuntimeStore.update<T: Store + std.Json, R>(
     s: RuntimeStore<T>,
     change: (mut T) -> R fails E,
 ) -> R needs { Stores } fails { Infrastructure, E } {
-    loop {
-        let seen = s.read(true)?
-        let state = state_of<T>(s.key, seen)?
-        let out = change(mut state)?
-        if Stores.write(s.key, seen, .Replace(state_text(s.key, state)?))? {
-            return move out
-        }
-    }
+    let (out, _) = s.apply(change)?
+    move out
+}
+
+/// Returns the state and versions from this write, even if another writer
+/// changes the store immediately afterwards.
+pub fn RuntimeStore.update_and_get<T: Store + std.Json>(
+    s: RuntimeStore<T>,
+    change: (mut T) -> () fails E,
+) -> Updated<T> needs { Stores } fails { Infrastructure, E } {
+    let (_, updated) = s.apply(change)?
+    move updated
 }
 
 /// Changes the state only if nothing has changed it since `snapshot`.
@@ -102,17 +106,51 @@ pub fn RuntimeStore.update_from<T: Store + std.Json, R>(
     snapshot: Snapshot<T>,
     change: (mut T) -> R fails E,
 ) -> R needs { Stores } fails { Infrastructure, StoreChanged, E } {
+    let (out, _) = s.apply_from(snapshot, change)?
+    move out
+}
+
+/// Like `update_and_get`, but raises `StoreChanged` if the snapshot is stale.
+pub fn RuntimeStore.update_from_and_get<T: Store + std.Json>(
+    s: RuntimeStore<T>,
+    snapshot: Snapshot<T>,
+    change: (mut T) -> () fails E,
+) -> Updated<T> needs { Stores } fails { Infrastructure, StoreChanged, E } {
+    let (_, updated) = s.apply_from(snapshot, change)?
+    move updated
+}
+
+priv fn RuntimeStore.apply<T: Store + std.Json, R>(
+    s: RuntimeStore<T>,
+    change: (mut T) -> R fails E,
+) -> (R, Updated<T>) needs { Stores } fails { Infrastructure, E } {
+    loop {
+        let seen = s.read(true)?
+        if s.write(seen, change)? is .Some(result) { return move result }
+    }
+}
+
+priv fn RuntimeStore.apply_from<T: Store + std.Json, R>(
+    s: RuntimeStore<T>,
+    snapshot: Snapshot<T>,
+    change: (mut T) -> R fails E,
+) -> (R, Updated<T>) needs { Stores } fails { Infrastructure, StoreChanged, E } {
     loop {
         let seen = s.read()?
-        if changed_since(snapshot, seen) is .Some(conflict) {
-            fail conflict.clone()
-        }
-        let state = state_of<T>(s.key, seen)?
-        let out = change(mut state)?
-        if Stores.write(s.key, seen, .Replace(state_text(s.key, state)?))? {
-            return move out
-        }
+        if changed_since(snapshot, seen) is .Some(conflict) { fail conflict.clone() }
+        if s.write(seen, change)? is .Some(result) { return move result }
     }
+}
+
+priv fn RuntimeStore.write<T: Store + std.Json, R>(
+    s: RuntimeStore<T>,
+    seen: StoredState,
+    change: (mut T) -> R fails E,
+) -> Option<(R, Updated<T>)> needs { Stores } fails { Infrastructure, E } {
+    let state = state_of<T>(s.key, seen)?
+    let out = change(mut state)?
+    if !Stores.write(s.key, seen, .Replace(state_text(s.key, state)?))? { return .None }
+    .Some((move out, Updated { state: move state, previous_version: seen.version, version: seen.version + 1 }))
 }
 
 /// Deletes the store only if nothing has changed it since `snapshot`. The next

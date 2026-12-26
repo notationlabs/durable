@@ -262,6 +262,32 @@ test "code outside a workflow reads and changes stores" {
     }
 }
 
+test "an external update returns the committed state and both versions" {
+    provide { StoreWorker } {
+        let queue = Stores.store<Queue>("q")
+        let first = queue.update_and_get { mut q => q.items.push("a") }?
+        let snapshot = queue.get()?
+        let next = queue.update_from_and_get(snapshot) { mut q => q.items.push("b") }?
+        assert first.previous_version == 0 && first.version == 1 && first.state.items == ["a"]
+        assert next.previous_version == 1 && next.version == 2 && next.state.items == ["a", "b"]
+        let stale = try {
+            let _ = queue.update_from_and_get(snapshot) { mut q => q.items.clear() }?
+            false
+        } catch {
+            StoreChanged { expected_version, actual_version, .. } => expected_version == 1 && actual_version == 2,
+            _ => ?,
+        }
+        assert stale
+        let refused = try {
+            let _ = queue.update_and_get { mut q => q.items.clear(); fail QueueClosed {} }?
+            false
+        } catch { QueueClosed {} => true, _ => ? }
+        assert refused
+        let last = queue.get()?
+        assert last.state == next.state && last.version == next.version
+    }
+}
+
 priv fn taken(lease: Lease) -> StepWrite {
     let record = StepRecord { key: "take", kind: .Some("store.take"), attempt: 0, done: true, response: result_response("1") }
     StepWrite { lease: lease.clone(), record, workflow_version: 1 }

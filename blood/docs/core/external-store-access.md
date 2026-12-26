@@ -2,7 +2,7 @@
 
 # External Store Access
 
-Code outside workflows – such as HTTP route handlers, webhook receivers, and admin tools – can read and update [stores]{term} through the service `durable.Stores`. Every change wakes the workflows that [wait on the store](./waiting-on-state.md).
+Code outside workflows – such as HTTP route handlers, webhook receivers, and admin tools – can read and update [stores]{term} through the service `durable.Stores`. A change wakes the workflows that [wait on the affected state](./waiting-on-state.md).
 
 ```blood [post_message.blood]
 pub fn post_message(
@@ -36,9 +36,11 @@ Unlike the handles in a workflow, these handles take no step keys and record no 
 | `get()` | Returns the `state`, `version` and `instance` |
 | `update { mut state => .. }` | Applies the closure atomically and returns its value |
 | `update_from(snapshot) { mut state => .. }` | Applies the closure only if `instance` and `version` match the snapshot |
+| `update_and_get { mut state => .. }` | Commits the change and returns the new `state`, `previous_version` and `version` |
+| `update_from_and_get(snapshot) { mut state => .. }` | Returns the same fields after checking the snapshot |
 | `delete_from(snapshot)` | Deletes the store only if `instance` and `version` match the snapshot |
 
-Just like inside workflows, reading or updating a missing store ID creates it from the starting state at version 0.
+Reading a missing store creates its initial state at version 0. The first successful update returns version 1. Use `update_and_get` when you need the state from your own write. A separate `get` may already see a later change.
 
 A workflow cannot use `durable.Stores`, because its changes would run again on every replay. The compiler refuses it:
 
@@ -92,7 +94,7 @@ pub fn close_if_answered(conversation_id: str) -> bool needs { durable.Stores } 
 }
 ```
 
-If another update arrived between your read and `update_from`, it raises `durable.StoreChanged` with the expected and actual instances and versions, leaving the store unchanged.
+Both `update_from` and `update_from_and_get` raise `durable.StoreChanged` if the store changed after your read. The error contains the expected and actual instances and versions.
 
 `delete_from(snapshot)` applies the same check for deletions.
 

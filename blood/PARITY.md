@@ -97,7 +97,7 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 | Path tracking | A workflow in Blood waits for each change of the store | Different. It looks again and waits on. Waiters from TypeScript are woken as in TypeScript |
 | An updater or selector that throws | `try_update`, `try_select`, `try_take` and others | Works |
 | `runtime.stores.store(definition, id)` | `durable.Stores.store<Conversation>(id)` | Works |
-| `RuntimeStore.get`, `update`, `updateFrom`, `deleteFrom` | `get`, `update`, `update_from`, `delete_from` | Different. A change returns what its closure returned, and not the new state and versions. A closure can raise a failure |
+| `RuntimeStore.get`, `update`, `updateFrom`, `deleteFrom` | `get`, `update_and_get`, `update_from_and_get`, `delete_from` | Works. A conflict raises `StoreChanged`. Use `update` and `update_from` for the closure’s result instead |
 | `WorkflowStore.id` | `store.id()` | Works |
 | `listStores`, `deleteStore` | `durable.Stores.list<T>()`, `durable.Stores.delete<T>(id)` | Works |
 | `StoreValidationError`, and a schema with rules | The type of the state | Different. There is no check beyond the type. A stored state that doesn't fit parks the execution with the code `STORE_SCHEMA_CHANGED`, which only Blood has |
