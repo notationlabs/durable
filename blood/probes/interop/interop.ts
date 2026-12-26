@@ -535,6 +535,7 @@ async function play(workflowId: string, plan: Plan): Promise<{ rows: Rows; deliv
       await (deliveries === plan.dies ? claim : deliver)(plan.language(deliveries), path, now);
       deliveries++;
     }
+    if (deliveries === 60) throw new Error(workflowId + " did not settle in 60 deliveries");
     return { rows: read(path), deliveries };
   } finally {
     if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });

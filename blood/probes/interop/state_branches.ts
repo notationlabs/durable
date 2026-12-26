@@ -198,6 +198,11 @@ export function branchScenes(START: number): any[] {
   const whole = (scene: any) => ({ ...scene, whole: true });
 
   return [
+    {
+      name: "a race of waits handed over after every step",
+      starts: one("firstOf"),
+      ends: "completed",
+    },
     whole({ name: "a race of waits that a delay wins", starts: one("firstOf"), ends: '\\"0 undefined\\"' }),
     whole({ name: "a race of waits that a store ends", starts: one("firstOf"), before: { 1: [approve] }, ends: '\\"1 true\\"' }),
     whole({ name: "a race of waits that an item ends", starts: one("firstOf"), before: { 1: [push("a")] }, ends: '\\"2 a\\"' }),
@@ -240,18 +245,12 @@ export function branchScenes(START: number): any[] {
     },
     ...[0, 1, 2, 3].flatMap((n) =>
       ["when", "take", "call", "pay"].flatMap((kind) => [
-        // Without delivery 1. The delay is over after it, and TypeScript still starts `begin`
-        // before it decides the race, but Blood doesn't. interop.ts has the same case.
-        ...(n === 1
-          ? []
-          : [
-              {
-                name: `a worker dies in delivery ${n} of a race with a ${kind}`,
-                starts: one("lastWaits", { kind, script: "uuno" }),
-                before: { [n]: [{ dies: true }] },
-                ends: "completed",
-              },
-            ]),
+        {
+          name: `a worker dies in delivery ${n} of a race with a ${kind}`,
+          starts: one("lastWaits", { kind, script: "uuno" }),
+          before: { [n]: [{ dies: true }] },
+          ends: "completed",
+        },
         {
           name: `a cancellation before delivery ${n} of a race with a ${kind}`,
           starts: one("lastWaits", { kind, script: "uus" }),
