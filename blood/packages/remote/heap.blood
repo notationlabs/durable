@@ -1,0 +1,64 @@
+namespace durable_remote
+
+pub layer Heap: durable.Heap needs { Connection } {
+    fn read_steps(execution_id: str) -> durable.Recorded fails { durable.Infrastructure } {
+        // A tombstone has no steps. Treating it as a fresh execution could repeat calls.
+        let found = get(execution_id) catch {
+            durable.ExecutionPruned { .. } => fail problem("execution was pruned"),
+            _ => ?,
+        }
+        let e = found ?? fail problem("unknown execution")
+        let records = durable.Recorded { workflow_version: e.workflow_version }
+        let copy = ask("heap", "readSteps", q(execution_id))?
+        let fields = if opt_text(copy, "$$type") == .Some("object") { field(copy, "value")? } else { copy.clone() }
+        let .Object { keys, values } = fields else { fail problem("invalid step records") }
+        for i in 0..keys.len() {
+            let key = keys.get(i).clone()
+            // The object uses null for records beyond the copy budget.
+            if values.get(i).is_null() {
+                let entry = ask("heap", "readStep", identity(execution_id, key))?
+                records.steps.push(read_step(key, entry)?)
+            } else {
+                records.steps.push(read_step(key, values.get(i))?)
+            }
+        }
+        records
+    }
+    fn write_step(lease: durable.Lease, record: durable.StepRecord, workflow_version: u64) -> durable.StepRecord fails { durable.LeaseLost, durable.Infrastructure } {
+        write(lease, record, workflow_version, [])?
+    }
+    fn write_decision(lease: durable.Lease, record: durable.StepRecord, workflow_version: u64, held: Vec<str>) -> durable.StepRecord fails { durable.LeaseLost, durable.Infrastructure } {
+        write(lease, record, workflow_version, held)?
+    }
+    fn write_cancellation(lease: durable.Lease, records: Vec<durable.StepRecord>, workflow_version: u64) -> Vec<durable.StepRecord> fails { durable.LeaseLost, durable.Infrastructure } {
+        let steps = std.text.join(["{${step_fields(r)}}" for r in records], ",")
+        let result = fenced("heap", "recordCancellation", "{\"lease\":${lease_json(lease)},\"steps\":[$steps],\"workflowVersion\":$workflow_version}")?
+        let written = list(result)?
+        if written.len() != records.len() { fail problem("wrong number of cancellation records") }
+        let out: Vec<durable.StepRecord> = []
+        for i in 0..written.len() {
+            // On conflict the object returns the conflicting record and null
+            // for other positions. Replay compares the whole batch.
+            out.push(if written[i].is_null() { records[i].clone() } else { read_step(records[i].key, written[i])? })
+        }
+        out
+    }
+}
+
+priv fn read_step(key: str, row: std.json.Value) -> durable.StepRecord fails { durable.Infrastructure } {
+    let meta = field(row, "meta")?
+    durable.StepRecord {
+        key: key.clone(), kind: opt_text(meta, "kind"),
+        attempt: number(meta, "attempt")?, done: field(meta, "done")?.as_bool() ?? fail problem("invalid step status"),
+        response: string(row, "stepResponseJson")?,
+    }
+}
+
+priv fn step_fields(r: durable.StepRecord) -> str {
+    "\"stepKey\":${q(r.key)},\"stepAttempt\":${r.attempt},\"stepResponseJson\":${q(r.response)}${optional("stepKind", r.kind)}"
+}
+
+priv fn write(lease: durable.Lease, r: durable.StepRecord, version: u64, held: Vec<str>) -> durable.StepRecord needs { Connection } fails { durable.LeaseLost, durable.Infrastructure } {
+    let args = "{${step_fields(r)},\"done\":${r.done},\"lease\":${lease_json(lease)},\"workflowVersion\":$version,\"deleteWaitersOf\":${std.json.encode(held)}}"
+    read_step(r.key, fenced("heap", "writeStep", args)?)?
+}

@@ -1,0 +1,209 @@
+namespace durable_remote
+
+/// Connects to runtimeFetch at the URL of a single deployment. Cleartext and
+/// private addresses require explicit permission in dial, e.g. for local tests.
+pub struct Options {
+    pub url: str
+    pub token: str
+    pub dial: http.WsDialConfig = http.WsDialConfig {}
+    pub heartbeat_ms: u64 = 10_000
+    pub reconnect_ms: u64 = 90_000
+}
+
+@derive(std.Json)
+struct Call {
+    type: str = "call"
+    id: str
+    client: str
+    method: str
+    args: str
+    confirm: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct Reply {
+    pub ok: bool
+    pub value: Option<str> = .None
+    pub error: Option<str> = .None
+    pub infrastructure: bool = false
+}
+
+@derive(std.Json)
+priv struct Message {
+    type: str
+    protocol: Option<u64> = .None
+    message: Option<str> = .None
+    now: Option<u64> = .None
+    id: Option<str> = .None
+    reply: Option<Reply> = .None
+}
+
+/// A runtime call carries the durable encoding of its array of arguments.
+pub shareable service Connection {
+    fn call(client: str, method: str, args: str) -> Reply fails { durable.Infrastructure }
+    fn now() -> u64
+    fn generation() -> u64
+    /// Checks a quiet connection and receives outstanding wakes.
+    fn ping() fails { durable.Infrastructure }
+}
+
+pub bundle Network = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+
+priv linear struct Session {
+    socket: Vec<http.WsConn>
+    object_ms: u64 = 0
+    local_ns: u64 = 0
+    generation: u64 = 0
+    confirm: Vec<str> = []
+    stopped: Option<str> = .None
+}
+
+/// Each connection serializes its requests. A second connection to the same
+/// deployment shares its storage. Closing the layer closes its socket.
+pub layer Connect(options: Options): Connection needs { Network } fails { durable.Infrastructure } {
+    let state: std.sync.Mutex<Session> = open_session(options)?
+    defer close_session(move state)
+
+    fn call(client: str, method: str, args: str) -> Reply fails { durable.Infrastructure } {
+        let id = std.Uuid.v4() catch { _ => fail problem("cannot allocate a call ID") }
+        let call = Call { id: "$id", client: client.clone(), method: method.clone(), args: args.clone() }
+        state.with { mut s => exchange(mut s, options, .Some(call))? }
+    }
+    fn now() -> u64 {
+        state.with { mut s => s.object_ms + (std.sys.Clock.now() - s.local_ns) / 1_000_000 }
+    }
+    fn generation() -> u64 { state.with { mut s => s.generation } }
+    fn ping() fails { durable.Infrastructure } {
+        let _ = state.with { mut s => exchange(mut s, options, .None)? }
+    }
+}
+
+fn problem(message: str) -> durable.Infrastructure {
+    durable.Infrastructure { message: message.clone() }
+}
+
+priv fn address(url: str) -> str fails { durable.Infrastructure } {
+    if url.contains("?") || url.contains("#") { fail problem("use a deployment URL without a query or fragment") }
+    let ws = if url.starts_with("https://") {
+        "wss://${url[8..]}"
+    } else if url.starts_with("http://") {
+        "ws://${url[7..]}"
+    } else if url.starts_with("ws://") || url.starts_with("wss://") {
+        url.clone()
+    } else {
+        fail problem("invalid remote runtime URL")
+    }
+    "$ws?protocol=1"
+}
+
+priv fn open_session(options: Options) -> std.sync.Mutex<Session> needs { Network } fails { durable.Infrastructure } {
+    // The object forgets replies after an hour. Retrying beyond that could
+    // repeat a write whose original reply was lost.
+    if options.token.is_empty() || options.heartbeat_ms == 0 || options.reconnect_ms >= 3_600_000 {
+        fail problem("a token, a positive heartbeat and a reconnect timeout under an hour are required")
+    }
+    let s = Session { socket: Vec.new_linear() }
+    errdefer close_session(std.sync.Mutex.new(move s))
+    connect(mut s, options)?
+    std.sync.Mutex.new(move s)
+}
+
+priv fn close_session(move state: std.sync.Mutex<Session>) needs { Network } {
+    let Session { socket, confirm, .. } = std.sync.Mutex.into_inner(move state)
+    for conn in move socket {
+        if !confirm.is_empty() {
+            let text = "{\"type\":\"confirm\",\"ids\":${std.json.encode(confirm)}}"
+            let _ = (try conn.send_text(text, until(200))).is_ok()
+        }
+        http.WsConn.close(move conn, http.WsClose.normal(), 200)
+    }
+}
+
+priv fn until(ms: u64) -> u64 needs { std.sys.Clock } {
+    std.u64.saturating_add(std.sys.Clock.now(), durable.nanos_of(ms))
+}
+
+priv fn connect(mut s: Session, options: Options) needs { Network } fails { durable.Infrastructure } {
+    let headers: Vec<(str, str)> = [("authorization", "Bearer ${options.token}")]
+    let url = address(options.url)?
+    let socket = http.WsConn.connect(url, headers, .None, options.dial) catch {
+        _ => fail problem("cannot open the runtime WebSocket"),
+    }
+    errdefer http.WsConn.close(move socket, http.WsClose.normal(), 0)
+    let first = receive(mut socket, until(options.heartbeat_ms))?
+    if first.type != "hello" || first.protocol != .Some(1) {
+        let reason = first.message ?? "the runtime refused protocol version 1"
+        s.stopped = .Some(reason.clone())
+        fail problem(reason)
+    }
+    s.object_ms = first.now ?? fail problem("missing object time")
+    s.local_ns = std.sys.Clock.now()
+    s.socket.push_linear(move socket)
+    s.generation += 1
+}
+
+priv fn receive(mut socket: http.WsConn, deadline: u64) -> Message needs { Network } fails { durable.Infrastructure } {
+    loop {
+        let event = socket.next_event(deadline) catch { _ => fail problem("runtime connection failed") }
+        match event {
+            .Some(.Message(.Text(text))) => {
+                if text == "pong" { return Message { type: "pong" } }
+                return std.json.decode<Message>(text) ?? fail problem("malformed runtime message")
+            },
+            .Some(.Closed(_)) | .None => fail problem("runtime disconnected or timed out"),
+            _ => (),
+        }
+    }
+}
+
+priv fn attempt(mut s: Session, text: str, id: Option<str>, deadline: u64) -> Reply needs { Network } fails { durable.Infrastructure } {
+    s.socket.items[0].send_text(text, deadline) catch { _ => fail problem("cannot send a runtime call") }
+    loop {
+        let message = receive(mut s.socket.items[0], deadline)?
+        if message.type == "wake" {
+            s.generation += 1
+            continue
+        }
+        if id.is_none() && message.type == "pong" { return Reply { ok: true } }
+        if message.type != "reply" || message.id != id { fail problem("unexpected runtime reply") }
+        return message.reply ?? fail problem("missing runtime reply")
+    }
+}
+
+priv fn exchange(mut s: Session, options: Options, call: Option<Call>) -> Reply needs { Network } fails { durable.Infrastructure } {
+    if s.stopped is .Some(reason) { fail problem(reason) }
+    let id: Option<str> = .None
+    // Keep the same ID across reconnects. RuntimeObject commits a write and
+    // its reply in the same transaction and recognizes the repeated call.
+    let text = if call is .Some(request) {
+        id = .Some(request.id.clone())
+        std.json.encode(Call { confirm: s.confirm.clone(), ..request.clone() })
+    } else { "ping" }
+    let stop = until(options.reconnect_ms)
+    let pause: u64 = 100
+    loop {
+        if !s.socket.is_empty_linear() {
+            let result = try attempt(mut s, text, id, until(options.heartbeat_ms))
+            if result is .Ok(reply) {
+                if id is .Some(done) { s.confirm = [done.clone()] }
+                return reply.clone()
+            }
+            for old in move std.mem.replace(mut s.socket, Vec.new_linear()) {
+                http.WsConn.close(move old, http.WsClose.normal(), 0)
+            }
+        }
+        if std.sys.Clock.now() >= stop {
+            s.stopped = .Some("runtime reconnect timeout")
+            fail problem("runtime reconnect timeout")
+        }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(durable.nanos_of(pause), std.u64.saturating_sub(stop, std.sys.Clock.now()))))
+        pause = std.num.min(10_000, pause * 2)
+        if std.sys.Clock.now() < stop {
+            if (try connect(mut s, options)).is_err() && s.stopped is .Some(reason) { fail problem(reason) }
+        }
+        if std.sys.Clock.now() >= stop {
+            s.stopped = .Some("runtime reconnect timeout")
+            fail problem("runtime reconnect timeout")
+        }
+    }
+}

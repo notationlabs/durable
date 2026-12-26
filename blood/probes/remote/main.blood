@@ -1,67 +1,55 @@
 namespace remote_probe
 
-// Speaks the protocol of `packages/cloudflare/src/runtime-protocol.ts` over a WebSocket.
-// probes/cloudflare/test.mjs starts the object and runs this program.
+// Run with npm test remote in probes/cloudflare. The probe connects to
+// the real TypeScript RuntimeObject in a local workerd process.
 
-@derive(std.Json)
-priv struct Call {
-    type: str = "call"
-    id: str
-    client: str
-    method: str
-    args: str
-}
-
-/// Sends a call, and returns the message that answers it.
-priv fn call(mut socket: http.WsConn, client: str, method: str, args: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { http.WsConnError } {
-    let message = Call { id: "probe-$client.$method", client: client.clone(), method: method.clone(), args: args.clone() }
-    socket.send_text(std.json.encode(message), soon())?
-    loop {
-        let text = next_text(mut socket)?
-        if text.is_empty() || text.contains(message.id) { return text }
+priv fn exercise() needs { durable_remote.Connection, durable.Executions, durable.Leases, durable.Clock, durable.Heap, std.sys.Stdio } fails { durable.Infrastructure, durable.TriggerError, durable.ExecutionPruned, durable.LeaseLost, durable.ListRequestError } {
+    durable_remote.Connection.ping()?
+    let request = durable.Trigger { workflow_id: "ship", params: "{\"sku\":\"a\"}" }.once("order").with_context("user", "ada")
+    assert !durable.Executions.trigger(request)?.existing
+    assert durable.Executions.trigger(request)?.existing
+    let orders = durable.Executions.list(.{ workflow_id: .Some("ship") })?
+    assert orders.executions.len() == 1
+    let batch = durable.Leases.claim_due(.{ limit: 2, lease_ms: 5_000, filter: .{ execution_ids: .Some(["order"]) } })?
+    assert batch.deliveries.len() == 1
+    let d = batch.deliveries[0]
+    assert d.params == request.params && d.context == request.context
+    let renewed = durable.Leases.renew(d.lease, 30_000)?
+    assert renewed.expires_at > durable.Clock.now()
+    let record = durable.StepRecord { key: "pack", kind: .Some("run"), attempt: 0, done: true, response: "{\"result\":3,\"type\":\"step-result\"}" }
+    assert durable.Heap.write_step(renewed, record, 2)? == record
+    let history = durable.Heap.read_steps("order")?
+    assert history.steps == [record] && history.workflow_version == .Some(2)
+    durable.Leases.acknowledge(renewed, .Completed("3"))?
+    let order = durable.Executions.poll("order")? ?? fail durable.Infrastructure { message: "missing order" }
+    assert order.outcome == .Some(durable.RunOutcome.Completed("3"))
+    let lost = try { durable.Leases.release(renewed)?; false } catch {
+        durable.LeaseLost {} => true,
+        _ => ?,
     }
-}
-
-priv fn next_text(mut socket: http.WsConn) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { http.WsConnError } {
-    loop {
-        match socket.next_event(soon())? {
-            .Some(.Message(.Text(text))) => return text.clone(),
-            .Some(.Closed(_)) => return "",
-            .None => return "",
-            _ => (),
-        }
-    }
-}
-
-priv fn soon() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + 5_000_000_000 }
-
-priv fn talk(mut socket: http.WsConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { http.WsConnError } {
-    let seat = r#"{"definition":{"name":"seats"},"id":"7"}"#
-    std.sys.Stdio.eprintln(next_text(mut socket)?)
-    std.sys.Stdio.eprintln(call(mut socket, "stores", "insertStore", r#"[{"definition":{"name":"seats"},"id":"7","snapshot":{"instanceId":"i","state":{"free":3},"version":0}}]"#)?)
-    std.sys.Stdio.eprintln(call(mut socket, "stores", "readStore", "[$seat]")?)
-    std.sys.Stdio.eprintln(call(mut socket, "executions", "claimDue", r#"[{"duration":30000,"limit":1}]"#)?)
-    let started = std.sys.Clock.now()
-    for _ in 0..200 { let _ = call(mut socket, "stores", "readStore", "[$seat]")? }
-    std.sys.Stdio.eprintln("${(std.sys.Clock.now() - started) / 200_000} µs for each call")
+    assert lost
+    std.sys.Stdio.eprintln("ok remote trigger, context, list, claim, renew, step, replay, outcome and stale lease")
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, http.LiteralLookup } {
         let args = std.os.args()
-        let headers: Vec<(str, str)> = [("authorization", "Bearer ${args[1]}")]
-        let socket = http.WsConn.connect(args[0], headers, .None, .{ allow_insecure: true, allow_private_ips: true }) catch {
-            e => {
-                std.sys.Stdio.eprintln("no connection: $e")
-                return 1
-            },
+        let config = durable_remote.Options {
+            url: args[0].clone(), token: args[1].clone(),
+            dial: .{ allow_insecure: true, allow_private_ips: true },
+            heartbeat_ms: 1_000, reconnect_ms: 3_000,
         }
-        let talked = try talk(mut socket)
-        http.WsConn.close(move socket, http.WsClose.normal(), 1_000)
-        if talked is .Err(e) {
-            std.sys.Stdio.eprintln("the connection broke: $e")
-            return 1
+        try {
+            let refused = try {
+                provide { durable_remote.Connect(.{ token: "wrong", ..config.clone() }) } { durable_remote.Connection.ping()? }
+                false
+            } catch { durable.Infrastructure { .. } => true }
+            assert refused
+            provide { durable_remote.Connect(config), durable_remote.Runtime, durable_remote.Heap } { exercise()? }
+            0
+        } catch {
+            durable.Infrastructure { message } => { std.sys.Stdio.eprintln(message); 1 },
+            _ => { std.sys.Stdio.eprintln("unexpected runtime rejection"); 1 },
         }
-        0
     }
 }

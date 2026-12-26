@@ -1,0 +1,82 @@
+namespace durable_remote
+
+// RuntimeObject takes an array of already encoded durable values. Preserve
+// tags inside params, results and errors when building a request.
+fn q(text: str) -> str { std.json.encode(text) }
+
+fn record(text: str) -> str fails { durable.Infrastructure } {
+    durable.canonical_record(text) ?? fail problem("invalid durable value")
+}
+
+fn value(v: std.json.Value) -> str fails { durable.Infrastructure } { record(v.encode())? }
+
+fn optional<T: std.Json>(name: str, v: Option<T>) -> str {
+    if v is .Some(x) { ",${q(name)}:${std.json.encode(x)}" } else { "" }
+}
+
+fn missing(v: std.json.Value) -> bool {
+    if v.get_view("$$type") is .Some(tag) { return tag.as_str() == .Some("undefined") }
+    false
+}
+
+fn maybe(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let field = v.get(key) ?? return .None
+    if missing(field) { .None } else { .Some(field) }
+}
+
+fn field(v: std.json.Value, key: str) -> std.json.Value fails { durable.Infrastructure } {
+    v.get(key) ?? fail problem("missing runtime field \"$key\"")
+}
+
+fn string(v: std.json.Value, key: str) -> str fails { durable.Infrastructure } {
+    field(v, key)?.as_str() ?? fail problem("expected text for \"$key\"")
+}
+
+fn opt_text(v: std.json.Value, key: str) -> Option<str> {
+    let x = maybe(v, key) ?? return .None
+    x.as_str()
+}
+
+fn number(v: std.json.Value, key: str) -> u64 fails { durable.Infrastructure } {
+    field(v, key)?.as_u64() ?? fail problem("expected an integer for \"$key\"")
+}
+
+fn time(v: std.json.Value, key: str) -> u64 fails { durable.Infrastructure } {
+    durable.whole_ms(field(v, key)?.as_f64() ?? fail problem("expected a time for \"$key\""))
+}
+
+fn list(v: std.json.Value) -> Vec<std.json.Value> fails { durable.Infrastructure } {
+    let .List { items } = v else { fail problem("expected a list from the runtime") }
+    [items.get(i).clone() for i in 0..items.len()]
+}
+
+fn ask(client: str, method: str, argument: str) -> std.json.Value needs { Connection } fails { durable.Infrastructure } {
+    let reply = Connection.call(client, method, "[$argument]")?
+    if !reply.ok {
+        let text = reply.error ?? "missing runtime error"
+        let error = durable.Thrown.decode(text) ?? fail problem("$client.$method failed")
+        fail problem("$client.$method: ${error.message}")
+    }
+    let text = reply.value ?? fail problem("missing runtime result")
+    std.json.Value.parse(text) ?? fail problem("invalid runtime result for $client.$method")
+}
+
+fn fenced(client: str, method: str, argument: str) -> std.json.Value needs { Connection } fails { durable.Infrastructure, durable.LeaseLost } {
+    let result = ask(client, method, argument)?
+    if opt_text(result, "status") == .Some("lost") { fail durable.LeaseLost {} }
+    result
+}
+
+fn lease_json(lease: durable.Lease) -> str {
+    "{\"executionId\":${q(lease.execution_id)},\"token\":${lease.token},\"expiresAt\":${lease.expires_at}}"
+}
+
+fn identity(id: str, key: str) -> str {
+    "{\"executionId\":${q(id)},\"stepKey\":${q(key)}}"
+}
+
+fn terminal(v: std.json.Value) -> durable.RunOutcome fails { durable.Infrastructure } {
+    let status = string(v, "status")?
+    if status != "completed" && status != "failed" && status != "cancelled" { fail problem("invalid terminal status") }
+    durable.outcome_of(value(v)?) ?? fail problem("invalid workflow outcome")
+}

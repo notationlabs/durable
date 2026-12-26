@@ -10,6 +10,7 @@
 // `remote` connects the native program of ../remote to a `RuntimeObject`.
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bundle, here, start } from "./build.mjs";
@@ -24,7 +25,8 @@ function build(...args) {
 
 /** Runs without blocking, because the Worker runs in the meantime. */
 async function connect() {
-  const program = join(tmpdir(), "durable-remote-probe");
+  const folder = await mkdtemp(join(tmpdir(), "durable-remote-"));
+  const program = join(folder, "probe");
   build("remote_probe.main", "-o", program);
   const mf = start({
     workers: [
@@ -38,10 +40,11 @@ async function connect() {
   });
   try {
     const { host } = await mf.ready;
-    const child = spawn(program, [`ws://${host}/shop?protocol=1`, "secret"], { stdio: "inherit" });
+    const child = spawn(program, [`ws://${host}/shop`, "secret"], { stdio: "inherit" });
     const [status] = await once(child, "exit");
     return status === 0 ? 0 : 1;
   } finally {
+    await rm(folder, { recursive: true });
     await mf.dispose();
   }
 }
