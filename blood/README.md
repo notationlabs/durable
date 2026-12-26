@@ -48,6 +48,8 @@ blood pkg fetch
 
 Run `nice -n 19 bash verify.sh` for the full sequence or pass one suite name. The script runs one suite at a time, stops on failure and defaults to one compiler job. Compiled probe programs go in a temporary directory. On macOS, use `taskpolicy -b nice -n 19 bash verify.sh` to give other applications priority.
 
+**Budget memory separately.** Even with `BLOOD_JOBS=1`, one compiler process can use several gigabytes of RAM. On a shared machine, run the full sequence in a separate build environment. Use `bash verify.sh core` or another suite name for a targeted check.
+
 The recovery suite needs concurrent writers. It uses four processes with two writers each for group commit, then a single writer per process. On a dedicated machine, set `GROUP_THREADS=4` to increase contention.
 
 | Suite | What it checks |
