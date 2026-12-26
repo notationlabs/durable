@@ -118,7 +118,7 @@ Passing a `base_path` such as `"/durable"` prefixes every route. Omitting it mou
 | `/clear-divergence` | Removes a parked execution's divergence and makes it due now |
 | `/events` | Deprecated wait endpoint kept for legacy callers |
 
-The routes, request schemas and status codes are the same as in TypeScript, so a client of either language can use a server of either language. See [`@notation/durable/http`](../../../docs/reference/http.md) for the tables.
+The routes, request schemas and status codes are the same as in TypeScript, so a client of either language can use a server of either language. See the [route table](../reference/http.md#post-routes) for the request fields and outcomes.
 
 The deprecated route `/events` differs. While an execution is active, the Blood server responds `503` with the code `EXECUTION_ACTIVE`, and does not keep the request open. Use `/wait` instead.
 
@@ -131,7 +131,9 @@ The deprecated route `/events` differs. While an execution is active, the Blood 
 | `max_wait` | 8000 | Longest wait in milliseconds. Keep it shorter than the idle timeout of any proxy or load balancer in front of the server |
 | `poll_interval` | 25 | How often each open wait reads the execution record, in milliseconds |
 
-`durable_http.serve` raises `durable.Infrastructure` if one of these options is 0.
+`durable_http.serve` raises `durable.Infrastructure` if either option is zero.
+
+When the server shares a process with a [dispatcher](../reference/worker.md#manual-dispatch-and-completion), provide `durable.Executions.Notified(dispatcher.notifications())` after the execution client. A completion then prompts an early read. The server keeps polling for executions that finish in another process.
 
 ## Wire format and plain JSON clients
 
