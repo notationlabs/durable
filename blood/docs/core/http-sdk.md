@@ -41,10 +41,30 @@ pub fn cancel_export(
 ```blood [main.blood]
 const URL: str = "https://durable.example.com/durable"
 
-pub fn main() {
+pub fn main() fails {
+    durable.Infrastructure,
+    durable.ExecutionPruned,
+    durable.TriggerError,
+    durable_http.RequestError,
+} {
     provide { std.sys.SystemEnv, durable_host.Live, http.DnsLookup, http.ClientFetch(.{}) } {
-        let client = client_for_user(URL, std.os.env("SESSION_TOKEN") ?? "")
-        std.sys.Stdio.eprintln(wait_for_export(client, "export:acct-1:2026-10"))
+        let token = std.os.env("SESSION_TOKEN") ?? fail durable.Infrastructure { message: "set SESSION_TOKEN" }
+        let client = client_for_user(URL, token)
+        let args = std.os.args()
+        if args.len() == 3 && args[0] == "start" {
+            std.sys.Stdio.eprintln(start_export(client, args[1], args[2])?)
+        } else if args.len() == 2 && args[0] == "wait" {
+            std.sys.Stdio.eprintln(wait_for_export(client, args[1]))
+        } else if args.len() == 2 && (args[0] == "cancel" || args[0] == "cancel-if-active") {
+            let found = if args[0] == "cancel" {
+                cancel_export(client, args[1])?
+            } else {
+                abort_export(client, args[1])?
+            }
+            std.sys.Stdio.eprintln(if found is .Some(e) { e.status.as_str() } else { "There is no such export" })
+        } else {
+            fail durable.Infrastructure { message: "use start ACCOUNT MONTH, wait ID, cancel ID or cancel-if-active ID" }
+        }
     }
 }
 ```
