@@ -256,7 +256,7 @@ The lease protocol is a good use of the model checker in Durable itself. It is s
 
 ## What we tested
 
-Run `BLOOD_JOBS=4 nice -n 10 blood test` in this folder. The [release checks](README.md#check-a-release-locally) also run the cross-language and process tests.
+Run `BLOOD_JOBS=1 nice -n 19 blood test` in this folder. The [release checks](README.md#check-a-release-locally) also run the cross-language and process tests.
 
 - An order with a refund keeps its rules on every path, with up to two crashes.
 - The checker finds a missing refund, and a payment that is not idempotent and is made twice.
