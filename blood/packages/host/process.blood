@@ -1,0 +1,172 @@
+namespace durable_host
+
+/// The worker must open the same storage as its parent before calling listen.
+pub struct ProcessOptions {
+    pub program: str
+    pub args: Vec<str> = []
+    pub handshake_ms: u64 = 5_000
+    /// How long to wait after a renewal proves the worker lost its lease.
+    pub abort_grace_ms: u64 = 0
+    /// Limits the delivery even if the parent can still renew its lease.
+    pub timeout_ms: Option<u64> = .None
+}
+
+priv const READY: str = "durable/1\n"
+priv const POLL_NS: u64 = 10_000_000
+pub const ORPHANED: u8 = 75
+
+@derive(std.Json)
+priv enum Reply {
+    Finished(durable.RunOutcome)
+    Lost
+    Failed(str)
+}
+
+/// Starts a separate process for each delivery. The parent renews the lease
+/// while the child runs the workflow and writes its step records.
+pub layer Processes(worker: view durable.Dispatcher, options: ProcessOptions): durable.Router needs { std.sys.Process, std.sys.Clock, durable.Shutdown, std.Log } {
+    fn deliver(delivery: durable.Delivery) -> durable.RunOutcome fails { durable.LeaseLost, durable.Infrastructure } {
+        invoke(worker, options, delivery)?
+    }
+}
+
+priv fn invoke(worker: durable.Dispatcher, options: ProcessOptions, delivery: durable.Delivery) -> durable.RunOutcome needs { std.sys.Process, std.sys.Clock, durable.Shutdown, std.Log } fails { durable.LeaseLost, durable.Infrastructure } {
+    let command = std.sys.Command {
+        program: options.program.clone(),
+        args: options.args.clone(),
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Inherit,
+        timeout_ns: 0,
+    }
+    let pipes = std.sys.SpawnOptions.piped()
+    pipes.stderr = .Inherit
+    let child = std.sys.spawn_io(command, pipes) catch {
+        e => fail durable.Infrastructure { message: "cannot start ${options.program}: $e" },
+    }
+    defer std.sys.IoChild.abort(move child)
+    let deadline = after(options.handshake_ms)
+    let ready = line(mut child, worker, delivery.lease, options, .Some(deadline), false)?
+    if ready != READY {
+        fail durable.Infrastructure { message: "the worker did not send the expected greeting" }
+    }
+    let message = "${std.json.encode(delivery)}\n"
+    send(mut child, message, deadline)?
+    let until = options.timeout_ms.map { move ms => after(ms) }
+    let text = line(mut child, worker, delivery.lease, options, until, true) catch {
+        durable.LeaseLost {} => fail durable.LeaseLost {},
+        durable.Infrastructure { message } => {
+            // A dead worker may have been writing. Leave the lease to expire so
+            // a crash counts towards the delivery limit.
+            worker.abandon(delivery.lease, message)
+            fail durable.Infrastructure { message }
+        },
+    }
+    let reply = std.json.decode<Reply>(text) catch {
+        _ => {
+            worker.abandon(delivery.lease, "invalid reply from worker")
+            fail durable.Infrastructure { message: "invalid reply from worker" }
+        },
+    }
+    child.close_stdin()
+    // The reply is complete. If cleanup stalls, the deferred abort reaps the child.
+    let _ = child.wait_within(100_000_000) ?? .None
+    match reply {
+        .Finished(outcome) => outcome.clone(),
+        .Lost => fail durable.LeaseLost {},
+        .Failed(reason) => fail durable.Infrastructure { message: reason.clone() },
+    }
+}
+
+priv fn after(ms: u64) -> u64 needs { std.sys.Clock } {
+    std.u64.saturating_add(std.sys.Clock.now(), durable.nanos_of(ms))
+}
+
+priv fn send(mut child: std.sys.IoChild, bytes: [u8], deadline: u64) needs { std.sys.Clock } fails { durable.Infrastructure } {
+    let sent: u64 = 0
+    while sent < bytes.len {
+        if std.sys.Clock.now() >= deadline {
+            fail durable.Infrastructure { message: "worker timed out reading a delivery" }
+        }
+        sent += child.write_some(bytes[sent..]) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue
+            },
+            _ => fail durable.Infrastructure { message: "worker disconnected before receiving a delivery" },
+        }
+    }
+}
+
+priv fn line(
+    mut child: std.sys.IoChild,
+    worker: durable.Dispatcher,
+    lease: durable.Lease,
+    options: ProcessOptions,
+    deadline: Option<u64>,
+    running: bool,
+) -> str needs { std.sys.Clock, std.sys.Process, durable.Shutdown } fails { durable.Infrastructure, durable.LeaseLost } {
+    let bytes = std.bytes.Bytes.new()
+    let stopping = false
+    let abort_at: Option<u64> = .None
+    loop {
+        if !worker.is_active(lease) {
+            if abort_at.is_none() { abort_at = .Some(after(options.abort_grace_ms)) }
+            if !running || std.sys.Clock.now() >= (abort_at ?? 0) { fail durable.LeaseLost {} }
+        }
+        if deadline is .Some(at) && std.sys.Clock.now() >= at {
+            fail durable.Infrastructure { message: if running { "worker delivery timed out" } else { "worker handshake timed out" } }
+        }
+        if running && !stopping && durable.Shutdown.is_requested() {
+            stopping = true
+            // The child can have exited since the last read. Its final reply may
+            // still be in the pipe.
+            let _ = (try std.sys.Process.kill(child.pid().to_u64(), std.os.SIGTERM)).is_ok()
+        }
+        let n = child.read_stdout_within(mut bytes, POLL_NS) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue,
+            _ => fail durable.Infrastructure { message: "failed to read worker response" },
+        }
+        if n == 0 { fail durable.Infrastructure { message: "worker exited without a reply" } }
+        if bytes.view_of()[bytes.len() - 1] == '\n' {
+            return bytes.to_str() ?? fail durable.Infrastructure { message: "worker response is not UTF-8" }
+        }
+    }
+}
+
+/// Reads a single delivery from stdin and writes its outcome to stdout.
+/// Reserve both streams for this protocol. Use stderr for application logs.
+pub fn listen() needs { durable.Router, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { durable.Infrastructure } {
+    if std.tasks.Tasks.carrier_limit() < 2 {
+        fail durable.Infrastructure { message: "listen needs a second thread to watch the parent" }
+    }
+    let delivery = receive() catch {
+        _ => fail durable.Infrastructure { message: "cannot read the delivery from the parent" },
+    }
+    let replied = std.sync.Atomic.new(false)
+    scope {
+        let watcher = fork {
+            let buf = std.bytes.Bytes.new()
+            let _ = std.sys.Stdio.read_in(mut buf) ?? 0
+            if !replied.load(std.sync.Ordering.SeqCst) { std.sys.Process.exit(ORPHANED) }
+        }
+        let reply: Reply = try { .Finished(durable.Router.deliver(delivery)?) } catch {
+            durable.LeaseLost {} => .Lost,
+            durable.Infrastructure { message } => .Failed(message),
+        }
+        replied.store(true, std.sync.Ordering.SeqCst)
+        std.sys.Stdio.write_out_no_sigpipe("${std.json.encode(reply)}\n") catch {
+            std.sys.IoError { .. } => std.sys.Process.exit(ORPHANED),
+        }
+        std.tasks.Task.join_ok(move watcher)
+    }
+}
+
+priv fn receive() -> durable.Delivery needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.sys.Stdio.write_out_no_sigpipe(READY)?
+    let bytes = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut bytes)? > 0 {
+        if bytes.view_of()[bytes.len() - 1] == '\n' { break }
+    }
+    std.json.decode<durable.Delivery>(bytes.to_str()?)?
+}
