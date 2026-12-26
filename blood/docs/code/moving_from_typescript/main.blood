@@ -18,7 +18,7 @@ priv layer Courier.Printed: Courier needs { std.sys.Stdio } {
 }
 
 /// Runs workflows on one thread.
-priv fn serve(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Serving } fails { durable.Infrastructure } {
+priv fn serve(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Live, durable.Shutdown } fails { durable.Infrastructure } {
     provide { durable.Worker, Warehouse.Printed, Courier.Printed, place_order.Route } {
         worker.run()?
     }
@@ -28,7 +28,12 @@ pub fn main() fails { durable.Infrastructure } {
     provide { std.sys.SystemEnv, durable_host.Serving } {
         let file = std.os.args()[0]
         provide { durable_sqlite.File(file, .{}) } {
-            durable.work(.{ concurrency: 2 }) { worker => try serve(worker) }?
+            let result = durable_host.with_signals() { move stop =>
+                provide { durable_host.Signals(move stop) } {
+                    try durable.work(.{ concurrency: 2 }) { worker => try serve(worker) }
+                }
+            }?
+            result?
         }
     }
 }

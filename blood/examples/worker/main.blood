@@ -19,44 +19,42 @@ priv layer Warehouse.Slow: Warehouse needs { std.sys.Clock, std.sys.Stdio } {
 }
 
 /// Runs the workflow on one thread.
-priv fn serve(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Serving } fails { durable.Infrastructure } {
+priv fn serve(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Live, durable.Shutdown } fails { durable.Infrastructure } {
     provide { durable.Worker, Warehouse.Slow, ship.Route } {
         worker.run()?
     }
 }
 
 /// Triggers the order, unless an earlier process did, and waits for its end.
-priv fn follow(order: str) needs { durable_db.Connection, durable_host.Live } fails {
-    durable.Infrastructure,
-    durable.TriggerError,
-    durable.ExecutionPruned,
-    durable.NoResult,
-    std.tasks.Cancelled,
-} {
+priv fn follow(order: str) needs { durable_db.Connection, durable_host.Live } fails { durable.NotCompleted, durable.Infrastructure } {
     let outcome = provide { durable.Client } {
-        durable.trigger_and_wait(ship.trigger(order, 5).once(order))?
+        durable.completed_outcome(ship.trigger(order, 5).once(order))?
     }
-    std.sys.Stdio.eprintln("shipped ${ship.result(outcome)?}")
+    std.sys.Stdio.eprintln("shipped ${durable.completed_value<str>(outcome)?}")
 }
 
-pub fn main() fails {
-    durable.Infrastructure,
-    durable.TriggerError,
-    durable.ExecutionPruned,
-    durable.NoResult,
-    std.tasks.Cancelled,
-} {
+priv fn run(order: str) needs { durable_db.Connection, durable_host.Live, durable.Shutdown } fails { durable.Infrastructure } {
+    // The lease is short so a restart can pick up a crashed worker's orders quickly.
+    race {
+        follow(order) catch {
+            durable.NotCompleted { message } => fail durable.Infrastructure { message },
+            _ => ?,
+        },
+        durable.work(.{ concurrency: 2, lease_ms: 2_000 }) { worker => try serve(worker) }?,
+    }
+}
+
+pub fn main() fails { durable.Infrastructure } {
     provide { std.sys.SystemEnv, durable_host.Serving } {
         let args = std.os.args()
         if args.len() != 2 {
             fail durable.Infrastructure { message: "usage: ship FILE ORDER" }
         }
-        // The lease is short, so that a restart doesn't wait long for it after a crash.
         provide { durable_sqlite.File(args[0], .{}) } {
-            race {
-                follow(args[1])?,
-                durable.work(.{ concurrency: 2, lease_ms: 2_000 }) { worker => try serve(worker) }?,
-            }
+            let result = durable_host.with_signals() { move stop =>
+                provide { durable_host.Signals(move stop) } { try run(args[1]) }
+            }?
+            result?
         }
     }
 }

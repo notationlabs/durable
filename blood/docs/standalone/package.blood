@@ -1,0 +1,25 @@
+Package {
+    name: "quickstart"
+    deps: [
+        Dep {
+            name: "durable"
+            source: .Git { url: "https://github.com/notationlabs/durable.git", branch: "main", path: "blood/packages/durable" }
+            caps: [.Clock, .Random, .Scheduler]
+        }
+        Dep {
+            name: "durable_host"
+            source: .Git { url: "https://github.com/notationlabs/durable.git", branch: "main", path: "blood/packages/host" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+        Dep {
+            name: "durable_sqlite"
+            source: .Git { url: "https://github.com/notationlabs/durable.git", branch: "main", path: "blood/packages/sqlite" }
+            caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio]
+        }
+    ]
+    grants: [
+        Grant { via: ["durable", "durable_db"], caps: [.Clock] }
+        Grant { via: ["durable", "sql"], caps: [.Clock] }
+        Grant { via: ["durable_sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

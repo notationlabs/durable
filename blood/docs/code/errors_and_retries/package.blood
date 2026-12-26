@@ -1,8 +1,8 @@
 Package {
     name: "errors_and_retries"
     deps: [
-        Dep { name: "contact", caps: [.Clock] }
-        Dep { name: "durable", caps: [.Clock] }
+        Dep { name: "contact", caps: [.Clock, .Random, .Scheduler] }
+        Dep { name: "durable", caps: [.Clock, .Random, .Scheduler] }
     ]
-    test_deps: [Dep { name: "durable_sqlite", caps: [.Clock, .Fs, .Stdio] }]
+    test_deps: [Dep { name: "durable_sqlite", caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio] }]
 }

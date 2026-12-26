@@ -136,25 +136,21 @@ fn Dispatcher.is_stopping(d: Dispatcher) -> bool needs { Shutdown } {
 /// with the number of deliveries. For tests that control the clock, and for
 /// programs that run now and then. It doesn't prune, so call `Pruning.prune` for that.
 ///
-/// A thread of its own renews the leases while a delivery runs, except on WebAssembly,
-/// which has no threads. There `lease_ms` has to be longer than the longest delivery.
+/// With at least two task carriers, a second task renews the leases during a
+/// delivery. On a single carrier, set `lease_ms` longer than the longest delivery.
 pub fn dispatch_due(options: DispatcherOptions) -> u64 needs { Leases, Router, std.tasks.Tasks, std.Log } fails { Infrastructure } {
     check_router()?
     let held = Held { running: std.sync.Mutex.new([]), is_over: std.sync.WaitFlag.new() }
     defer drop_held(move held)
-    // The layer is provided here because the tasks of a test run one after another by
-    // default. The renewals would then have to end before the first delivery could begin.
-    provide { std.tasks.PoolTasks } {
-        if std.tasks.Tasks.carrier_limit() < 2 {
-            return deliver_due(options, held.running)?
-        }
-        scope {
-            let renewals = fork { renew_held(held, options) }
-            let count = try deliver_due(options, held.running)
-            held.is_over.notify_all()
-            std.tasks.Task.join_ok(move renewals)
-            count?
-        }
+    if std.tasks.Tasks.carrier_limit() < 2 {
+        return deliver_due(options, held.running)?
+    }
+    scope {
+        let renewals = fork { renew_held(held, options) }
+        let count = try deliver_due(options, held.running)
+        held.is_over.notify_all()
+        std.tasks.Task.join_ok(move renewals)
+        count?
     }
 }
 

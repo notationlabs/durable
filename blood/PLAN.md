@@ -92,7 +92,7 @@ An external call and its record cannot commit together. After a crash the call c
 
 A polling dispatcher responds to wakeups and a manual dispatcher responds to `tick`. `settled` waits for a completion, `drain` waits for all outstanding work and `stop` ends new claims. A shared `Executions.Notified` layer lets local and HTTP observers re-read an execution when a delivery ends. Polling still covers changes made by other programs.
 
-Use `durable_host.Signals` around the worker or HTTP loop. A stop request interrupts idle polling. After an activity returns, the worker saves its result and checks for shutdown before beginning more work. This check also applies between graph nodes that share a thread. An uncooperative activity can keep a thread busy.
+The application installs the system signal service. `durable_host.with_signals` watches it on the opening thread and shares a stop request with workers and HTTP handlers through `durable_host.Signals`. A stop request interrupts idle polling. After an activity returns, the worker saves its result and checks for shutdown before beginning more work. This check also applies between graph nodes that share a thread. An uncooperative activity can keep a thread busy.
 
 Use `durable_host.Processes` for fault isolation. The parent retains the lease and runs a new child for each delivery. A lost lease stops that child. A crash leaves the lease to expire so the delivery limit can count it. A parent that disappears closes the child's input. Keep protocol traffic on stdin and stdout and logs on stderr. See [worker IPC](docs/internals/worker-ipc.md).
 
