@@ -101,7 +101,7 @@ test "the reminder is sent on day 11" {
 }
 ```
 
-Like a worker, `dispatch_due` renews the [lease]{term} of a delivery that takes long. It uses real time for that, and needs `std.tasks.Tasks`. `durable.TestWorker` provides it. A test without that bundle can provide `std.tasks.PoolTasks`.
+`durable.TestWorker` provides `std.tasks.PoolTasks`. With at least two task carriers, `dispatch_due` uses a second task and real time to renew the [lease]{term} during a long delivery. With a single carrier, set `lease_ms` longer than the longest delivery.
 
 Call `dispatch_due` before you advance the clock. The first [delivery]{term} computes the wake time of the delay from the clock.
 
