@@ -246,12 +246,12 @@ priv fn wall_ms() -> u64 needs { std.sys.Clock } {
 
 // A suspended machine can stop advancing its monotonic clock while the
 // runtime object keeps aging out replies. A wall clock can also move back.
-priv fn ReconnectDeadline.expired(d: ReconnectDeadline, now_ns: u64, now_ms: u64) -> bool {
+priv fn reconnect_expired(d: ReconnectDeadline, now_ns: u64, now_ms: u64) -> bool {
     now_ns >= d.monotonic_ns || now_ms >= d.wall_ms
 }
 
 priv fn check_reconnect(mut s: Session, stop: ReconnectDeadline) needs { std.sys.Clock } fails { durable.Infrastructure } {
-    if stop.expired(std.sys.Clock.now(), wall_ms()) {
+    if reconnect_expired(stop, std.sys.Clock.now(), wall_ms()) {
         s.stopped = .Some("runtime reconnect timeout")
         fail problem("runtime reconnect timeout")
     }
