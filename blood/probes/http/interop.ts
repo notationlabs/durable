@@ -6,7 +6,10 @@
  *             && blood build http_probe.client.main -o /tmp/probe-client)
  *   node node_modules/tsx/dist/cli.mjs blood/probes/http/interop.ts /tmp/probe-server /tmp/probe-client
  */
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
+import { createInterface } from "node:readline";
+import { promisify } from "node:util";
 import { deepStrictEqual } from "node:assert";
 import { createServer } from "node:http";
 import { createRoutes } from "../../../packages/http-server/src/index";
@@ -275,7 +278,7 @@ const REQUESTS: { route: string; body: string; after?: string }[] = [
 
 async function answers(url: string) {
   const call = async (route: string, body: string) => {
-    const response = await fetch(`${url}/${route}`, { method: "POST", body });
+    const response = await fetch(`${url}/${route}`, { method: "POST", body, signal: AbortSignal.timeout(10_000) });
     // The two servers have other clocks.
     let text = (await response.text()).replace(/"(\w+At)":\d+/g, '"$1":0');
     // TypeScript adds the stack where it makes an error.
@@ -286,7 +289,11 @@ async function answers(url: string) {
   const out: string[] = [];
   for (const { route, body, after } of REQUESTS) {
     const settled = after === "p1" ? '"pruned"' : '"result"|"error"';
-    while (after && !new RegExp(settled).test(await call("poll", JSON.stringify({ executionId: after })))) await sleep(20);
+    const deadline = Date.now() + 10_000;
+    while (after && !new RegExp(settled).test(await call("poll", JSON.stringify({ executionId: after })))) {
+      if (Date.now() >= deadline) throw new Error(`Wait for ${after} timed out at ${url}`);
+      await sleep(20);
+    }
     out.push(await call(route, body));
   }
   return out;
@@ -374,29 +381,54 @@ async function withTypescriptServer(body: (url: string) => Promise<void>) {
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const timer = setInterval(() => void deliverAll(runtime), 20);
   const { port } = server.address() as { port: number };
-  await body(`http://127.0.0.1:${port}/durable`);
-  clearInterval(timer);
-  server.closeAllConnections();
-  server.close();
+  try {
+    await body(`http://127.0.0.1:${port}/durable`);
+  } finally {
+    clearInterval(timer);
+    const closed = once(server, "close");
+    server.close();
+    server.closeAllConnections();
+    await closed;
+  }
 }
 
 async function withBloodServer(body: (url: string) => Promise<void>) {
-  const child = spawn(serverBinary, ["0"], { stdio: ["ignore", "pipe", "inherit"] });
-  const port = await new Promise<string>((resolve, reject) => {
-    child.stdout.once("data", (data) => resolve(/listening (\d+)/.exec(String(data))![1]));
-    child.once("exit", () => reject(new Error("the Blood server didn't start")));
+  const child = spawn(serverBinary, ["0"], {
+    stdio: ["ignore", "pipe", "inherit"],
+    timeout: 60_000,
+    killSignal: "SIGKILL",
   });
-  await body(`http://127.0.0.1:${port}/durable`);
-  child.kill();
+  const closed = once(child, "close");
+  const lines = createInterface({ input: child.stdout });
+  async function run() {
+    const [line] = await once(lines, "line");
+    const port = /^listening (\d+)$/.exec(line)?.[1];
+    if (!port) throw new Error(`Unexpected Blood server greeting: ${line}`);
+    await body(`http://127.0.0.1:${port}/durable`);
+  }
+  try {
+    await Promise.race([
+      run(),
+      closed.then(([code, signal]) => {
+        throw new Error(`Blood server exited during the test (${signal ?? code})`);
+      }),
+    ]);
+  } finally {
+    lines.close();
+    child.kill("SIGKILL");
+    await closed;
+  }
 }
 
 async function bloodClient(url: string) {
-  const child = spawn(clientBinary, [url], { stdio: ["ignore", "pipe", "inherit"] });
-  let output = "";
-  for await (const chunk of child.stdout) output += chunk;
+  const { stdout: output, stderr } = await promisify(execFile)(clientBinary, [url], {
+    timeout: 60_000,
+    killSignal: "SIGKILL",
+  });
+  process.stderr.write(stderr);
   process.stdout.write(output);
   failures += output.split("\n").filter((line) => line.startsWith("FAIL")).length;
-  if (!output.includes("ok")) failures++;
+  if (!/^ok /m.test(output)) failures++;
 }
 
 console.log("# TypeScript client, Blood server");
