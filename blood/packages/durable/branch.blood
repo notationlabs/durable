@@ -430,6 +430,8 @@ pub struct Call {
     /// calls with the fewest are made first, and of those the least nested ones. That is about
     /// the order of TypeScript.
     pub passed: u64
+    /// This call checks an existing wait before the branch can do more work.
+    pub checks_wait: bool = false
     /// Whether the call has got past the point where a decision could still stop it. Only the
     /// checker sets it.
     pub has_begun: bool = false
