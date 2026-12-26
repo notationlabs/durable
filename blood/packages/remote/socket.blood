@@ -43,6 +43,10 @@ pub shareable service Connection {
     fn call(client: str, method: str, args: str) -> Reply fails { durable.Infrastructure }
     fn now() -> u64
     fn generation() -> u64
+    /// The reason the connection will accept no more calls.
+    fn closed() -> Option<str>
+    /// Sends a heartbeat if the connection has been quiet for a full interval.
+    fn maintain() fails { durable.Infrastructure }
     /// Checks a quiet connection and receives outstanding wakes.
     fn ping() fails { durable.Infrastructure }
 }
@@ -75,15 +79,32 @@ pub layer Connect(options: Options): Connection needs { Network } fails { durabl
     }
     fn generation() -> u64 {
         state.with { mut s =>
-            if s.stopped.is_none() && !s.socket.is_empty_linear() && !observe(mut s, options) {
+            if s.stopped.is_none() && !s.socket.is_empty_linear() && !observe(mut s) {
                 disconnect(mut s)
                 s.generation += 1
             }
             s.generation
         }
     }
+    fn closed() -> Option<str> { state.with { mut s => s.stopped.clone() } }
+    fn maintain() fails { durable.Infrastructure } {
+        state.with { mut s =>
+            if s.socket.is_empty_linear() || std.sys.Clock.now() - s.last_reply_ns >= durable.nanos_of(options.heartbeat_ms) {
+                let _ = exchange(mut s, options, .None)?
+            }
+        }
+    }
     fn ping() fails { durable.Infrastructure } {
         let _ = state.with { mut s => exchange(mut s, options, .None)? }
+    }
+}
+
+/// In a race with a long-running worker, keep a quiet socket alive and stop
+/// the worker when the connection has exhausted its reconnect window.
+pub fn watch() needs { Connection, std.tasks.Tasks } fails { durable.Infrastructure, std.tasks.Cancelled } {
+    while !std.tasks.scope_cancelled() {
+        std.tasks.sleep(std.time.millis(100))?
+        Connection.maintain()?
     }
 }
 
@@ -188,12 +209,7 @@ priv fn disconnect(mut s: Session) needs { Network } {
 
 // No call is outstanding while the dispatcher checks for wakes. Keep the
 // read short so another task can use the socket to renew a lease.
-priv fn observe(mut s: Session, options: Options) -> bool needs { Network } {
-    if std.sys.Clock.now() - s.last_reply_ns >= durable.nanos_of(options.heartbeat_ms) {
-        if (try attempt(mut s, "ping", .None, until(options.heartbeat_ms))).is_err() { return false }
-        s.last_reply_ns = std.sys.Clock.now()
-        return true
-    }
+priv fn observe(mut s: Session) -> bool needs { Network } {
     let event = s.socket.items[0].next_event(until(1)) catch {
         http.WsConnError.Transport(http.FetchError.Timeout {}) => return true,
         http.WsConnError.Protocol(_) | http.WsConnError.Transport(_) => return false,

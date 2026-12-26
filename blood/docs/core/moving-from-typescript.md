@@ -141,7 +141,7 @@ If you have rewritten every workflow of the app:
 
 1. Test the rewrite with [`durable.check`](./testing.md), and with a copy of your database.
 2. Stop the TypeScript dispatcher.
-3. Start the [Blood worker](../environments/running-a-program.md) with the same database file. SQLite can only share the file between processes on the same computer.
+3. Start the [Blood worker](../environments/running-a-program.md) with the same database file on the same computer. With [Cloudflare coordination](../environments/cloudflare-coordination.md), connect to the same deployment URL instead.
 
 The app can still start executions and change stores from TypeScript. It writes to the same tables.
 
@@ -178,7 +178,7 @@ A TypeScript worker can continue the executions that Blood has started or contin
 
 ## Current limits
 
-- **Cloudflare** – The dispatcher on Cloudflare stays in TypeScript. [Cloudflare Execution](../environments/cloudflare-execution.md) explains how it runs workflows in Blood. A native program cannot use the state of `RuntimeObject` yet.
+- **Cloudflare** – The dispatcher on Cloudflare stays in TypeScript. [Cloudflare Execution](../environments/cloudflare-execution.md) explains how it runs workflows in Blood. A native worker can share the same [`RuntimeObject`](../environments/cloudflare-coordination.md) as a TypeScript process.
 - **Numbers** – A `durable.BigInt` has 64 bits. Times are whole milliseconds. Blood rounds up a fraction that TypeScript has recorded, so a delay or a retry can end up to a millisecond later.
 - **Deep values** – Blood cannot read a recorded value with more than 128 levels of lists and objects inside each other, and does not record more than 120.
 - **Text** – Blood cannot read text with half of a surrogate pair, because a `str` is valid Unicode.

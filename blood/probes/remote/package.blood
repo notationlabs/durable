@@ -2,6 +2,7 @@
 Package {
     name: "remote_probe"
     deps: [
+        Dep { name: "coordinated", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "durable", caps: [.Clock] }
         Dep { name: "durable_remote", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }

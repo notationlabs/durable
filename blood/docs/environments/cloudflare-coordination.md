@@ -1,8 +1,78 @@
+<!-- code: ../examples/coordinated -->
+
 # Cloudflare Coordination
 
-A native Blood program cannot keep its state on Cloudflare yet, so several computers cannot share executions and stores. Use the [TypeScript version](../../../docs/environments/cloudflare-coordination.md) for this environment.
+Run native Blood workers on several machines and keep their records in the same Cloudflare Durable Object. Each program connects to the Worker over a WebSocket. The program runs the workflows. The object saves executions, steps, stores, effects and joins in SQLite.
 
-There are two alternatives in Blood:
+A TypeScript process using `connectRemoteRuntime` can share this object. For workflows that run **inside** a Cloudflare Worker, see [Cloudflare Execution](./cloudflare-execution.md).
 
-- Workflows can run on Cloudflare themselves, where a Durable Object keeps their state. See [Cloudflare Execution](./cloudflare-execution.md).
-- Processes on the same computer can share a SQLite file. See [Local SQLite](./local-sqlite.md#sharing-one-sqlite-file-across-processes).
+> We have tested the native client against the TypeScript `RuntimeObject` in local `workerd`, including a switch of language during a wait. We have not tested it in a live Cloudflare deployment. Blood is pre-alpha and its TLS implementation is unaudited.
+
+## Set up the Worker
+
+Use the same [state Worker](../../../docs/environments/cloudflare-coordination.md#set-up-the-worker) as a TypeScript program. It exports a subclass of `RuntimeObject()` and uses `runtimeFetch` to authenticate requests and route each deployment to its own object. Configure a SQLite Durable Object binding and keep the bearer token in a secret.
+
+If you already have a state Worker, keep the Worker, the binding and the deployment ID. For example, `https://state.example.com/shop` and `https://state.example.com/staging` select different objects. An empty object at a different URL has no record of the work that already ran.
+
+## Connect the program
+
+The example in `blood/examples/coordinated` reads the deployment URL and token from the environment. Its connection lasts until the worker stops.
+
+```blood [main.blood]
+pub fn main() fails { durable.Infrastructure, std.tasks.Cancelled } {
+    provide { std.sys.SystemEnv, durable_host.Serving, http.DnsLookup } {
+        let url = std.os.env("STATE_URL") ?? fail durable.Infrastructure { message: "set STATE_URL to the deployment URL" }
+        let token = std.os.env("STATE_TOKEN") ?? fail durable.Infrastructure { message: "set STATE_TOKEN to the bearer token" }
+        provide { durable_remote.Connect(.{ url, token }) } {
+            run()?
+        }
+    }
+}
+```
+
+Build it from `blood/`. Supply `STATE_TOKEN` through the process environment. The example only claims the workflow named `pack`.
+
+```sh
+blood build coordinated.main -o /tmp/coordinated
+STATE_URL=https://state.example.com/shop /tmp/coordinated
+```
+
+## Run workflows
+
+Each dispatcher task gets its own step history and router. They share the connection. Use the same lease duration in `Steps` and `work`.
+
+```blood [main.blood (worker)]
+const LEASE_MS: u64 = 30_000
+// ...
+pub fn serve(worker: durable.Dispatcher) needs { durable_remote.Connection, durable_host.Serving } fails { durable.Infrastructure } {
+    provide {
+        durable_remote.Client, durable.Step.Live, durable.Step.HandsOver,
+        durable_remote.Steps(LEASE_MS), durable.Log.Live, durable.Router.Empty, pack.Route,
+    } {
+        worker.run()?
+    }
+}
+
+pub fn run() needs { durable_remote.Connection, durable_host.Serving } fails { durable.Infrastructure, std.tasks.Cancelled } {
+    race {
+        durable_remote.watch()?,
+        durable.work(.{ concurrency: 2, lease_ms: LEASE_MS, poll_ms: 1_000, filter: .{ workflow_ids: .Some(["pack"]) } }) { worker => try serve(worker) }?,
+    }
+}
+```
+
+`watch` checks a quiet connection. If reconnecting fails for too long, it raises `durable.Infrastructure` and the race ends the worker. Have your process manager report and restart the failed program.
+
+The object tells the dispatcher when work becomes due. Keep polling as well. A timer can expire while no process is writing, and a notification can be missed during a disconnect. A longer `poll_ms` reduces calls to the object at the cost of more delay in these cases.
+
+## Starting and observing executions
+
+Provide `durable_remote.Client` inside `durable_remote.Connect`. Use the same [trigger and wait functions](../core/local-sdk.md) as with SQLite. Pass a longer poll interval to `durable.wait` when each read goes over the network. Each deployment token allows operations across that deployment. Keep it out of browser code. For public requests, expose [HTTP routes](../core/http-server.md) with your own authorization policy.
+
+## Switching an existing worker
+
+Keep the same deployment URL, workflow ID, parameter encoding, step keys and workflow version. For a staged switch, limit each worker to the workflows it can run. Stop the old worker after the new worker can claim from the same object. See [Moving from TypeScript](../core/moving-from-typescript.md) and the [remote client reference](../reference/remote.md).
+
+## Local verification
+
+From `blood/probes/cloudflare`, run `npm ci` and `npm test remote` after installing the workspace dependencies and Blood. The probe starts a local object and checks replay in both directions. It deliberately drops an admission reply and checks that retrying returns the original answer. It needs no Cloudflare account.

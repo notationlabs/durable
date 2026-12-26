@@ -297,4 +297,4 @@ A [trap](./running-a-program.md#traps), such as an index that is out of range, s
 - **Services of the computer** – `std.sys` has no files, network or environment in this target. Use JavaScript functions instead.
 - **Types** – `bloodWorkflows` returns a router without the types of your workflows. An SDK in TypeScript accepts any workflow ID and params for them.
 - **Size** – The module of the example has 627 KB, or 222 KB with gzip. It counts towards the size limit of the Worker.
-- **State** – A native Blood program cannot keep its state in a Durable Object. See [Cloudflare Coordination](./cloudflare-coordination.md).
+- **Native workers** – To keep the state of a native Blood program in a Durable Object, use [Cloudflare Coordination](./cloudflare-coordination.md).

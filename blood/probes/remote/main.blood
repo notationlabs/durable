@@ -63,6 +63,18 @@ pub fn main() -> u8 {
                 }
                 assert durable.dispatch_due(.{})? == 1
                 std.sys.Stdio.eprintln("ok pushed wake from another connection")
+                assert durable_remote.Connection.closed().is_none()
+                let ack = durable.Executions.trigger(coordinated.pack.trigger("m").once("monitored"))?
+                provide { durable.Shutdown.Never } {
+                    race {
+                        coordinated.run()?,
+                        {
+                            let got = durable.wait(ack.execution_id, .Some(6_000), 100)? ?? fail durable.Infrastructure { message: "execution missing" }
+                            assert got.outcome == .Some(durable.RunOutcome.Completed(durable.encode_value("parcel-m")))
+                        },
+                    }
+                }
+                std.sys.Stdio.eprintln("ok shared remote connection with dispatcher and renewal tasks")
             }
             0
         } catch {
