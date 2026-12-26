@@ -223,3 +223,74 @@ test "group commit keeps rolled-back transactions isolated from sibling commits"
         }
     }
 }
+
+/// Put a staged write on the connection before starting the next writer.
+/// Controlling the handoff here keeps the fault tests independent of thread timing.
+priv fn stage_write(pool: Pool, done: std.sync.Channel<Result<(), sql.Error>>) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    script_in_pool(pool, "CREATE TABLE t(id INTEGER PRIMARY KEY)")?
+    let id = begin_in_pool(pool, .Immediate)?
+    let _ = run_in_pool(pool, .In(id), .Exec, "INSERT INTO t VALUES (1)", [])?
+    let conn = take_tx(pool, id)?
+    conn.committers.push_linear(std.sync.Channel.sink(done))
+    conn.tx = 0
+    give_back(pool, .Some(move conn))
+}
+
+priv fn row_count(pool: Pool) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let .Rows { rows } = run_in_pool(pool, .Auto, .Query, "SELECT count(*) FROM t", [])? else { fail .Decode }
+    let .Int(n) = rows.items[0].vals[0] else { fail .Decode }
+    n
+}
+
+test "a failed savepoint release cannot commit the rejected write" {
+    provide { std.sys.Host } {
+        let pool = open_memory()?
+        defer close_pool(move pool)
+        let done: std.sync.Channel<Result<(), sql.Error>> = std.sync.Channel.new(1)
+        defer { let _ = std.sync.Channel.into_vec<Result<(), sql.Error>>(move done) }
+        stage_write(pool, done)?
+        let id = begin_in_pool(pool, .Immediate)?
+        let _ = run_in_pool(pool, .In(id), .Exec, "INSERT INTO t VALUES (2)", [])?
+        // Remove the savepoint to force RELEASE to fail with both writes still pending.
+        let _ = run_in_pool(pool, .In(id), .Exec, "RELEASE _gc", [])?
+        assert (try commit_in_pool(pool, id)).is_err()
+        assert row_count(pool)? == 0
+        assert std.sync.Channel.try_recv(done) is .Ok(.Err(_))
+    }
+}
+
+test "rolling back a group member commits only the earlier writes" {
+    provide { std.sys.Host } {
+        let pool = open_memory()?
+        defer close_pool(move pool)
+        let done: std.sync.Channel<Result<(), sql.Error>> = std.sync.Channel.new(1)
+        defer { let _ = std.sync.Channel.into_vec<Result<(), sql.Error>>(move done) }
+        stage_write(pool, done)?
+        let id = begin_in_pool(pool, .Immediate)?
+        let _ = run_in_pool(pool, .In(id), .Exec, "INSERT INTO t VALUES (2)", [])?
+        assert std.sync.Channel.try_recv(done) is .Err(_)
+        rollback_in_pool(pool, id)?
+        assert std.sync.Channel.try_recv(done) is .Ok(.Ok(_))
+        assert row_count(pool)? == 1
+    }
+}
+
+test "a transaction-wide rollback fails every staged commit" {
+    provide { std.sys.Host } {
+        let pool = open_memory()?
+        defer close_pool(move pool)
+        let done: std.sync.Channel<Result<(), sql.Error>> = std.sync.Channel.new(1)
+        defer { let _ = std.sync.Channel.into_vec<Result<(), sql.Error>>(move done) }
+        stage_write(pool, done)?
+        let id = begin_in_pool(pool, .Immediate)?
+        let _ = run_in_pool(pool, .In(id), .Exec, "ROLLBACK", [])?
+        assert (try rollback_in_pool(pool, id)).is_err()
+        assert std.sync.Channel.try_recv(done) is .Ok(.Err(_))
+        assert row_count(pool)? == 0
+        let next = begin_in_pool(pool, .Immediate)?
+        assert (try rollback_in_pool(pool, id)) == .Err(.Transaction)
+        let _ = run_in_pool(pool, .In(next), .Exec, "INSERT INTO t VALUES (3)", [])?
+        commit_in_pool(pool, next)?
+        assert row_count(pool)? == 1
+    }
+}

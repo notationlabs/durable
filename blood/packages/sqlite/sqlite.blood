@@ -71,7 +71,7 @@ priv struct Pool {
     busy_ms: u64
     line: std.sync.Mutex<Line>
     /// Has the connection between the statements of a transaction.
-    in_tx: std.sync.Channel<Conn>
+    in_tx: std.sync.Mutex<Vec<Conn>>
     next_tx: std.sync.Atomic<u64>
 }
 
@@ -141,7 +141,7 @@ priv fn open_pool(path: Option<str>, busy_ms: u64) -> Pool needs { std.sys.Fs, s
         path: path.clone(),
         busy_ms,
         line: std.sync.Mutex.new(Line { idle: move idle, waiting: Vec.new_linear(), next_turn: 0 }),
-        in_tx: std.sync.Channel.new(1),
+        in_tx: std.sync.Mutex.new(Vec.new_linear()),
         next_tx: std.sync.Atomic.new(1u64),
     }
 }
@@ -157,7 +157,7 @@ priv fn close_pool(move pool: Pool) needs { std.sys.Fs } {
             .None => (),
         }
     }
-    for conn in move std.sync.Channel.into_vec<Conn>(move in_tx) { close_conn(move conn) }
+    for conn in move std.sync.Mutex.into_inner(move in_tx) { close_conn(move conn) }
 }
 
 priv fn finish_committers(move committers: Vec<std.sync.Sink<Result<(), sql.Error>>>, res: Result<(), sql.Error>) {
@@ -210,22 +210,6 @@ priv fn open_file(path: str, busy_ms: u64) -> bsqlite.Database needs { std.sys.F
     let _ = db.exec("PRAGMA journal_mode = WAL")?
     let _ = db.exec("PRAGMA synchronous = FULL")?
     move db
-}
-
-/// `ch` has room and is open, because there is one connection and only
-/// `close_pool` closes the channels.
-priv fn put<T: ?Discard + std.Portable>(ch: std.sync.Channel<T>, move item: T) {
-    match move std.sync.Channel.send(ch, move item) {
-        .Ok(_) => (),
-        .Err(refused) => put_again(ch, move refused),
-    }
-}
-
-priv fn put_again<T: ?Discard + std.Portable>(ch: std.sync.Channel<T>, move refused: std.sync.SendError<T>) {
-    match move refused {
-        .Full { item } => put(ch, move item),
-        .Closed { item } => put(ch, move item),
-    }
 }
 
 /// Takes the connection for a statement or a transaction, and opens another if
@@ -365,13 +349,9 @@ priv fn put_idle(pool: Pool, move conn: Conn) needs { std.sys.Fs } {
     give_back(pool, .Some(move conn))
 }
 
-priv linear enum GroupHandoff {
-    Handed
-    Flush(Conn)
-}
-
 priv linear enum CommitHandoff {
     Handed(std.sync.Channel<Result<(), sql.Error>>)
+    Lost
     Flush(Conn)
 }
 
@@ -422,55 +402,7 @@ priv fn try_handoff_commit(pool: Pool, move conn: Conn) -> CommitHandoff {
                                         .Err(_) => (),
                                     }
                                 },
-                                .None => return CommitHandoff.Handed(std.sync.Channel.new(1)),
-                            }
-                        },
-                    }
-                },
-            }
-        }
-    }
-}
-
-/// Hands a connection with an open SQLite write transaction directly to the oldest
-/// queued `BEGIN IMMEDIATE` waiter, if one exists and the batch is below `MAX_GROUP`.
-priv fn handoff_immediate(pool: Pool, move conn: Conn) -> GroupHandoff {
-    let current = move conn
-    if current.committers.len_linear() >= MAX_GROUP {
-        return GroupHandoff.Flush(move current)
-    }
-    pool.line.with { mut line =>
-        loop {
-            let found: Option<u64> = .None
-            for i in 0..line.waiting.len_linear() {
-                if line.waiting.view_linear()[i].kind is .Immediate {
-                    found = .Some(i)
-                    break
-                }
-            }
-            let .Some(idx) = found else {
-                return GroupHandoff.Flush(move current)
-            }
-            match move line.waiting.try_remove(idx) {
-                .None => return GroupHandoff.Flush(move current),
-                .Some(turn) => {
-                    let Turn { hand, .. } = move turn
-                    current.tx = 0
-                    current.in_savepoint = false
-                    match move std.sync.Sink.send(hand, .Some(move current)) {
-                        .Ok(_) => {
-                            std.sync.Sink.release(move hand)
-                            return GroupHandoff.Handed
-                        },
-                        .Err(refused) => {
-                            std.sync.Sink.release(move hand)
-                            let recovered = match move refused {
-                                .Full { item } => move item,
-                                .Closed { item } => move item,
-                            }
-                            match move recovered {
-                                .Some(c) => current = move c,
-                                .None => return GroupHandoff.Handed,
+                                .None => return CommitHandoff.Lost,
                             }
                         },
                     }
@@ -493,19 +425,24 @@ priv fn flush_commit(pool: Pool, move conn: Conn) -> Result<(), sql.Error> needs
     res
 }
 
-/// Takes the connection of transaction `tx`. A transaction is used by one task at
-/// a time, so its connection is there unless the transaction has ended.
+/// A failed commit can be followed by a deferred rollback after another task has
+/// begun a transaction. Check the ID under the lock so that a stale rollback never
+/// takes the new task's connection away, even briefly.
 priv fn take_tx(pool: Pool, tx: u64) -> Conn fails { sql.Error } {
-    match move std.sync.Channel.try_recv(pool.in_tx) {
-        .Ok(conn) => {
-            if conn.tx != tx {
-                put(pool.in_tx, move conn)
-                fail .Transaction
-            }
-            move conn
-        },
-        .Err(_) => fail .Transaction,
+    let found = pool.in_tx.with { mut active =>
+        if active.is_empty_linear() || active.view_linear()[0].tx != tx {
+            return Option<Conn>.None
+        }
+        active.try_pop()
     }
+    match move found {
+        .Some(conn) => move conn,
+        .None => fail .Transaction,
+    }
+}
+
+priv fn put_tx(pool: Pool, move conn: Conn) {
+    pool.in_tx.with { mut active => active.push_linear(move conn) }
 }
 
 priv fn run_in_pool(
@@ -525,7 +462,7 @@ priv fn run_in_pool(
         .In(id) => {
             let conn = take_tx(pool, id)?
             let out = try run_prepared(mut conn.db.items[0], mut conn.ready, mut conn.by_text, mut conn.tick, s, params, kind)
-            put(pool.in_tx, move conn)
+            put_tx(pool, move conn)
             out?
         },
     }
@@ -570,7 +507,7 @@ priv fn begin_in_pool(pool: Pool, mode: sql.TxMode) -> u64 needs { std.sys.Fs, s
     }
     let id = std.sync.Atomic.fetch_add(pool.next_tx, 1, std.sync.Ordering.Relaxed)
     conn.tx = id
-    put(pool.in_tx, move conn)
+    put_tx(pool, move conn)
     id
 }
 
@@ -580,15 +517,14 @@ priv fn commit_in_pool(pool: Pool, tx: u64) needs { std.sys.Fs } fails { sql.Err
         let rel = try run_prepared(mut conn.db.items[0], mut conn.ready, mut conn.by_text, mut conn.tick, "RELEASE _gc", [], .Exec)
         conn.in_savepoint = false
         if rel is .Err(e) {
-            if conn.db.items[0].is_in_transaction() && !conn.db.items[0].is_poisoned() {
-                let _ = flush_commit(pool, move conn)
-            } else {
-                put_idle(pool, move conn)
-            }
+            // RELEASE can fail with this writer's changes still in the transaction.
+            // Committing the group now would persist a write we reported as failed.
+            put_idle(pool, move conn)
             fail e
         }
     }
     match move try_handoff_commit(pool, move conn) {
+        .Lost => fail .Connection,
         .Handed(done) => {
             let res = std.sync.Channel.recv(done) ?? .Err(.Connection)
             let _ = std.sync.Channel.into_vec<Result<(), sql.Error>>(move done)
@@ -608,19 +544,13 @@ priv fn rollback_in_pool(pool: Pool, tx: u64) needs { std.sys.Fs } fails { sql.E
         } else {
             move rolled
         }
-        if released.is_ok() && !conn.committers.is_empty_linear() {
-            if conn.db.items[0].is_in_transaction() && !conn.db.items[0].is_poisoned() {
-                match move handoff_immediate(pool, move conn) {
-                    .Handed => return,
-                    .Flush(c) => {
-                        let _ = flush_commit(pool, move c)
-                        return
-                    },
-                }
-            }
+        if released is .Err(e) {
             put_idle(pool, move conn)
-            return
+            fail e
         }
+        // End the group here. Repeated rollbacks would otherwise let the queue
+        // keep earlier writers waiting indefinitely without reaching MAX_GROUP.
+        return flush_commit(pool, move conn)?
     }
     put_idle(pool, move conn)
 }
