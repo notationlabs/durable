@@ -2,7 +2,7 @@ namespace durable_remote
 
 pub layer Runtime: durable.Executions, durable.Leases, durable.Clock needs { Connection } {
     fn now() -> u64 { Connection.now() }
-    fn generation() -> Option<u64> { .Some(Connection.generation()) }
+    fn wake_count() -> Option<u64> { .Some(Connection.generation()) }
     fn trigger(trigger: durable.Trigger) -> durable.TriggerAck fails { durable.TriggerError, durable.Infrastructure } {
         if trigger.problem() is .Some(message) { fail durable.TriggerError { code: .InvalidExecutionEvent, message } }
         let params = durable.canonical_record(trigger.params) ?? fail durable.TriggerError { code: .InvalidExecutionEvent, message: "invalid params" }
