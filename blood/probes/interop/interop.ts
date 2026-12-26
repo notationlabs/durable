@@ -59,6 +59,8 @@ const router = createWorkflowRouter({
         born: new Date(951_782_400_123),
         tags: new Set(["é", "😀", "\u{ffff}"]),
         limits: new Map([["day", 1e21], ["hour", 5e-7]]),
+        regions: new Map([[[1], "first"], [[1], "second"]]),
+        visits: new Set([new Date(3), new Date(3)]),
         address: { city: 'Zürich "HB"', zip: null },
         nickname: undefined,
         note: "line\n\u{1}",

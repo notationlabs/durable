@@ -92,7 +92,18 @@ test "an outcome has an error, also if TypeScript code threw something else" {
     }
 }
 
-test "a key or a value that is there twice is written once, as JavaScript does" {
+test "distinct JavaScript objects with the same contents keep their own map and set entries" {
+    let pairs = Entries<Vec<u64>, str> { entries: [([1], "first"), ([1], "second")] }
+    assert decode_value<Entries<Vec<u64>, str>>(encode_value(pairs))? == pairs
+    let dates = Values<Date> { values: [Date { ms: 3 }, Date { ms: 3 }] }
+    assert decode_value<Values<Date>>(encode_value(dates))? == dates
+    let ids = Values<BigInt> { values: [BigInt.from_i64(7), BigInt.from_i64(7)] }
+    assert decode_value<Values<BigInt>>(encode_value(ids))?.values.len() == 1
+    let flags = Values<Optional<bool>> { values: [.Undefined, .Null, .Undefined, .Null] }
+    assert decode_value<Values<Optional<bool>>>(encode_value(flags))?.values == [.Undefined, .Null]
+}
+
+test "a primitive key or value that is there twice is written once, as JavaScript does" {
     let entries = Entries<str, u64> { entries: [("a", 1), ("b", 2), ("a", 3)] }
     assert decode_value<Entries<str, u64>>(encode_value(entries))?.entries == [("a", 3), ("b", 2)]
     let values = Values<u64> { values: [3, 1, 3] }
