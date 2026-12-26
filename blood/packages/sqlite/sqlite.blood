@@ -462,7 +462,13 @@ priv fn run_in_pool(
         .In(id) => {
             let conn = take_tx(pool, id)?
             let out = try run_prepared(mut conn.db.items[0], mut conn.ready, mut conn.by_text, mut conn.tick, s, params, kind)
-            put_tx(pool, move conn)
+            // A constraint with ON CONFLICT ROLLBACK can end the whole group.
+            // Retire the ID before a caller that caught the error can write again.
+            if conn.db.items[0].is_in_transaction() && !conn.db.items[0].is_poisoned() {
+                put_tx(pool, move conn)
+            } else {
+                put_idle(pool, move conn)
+            }
             out?
         },
     }

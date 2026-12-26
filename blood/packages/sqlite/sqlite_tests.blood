@@ -306,3 +306,20 @@ test "a transaction-wide rollback fails every staged commit" {
         assert row_count(pool)? == 1
     }
 }
+
+test "a statement after an automatic rollback never runs in autocommit mode" {
+    provide { std.sys.Host } {
+        let pool = open_memory()?
+        defer close_pool(move pool)
+        let done: std.sync.Channel<Result<(), sql.Error>> = std.sync.Channel.new(1)
+        defer { let _ = std.sync.Channel.into_vec<Result<(), sql.Error>>(move done) }
+        stage_write(pool, done)?
+        let id = begin_in_pool(pool, .Immediate)?
+        assert (try run_in_pool(pool, .In(id), .Exec, "INSERT OR ROLLBACK INTO t VALUES (1)", [])).is_err()
+        let later = try run_in_pool(pool, .In(id), .Exec, "INSERT INTO t VALUES (2)", [])
+        assert (try commit_in_pool(pool, id)).is_err()
+        assert std.sync.Channel.try_recv(done) is .Ok(.Err(_))
+        assert row_count(pool)? == 0
+        assert later is .Err(.Transaction)
+    }
+}
