@@ -6,7 +6,7 @@ export class State extends RuntimeObject() {
 
   override async webSocketMessage(socket: WebSocket, message: string | ArrayBuffer) {
     const call = typeof message === "string" && JSON.parse(message);
-    if (call.method === "admit" && !this.#dropped) {
+    if (call.method === "admit" && call.args.includes('"order"') && !this.#dropped) {
       // Close after the object commits the first admission, before its reply
       // reaches the program. A new call ID would return "existing".
       this.#dropped = call.id;

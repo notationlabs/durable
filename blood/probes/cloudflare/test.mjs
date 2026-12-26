@@ -40,16 +40,26 @@ async function connect() {
   });
   try {
     const { host } = await mf.ready;
-    const child = spawn(program, [`ws://${host}/shop`, "secret"], { stdio: "inherit" });
-    const [status] = await once(child, "exit");
-    return status === 0 ? 0 : 1;
+    const { tsImport } = await import("tsx/esm/api");
+    const { handoff } = await tsImport("./handoff.ts", import.meta.url);
+    const url = `ws://${host}/shop`;
+    await handoff(url, async () => {
+      const child = spawn(program, [url, "secret"], { stdio: "inherit", timeout: 30_000 });
+      const [status, signal] = await once(child, "exit");
+      if (status !== 0) {
+        throw new Error(`Native probe exited with ${signal ?? status}`);
+      }
+    });
+    return 0;
   } finally {
     await rm(folder, { recursive: true });
     await mf.dispose();
   }
 }
 
-if (suite === "remote") process.exit(await connect());
+if (suite === "remote") {
+  process.exit(await connect());
+}
 
 build("cloudflare_probe", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o", join(here, "probe.wasm"));
 
@@ -78,5 +88,8 @@ for (const name of ["interop", "state"]) {
   if (!suite || suite === name) failures += await compare(name);
 }
 if (!suite || suite === "dispatched") failures += await run(only);
+if (!suite) {
+  failures += await connect();
+}
 console.log(failures === 0 ? "everything is right" : `${failures} failures`);
 process.exit(failures === 0 ? 0 : 1);

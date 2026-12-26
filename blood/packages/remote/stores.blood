@@ -1,0 +1,92 @@
+namespace durable_remote
+
+priv fn store(key: durable.StoreKey) -> str {
+    "\"definition\":{\"name\":${q(key.name)}},\"id\":${q(key.id)}"
+}
+
+priv fn snapshot(s: durable.StoredState) -> str fails { durable.Infrastructure } {
+    "\"state\":${record(s.state)?},\"instanceId\":${q(s.instance)},\"version\":${s.version}"
+}
+
+priv fn stored(v: std.json.Value) -> durable.StoredState fails { durable.Infrastructure } {
+    durable.StoredState {
+        instance: string(v, "instanceId")?, version: number(v, "version")?,
+        state: value(field(v, "state")?)?,
+    }
+}
+
+pub layer Stores: durable.Stores needs { Connection, std.sys.Random } {
+    fn read(key: durable.StoreKey) -> Option<durable.StoredState> fails { durable.Infrastructure } {
+        let row = ask("stores", "readStore", "{${store(key)}}")?
+        if missing(row) { .None } else { .Some(stored(row)?) }
+    }
+    fn new_instance() -> str fails { durable.Infrastructure } {
+        let id = std.Uuid.v4() catch { _ => fail problem("cannot allocate a store instance ID") }
+        "$id"
+    }
+    fn create(key: durable.StoreKey, first: durable.StoredState) -> durable.StoredState fails { durable.Infrastructure } {
+        stored(ask("stores", "insertStore", "{${store(key)},\"snapshot\":{${snapshot(first)?}}}")?)?
+    }
+    fn write(key: durable.StoreKey, seen: durable.StoredState, change: durable.StoreChange) -> bool fails { durable.Infrastructure } {
+        commit(key, seen, change, "", .None)?
+    }
+    fn ids(name: str) -> Vec<str> fails { durable.Infrastructure } {
+        let ids: Vec<str> = []
+        for item in list(ask("stores", "listStores", "{\"name\":${q(name)}}")?)? {
+            ids.push(item.as_str() ?? fail problem("invalid store ID"))
+        }
+        ids
+    }
+    fn remove(key: durable.StoreKey) fails { durable.Infrastructure } {
+        let _ = ask("stores", "deleteStore", "{${store(key)}}")?
+    }
+}
+
+fn receipt_of(key: durable.StoreKey, id: str, step_key: str) -> Option<str> needs { Connection } fails { durable.Infrastructure } {
+    let row = ask("stores", "getAppliedStoreStep", "{${store(key)},\"stepId\":${identity(id, step_key)}}")?
+    if missing(row) { .None } else { .Some(value(field(row, "result")?)?) }
+}
+
+priv fn committed(v: std.json.Value) -> bool fails { durable.Infrastructure } {
+    match string(v, "status")? {
+        "committed" => true,
+        "already-applied" | "conflict" | "missing" => false,
+        _ => fail problem("invalid store commit result"),
+    }
+}
+
+priv fn commit(key: durable.StoreKey, seen: durable.StoredState, change: durable.StoreChange, step: str, receipt: Option<str>) -> bool needs { Connection } fails { durable.Infrastructure } {
+    let target = "${store(key)}$step"
+    let expected = snapshot(seen)?
+    let result = record(receipt ?? durable.UNDEFINED)?
+    if change is .Replace { state } {
+        let next = record(state)?
+        let paths = if next == seen.state { "[]" } else { "[[]]" }
+        return committed(ask("stores", "commitStoreMutation", "{$target,\"expected\":{$expected,\"created\":${seen.is_missing}},\"nextState\":$next,\"changedPaths\":$paths,\"result\":$result}")?)?
+    }
+    if seen.is_missing {
+        let made = ask("stores", "insertStore", "{$target,\"snapshot\":{$expected}}")?
+        if string(made, "instanceId")? != seen.instance { return false }
+    }
+    if change is .Delete {
+        return committed(ask("stores", "commitStoreDeletion", "{$target,\"expected\":{$expected},\"result\":$result}")?)?
+    }
+    true
+}
+
+fn commit_step(step: durable.StepWrite, workflow_id: str, key: durable.StoreKey, seen: durable.StoredState, change: durable.StoreChange, receipt: Option<str>) -> bool needs { Connection, durable.Heap } fails { durable.LeaseLost, durable.Infrastructure } {
+    let id = step.lease.execution_id
+    let name = step.record.key
+    let owner = ",\"stepId\":${identity(id, name)}"
+    if !commit(key, seen, change, owner, receipt)? { return false }
+    // The receipt makes a redelivery safe between the store and heap writes.
+    // Record the wait's deadline before the store can wake it.
+    let written = durable.Heap.write_step(step.lease, step.record, step.workflow_version)?
+    if written != step.record { fail problem("conflicting store step record") }
+    if change is .Watch {
+        let waiter = "\"workflowId\":${q(workflow_id)},\"executionId\":${q(id)},\"stepKey\":${q(name)}"
+        let target = "\"storeName\":${q(key.name)},\"storeId\":${q(key.id)},\"instanceId\":${q(seen.instance)}"
+        let _ = ask("stores", "registerWaiter", "{$waiter,$target,\"sinceVersion\":${seen.version},\"readPaths\":[[]]}")?
+    }
+    true
+}
