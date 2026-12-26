@@ -937,6 +937,9 @@ async function shareFile(count: number) {
 export async function main(): Promise<number> {
   for (const scene of [...scenes, ...branchScenes(START)]) await compareAll(scene);
   if (binary) await shareFile(100);
+  if (!runs) {
+    throw new Error(`No comparisons matched "${only ?? ""}"`);
+  }
   console.log(`${runs} runs compared, ${failures} different`);
   return failures;
 }

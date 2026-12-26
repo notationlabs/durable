@@ -165,8 +165,12 @@ export async function run(only) {
 
   let failures = 0;
   try {
-    for (const [name, test] of Object.entries(tests)) {
-      if (only && !new RegExp(only).test(name)) continue;
+    const pattern = new RegExp(only ?? "");
+    const selected = Object.entries(tests).filter(([name]) => pattern.test(name));
+    if (!selected.length) {
+      throw new Error(`No dispatcher tests matched "${only}"`);
+    }
+    for (const [name, test] of selected) {
       try {
         await test();
         console.log(`ok ${name}`);

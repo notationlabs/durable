@@ -647,6 +647,9 @@ export async function main(): Promise<number> {
   for (const workflowId of ["shares", "sharesBranches"]) {
     if (binary && (!only || only === workflowId)) await shareFile(workflowId);
   }
+  if (!runs) {
+    throw new Error(`No comparisons matched "${only ?? ""}"`);
+  }
   console.log(`${runs} runs compared, ${failures} different`);
   return failures;
 }

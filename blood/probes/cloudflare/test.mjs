@@ -2,7 +2,8 @@
 // with the sources of the TypeScript packages. From this directory:
 //
 //   npm ci && npm test
-//   npm test interop|state|dispatched [PATTERN OF A NAME]
+//   npm test interop [WORKFLOW ID OR GROUP]
+//   npm test state|dispatched [PATTERN OF A NAME]
 //   npm test remote
 //
 // `interop` and `state` are the comparisons of ../interop with Blood as WebAssembly, on the
@@ -17,6 +18,9 @@ import { bundle, here, start } from "./build.mjs";
 import { run } from "./dispatched.mjs";
 
 const [suite, only] = process.argv.slice(2);
+if (suite && !["interop", "state", "dispatched", "remote"].includes(suite)) {
+  throw new Error(`Unknown suite "${suite}"`);
+}
 
 function build(...args) {
   const { status } = spawnSync("blood", ["build", ...args], { cwd: join(here, "../.."), stdio: "inherit" });
