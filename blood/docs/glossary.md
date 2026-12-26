@@ -22,6 +22,10 @@ A value Durable can save and restore. In Blood, it is a value of [a type with `s
 
 An operation in another system, such as charging a card. With `durable.Step.effect`, Durable [checks whether the operation succeeded](./core/external-effects.md) before retrying it.
 
+## Invoker
+
+Runs a delivery for the dispatcher. A Blood worker can run it in the same process or start [a separate process for the delivery](./reference/worker.md#separate-worker-processes).
+
 ## Runtime
 
 Durable's [storage layer](./authoring/runtimes.md) for executions, step results and stores. In Blood, it is a set of layers, such as `durable_sqlite.File` and `durable.Stored`.
