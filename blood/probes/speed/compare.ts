@@ -43,7 +43,7 @@ const router = createWorkflowRouter({
   }),
   waits: workflow<{ steps: number }>(async function* (step, event) {
     const sum = yield* calls(step, event.params.steps);
-    yield* step.delay("wait", 1);
+    yield* step.delay("wait", 50);
     return sum;
   }),
   stores: workflow<{ changes: number }>(async function* (step, event) {
@@ -57,7 +57,7 @@ const router = createWorkflowRouter({
   effects: workflow<{ run: string; count: number }>(async function* (step, event) {
     for (let n = 0; n < event.params.count; n++) {
       yield* step.effect(`pay-${n}`, {
-        effectId: `pay:${event.params.run}:${n}`,
+        effectId: `pay:${event.params.run}:${event.executionId}:${n}`,
         operation: "pay",
         input: { n },
         retryIn: 60_000,
@@ -106,7 +106,9 @@ async function run(path: string, workflowId: string, params: any, count: number,
   const inner = createWorkflowInvoker({ runner, logger });
   let first = 0;
   let last = 0;
+  let firstMs = 0;
   let lastMs = 0;
+  let deliveries = 0;
   let ended = 0;
   const { promise, resolve, reject } = Promise.withResolvers<void>();
   const invoker = {
@@ -115,19 +117,35 @@ async function run(path: string, workflowId: string, params: any, count: number,
       const start = performance.now();
       first ||= start;
       const outcome = await inner.deliver(event, options);
-      last = performance.now();
-      lastMs = last - start;
-      if (outcome.status === "failed") reject(outcome.error);
-      if (outcome.status !== "suspended" && ++ended === count) resolve();
+      lastMs = performance.now() - start;
+      if (++deliveries === 1) firstMs = lastMs;
       return outcome;
     },
   };
+  const acknowledge = runtime.executions.acknowledge.bind(runtime.executions);
+  runtime.executions.acknowledge = async (request) => {
+    const result = await acknowledge(request);
+    if (result.status === "completed") {
+      last = performance.now();
+      if (++ended === count) resolve();
+    } else if (result.status !== "suspended") {
+      reject(result.status === "failed" ? result.error : new Error(`${workflowId} ended with ${result.status}`));
+    }
+    return result;
+  };
   const dispatcher = new ExecutionDispatcher(runtime, { invoker, logger, concurrency });
   dispatcher.start();
-  await promise;
-  await dispatcher.stop();
-  db.close();
-  return { triggerMs, runMs: last - first, lastMs };
+  try {
+    await promise;
+  } finally {
+    await dispatcher.stop();
+    db.close();
+  }
+  const expected = workflowId === "waits" ? 2 : count;
+  if (ended !== count || deliveries !== expected) {
+    throw new Error(`${workflowId}: expected ${expected} deliveries, got ${deliveries}`);
+  }
+  return { triggerMs, runMs: last - first, firstMs, lastMs };
 }
 
 /** Writes the rows that `fill` writes in `main.blood`. */
@@ -160,7 +178,7 @@ async function measure(path: string, label: string) {
       db.run(`INSERT INTO commits (n, text) VALUES (${i}, 'a step with a short result')`);
       db.run("COMMIT");
     }
-    say(`commit: write one row in a transaction, ${label}`, (performance.now() - began) / 200, "ms");
+    say(`commit: write one row in a transaction, ${label}`, ((performance.now() - began) * 1000) / 200, "µs");
     db.close();
   }
   if (wants("chain")) {
@@ -171,16 +189,22 @@ async function measure(path: string, label: string) {
     const one = await run(path, "chain", { steps: 1 }, 200, 10);
     say(`burst: trigger, ${label}`, 200_000 / one.triggerMs, "triggers/s");
     say(`burst: 1 step, 10 at a time, ${label}`, 200_000 / one.runMs, "executions/s");
+    const four = await run(path, "chain", { steps: 1 }, 100, 4);
+    say(`burst: 1 step, 4 at a time, ${label}`, 100_000 / four.runMs, "executions/s");
     const three = await run(path, "chain", { steps: 3 }, 100, 10);
     say(`burst: 3 steps, 10 at a time, ${label}`, 100_000 / three.runMs, "executions/s");
   }
   if (wants("stores")) {
     const m = await run(path, "stores", { changes: 20 }, 2, 1);
     say(`stores: updates of a store, ${label}`, 40_000 / m.runMs, "updates/s");
+    const many = await run(path, "stores", { changes: 20 }, 20, 10);
+    say(`stores: 10 executions at a time, ${label}`, 400_000 / many.runMs, "updates/s");
   }
   if (wants("effects")) {
     const m = await run(path, "effects", { run: label, count: 20 }, 1, 1);
     say(`effects: effects one after another, ${label}`, 20_000 / m.runMs, "effects/s");
+    const many = await run(path, "effects", { run: label, count: 20 }, 20, 10);
+    say(`effects: 10 executions at a time, ${label}`, 400_000 / many.runMs, "effects/s");
   }
 }
 
@@ -201,15 +225,13 @@ try {
   }
   if (wants("long")) {
     const m = await run(join(dir, "long.db"), "waits", { steps: long }, 1, 1);
-    // On a slow disk the delay is over before the delivery ends, and there is no second one.
-    const replays = m.runMs > m.lastMs;
-    say(`long: ${long} steps`, (long * 1000) / (replays ? m.runMs - m.lastMs : m.runMs), "steps/s");
-    if (replays) say("long: replay them in the second delivery", m.lastMs, "ms");
+    say(`long: ${long} steps`, (long * 1000) / m.firstMs, "steps/s");
+    say("long: replay them in the second delivery", m.lastMs, "ms");
   }
   if (wants("graph")) {
     for (const n of [nodes, nodes * 4]) {
       const m = await run(join(dir, `graph-${n}.db`), "graph", { nodes: n, width: 40 }, 1, 1);
-      say(`graph: ${n} nodes in chains of ${n / 40}`, (n * 1000) / m.runMs, "nodes/s");
+      say(`graph: ${n} nodes in 40 chains`, (n * 1000) / m.runMs, "nodes/s");
       const wide = await run(join(dir, `wide-${n}.db`), "graph", { nodes: n, width: n / 5 }, 1, 1);
       say(`graph: ${n} nodes in chains of 5`, (n * 1000) / wide.runMs, "nodes/s");
     }
