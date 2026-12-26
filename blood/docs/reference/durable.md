@@ -80,7 +80,7 @@ Derive `durable.Store` and `std.Json` on the state. `@durable.Store(name: "...")
 | `when_by`, `when_some_by`, `try_when_some_by` | Bound the wait with `Deadline.After(ms)` or `Deadline.At(epoch_ms)` |
 | `take`, `try_take` | Select and change state together, waiting when nothing matches |
 
-Outside a workflow, use `Stores.store<T>(id)`, `Stores.list<T>()` and `Stores.delete<T>(id)`. See [External Store Access](../core/external-store-access.md).
+Outside a workflow, use `Stores.store<T>(id)`, `Stores.list<T>()` and `Stores.delete<T>(id)`. A handle’s `update_and_get` and `update_from_and_get` return `Updated<T>` with the committed state and both versions. See [External Store Access](../core/external-store-access.md).
 
 ## Children and effects
 
