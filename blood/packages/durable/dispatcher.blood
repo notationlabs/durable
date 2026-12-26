@@ -411,3 +411,16 @@ priv fn release_running(d: Dispatcher) needs { Leases, std.Log } {
         }
     }
 }
+
+/// Whether this dispatcher still renews the lease for a running delivery.
+pub fn Dispatcher.is_active(d: Dispatcher, lease: Lease) -> bool {
+    d.running.with { mut leases => leases.contains(lease) }
+}
+
+/// Stops renewing a crashed worker's lease without releasing it. Expiry counts
+/// towards the delivery limit, so repeated crashes eventually fail the execution.
+pub fn Dispatcher.abandon(d: Dispatcher, lease: Lease, reason: str) needs { std.Log } {
+    if d.running.with({ mut leases => remove_lease(mut leases, lease) }) {
+        std.Log.error("Worker exited during a delivery", [.Str("execution_id", lease.execution_id), .Str("error", reason.clone())])
+    }
+}

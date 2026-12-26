@@ -42,7 +42,7 @@ pub struct Divergence {
 }
 
 /// How a delivery ended.
-@derive(Eq)
+@derive(Eq, std.Json)
 pub enum RunOutcome {
     /// `result` is a value as `encode_value` writes it.
     Completed { result: str }
@@ -80,7 +80,7 @@ pub struct Cancellation {
 
 /// The right to deliver an execution until `expires_at`. A write with an older
 /// token than the latest one is refused.
-@derive(Eq, Hash)
+@derive(Eq, Hash, std.Json)
 pub struct Lease {
     pub execution_id: str
     pub token: u64
@@ -88,6 +88,7 @@ pub struct Lease {
 }
 
 /// What a delivery is made with.
+@derive(std.Json)
 pub struct Delivery {
     pub workflow_id: str
     /// It names the execution too.
