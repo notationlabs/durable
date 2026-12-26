@@ -117,16 +117,11 @@ priv fn checked_map(value: std.json.Value) -> str fails { BadWire } {
 
 /// A JavaScript `Map` or `Set` has each primitive value once. Two objects are never the same.
 priv fn expect_distinct(texts: Vec<str>, what: str) fails { BadWire } {
-    let primitives = texts.filter { t => !is_object_text(t) }
+    let primitives = texts.filter { t => !durable.is_object_record(t) }
     primitives.sort()
     for i in 1..primitives.len() {
         if primitives[i] == primitives[i - 1] { fail BadWire { message: "duplicate $what" } }
     }
-}
-
-priv fn is_object_text(text: str) -> bool {
-    if text.starts_with("[") { return true }
-    text.starts_with("{") && text != durable.UNDEFINED && !text.starts_with("{\"$$type\":\"bigint\"")
 }
 
 /// The members of an error that aren't fields, also if `fields` has them.

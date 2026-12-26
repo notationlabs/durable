@@ -408,8 +408,22 @@ impl std.Json for BigInt {
     fn absent() -> BigInt fails { std.json.Bad } { fail bad_value("a bigint") }
 }
 
-/// The entries of a JavaScript `Map`, in their order. If a key is there twice, the last value
-/// is written. A Blood `Map` is written as a plain object.
+/// Whether decoding a canonical record creates a new JavaScript object.
+/// A bigint and undefined are primitives even though their records use tags.
+pub fn is_object_record(text: str) -> bool {
+    if text.starts_with("[") { return true }
+    text.starts_with("{") && text != UNDEFINED && !text.starts_with("{\"$$type\":\"bigint\"")
+}
+
+/// Maps and sets compare objects by identity. Give each occurrence a key
+/// that cannot be the JSON encoding of a primitive.
+priv fn collection_key(value: std.json.Value, slot: u64) -> str {
+    let text = encode_value(value)
+    if is_object_record(text) { "#$slot" } else { text }
+}
+
+/// The entries of a JavaScript `Map`, in their order. A repeated primitive key
+/// keeps its last value. A Blood `Map` is written as a plain object.
 @derive(Eq)
 pub struct Entries<K, V> {
     pub entries: Vec<(K, V)>
@@ -421,7 +435,8 @@ impl<K: std.Json, V: std.Json> std.Json for Entries<K, V> {
         let merged: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new()
         for (key, value) in x.entries {
             let name = value_of(key)
-            merged.insert(encode_value(name), list_of([name, value_of(value)]))
+            let id = collection_key(name, merged.len())
+            merged.insert(id, list_of([name, value_of(value)]))
         }
         let pairs: Vec<std.json.Value> = []
         merged.for_each { _, pair => pairs.push(pair.clone()) }
@@ -443,8 +458,8 @@ impl<K: std.Json, V: std.Json> std.Json for Entries<K, V> {
     fn absent() -> Entries<K, V> fails { std.json.Bad } { fail bad_value("a map") }
 }
 
-/// The values of a JavaScript `Set`, in their order. Each value is written once. A Blood
-/// `Vec` is written as an array.
+/// The values of a JavaScript `Set`, in their order. Each primitive value is written
+/// once. A Blood `Vec` is written as an array.
 @derive(Eq)
 pub struct Values<T> {
     pub values: Vec<T>
@@ -456,7 +471,7 @@ impl<T: std.Json> std.Json for Values<T> {
         let distinct: Vec<std.json.Value> = []
         for item in x.values {
             let value = value_of(item)
-            if seen.insert(encode_value(value)) { distinct.push(value) }
+            if seen.insert(collection_key(value, distinct.len())) { distinct.push(value) }
         }
         std.Json.to_json(marked("set", "values", list_of(distinct)), mut out, mut at)
     }
