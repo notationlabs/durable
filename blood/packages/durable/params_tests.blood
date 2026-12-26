@@ -85,3 +85,17 @@ test "an upgrade gives the stored params to the new code" {
     assert deploy(.WithNote).starts_with("proved")
     assert deploy(.WithAmount).starts_with("the new code doesn't fit the stored params")
 }
+
+@derive(Workflow)
+fn preference(note: Optional<str>) -> Optional<str> { note.clone() }
+
+test "parameters preserve absent, undefined and null on replay" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    assert preference.params(.Missing) == "{}"
+    assert preference.params(.Undefined) == "{\"note\":$UNDEFINED}"
+    assert preference.params(.Null) == "{\"note\":null}"
+    provide { History.Store(h.share()), Step.Live } {
+        assert preference.deliver(delivery_of("prefs", "{}"))? == .Completed(UNDEFINED)
+    }
+}

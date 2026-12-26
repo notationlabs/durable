@@ -61,6 +61,7 @@ priv fn write_canonical(mut out: str, value: std.json.Value, has_tags: bool) {
             let order: Vec<(str, u64)> = []
             let is_tag = false
             for i in 0..keys.len() {
+                if !has_tags && is_marker(values.get(i), "missing") { continue }
                 is_tag = is_tag || (!has_tags && keys.get(i) == "$$type")
                 order.push((keys.get(i).clone(), i))
             }
@@ -84,6 +85,10 @@ priv fn write_canonical(mut out: str, value: std.json.Value, has_tags: bool) {
 
 /// `$type` sorts before the only other key that a tag has.
 priv fn write_tag(mut out: str, tag: str, key: str, value: std.json.Value) {
+    if tag == "undefined" || tag == "missing" {
+        out.push(UNDEFINED)
+        return
+    }
     if tag == "error" {
         // It is the text of the error already.
         out.push(value.as_str() ?? "null")
@@ -195,8 +200,7 @@ priv fn zeros(count: i64) -> str {
     out
 }
 
-/// The JSON that `std.Json` reads, from the text of a record. `undefined` becomes `null`,
-/// so an `Option` reads both as `.None`, and a `bigint` becomes a number.
+/// Converts a record to the JSON read by the corresponding Blood types.
 pub fn plain(text: str) -> str fails { std.json.Bad } {
     if !text.contains("$$type") {
         return text.clone()
@@ -238,7 +242,7 @@ priv fn write_plain_fields(mut out: str, object: std.json.Value) fails { std.jso
 
 priv fn write_plain_tag(mut out: str, tag: str, value: std.json.Value) fails { std.json.Bad } {
     match tag {
-        "undefined" => out.push("null"),
+        "undefined" => out.push(marked("undefined", "value", .Null).encode()),
         "object" => write_plain_fields(mut out, value.get("value") ?? fail bad_value("a value"))?,
         "bigint" => {
             let digits = (value.get("value") ?? fail bad_value("a value")).as_str() ?? fail bad_value("digits")
@@ -280,6 +284,44 @@ priv fn unmarked(value: std.json.Value, tag: str, key: str) -> std.json.Value fa
         return value.get(key) ?? fail bad_value(key)
     }
     fail bad_value("a $tag")
+}
+
+/// A JavaScript property that can be absent, undefined, null or a value.
+/// Outside an object, a missing value is written as undefined.
+@derive(Eq)
+pub enum Optional<T> {
+    Missing
+    Undefined
+    Null
+    Value(T)
+}
+
+impl<T: std.Json> std.Json for Optional<T> {
+    fn to_json(x: Optional<T>, mut out: [u8], mut at: u64) {
+        match x {
+            .Value(v) => std.Json.to_json(v, mut out, mut at),
+            .Null => std.Json.to_json(std.json.Value.Null, mut out, mut at),
+            .Undefined => std.Json.to_json(marked("undefined", "value", .Null), mut out, mut at),
+            .Missing => std.Json.to_json(marked("missing", "value", .Null), mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Optional<T> fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Optional<T> fails { std.json.Bad } {
+        let start = at
+        let value: std.json.Value = std.Json.from_json_at(bytes, mut at, depth)?
+        if value is .Null { return .Null }
+        if is_marker(value, "undefined") { return .Undefined }
+        if is_marker(value, "missing") { return .Missing }
+        at = start
+        .Value(std.Json.from_json_at(bytes, mut at, depth)?)
+    }
+    fn absent() -> Optional<T> fails { std.json.Bad } { .Missing }
+}
+
+priv fn is_marker(value: std.json.Value, tag: str) -> bool {
+    let .Object { keys, values } = value else { return false }
+    keys.len() == 2 && keys.get(0) == MARK && (values.get(0).as_str() ?? "") == tag
+        && keys.get(1) == "value" && values.get(1) is .Null
 }
 
 /// A JavaScript `Date`, in milliseconds since the epoch.

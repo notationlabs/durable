@@ -37,9 +37,27 @@ test "a key of the app isn't read as a tag" {
     assert decode_value<Map<str, str>>(text)?.lookup("$$type") == .Some("undefined")
 }
 
-test "undefined is read as no value" {
-    assert decode_value<Option<u64>>(UNDEFINED)?.is_none()
-    assert decode_value<Order>("{\"id\":1,\"note\":{\"$$type\":\"undefined\"},\"total\":2}")?.note.is_none()
+@derive(std.Json, Eq)
+priv struct Preference {
+    priv note: Optional<str> = .Missing
+}
+
+test "an omitted property differs from undefined, null and a value" {
+    let cases: Vec<(Optional<str>, str)> = [
+        (.Missing, "{}"),
+        (.Undefined, "{\"note\":{\"$$type\":\"undefined\"}}"),
+        (.Null, "{\"note\":null}"),
+        (.Value("x"), "{\"note\":\"x\"}"),
+    ]
+    for (note, text) in cases {
+        let value = Preference { note: note.clone() }
+        assert encode_value(value) == text
+        assert decode_value<Preference>(text)? == value
+    }
+    let items: Vec<Optional<u64>> = [.Undefined, .Null, .Value(12)]
+    assert decode_value<Vec<Optional<u64>>>(encode_value(items))? == items
+    assert encode_value(Optional<str>.Missing) == UNDEFINED
+    assert (try decode_value<Option<u64>>(UNDEFINED)).is_err()
     assert (try decode_value<u64>("{\"$$type\":\"unknown\"}")).is_err()
 }
 

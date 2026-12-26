@@ -80,7 +80,12 @@ A Blood worker can read the records of a TypeScript worker, and the other way ro
 | `Map` | `durable.Entries<K, V>` | `entries`, the pairs in their order |
 | `Set` | `durable.Values<T>` | `values`, in their order |
 | `bigint` | `durable.BigInt` | `value`, a `std.bigint.BigInt` |
-| `undefined` or `null` | `Option<T>` | Both are `.None` |
+| `T` or `null` | `Option<T>` | `.Some(value)` or `.None` |
+| A property that may be absent, `undefined`, `null` or a value | `durable.Optional<T>` | `.Missing`, `.Undefined`, `.Null` or `.Value(value)` |
+
+When a property may be absent, give the struct field a default such as `pub note: durable.Optional<str> = .Missing`. The encoder leaves that field out. As a workflow parameter, `durable.Optional<T>` reads a missing parameter as `.Missing` automatically. In a list or at the top level, `.Missing` is stored as `undefined`.
+
+Choose the type that matches the TypeScript declaration. A field declared with `Option<T>` writes `.None` as `null` and cannot read an explicit `undefined`. The difference matters when a trigger, child start or effect must match a previous request.
 
 Use `durable.BigInt.from_i64(7)` for a small bigint or `durable.BigInt.parse("18446744073709551616")?` for a decimal string. The `value` field supports arbitrary-precision arithmetic. An ordinary `u64` or `i64` produces a JavaScript number when it fits the safe integer range and a bigint outside it.
 

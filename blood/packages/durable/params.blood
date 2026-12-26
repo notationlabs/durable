@@ -36,11 +36,11 @@ priv fn unfit_param(name: str) -> str {
     "The stored param `$name` doesn't fit the workflow: it is missing, or has another type"
 }
 
-/// A missing param is `.None` if it is an `Option`, as after a deploy that adds it.
+/// A deploy may add optional parameters. Let their types supply the absent values.
 priv fn find_param<T: std.Json>(params: str, name: str, is_option: bool) -> T fails { std.json.Bad } {
     let found = try std.json.Cursor.new(std.bytes.of_str(plain(params)?)).field(name)
     if is_option && found.is_err() {
-        return std.json.decode<T>("null")?
+        return std.Json.absent()?
     }
     found?.decode<T>()?
 }

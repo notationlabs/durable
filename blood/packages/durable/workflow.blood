@@ -526,4 +526,5 @@ priv fn is_option(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
     let .Named { def, .. } = std.meta.ty_node(s, ty) else { return false }
     let info = std.meta.def_info(s, def)
     info.path == "std.Option" || info.generic_path == "std.Option"
+        || info.path == "durable.Optional" || info.generic_path == "durable.Optional"
 }
