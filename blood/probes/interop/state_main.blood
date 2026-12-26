@@ -65,11 +65,11 @@ fn run(args: Vec<str>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.s
                 let filter = durable.ClaimFilter { execution_ids: .Some([args[4].clone()]) }
                 let claimed = durable.Leases.claim_due(.{ filter })?
                 match args[0] {
-                    "deliver" => deliver(args[2], args[5] == "true", claimed)?,
+                    "deliver" => deliver(args[2], claimed, if args[5] == "true" { .Whole } else { .OneStep })?,
                     "late" => {
                         let force = args[5] == "true"
                         let _ = durable.Executions.cancel(args[4], .{ reason: .Some("stop"), force })?
-                        deliver(args[2], false, claimed, force)?
+                        deliver(args[2], claimed, if force { .Revoked } else { .OneStep })?
                     },
                     "start" => {
                         let child = durable.ChildRequest { workflow_id: args[6].clone(), params: work.params(args[7]) }
@@ -127,10 +127,16 @@ fn refusal(trigger: durable.Trigger) -> str needs { durable.Executions } fails {
     "accepted"
 }
 
-fn deliver(calls: str, is_whole: bool, claimed: durable.Claimed, revoked: bool = false) needs { std.tasks.Tasks, durable_db.Connection, durable.Clock, durable.Leases, durable.Heap, durable.EffectSteps, durable.Children, std.sys.Fs, std.sys.Random } fails { durable.Infrastructure } {
+priv enum DeliveryMode {
+    Whole
+    OneStep
+    Revoked
+}
+
+priv fn deliver(calls: str, claimed: durable.Claimed, mode: DeliveryMode) needs { std.tasks.Tasks, durable_db.Connection, durable.Clock, durable.Leases, durable.Heap, durable.EffectSteps, durable.Children, std.sys.Fs, std.sys.Random } fails { durable.Infrastructure } {
     provide {
         interop.World.File(calls),
-        StopsIf(!is_whole),
+        StopsIf(!(mode is .Whole)),
         durable.StoreSteps.Stored,
         durable.Step.Live,
         durable.Step.HandsOver,
@@ -166,11 +172,11 @@ fn deliver(calls: str, is_whole: bool, claimed: durable.Claimed, revoked: bool =
         for delivery in claimed.deliveries {
             try {
                 let outcome = durable.Router.deliver(delivery)?
-                if revoked { fail durable.Infrastructure { message: "a revoked delivery returned an outcome" } }
+                if mode is .Revoked { fail durable.Infrastructure { message: "a revoked delivery returned an outcome" } }
                 durable.Leases.acknowledge(delivery.lease, outcome)?
             } catch {
                 durable.LeaseLost {} => {
-                    if revoked { return }
+                    if mode is .Revoked { return }
                     fail durable.Infrastructure { message: "the lease was lost" }
                 },
                 durable.Infrastructure { message } => fail durable.Infrastructure { message },
