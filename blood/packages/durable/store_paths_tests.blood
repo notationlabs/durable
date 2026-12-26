@@ -22,3 +22,16 @@ test "tags stay opaque except for an escaped application object" {
     let b = "{\"$$type\":\"object\",\"value\":{\"$$type\":\"sale\",\"n\":2}}"
     assert changed_store_paths(a, b)? == "[[\"n\"]]"
 }
+
+test "store paths keep large decimal property names distinct and recognize old rounded waiters" {
+    let a = "{\"9007199254740992\":0,\"9007199254740993\":0}"
+    let b = "{\"9007199254740992\":0,\"9007199254740993\":1}"
+    let exact = "[[\"9007199254740993\"]]"
+    assert changed_store_paths(a, b)? == exact
+    assert has_changed(exact, a, b)
+    assert !has_changed("[[\"9007199254740992\"]]", a, b)
+    assert has_changed("[[9007199254740992]]", a, b)
+    assert !has_changed("[[9007199254740992]]", a, a)
+    assert changed_store_paths("{}", "{\"9007199254740991\":1}")? == "[[9007199254740991]]"
+    assert changed_store_paths("{}", "{\"18446744073709551616\":1}")? == "[[\"18446744073709551616\"]]"
+}
