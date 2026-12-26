@@ -450,3 +450,13 @@ test "opening an existing schema restores missing waiter indexes" {
         assert sql"SELECT count(*) FROM sqlite_schema WHERE name = 'idx_store_waiters_step'".scalar<u64>()? == 1
     }
 }
+
+test "a similarly named column cannot hide a missing migration" {
+    provide { durable_sqlite.Memory, durable_db.Over } {
+        sql.exec_script(TABLES)?
+        sql.exec_script("ALTER TABLE step_responses ADD COLUMN previous_step_kind TEXT; ALTER TABLE executions ADD COLUMN WORKFLOW_VERSION INTEGER")?
+        let _ = prepare_tables()?
+        let _ = sql"INSERT INTO step_responses (execution_id,step_key,step_attempt,step_done,step_response,step_kind) VALUES ('old','key',0,1,'value','run')".exec()?
+        assert sql"SELECT step_kind FROM step_responses".scalar<str>()? == "run"
+    }
+}
