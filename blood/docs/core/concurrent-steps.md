@@ -168,7 +168,7 @@ To share data between branches safely, use one of these patterns:
 - **Return values from branches** – Return the value from the branch and read it from the combinator's result, which Durable rebuilds from recorded steps.
 - **Order the branches** – If one branch must wait for another branch's result, use a [step graph](./step-graphs.md) with an edge between them, or run the two steps one after the other.
 
-After a race, read only what the winner returned. A replay does not run the losing branches again, so a variable that they changed has its old value.
+A replay enters the losing branches up to the steps where they stopped. It restores assignments made from earlier results. Use the winner’s return value to decide what to do next. The order in which branches change a shared variable can vary.
 
 ## All
 

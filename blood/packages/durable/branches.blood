@@ -238,7 +238,8 @@ pub struct Winner<R> {
 /// A branch that fails doesn't end the race. If all of them fail, the step raises
 /// [[durable.AllBranchesFailed]].
 ///
-/// Use nothing that the losing branch changed. A replay doesn't enter it.
+/// A losing branch replays up to the step where it stopped. Use the winner's result
+/// to decide what to do next.
 pub fn Step.race2<A, B>(
     key: str,
     a: () -> A from {} fails E,
@@ -537,6 +538,15 @@ priv fn run_all(request: Request, run: u64 -> () fails E) needs { Step } fails {
     Step.close_branches(false)?
 }
 
+priv struct LostRace {}
+
+/// Replay a stopped branch for the values it assigned. Its failure cannot
+/// replace the winner. As for cancellation, the first failure takes precedence.
+priv fn replay_losers(order: Vec<u64>, run: u64 -> () fails E) needs { Step } fails { E, LostRace } {
+    defer run_range(order, 0, order.len(), run)?
+    fail LostRace {}
+}
+
 priv fn run_race(key: str, count: u64, run: u64 -> () fails E) needs { Step } fails { E, AllBranchesFailed, WorkflowCancelled, Stopped } {
     let entry = Step.open_branches(Request { key: key.clone(), combinator: .Race, after: [[] for _ in 0..count] })?
     {
@@ -549,7 +559,18 @@ priv fn run_race(key: str, count: u64, run: u64 -> () fails E) needs { Step } fa
             defer run_range(entry.order, 0, entry.order.len(), run)?
             fail why.clone()
         }
-        run_range(entry.order, 0, entry.order.len(), run)?
+        if entry.winner is .Some(winner) {
+            // A losing branch can have failed or stopped at a held step. Only
+            // the winner supplies the value, so run it last.
+            let others = entry.order.filter { i => i != winner }
+            replay_losers(others, run) catch {
+                LostRace {} => (),
+                _ => ?,
+            }
+            if winner < count { run_range([winner], 0, 1, run)? }
+        } else {
+            run_range(entry.order, 0, entry.order.len(), run)?
+        }
     }
     Step.close_branches(false)?
 }

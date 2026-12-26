@@ -617,9 +617,7 @@ export async function main(): Promise<number> {
   }
   if (!only || only === "dies") {
     for (const n of [0, 3, 8]) await compareAll(`placeOrder, whose worker dies in delivery ${n}`, "placeOrder", { dies: n });
-    // Without delivery 3 of `rejects`. The delay `slow-1` is over then, and TypeScript still starts
-    // `slow-2` before it decides the race, but Blood doesn't.
-    for (const [workflowId, at] of [["checks", [0, 3, 6]], ["rejects", [0, 1, 6]]] as const) {
+    for (const [workflowId, at] of [["checks", [0, 3, 6]], ["rejects", [0, 1, 3, 6]]] as const) {
       for (const n of at) await compareAll(`${workflowId}, whose worker dies in delivery ${n}`, workflowId, { dies: n });
     }
   }

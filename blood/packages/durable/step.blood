@@ -451,6 +451,7 @@ fn Replay.want(mut r: Replay, now: u64, step: OpenStep) fails { Stopped } {
             path: r.path(),
             passed: r.run.frames[top].trail.passed,
             checks_wait: looks || early_effect,
+            replayed_delay: r.run.frames[top].trail.replayed_delay,
         })
     }
     r.run.frames[top].looks = looks

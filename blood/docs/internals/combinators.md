@@ -25,6 +25,6 @@ The runner reserves a downstream node before it enters it. A node already claime
 | Race | A branch returned, or all failed |
 | Graph | All required nodes returned, or a node failed |
 
-A graph uses the same stored kind as an all operation. A decision records the verdict and, where needed, a branch index. Replay reconstructs each value from its own step records. A decision and the removal of abandoned waits commit together.
+A graph uses the same stored kind as an all operation. A decision records the verdict and, where needed, a branch index. Replay reconstructs each value from its own step records. A race also replays the losing branches up to the steps held by the decision. A recorded failure in one of those branches cannot replace the winner. A decision and the removal of abandoned waits commit together.
 
 A losing branch may already have started an external call. Its result can still be recorded. Abandonment prevents further work in that branch. It cannot undo a call to another system. See [Concurrent Steps](../core/concurrent-steps.md).

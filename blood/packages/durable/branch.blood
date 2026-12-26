@@ -149,6 +149,8 @@ struct Trail {
     priv latest: u64 = 0
     /// Whether the last step was a delay that ended in this delivery.
     priv after_delay: bool = false
+    /// Whether the last step replayed an already elapsed delay.
+    priv replayed_delay: bool = false
     /// The latest failure that a step raised.
     priv error: Option<str> = .None
     priv is_cancelled: bool = false
@@ -294,7 +296,7 @@ fn Group.final_order(g: Group) -> Vec<u64> {
         return []
     }
     if g.combinator is .Race {
-        return [index]
+        return [i for i in 0..g.branches.len()]
     }
     let order = g.with_needs(index)
     let first: Set<u64> = Set.new()
@@ -432,6 +434,8 @@ pub struct Call {
     pub passed: u64
     /// This call checks an existing wait before the branch can do more work.
     pub checks_wait: bool = false
+    /// Replaying a passed delay reaches the next step before replaying a callback.
+    pub replayed_delay: bool = false
     /// Whether the call has got past the point where a decision could still stop it. Only the
     /// checker sets it.
     pub has_begun: bool = false
@@ -532,6 +536,8 @@ fn Replay.path(r: Replay) -> Vec<Place> {
 /// How a run has to enter the branches of a step.
 pub struct Entry {
     pub order: Vec<u64>
+    /// The recorded winner. Other branches replay only the keys they reached.
+    pub winner: Option<u64> = .None
     /// What the step raises, whatever the branches do.
     pub raises: Raises = .Nothing
     /// For a graph that is built, whether the run enters each node that is known.
@@ -634,6 +640,7 @@ fn Replay.passed(mut r: Replay, key: str, response: Response) {
     let has_just_passed = latest > 0 && response is .Delay { .. }
     r.run.frames[top].at = .None
     r.run.frames[top].trail.passed += 1
+    r.run.frames[top].trail.replayed_delay = latest == 0 && response is .Delay { passed: true, .. }
     r.run.frames[top].trail.latest = std.num.max(r.run.frames[top].trail.latest, latest)
     if has_just_passed {
         r.run.frames[top].trail.after_delay = true
@@ -720,6 +727,7 @@ fn Replay.enter_group(mut r: Replay, now: u64, group: u64) -> Entry fails { Stop
         if verdict is .Some(v) && (!is_raised || r.groups[group].is_complete) {
             opened.mode = .Ended
             entry.order = r.groups[group].final_order()
+            if v is .Won(index) { entry.winner = .Some(index) }
             entry.raises = r.raises(group, v)
             opened.raises = !(entry.raises is .Nothing)
             r.consume_keys(group)
@@ -750,11 +758,8 @@ fn Replay.consume_keys(mut r: Replay, group: u64) {
     if r.run.call.is_some() || r.groups[group].decided_on().is_none() {
         return
     }
-    let is_race = r.groups[group].combinator is .Race
-    for key in r.groups[group].keys.items() {
-        let _ = r.unconsumed.remove(key)
-        if is_race { let _ = r.run.requested.insert(key.clone()) }
-    }
+    if r.groups[group].combinator is .Race { return }
+    for key in r.groups[group].keys.items() { let _ = r.unconsumed.remove(key) }
 }
 
 fn Replay.raises(r: Replay, group: u64, verdict: Verdict) -> Raises {
@@ -935,7 +940,11 @@ fn Replay.close(mut r: Replay, now: u64, opened: Opened, has_raised: bool) -> Cl
     let reached: Option<Verdict> = if r.chosen.lookup(key) is .Some(v) { .Some(v) } else { r.groups[group].verdict() }
     // A failure doesn't wait for a branch that looks again, because it can't be undone.
     let is_replaying = !(reached is .Some(.Rejected { .. })) && r.groups[group].branches.any({ b => b.looks && b.status is .Waits(.Call) })
-    if !(waits is .Some(.Parked)) && !is_replaying && reached is .Some(verdict) {
+    // A new delay in another branch starts while TypeScript is recording
+    // that the winning delay elapsed. Give it its turn before deciding.
+    let starts_delay = reached is .Some(.Won(i)) && r.groups[group].branches[i].end.after_delay
+        && r.wanted.any({ c => c.kind == "delay" && c.path[c.path.len() - 1].key == key })
+    if !(waits is .Some(.Parked)) && !is_replaying && !starts_delay && reached is .Some(verdict) {
         // Nothing may start to wait for something after the decision removed the waiters.
         if r.flying.any({ c => c.is_in(key) && !c.is_local() }) {
             // What these calls return comes too late.
@@ -1043,7 +1052,9 @@ fn Replay.close_raising(mut r: Replay, now: u64, group: u64, verdict: Verdict) -
 }
 
 fn Call.is_before(c: Call, other: Call) -> bool {
-    c.passed < other.passed || (c.passed == other.passed && c.path.len() < other.path.len())
+    if c.passed != other.passed { return c.passed < other.passed }
+    if c.path.len() != other.path.len() { return c.path.len() < other.path.len() }
+    c.replayed_delay && !other.replayed_delay
 }
 
 /// Adds a call in the order in which they are made.

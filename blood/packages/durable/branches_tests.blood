@@ -425,3 +425,32 @@ test "a handover at the start of every delivery still reaches both waits" {
         assert both_messages.deliver(next(h, 60, params))? is .Completed(_)
     }
 }
+
+@derive(Workflow)
+priv fn replay_loser(_p: ()) -> str needs { Step, Lab, Branches } fails { LabFailure, AllBranchesFailed, WorkflowCancelled, Stopped } {
+    let seen = "unset"
+    let result = Step.race3(
+        "race",
+        { => Step.delay("soon", 10)? },
+        { =>
+            seen = task("read")?
+            Step.delay("later", 100)?
+            let _ = task("never")?
+        },
+        { => task("bad-branch")? },
+    )?
+    if result is .First(_) { seen } else { "wrong winner" }
+}
+
+test "a recorded race restores the losing branch up to its held step" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, History.Store(h.share()), Step.Live, Branches.Live, Lab.Fake(1) } {
+        let input = replay_loser.params(())
+        assert text(replay_loser.deliver(next(h, 0, input))?) == "until 10"
+        for now in [10u64, 110] {
+            assert text(replay_loser.deliver(next(h, now, input))?) == "completed \"READ\""
+            assert Lab.calls() == "bad-branch read"
+        }
+    }
+}
