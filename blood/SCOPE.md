@@ -65,7 +65,7 @@ pub struct Unavailable {
 }
 ```
 
-A payment that must not happen twice is an effect. Its step has an ID for the payment, and two closures. One looks the payment up, and the other makes it:
+In [the charge example](examples/charge/charge.blood), the payment provider accepts a unique ID for the payment and can look it up by that ID. Its `Payments` service takes the ID on both calls. The workflow passes the same ID on every attempt.
 
 ```blood
 let request = durable.EffectRequest {
@@ -78,7 +78,7 @@ let request = durable.EffectRequest {
 let charge = durable.Step.try_effect("charge", request, Declined.raise, { id => Payments.find_charge(id) }, { id => Payments.charge(id, order, pence) })?
 ```
 
-After a crash, Durable calls `find_charge`. It calls `charge` again only if the answer is `durable.Found.NotFound`. The whole workflow is in [`examples/charge`](examples/charge/charge.blood).
+If the first attempt may have succeeded, Durable calls `find_charge` before trying again. It repeats `charge` only after `durable.Found.NotFound`. The provider must deduplicate calls by ID even if an earlier attempt is still in flight.
 
 ### Workflows
 
@@ -244,7 +244,7 @@ The following components implement that model.
 |---|---|
 | Heap | `Heap`, a service over SQLite in a file or in memory, with the tables and records of TypeScript |
 | Leases and fencing tokens | with the same protocol |
-| Dispatcher | `durable.work` runs it on several threads, and hands its executions over after `SIGTERM` |
+| Dispatcher | `durable.work` runs it on several threads. With `durable_host.with_signals`, it hands executions over after `SIGTERM` |
 | `step.delay`, `when`, `take` | `Step.delay`, and the operations of a store |
 | `step.all`, `step.race`, `step.dag` | in `branches.blood` |
 | `step.effect` | `Step.effect`, in `effect.blood` |
