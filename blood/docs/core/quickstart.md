@@ -2,7 +2,7 @@
 
 In this guide, you run a workflow that sends an email, waits three seconds, and then sends another email.
 
-You need Blood 0.0.22, and Clang 16 or newer.
+You need Blood 0.0.23, and Clang 16 or newer.
 
 ## Install
 

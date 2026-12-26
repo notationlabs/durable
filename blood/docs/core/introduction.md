@@ -12,7 +12,7 @@ Notation Durable for Blood is a workflow and state library that runs locally or 
 
 - Status: Not published yet
 - Licence: MIT
-- Needs: Blood 0.0.22, which is itself pre-alpha
+- Needs: Blood 0.0.23, which is itself pre-alpha
 
 ::
 
