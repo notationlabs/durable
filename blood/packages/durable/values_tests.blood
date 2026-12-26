@@ -120,5 +120,26 @@ test "a JavaScript bigint keeps every digit in a nested value and on replay" {
 
 test "a stored application key is never interpreted as an internal marker" {
     let text = "{\"\\u0000durable\":\"error\",\"text\":\"not a tag\"}"
-    assert canonical_record(text) == .Some(text)
+    assert canonical_record(text) == .Some(text.clone())
+    assert canonical(text) == .Some(text.clone())
+    assert encode_value(std.json.Value.parse(text)?) == text
+    let missing = "{\"x\":{\"\\u0000durable\":\"missing\",\"value\":null}}"
+    assert canonical(missing) == .Some(missing.clone()) && canonical_record(missing) == .Some(missing)
+    let hidden = "{\"\\u0000durable\":\"error\",\"text\":\"42\"}"
+    assert canonical(hidden) == .Some(hidden.clone()) && canonical_record(hidden) == .Some(hidden)
+}
+
+test "a string in a map cannot add a sibling to the enclosing object" {
+    let map = std.json.object()
+    map.push(MARK, .Str("error"))
+    map.push("text", .Str("1,\"extra\":true"))
+    let object = std.json.object()
+    object.push("payload", std.json.ObjectBuilder.finish(move map))
+    let value = std.json.ObjectBuilder.finish(move object)
+    let encoded = encode_value(value)
+    assert encoded == value.encode()
+    assert std.json.Value.parse(encoded)?.get_view("extra").is_none()
+    let error = Thrown.new("BadInput", "bad value")
+    assert encode_value(error) == error.encode()
+    assert encode_value(Thrown.decode("42")?) == "42"
 }

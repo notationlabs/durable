@@ -99,7 +99,7 @@ priv fn stored_text(json: str) -> str {
     if json == "true" || json == "false" || json == "null" || json == "[]" || json == "{}" || is_safe_plain_int(json) || json.starts_with("\"") {
         return json.clone()
     }
-    let text = canonical(json) ?? return invalid_text(TOO_DEEP)
+    let text = canonical_with(json, .Typed) ?? return invalid_text(TOO_DEEP)
     if !text.starts_with("{") && !text.starts_with("[") {
         return text
     }
@@ -113,7 +113,7 @@ priv fn invalid(path: str, problem: str) -> std.json.Value {
     marked("invalid", "value", list_of([.Str(path.clone()), .Str(problem.clone())]))
 }
 
-priv fn invalid_text(problem: str) -> str { canonical(std.json.encode(invalid("", problem))) ?? UNDEFINED }
+priv fn invalid_text(problem: str) -> str { canonical_with(std.json.encode(invalid("", problem)), .Typed) ?? UNDEFINED }
 
 /// Why no record can have the value that [[durable.encode_value]] wrote, such as `the value at
 /// "rates[2]" is not a finite number`. `.None` if there is nothing wrong.

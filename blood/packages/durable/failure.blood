@@ -86,7 +86,7 @@ pub fn Thrown.encode(t: Thrown) -> str {
         return text.clone()
     }
     let code = if t.code is .Some(code) { "\"code\":${std.json.encode(code)}," } else { "" }
-    let fields = canonical(t.fields) ?? "{}"
+    let fields = canonical_with(t.fields, .Typed) ?? "{}"
     let shown = if fields == "{}" { "" } else { "\"fields\":$fields," }
     "{\"$$type\":\"error\",$code$shown\"message\":${std.json.encode(t.message)},\"name\":${std.json.encode(t.name)}}"
 }
