@@ -7,14 +7,6 @@ import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 export const here = dirname(fileURLToPath(import.meta.url));
 const packages = join(here, "../../../packages");
 
-const aliases = {
-  "@notation/durable": join(packages, "sdk/src/index.ts"),
-  "@notation/durable/client": join(packages, "sdk/src/client.ts"),
-  "@notation/durable/runtime": join(packages, "core/src/index.ts"),
-  "@notation/durable/cloudflare": join(packages, "cloudflare/src/index.ts"),
-  "@notation/durable-blood-cloudflare": join(here, "../../packages/cloudflare/worker/index.ts"),
-};
-
 /** Files that are different in a Worker. */
 const replacements = {
   [join(here, "../interop/side")]: join(here, "side.ts"),
@@ -24,7 +16,6 @@ const replacements = {
 const resolver = {
   name: "durable",
   setup(build) {
-    build.onResolve({ filter: /^@notation\/durable/ }, ({ path }) => ({ path: aliases[path] }));
     build.onResolve({ filter: /^\.\.?\// }, ({ path, resolveDir }) => {
       const replacement = replacements[join(resolveDir, path)];
       return replacement && { path: replacement };
@@ -37,6 +28,7 @@ const resolver = {
 export async function bundle(entry, wasm) {
   const { outputFiles } = await build({
     entryPoints: [join(here, entry)],
+    tsconfig: join(here, "../tsconfig.json"),
     bundle: true,
     write: false,
     format: "esm",

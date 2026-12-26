@@ -57,7 +57,7 @@ The recovery suite needs concurrent writers. It uses four processes with two wri
 | `core` | Compiler, lint, tests, documentation excerpts, rejected programs and quickstart output |
 | `package` | Install the **committed** revision from local Git outside the workspace, run the quickstart, build the remote worker and check all eight packages |
 | `interop` | Native workflows and state on the same SQLite file as TypeScript, then both HTTP clients against the other server |
-| `cloudflare` | WebAssembly, all four dispatch destinations, native handoff through the runtime object, signup type check and Wasm build |
+| `cloudflare` | Type checks for the probes and signup Worker, WebAssembly, all four dispatch destinations, native handoff through the runtime object and signup build |
 | `recovery` | Concurrent SQLite writes, process death, graceful shutdown and child process isolation. The scripts signal only their own test processes |
 
 Run [benchmarks](docs/internals/benchmarks.md) separately on an idle machine. The [design](PLAN.md) explains what a storage adapter and the replay engine must preserve. For a new runtime, start with the [storage contracts](docs/authoring/runtimes.md) and [conformance suites](docs/reference/conformance.md).
