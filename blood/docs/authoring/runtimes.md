@@ -65,4 +65,4 @@ Registering a waiter has the same rule. Read the store, the effect or the target
 
 ## Verifying a runtime
 
-The conformance suites for Blood are not available yet. See [Conformance](./conformance.md).
+Run the [conformance suites](./conformance.md) against fresh storage and against storage reopened after a simulated restart.

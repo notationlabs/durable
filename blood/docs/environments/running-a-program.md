@@ -85,14 +85,16 @@ You can start the program several times with the same file. You can also separat
 
 ## Traps
 
-A trap, such as an index outside a list, ends the whole program with every delivery that runs in it. Workflows do not run in processes of their own, so the other deliveries end too. Durable delivers all of these executions again later.
+By default the worker runs deliveries on threads. A trap, such as an index outside a list, ends the program. Another worker can recover all interrupted executions after their leases expire.
+
+For isolation, provide [`durable_host.Processes`](../reference/worker.md#separate-worker-processes) as the parent router. A child process runs each delivery. A trap then ends only that delivery. The program in `blood/examples/isolated` demonstrates both sides of the protocol.
 
 A workflow that always traps can therefore end the program again after each restart. Set `max_expired_deliveries`, so that such an execution fails with `DeliveryLimitError`:
 
 - Every delivery that a restart interrupts counts too, so do not choose a low limit.
 - A finished step sets the count back to zero.
 
-An operation that never returns keeps its thread for ever. Durable cannot stop it, so set a timeout in the layer that makes the call.
+Set a timeout in the layer making an external call. A thread stays busy until that call returns. For an isolated worker you can also set `ProcessOptions.timeout_ms` to end a child that runs too long.
 
 ## Graceful shutdown
 

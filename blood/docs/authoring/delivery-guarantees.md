@@ -12,6 +12,10 @@ When an execution is due, the dispatcher of the worker claims it through the ser
 
 ```blood [executions.blood]
 pub shareable service Leases {
+    /// A change asks an idle dispatcher to check for work before its next poll.
+    /// Polling still finds due timers and work whose notification was missed.
+    fn wake_count() -> Option<u64> { .None }
+
     /// Leases executions that are due. An execution never has two live leases, however
     /// many processes share the storage.
     fn claim_due(request: ClaimRequest) -> Claimed fails { Infrastructure }
