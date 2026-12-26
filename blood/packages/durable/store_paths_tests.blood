@@ -1,0 +1,24 @@
+namespace durable
+
+test "a replacement reports changed paths down to individual array and object fields" {
+    let before = "{\"a\":{\"0\":0,\"01\":0,\"x\":true},\"b\":[1,2],\"c\":true}"
+    let after = "{\"a\":{\"0\":1,\"01\":1,\"x\":true},\"b\":[1,3,4],\"d\":false}"
+    assert changed_store_paths(before, after)? == "[[\"a\",0],[\"a\",\"01\"],[\"b\",1],[\"b\",2],[\"b\",\"length\"],[\"c\"],[\"d\"]]"
+    assert changed_store_paths(after, before)? == "[[\"a\",0],[\"a\",\"01\"],[\"b\",1],[\"b\",2],[\"b\",\"length\"],[\"d\"],[\"c\"]]"
+    assert changed_store_paths(before, before)? == "[]"
+    assert changed_store_paths("null", before)? == "[[]]"
+    assert changed_store_paths("{\"x\":1,\"y\":true}", "{\"y\":true,\"x\":1}")? == "[]"
+    assert changed_store_paths("{}", "{\"a\\\"b\":null}")? == "[[\"a\\\"b\"]]"
+    assert changed_store_paths("{}", "{\"x\":$UNDEFINED}")? == "[[\"x\"]]"
+}
+
+test "tags stay opaque except for an escaped application object" {
+    for tag in ["map", "set", "date", "bigint", "error"] {
+        let a = "{\"when\":{\"$$type\":\"$tag\",\"value\":\"a\"}}"
+        let b = "{\"when\":{\"$$type\":\"$tag\",\"value\":\"b\"}}"
+        assert changed_store_paths(a, b)? == "[[\"when\"]]"
+    }
+    let a = "{\"$$type\":\"object\",\"value\":{\"$$type\":\"sale\",\"n\":1}}"
+    let b = "{\"$$type\":\"object\",\"value\":{\"$$type\":\"sale\",\"n\":2}}"
+    assert changed_store_paths(a, b)? == "[[\"n\"]]"
+}

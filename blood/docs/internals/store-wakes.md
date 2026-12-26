@@ -13,7 +13,7 @@ A deadline adds a timer to the wait. A timeout checks the snapshot again before 
 
 ## Paths
 
-A Blood selector receives an ordinary value and watches the full state. Its stored path list is `[[]]`. TypeScript selectors can record specific field and array paths. SQLite compares the old and new values along those paths. A change outside them can leave a TypeScript reader asleep. If a path cannot be interpreted, the reader must check again.
+A Blood selector receives an ordinary value and watches the full state. Its stored path list is `[[]]`. TypeScript selectors can record specific field and array paths. SQLite compares the old and new values along those paths. The native remote client sends the paths changed by its replacement, including array indices and changes to the length. A date, map or set is one value for this comparison. A change outside them can leave a TypeScript reader asleep. If a path cannot be interpreted, the reader must check again.
 
 A wake requests another delivery. The workflow evaluates the predicate again. The waiter remains until the step completes or its branch is abandoned. Deleting an instance wakes every reader and removes the old registrations in the same transaction.
 

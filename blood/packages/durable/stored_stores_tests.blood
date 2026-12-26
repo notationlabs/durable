@@ -385,3 +385,13 @@ test "a waiter of TypeScript wakes only if what it read is different" {
     }
     for paths in ["[]", "[[\"x\"]]", "[[\"inbox\",0]]", "[[\"s\",\"a\"]]", "[[\"inbox\",5]]"] { assert !has_changed(paths, before, after) }
 }
+
+test "a typed application key and a numeric property wake only the paths that changed" {
+    let a = "{\"$$type\":\"object\",\"value\":{\"$$type\":\"a\",\"1\":1,\"2\":2}}"
+    let b = "{\"$$type\":\"object\",\"value\":{\"$$type\":\"a\",\"1\":0,\"2\":2}}"
+    assert has_changed("[[1]]", a, b)
+    assert !has_changed("[[2]]", a, b)
+    assert !has_changed("[[\"$$type\"]]", a, b)
+    assert !has_changed("[[\"length\"]]", "[1]", "[2]")
+    assert has_changed("[[\"length\"]]", "[1]", "[1,2]")
+}

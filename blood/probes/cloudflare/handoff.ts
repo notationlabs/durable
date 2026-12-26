@@ -3,7 +3,7 @@ import { connectRemoteRuntime, type RemoteStoreRuntime } from "../../../packages
 import { WorkflowRunner } from "../../../packages/core/src/index";
 import { createWorkflowRouter, defineStore, workflow } from "../../../packages/sdk/src/index";
 
-type Gate = { open: boolean };
+type Gate = { open: boolean; visits: number };
 
 const gate = defineStore(
   "gates",
@@ -15,7 +15,7 @@ const gate = defineStore(
       validate: (value: unknown) => ({ value: value as Gate }),
     },
   },
-  { initial: () => ({ open: false }) },
+  { initial: () => ({ open: false, visits: 0 }) },
 );
 
 // Both implementations return the name of the language that ran the first

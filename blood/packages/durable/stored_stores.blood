@@ -179,35 +179,31 @@ priv fn has_changed(paths: str, before: str, after: str) -> bool {
     false
 }
 
-/// Compares what `path` leads to from its key number `depth` on. If it leads into something
-/// that has no such parts in a store, such as the `length` of a list, that whole value counts.
+/// Compare only the fields a TypeScript selector read. A change to an
+/// ancestor or to the contents of an opaque value also counts.
 priv fn differs_at(old: std.json.Value, new: std.json.Value, path: std.json.Value, depth: u64) -> bool {
-    if depth < path.len() {
-        let key = path.at_view(depth) ?? return true
-        if key.as_str() is .Some(name) {
-            let a = fields_of(old)
-            let b = fields_of(new)
-            if a.is_object() && b.is_object() && a.get_view("$$type").is_none() && b.get_view("$$type").is_none() {
-                let missing = std.json.Value.Null
-                if a.get_view(name).is_none() && b.get_view(name).is_none() { return false }
-                if a.get_view(name).is_none() || b.get_view(name).is_none() { return true }
-                return differs_at(a.get(name) ?? missing, b.get(name) ?? missing, path, depth + 1)
-            }
-        } else if key.as_u64() is .Some(index) && old.is_array() && new.is_array() {
+    if depth == path.len() { return old.encode() != new.encode() }
+    let key = path.at_view(depth) ?? return true
+    if old.is_array() && new.is_array() {
+        if key.as_str() == .Some("length") { return old.len() != new.len() }
+        if key.as_u64() is .Some(index) {
             if index >= old.len() && index >= new.len() { return false }
             if index >= old.len() || index >= new.len() { return true }
             return differs_at(old.at(index) ?? .Null, new.at(index) ?? .Null, path, depth + 1)
         }
     }
-    old.encode() != new.encode()
-}
-
-/// An object with a key `$type` of its own is stored as a tag with the object in it.
-priv fn fields_of(value: std.json.Value) -> std.json.Value {
-    if value.get_view("$$type") is .Some(tag) && (tag.as_str() ?? "") == "object" {
-        return value.get("value") ?? value.clone()
+    if old.is_object() && new.is_object() {
+        let a = fields_of(old)
+        let b = fields_of(new)
+        if a.is_object() && b.is_object() {
+            let name = if key.is_number() { key.encode() } else { key.as_str() ?? return true }
+            let left = a.get_view(name)
+            let right = b.get_view(name)
+            if left is .Some(x) && right is .Some(y) { return differs_at(x, y, path, depth + 1) }
+            return left.is_some() || right.is_some()
+        }
     }
-    value.clone()
+    old.encode() != new.encode()
 }
 
 /// Deletes the store and its waiters, and wakes what waited, so that it makes a new store.

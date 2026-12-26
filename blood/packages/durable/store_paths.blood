@@ -1,0 +1,76 @@
+namespace durable
+
+/// The paths a store replacement can wake, encoded as the arrays of property
+/// names and numeric indices that a TypeScript store client accepts.
+pub fn changed_store_paths(before: str, after: str) -> str fails { Infrastructure } {
+    if before == after { return "[]" }
+    let a = std.json.Value.parse(before) ?? fail Infrastructure { message: "Invalid previous store state" }
+    let b = std.json.Value.parse(after) ?? fail Infrastructure { message: "Invalid next store state" }
+    let paths: Vec<str> = []
+    changed_below(mut paths, "", a, b)
+    "[${std.text.join(paths, ",")}]"
+}
+
+priv fn below(path: str, segment: str) -> str {
+    if path.is_empty() { segment.clone() } else { "$path,$segment" }
+}
+
+priv fn property_path(path: str, name: str) -> str {
+    // The TypeScript selector uses numbers for canonical index strings, even
+    // when the container is a plain object. "01" remains a string.
+    let n = std.num.parse_u64(name) ?? return below(path, std.json.encode(name))
+    if "$n" == name { below(path, name) } else { below(path, std.json.encode(name)) }
+}
+
+priv fn changed_below(mut paths: Vec<str>, path: str, old: std.json.Value, new: std.json.Value) {
+    if old is .List { items: a } && new is .List { items: b } {
+        let common = std.num.min(a.len(), b.len())
+        for i in 0..common {
+            changed_below(mut paths, below(path, "$i"), a.get(i), b.get(i))
+        }
+        for i in common..std.num.max(a.len(), b.len()) {
+            let missing = below(path, "$i")
+            paths.push("[$missing]")
+        }
+        if a.len() != b.len() {
+            let length = property_path(path, "length")
+            paths.push("[$length]")
+        }
+        return
+    }
+    if old.is_object() && new.is_object() {
+        let left = fields_of(old)
+        let right = fields_of(new)
+        if left is .Object { keys, values } && right is .Object { keys: next, values: items } {
+            let index: Map<str, u64> = Map.new()
+            let added = Vec.filled(next.len(), true)
+            for j in 0..next.len() { index.insert(next.get(j).clone(), j) }
+            for i in 0..keys.len() {
+                let child = property_path(path, keys.get(i))
+                if index.lookup(keys.get(i)) is .Some(j) {
+                    added[j] = false
+                    changed_below(mut paths, child, values.get(i), items.get(j))
+                } else {
+                    paths.push("[$child]")
+                }
+            }
+            for j in 0..next.len() {
+                if added[j] {
+                    let child = property_path(path, next.get(j))
+                    paths.push("[$child]")
+                }
+            }
+            return
+        }
+    }
+    if old.encode() != new.encode() { paths.push("[$path]") }
+}
+
+/// Only ordinary objects have readable properties. The codec wraps an
+/// application object containing a key named $type. Dates, maps and sets
+/// are opaque, so a change wakes readers of the whole value.
+priv fn fields_of(value: std.json.Value) -> std.json.Value {
+    let tag = value.get_view("$$type") ?? return value.clone()
+    if tag.as_str() == .Some("object") { return value.get("value") ?? .Null }
+    .Null
+}

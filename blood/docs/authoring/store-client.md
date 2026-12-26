@@ -45,6 +45,6 @@ A `take` receipt includes the selected value and snapshot metadata. Store the su
 
 A reader can observe an empty queue just before another process enqueues a job. When the reader registers its wait, compare the snapshot in that same transaction. If the writer got there first, the comparison fails and the reader looks again. If the reader got there first, the writer wakes it.
 
-Blood watches the whole value. TypeScript may leave narrower paths. A change to a watched value, its ancestor or its descendants can require a wake. Keep the waiter until its step finishes or its branch is abandoned. Deletion wakes and removes waiters together so they can observe a new instance.
+Blood watches the whole value. TypeScript may leave narrower paths. Call `durable.changed_store_paths(before, after)?` with the two encoded states to obtain the JSON array of changed paths for a remote mutation. A change to a watched value, its ancestor or its descendants can require a wake. Keep the waiter until its step finishes or its branch is abandoned. Deletion wakes and removes waiters together so they can observe a new instance.
 
 Run `stores` and `StateContest` from [Conformance](./conformance.md) with two connections.
