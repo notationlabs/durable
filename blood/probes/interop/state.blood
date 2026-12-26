@@ -58,7 +58,7 @@ fn tour(_p: ()) -> str needs { durable.Step, durable.StoreSteps } fails { durabl
     desk.update("fill") { mut d =>
         d.inbox.push("a")
         d.inbox.push("é\"")
-        d.totals.entries.push(("paper", durable.BigInt { value: 9_007_199_254_740_993 }))
+        d.totals.entries.push(("paper", durable.BigInt.from_i64(9_007_199_254_740_993)))
         d.seen.values.push("x")
         d.opened_at = durable.Date { ms: 0 }
     }?

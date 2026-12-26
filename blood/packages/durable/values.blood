@@ -54,7 +54,7 @@ priv fn write_canonical(mut out: str, value: std.json.Value, has_tags: bool) {
             out.push("]")
         },
         .Object { keys, values } => {
-            if keys.len() == 2 && keys.get(0) == MARK {
+            if !has_tags && keys.len() == 2 && keys.get(0) == MARK {
                 write_tag(mut out, values.get(0).as_str() ?? "", keys.get(1), values.get(1))
                 return
             }
@@ -240,7 +240,11 @@ priv fn write_plain_tag(mut out: str, tag: str, value: std.json.Value) fails { s
     match tag {
         "undefined" => out.push("null"),
         "object" => write_plain_fields(mut out, value.get("value") ?? fail bad_value("a value"))?,
-        "bigint" => out.push((value.get("value") ?? fail bad_value("a value")).as_str() ?? fail bad_value("digits")),
+        "bigint" => {
+            let digits = (value.get("value") ?? fail bad_value("a value")).as_str() ?? fail bad_value("digits")
+            if !is_decimal_integer(digits) { fail bad_value("a decimal integer") }
+            out.push(digits)
+        },
         "date" | "map" | "set" | "invalid" => {
             let key = if tag == "map" { "entries" } else if tag == "set" { "values" } else { "value" }
             out.push("{${std.json.encode(MARK)}:\"$tag\",\"$key\":")
@@ -300,9 +304,17 @@ impl std.Json for Date {
 /// A JavaScript `bigint`. A `u64` or an `i64` is written as a number if a JavaScript
 /// number can have its value, so use this type where the TypeScript code expects a
 /// `bigint`. Each integer type reads both.
-@derive(Copy, Eq, Hash)
+@derive(Eq, Hash)
 pub struct BigInt {
-    pub value: i64
+    pub value: std.bigint.BigInt
+}
+
+pub fn BigInt.from_i64(n: i64) -> BigInt {
+    BigInt { value: std.bigint.BigInt.from_i64(n) }
+}
+
+pub fn BigInt.parse(digits: str) -> BigInt fails { std.Malformed } {
+    BigInt { value: std.bigint.BigInt.parse(digits)? }
 }
 
 impl std.Json for BigInt {
@@ -311,7 +323,14 @@ impl std.Json for BigInt {
     }
     fn from_json(bytes: [u8], mut at: u64) -> BigInt fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
     fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> BigInt fails { std.json.Bad } {
-        BigInt { value: std.Json.from_json_at(bytes, mut at, depth)? }
+        let value: std.json.Value = std.Json.from_json_at(bytes, mut at, depth)?
+        let digits = match value {
+            .Number(n) => n.text.clone(),
+            .Object { .. } => unmarked(value, "bigint", "value")?.as_str() ?? fail bad_value("digits"),
+            _ => fail bad_value("an integer"),
+        }
+        if !is_decimal_integer(digits) { fail bad_value("a decimal integer") }
+        BigInt.parse(digits) ?? fail bad_value("a bigint")
     }
     fn absent() -> BigInt fails { std.json.Bad } { fail bad_value("a bigint") }
 }

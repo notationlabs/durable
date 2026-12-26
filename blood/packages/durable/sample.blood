@@ -139,7 +139,7 @@ impl Sample for Date {
 }
 
 impl Sample for BigInt {
-    fn sample(i: u64) -> Option<Self> { if i == 0 { .Some(BigInt { value: 1 }) } else { .None } }
+    fn sample(i: u64) -> Option<Self> { if i == 0 { .Some(BigInt.from_i64(1)) } else { .None } }
 }
 
 pub fn sample_count<T: Sample>() -> u64 {

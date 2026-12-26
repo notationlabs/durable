@@ -52,7 +52,7 @@ test "JavaScript values that JSON doesn't have keep their type" {
     assert (try decode_value<Date>("{\"$$type\":\"date\",\"value\":\"2023-02-30T00:00:00.000Z\"}")).is_err()
 
     let big = "{\"$$type\":\"bigint\",\"value\":\"7\"}"
-    assert encode_value(BigInt { value: 7 }) == big && decode_value<BigInt>(big)?.value == 7
+    assert encode_value(BigInt.from_i64(7)) == big && decode_value<BigInt>(big)? == BigInt.from_i64(7)
 
     let ages = Entries<str, u64> { entries: [("b", 1), ("a", 2)] }
     assert encode_value(ages) == "{\"$$type\":\"map\",\"entries\":[[\"b\",1],[\"a\",2]]}"
@@ -86,4 +86,21 @@ test "a value that a TypeScript schema rejected is a failure of its step" {
     let .Error { error, .. } = Response.parse(text)? else { fail bad_value("an error") }
     assert (Thrown.decode(error) ?? fail bad_value("an error")).message.starts_with("The schema of the step rejected")
     assert Response.parse("{\"result\":-1,\"schema\":\"accepted\",\"type\":\"step-result\"}")? is .Result(_)
+}
+
+test "a JavaScript bigint keeps every digit in a nested value and on replay" {
+    for digits in ["0", "3", "18446744073709551616", "-1234567890123456789012345678901234567890123456789012345678901234567890"] {
+        let stored = "[{\"$$type\":\"bigint\",\"value\":\"$digits\"}]"
+        let values = decode_value<Vec<BigInt>>(stored)?
+        assert values[0].value.to_str() == digits
+        assert encode_value(values) == stored
+    }
+    for invalid in ["+1", "1.0", "0e9", "-", "-0", "01", "2,3", ""] {
+        assert (try decode_value<Vec<BigInt>>("[{\"$$type\":\"bigint\",\"value\":\"$invalid\"}]")).is_err()
+    }
+}
+
+test "a stored application key is never interpreted as an internal marker" {
+    let text = "{\"\\u0000durable\":\"error\",\"text\":\"not a tag\"}"
+    assert canonical_record(text) == .Some(text)
 }

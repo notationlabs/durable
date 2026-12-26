@@ -55,7 +55,7 @@ const router = createWorkflowRouter({
       return {
         id: customerId,
         score: 0.1 + 0.2,
-        big: 9_007_199_254_740_993n,
+        big: 3n ** 65n,
         born: new Date(951_782_400_123),
         tags: new Set(["é", "😀", "\u{ffff}"]),
         limits: new Map([["day", 1e21], ["hour", 5e-7]]),

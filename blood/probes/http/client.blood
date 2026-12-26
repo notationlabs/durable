@@ -81,7 +81,7 @@ fn check_all(client: durable_http.Client) needs { http.Client, std.sys.Clock, st
 
     let sent = Special {
         at: durable.Date { ms: 1_793_275_200_123 },
-        big: durable.BigInt { value: 12 },
+        big: durable.BigInt.from_i64(12),
         gone: .None,
         map: durable.Entries { entries: [("a", 1)] },
         set: durable.Values { values: [3, 1] },
@@ -89,7 +89,7 @@ fn check_all(client: durable_http.Client) needs { http.Client, std.sys.Clock, st
     let special = start(client, "special", .None)?
     let made = client.wait_for_result<Special>(special)?
     say(made.at == sent.at && made.gone.is_none() && made.map == sent.map && made.set == sent.set, "dates, maps and sets of TypeScript have their types")
-    say(made.big.value == 9_007_199_254_740_993, "a bigint of TypeScript is exact")
+    say(made.big == durable.BigInt.from_i64(9_007_199_254_740_993), "a bigint of TypeScript is exact")
     let echoed = start(client, "echo", .Some(durable.encode_value(sent)))?
     say(client.wait_for_result<Special>(echoed)? == sent, "TypeScript gives back dates, bigints, maps and sets")
 
