@@ -8,7 +8,7 @@ The [release order](#release-order) matters. The docs need the framework update 
 
 ## Verification
 
-The [release checks](README.md#check-a-release-locally) used Blood 0.0.23, Node 24.22.1 and Bun 1.3.14 in the Linux container. The order example installs the published TypeScript runtime `0.12.0`. Other comparisons use the runtime built from the same checkout as Blood. The temporary Cloudflare container ran x86-64 Linux. Worker tests used local `workerd` inside that container.
+We ran the [Blood release checks](README.md#check-a-release-locally) in a temporary Cloudflare container on x86-64 Linux with Blood 0.0.23, Node 24.22.1 and Bun 1.3.14. The order example installs the published TypeScript runtime `0.12.0`. Other comparisons use the runtime built from the same checkout as Blood. We ran the Workers in local `workerd` inside the container.
 
 | Check | Result |
 |---|---|
@@ -21,16 +21,16 @@ The [release checks](README.md#check-a-release-locally) used Blood 0.0.23, Node 
 | HTTP | 17 checks with the TypeScript client and 22 with the Blood client passed, including 100 simultaneous waits. Both servers agreed on 139 request cases and a cancellation during an open `/events` request. |
 | WebAssembly workflows on Durable Objects | 3,863 delivery combinations in 285 scenarios, no differences. Seven checks passed for each of the four dispatch destinations. |
 | Native worker and runtime object | Blood completed a TypeScript execution and TypeScript completed a Blood execution on the same object. Each kept the original step result. A connection dropped after the object committed admission and before it replied. The retry returned the original admission. |
-| Signup Worker | Type check, Wasm build, admission, wait, repeated admission and poll passed. Wrangler’s dry run built a bundle of 867.31 KiB, including 617.69 KiB of WebAssembly. |
+| Signup Worker | Type check, Wasm build, admission, wait, repeated admission and poll passed. Wrangler’s dry run built a bundle of 867.62 KiB (280.44 KiB compressed), including 618 KiB of WebAssembly. |
 | SQLite process deaths | Across 11 rounds, 23 writers were killed. All 34,892 acknowledged writes survived, with no gaps in the surviving writers’ sequences. Every integrity check passed. |
 | Worker shutdown and process isolation | After six worker deaths all four orders completed. The test recorded 20 correct packing labels from 22 calls. Graceful shutdown, replay after a child crash, timeouts, large messages, parent disconnect and force cancellation passed. |
 | Docs framework | 324 tests and the production build passed. A separate site installed the framework from Git and type checked Durable. Chromium, Firefox and WebKit passed with a fixed header and with the dock. All 1,147 public links and 1,284 links with internals enabled resolved. |
 
-The docs checks covered all 58 pairs of pages, including 13 internal pages in each language. The browser runs used widths of 320, 390, 800 and 1,280 pixels. They checked switching after a scroll, keyboard navigation, reloading, going back and following guides with different filenames.
+We checked all 58 pairs of pages, including 13 internal pages in each language. The [browser tests](README.md#check-the-language-switch) covered switching after a scroll, keyboard navigation, reloading, going back, remembering a choice and following guides with different filenames. We tested each layout at 320, 390, 800 and 1,280 pixels.
 
 ### TypeScript checks
 
-The Node and Bun checks ran on macOS. All 65 test files passed in each run. The table separates passed and skipped tests.
+The Linux runs used Node 26.15.1 and Bun 1.3.14. The project and test types checked. All 65 test files passed on Node and in both Bun modes.
 
 | Suite | Passed | Skipped |
 |---|---:|---:|
@@ -40,11 +40,15 @@ The Node and Bun checks ran on macOS. All 65 test files passed in each run. The 
 | Installed conformance package | 277 | 6 |
 | Cloudflare, five suites on Linux | 823 | 14 |
 
-The test installation also ran in a clean project on Linux. A disposable checkout applied the pending changeset to the runtime and conformance package. Both local tarballs reported `0.12.1`. Their types checked together, the browser client bundled without Node imports and the same 277 checks passed with six skips. The signup example installed and type checked against that runtime. This was a rehearsal. The repository versions are unchanged.
+The conformance suites skip cases that need restart or fault injection when the runtime under test lacks those hooks. The isolated Bun run also skips three tests that intercept calls inside the delivery process. In `workerd`, we ran the store update race inside the object to keep both promises in the same I/O context. The dispatcher does not need the separate service alarm test when it runs its own deliveries.
+
+We ran [the HTTP scenarios](../test/cloudflare-e2e/run.ts) with inline and isolated deliveries. The eight quick scenarios and `force-cancel` passed in both modes. In each mode the caller saw cancellation while a step already in progress still finished.
+
+We applied the pending changeset to the runtime and conformance package in a disposable checkout. Both local tarballs reported `0.12.1`. Their types checked together, the browser client bundled without Node imports and the same 277 checks passed with six skips. The signup example installed and type checked against that runtime. This was a rehearsal. The repository versions are unchanged.
 
 ### What the comparisons check
 
-The workflow probes compare all-TypeScript runs with all-Blood runs and with changes of language between deliveries. They check activity calls, outcomes and saved records. They include an interrupted race, a deadline on every delivery, cancellation, interrupted store updates, effects, child workflows and pruning. The native checks also run SQLite’s integrity check.
+The workflow probes compare all-TypeScript runs with all-Blood runs and with changes of language between deliveries. They check activity calls, outcomes and saved records. They include interrupted races, a deadline on every delivery, cancellation, interrupted store updates, effects, child workflows and pruning. The [race cases](docs/core/concurrent-steps.md#delay-and-wait-race-priority) distinguish a wait recorded before a crash from a call that starts while the worker records that a delay elapsed. The native checks also run SQLite’s integrity check.
 
 The native workflow comparison allows different error stacks and diagnostic text following `is not a durable value`. It rounds fractional times up to whole milliseconds. The state probe renames generated IDs by order of appearance, allows parallel calls to arrive in either order and omits `read_paths`. Blood subscribes to the whole store. A separate handoff test checks that a Blood update wakes a TypeScript waiter only when its selected paths change.
 
