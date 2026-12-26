@@ -23,7 +23,7 @@ pub shareable service StoreSteps {
     fn new_instance() -> str fails { Infrastructure }
     /// Makes the store as `first` says, and answers with it. If another caller was
     /// first, it answers with the store of that one.
-    fn create(key: StoreKey, first: StoredState) -> StoredState fails { Infrastructure }
+    fn create(lease: Lease, key: StoreKey, first: StoredState) -> StoredState fails { LeaseLost, Infrastructure }
     /// The result of a step that has changed the store, but has no record.
     fn receipt(key: StoreKey, execution_id: str, step_key: str) -> Option<str> fails { Infrastructure }
     /// Reads the receipt and current store state together when supported.
@@ -150,7 +150,19 @@ priv fn read_or_create<T: Store + std.Json>(step_key: str, key: StoreKey, to_cha
     if problem_in(first.state) is .Some(why) {
         Step.break_off(invalid_value(step_key, state_name(key), why))?
     }
-    if to_change { first } else { expect_storage(try StoreSteps.create(key, first))? }
+    if to_change { first } else { create_for_step(key, first)? }
+}
+
+priv fn create_for_step(key: StoreKey, first: StoredState) -> StoredState needs { StoreSteps, Step } fails { Stopped } {
+    let lease = Step.lease_for_write()?
+    let ending: Ending = try {
+        return StoreSteps.create(lease, key, first)?
+    } catch {
+        LeaseLost {} => .Lost,
+        Infrastructure { message } => .Aborted(message),
+    }
+    Step.wrote(.Some(ending))?
+    fail Stopped {}
 }
 
 /// As TypeScript names the state in an error.
@@ -697,7 +709,7 @@ priv fn WorkflowStore.take_result<T: Store + std.Json, R: std.Json, F: Failure>(
         }
         // A wait needs a store that exists.
         if seen.is_missing {
-            let made = expect_storage(try StoreSteps.create(s.key, seen))?
+            let made = create_for_step(s.key, seen)?
             if !made.is_same(seen) {
                 continue
             }

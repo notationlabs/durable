@@ -303,6 +303,12 @@ test "a worker that lost its lease can't change a store" {
         Clock.Control.advance(100_000)
         let current = Leases.claim_due(ClaimRequest { lease_ms: 10 })?.deliveries[0].lease.clone()
 
+        let missing = store_key<Queue>("other")
+        let refused_insert = try {
+            let _ = StoreSteps.create(stale, missing, StoredState { state: "{}", instance: "i", version: 0 })?
+            false
+        } catch { LeaseLost {} => true, _ => ? }
+        assert refused_insert && Stores.read(missing)?.is_none()
         let refused = try {
             StoreSteps.write(taken(stale), "takes", key, seen, .Replace("{}"), .Some("1"))?
             false

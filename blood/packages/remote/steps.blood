@@ -4,8 +4,8 @@ namespace durable_remote
 pub bundle Client = { Runtime, Stores, Effects, Pruning, Heap }
 
 /// Provide after Client and durable.Step.Live. Use the dispatcher's lease
-/// duration. RuntimeObject checks a lease on renewal and on each heap write.
-/// A store receipt, effect ID or child request ID protects the intervening write.
+/// duration. RuntimeObject checks the lease on store writes, child starts
+/// and heap writes. Receipts identify a change committed before a crash.
 pub layer Steps(lease_ms: u64): durable.StoreSteps, durable.EffectSteps, durable.Children needs {
     Connection, durable.Leases, durable.Stores, durable.Heap, durable.Step, std.Log,
 } {
@@ -13,8 +13,8 @@ pub layer Steps(lease_ms: u64): durable.StoreSteps, durable.EffectSteps, durable
         durable.Stores.read(key)?
     }
     fn new_instance() -> str fails { durable.Infrastructure } { durable.Stores.new_instance()? }
-    fn create(key: durable.StoreKey, first: durable.StoredState) -> durable.StoredState fails { durable.Infrastructure } {
-        durable.Stores.create(key, first)?
+    fn create(lease: durable.Lease, key: durable.StoreKey, first: durable.StoredState) -> durable.StoredState fails { durable.LeaseLost, durable.Infrastructure } {
+        create_step_store(lease, key, first)?
     }
     fn receipt(key: durable.StoreKey, execution_id: str, step_key: str) -> Option<str> fails { durable.Infrastructure } {
         receipt_of(key, execution_id, step_key)?

@@ -1038,8 +1038,8 @@ function createWorkflowStore<T>(params: {
         key,
         runtimeStep(
           keyOf(key),
-          async ({ stores }) =>
-            (await stores.getStore({ definition, id })) as StoreSnapshot<T>,
+          async ({ stores, lease }) =>
+            (await stores.getStore({ definition, id, lease })) as StoreSnapshot<T>,
           { kind: "store.get", keyless: stepKey === undefined }
         )
       );
@@ -1048,8 +1048,8 @@ function createWorkflowStore<T>(params: {
       return madeSteps.add(
         "store.select",
         stepKey,
-        runtimeStep(stepKey, async ({ stores }) => {
-          const snapshot = await stores.getStore({ definition, id });
+        runtimeStep(stepKey, async ({ stores, lease }) => {
+          const snapshot = await stores.getStore({ definition, id, lease });
           // Run the selector against a clone so accidental mutation cannot
           // corrupt shared state (consistent with when, which throws via
           // its tracking proxy).
@@ -1063,7 +1063,7 @@ function createWorkflowStore<T>(params: {
         stepKey,
         runtimeStep(
           stepKey,
-          async ({ stores }) =>
+          async ({ stores, lease }) =>
             (await stores.updateStore({
               definition,
               id,
@@ -1072,6 +1072,7 @@ function createWorkflowStore<T>(params: {
               // after a crash, the store's applied-steps ledger returns the
               // recorded result instead of re-running the updater.
               stepId: { executionId: event.executionId, stepKey },
+              lease,
             })) as StoreUpdateResult<T>,
           { kind: "store.update" }
         )
@@ -1083,13 +1084,14 @@ function createWorkflowStore<T>(params: {
         stepKey,
         runtimeStep(
           stepKey,
-          async ({ stores }) =>
+          async ({ stores, lease }) =>
             (await stores.updateStoreFrom({
               definition,
               id,
               snapshot,
               updater: workflowCallback(updater, assertSynchronousUpdater) as any,
               stepId: { executionId: event.executionId, stepKey },
+              lease,
             })) as StoreUpdateFromResult<T>,
           { kind: "store.updateFrom" }
         )
@@ -1099,12 +1101,13 @@ function createWorkflowStore<T>(params: {
       return madeSteps.add(
         "store.deleteFrom",
         stepKey,
-        runtimeStep<StoreDeleteFromResult>(stepKey, ({ stores }) =>
+        runtimeStep<StoreDeleteFromResult>(stepKey, ({ stores, lease }) =>
           stores.deleteStoreFrom({
             definition,
             id,
             snapshot,
             stepId: { executionId: event.executionId, stepKey },
+            lease,
           }),
           { kind: "store.deleteFrom" }
         )
@@ -1610,8 +1613,8 @@ async function* evaluateWhen<T, R>(params: {
   const { definition, id, event, stepKey, selector } = params;
 
   const read: RuntimeCallResult<StoreSnapshot<unknown>> =
-    yield new StepRuntimeCall(({ stores }) =>
-      stores.getStore({ definition, id })
+    yield new StepRuntimeCall(({ stores, lease }) =>
+      stores.getStore({ definition, id, lease })
     );
 
   if (!read.ok) return yield* fail(stepKey, read.error);
@@ -1662,7 +1665,7 @@ async function* takeStep<T, R>(params: {
   if (cached) return yield* replay(cached);
 
   const taken: RuntimeCallResult<StoreTakeResult<R>> =
-    yield new StepRuntimeCall(({ stores }) =>
+    yield new StepRuntimeCall(({ stores, lease }) =>
       stores.takeFromStore({
         definition,
         id,
@@ -1672,6 +1675,7 @@ async function* takeStep<T, R>(params: {
         // after a crash, the store's applied-steps ledger returns the
         // recorded (matched) outcome instead of re-running selector/claim.
         stepId: { executionId: event.executionId, stepKey },
+        lease,
       })
     );
 

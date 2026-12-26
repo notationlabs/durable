@@ -9,7 +9,10 @@
 ```ts [src/store-client.ts]
 import {
   CasStoreClient,
+  LeaseLostError,
+  isLeaseCurrent,
   storePathsIntersect,
+  type ExecutionLease,
   type StoreDefinition,
   type StoreDeletion,
   type StoreMutation,
@@ -20,6 +23,15 @@ import {
 } from "@notation/durable/runtime";
 
 export class CustomStoreClient extends CasStoreClient {
+  private checkLease(lease?: ExecutionLease, executionId?: string) {
+    if (!lease) return;
+    const id = executionId ?? lease.executionId;
+    const caller = this.db.getExecutionState(id);
+    if (!caller || !isLeaseCurrent(caller, lease)) {
+      throw new LeaseLostError(id);
+    }
+  }
+
   protected async readStore(params: {
     definition: StoreDefinition;
     id: string;
@@ -31,8 +43,10 @@ export class CustomStoreClient extends CasStoreClient {
     definition: StoreDefinition;
     id: string;
     snapshot: StoreSnapshot<unknown>;
+    lease?: ExecutionLease;
   }): Promise<StoreSnapshot<unknown>> {
     return this.db.transaction(() => {
+      this.checkLease(params.lease);
       const existing = this.db.getStore(params.definition.name, params.id);
       if (existing) return existing;
       this.db.insertStore(params.definition.name, params.id, params.snapshot);
@@ -57,6 +71,7 @@ export class CustomStoreClient extends CasStoreClient {
     mutation: StoreMutation
   ): Promise<StoreMutationCommitResult> {
     return this.db.transaction(() => {
+      this.checkLease(mutation.lease, mutation.stepId?.executionId);
       if (mutation.stepId) {
         const applied = this.db.getAppliedStep(
           mutation.definition.name,
@@ -118,6 +133,7 @@ export class CustomStoreClient extends CasStoreClient {
     deletion: StoreDeletion
   ): Promise<StoreMutationCommitResult> {
     return this.db.transaction(() => {
+      this.checkLease(deletion.lease, deletion.stepId?.executionId);
       if (deletion.stepId) {
         const applied = this.db.getAppliedStep(
           deletion.definition.name,
@@ -156,6 +172,7 @@ export class CustomStoreClient extends CasStoreClient {
 
   async registerWaiter(waiter: StoreWaiter): Promise<void> {
     this.db.transaction(() => {
+      this.checkLease(waiter.lease, waiter.executionId);
       this.db.upsertWaiter(waiter);
       const row = this.db.getStore(waiter.storeName, waiter.storeId);
       if (!row || row.instanceId !== waiter.instanceId || row.version > waiter.sinceVersion) {
@@ -180,7 +197,9 @@ export class CustomStoreClient extends CasStoreClient {
 }
 ```
 
-A subclass of `CasStoreClient` implements five protected storage primitives and three public `StoreClient` methods:
+Workflow deliveries supply a `lease`. Check it in the same transaction as each insert, update, deletion and waiter registration. Even a read can insert a missing store. A changed token or an ended lease must raise `LeaseLostError` without changing the store or its waiters. External store calls have no delivery lease.
+
+A `CasStoreClient` subclass implements five protected storage primitives and four public methods. The example omits pruning. Implement `deleteExecutionData` as described in the table as well.
 
 | Method | Responsibility |
 | :--- | :--- |

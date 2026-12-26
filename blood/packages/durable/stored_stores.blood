@@ -34,8 +34,18 @@ pub layer StoreSteps.Stored: StoreSteps needs { durable_db.Connection, Clock, st
         provide { durable_db.Over } { read_store(key)? }
     }
     fn new_instance() -> str fails { Infrastructure } { random_id()? }
-    fn create(key: StoreKey, first: StoredState) -> StoredState fails { Infrastructure } {
-        provide { durable_db.Over } { create_store(key, first)? }
+    fn create(lease: Lease, key: StoreKey, first: StoredState) -> StoredState fails { LeaseLost, Infrastructure } {
+        provide { durable_db.Over } {
+            try {
+                sql.tx_write { tx =>
+                    let _ = load_lease_step(tx, lease)?
+                    create_store_in(tx, key, first)?
+                }?
+            } catch {
+                LeaseLost {} => fail LeaseLost {},
+                e => fail storage_failed(e),
+            }
+        }
     }
     fn receipt(key: StoreKey, execution_id: str, step_key: str) -> Option<str> fails { Infrastructure } {
         provide { durable_db.Over } {
@@ -96,11 +106,13 @@ priv fn read_store_with_receipt(key: StoreKey, execution_id: str, step_key: str)
 
 priv fn create_store(key: StoreKey, first: StoredState) -> StoredState needs { sql.Db } fails { Infrastructure } {
     try {
-        sql.tx_write { tx =>
-            let _ = insert_store(tx, key, first)?
-            stored_state(tx.query_one<StoreRow>(store_query(key))?)
-        }?
+        sql.tx_write { tx => create_store_in(tx, key, first)? }?
     } catch { e => fail storage_failed(e) }
+}
+
+priv fn create_store_in(tx: sql.Tx, key: StoreKey, first: StoredState) -> StoredState needs { sql.Db } fails { sql.Error } {
+    let _ = insert_store(tx, key, first)?
+    stored_state(tx.query_one<StoreRow>(store_query(key))?)
 }
 
 /// Answers `false` if there is a store already, and does nothing then.
@@ -254,7 +266,7 @@ priv fn write_store_step(
         sql.tx_write { tx =>
             let held = begins_attempt_row(tx, step)? ?? return true
             if receipt is .Some(result) {
-                // A TypeScript worker that lost its lease can have changed the store since.
+                // Another client can have committed the receipt since the read.
                 let inserted = tx.exec(sql"INSERT INTO store_applied_steps (store_name, store_id, execution_id, step_key, result) VALUES (${key.name}, ${key.id}, $id, ${step.record.key}, $result) ON CONFLICT (store_name, store_id, execution_id, step_key) DO NOTHING")?
                 if inserted == 0 {
                     return false

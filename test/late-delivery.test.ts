@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { InfrastructureError, WorkflowRunner, type Runtime, type WorkflowRouter } from "@durable/core";
-import { workflow } from "@durable/sdk";
+import { defineStore, workflow } from "@durable/sdk";
+import { testSchema } from "@durable/test-utils";
 import { backendKinds, cleanup, LEASE, logger, openBackend } from "./observation-harness";
 
 afterEach(cleanup);
@@ -33,6 +34,28 @@ describe.each(backendKinds)("late deliveries on %s", (kind) => {
 
     await expect(run()).rejects.toBeInstanceOf(InfrastructureError);
     expect((await peer.executions.list({ workflowId: "shipment" })).executions).toEqual([]);
+  });
+
+  test("a store mutation cannot land after the execution is force cancelled", async () => {
+    const { runtime, peer } = openBackend(kind);
+    const Counter = defineStore("counter", testSchema<{ n: number }>(), {
+      initial: () => ({ n: 0 }),
+    });
+    const { run, lease } = await claim(runtime, {
+      order: workflow(async function* (step) {
+        return yield* step.store(Counter, { id: "total" }).update("charge", (state) => {
+          state.n++;
+        });
+      }),
+    });
+    const update = runtime.stores.updateStore.bind(runtime.stores);
+    vi.spyOn(runtime.stores, "updateStore").mockImplementationOnce(async (request) => {
+      await peer.executions.cancel({ executionId: lease.executionId, force: true });
+      return update(request);
+    });
+
+    await expect(run()).rejects.toBeInstanceOf(InfrastructureError);
+    expect(await peer.stores.listStores(Counter)).toEqual([]);
   });
 
   for (const when of ["before replay", "between history and step reads"]) {

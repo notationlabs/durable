@@ -34,7 +34,8 @@ Return `false` after a failed comparison and commit none of the proposed work. D
 
 A worker can disappear after a store update and before the next delivery reads the step history. For a mutation, save the supplied receipt under the store name, store ID, execution ID and step key. The receipt holds the result of the original operation. An update that increments a counter and returns the old value must give that same value on recovery.
 
-- Check the lease and any existing attempt before changing state.
+- Check the lease and any existing attempt before changing state. Even a read can create a store. Check the lease in `StoreSteps.create(lease, key, first)` before inserting the initial state. A stale lease raises `LeaseLost`.
+- Check the lease when registering a waiter so a late request cannot recreate a waiter after forced cancellation.
 - Commit the mutation, receipt and wakes together. Local SQLite also commits the [step attempt](./heap-client.md) in that transaction.
 - Look for a receipt even if the store no longer exists. A delete has a receipt too. If a TypeScript worker saved one without the step record, finish the step from that receipt.
 - On a receipt collision, reload the existing result. Never apply the mutation again.

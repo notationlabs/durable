@@ -700,7 +700,7 @@ function createWorkflowGenerator<
             branch.halted || startsNoWork(branch)
               ? STOPPED
               : executeRuntimeCall(
-                  new StepRuntimeCall(({ stores }) => stores.registerWaiter(waiter)),
+                  new StepRuntimeCall(({ stores, lease }) => stores.registerWaiter({ ...waiter, lease })),
                   clients
                 )
           );

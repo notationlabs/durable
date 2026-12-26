@@ -1,3 +1,4 @@
+import type { ExecutionLease } from "./execution";
 import type { StandardSchemaV1 } from "@standard-schema/spec";
 import { durableValueCodec, type Durable, type IfDurable } from "./durable-value";
 import { WorkflowValueError, registerErrorClass } from "./errors";
@@ -100,6 +101,8 @@ export type StoreTakeResult<R> =
     };
 
 export type StoreWaiter = {
+  /** Check the delivery lease in the write that registers this waiter. */
+  lease?: ExecutionLease;
   workflowId: string;
   executionId: string;
   stepKey: string;
@@ -119,8 +122,8 @@ export type StoreMutationCommitResult =
 /**
  * The error a connector throws, and commits nothing, when a commit's `stepId`
  * names a pruned execution. The check must be in the commit's atomic write.
- * Store commits are not fenced by the lease, so without it a stale holder
- * could apply a step's update again after cleanup deleted the step's receipt.
+ * A caller can supply a receipt key without a lease. Reject a pruned key
+ * even after cleanup has deleted the receipt for the original write.
  * The rejection is an infrastructure error, so the stale delivery stops
  * without acknowledging.
  */
@@ -149,6 +152,7 @@ export type StoreMutation = {
   nextState: unknown;
   changedPaths: StorePath[];
   stepId?: StoreStepId;
+  lease?: ExecutionLease;
   result: unknown;
 };
 
@@ -157,6 +161,7 @@ export type StoreDeletion = {
   id: string;
   expected: StoreSnapshot<unknown>;
   stepId?: StoreStepId;
+  lease?: ExecutionLease;
   result: StoreDeleteFromResult;
 };
 
@@ -256,6 +261,7 @@ export abstract class StoreClient {
   abstract getStore<Schema extends StandardSchemaV1>(params: {
     definition: StoreDefinition<Schema>;
     id: string;
+    lease?: ExecutionLease;
   }): Promise<StoreSnapshot<StoreState<Schema>>>;
 
   /**
@@ -278,6 +284,7 @@ export abstract class StoreClient {
     id: string;
     updater: (draft: Draft<StoreState<Schema>>) => void | StoreState<Schema>;
     stepId?: StoreStepId;
+    lease?: ExecutionLease;
   }): Promise<StoreUpdateResult<StoreState<Schema>>>;
 
   /**
@@ -293,6 +300,7 @@ export abstract class StoreClient {
     snapshot: StoreSnapshot<StoreState<Schema>>;
     updater: (draft: Draft<StoreState<Schema>>) => void | StoreState<Schema>;
     stepId?: StoreStepId;
+    lease?: ExecutionLease;
   }): Promise<StoreUpdateFromResult<StoreState<Schema>>>;
 
   /**
@@ -322,6 +330,7 @@ export abstract class StoreClient {
       selected: NonNullable<R>
     ) => void;
     stepId?: StoreStepId;
+    lease?: ExecutionLease;
   }): Promise<StoreTakeResult<R>>;
 
   /**
@@ -364,6 +373,7 @@ export abstract class StoreClient {
     id: string;
     snapshot: StoreSnapshot<unknown>;
     stepId?: StoreStepId;
+    lease?: ExecutionLease;
   }): Promise<StoreDeleteFromResult>;
 
   /**
@@ -395,12 +405,14 @@ export abstract class CasStoreClient extends StoreClient {
   /**
    * Atomically inserts `snapshot` as a store's initial state unless the store
    * exists, and returns the store's snapshot after the write: `snapshot` if it
-   * was inserted, otherwise the existing store's.
+   * was inserted, otherwise the existing store's. A delivery supplies a lease.
+   * Verify it in the same transaction as each insert, mutation and deletion.
    */
   protected abstract insertStore(params: {
     definition: StoreDefinition;
     id: string;
     snapshot: StoreSnapshot<unknown>;
+    lease?: ExecutionLease;
   }): Promise<StoreSnapshot<unknown>>;
 
   protected abstract getAppliedStoreStep(params: {
@@ -440,8 +452,9 @@ export abstract class CasStoreClient extends StoreClient {
   async getStore<Schema extends StandardSchemaV1>(params: {
     definition: StoreDefinition<Schema>;
     id: string;
+    lease?: ExecutionLease;
   }): Promise<StoreSnapshot<StoreState<Schema>>> {
-    return this.getOrInsertStore(params.definition, params.id);
+    return this.getOrInsertStore(params);
   }
 
   async updateStore<Schema extends StandardSchemaV1>(params: {
@@ -449,6 +462,7 @@ export abstract class CasStoreClient extends StoreClient {
     id: string;
     updater: (draft: Draft<StoreState<Schema>>) => void | StoreState<Schema>;
     stepId?: StoreStepId;
+    lease?: ExecutionLease;
   }): Promise<StoreUpdateResult<StoreState<Schema>>> {
     const applied = await this.getAppliedResult(params);
     if (applied) {
@@ -476,6 +490,7 @@ export abstract class CasStoreClient extends StoreClient {
         nextState: prepared.nextState,
         changedPaths: prepared.changedPaths,
         stepId: params.stepId,
+        lease: params.lease,
         result,
       });
 
@@ -498,6 +513,7 @@ export abstract class CasStoreClient extends StoreClient {
     snapshot: StoreSnapshot<StoreState<Schema>>;
     updater: (draft: Draft<StoreState<Schema>>) => void | StoreState<Schema>;
     stepId?: StoreStepId;
+    lease?: ExecutionLease;
   }): Promise<StoreUpdateFromResult<StoreState<Schema>>> {
     const applied = await this.getAppliedResult(params);
     if (applied) {
@@ -507,7 +523,7 @@ export abstract class CasStoreClient extends StoreClient {
     assertStoreSnapshotInstanceId(params.snapshot);
 
     const stepKey = params.stepId?.stepKey;
-    const current = await this.getOrInsertStore(params.definition, params.id, stepKey);
+    const current = await this.getOrInsertStore(params);
     if (!sameStoreVersion(current, params.snapshot)) {
       return storeUpdateConflict(params.snapshot, current);
     }
@@ -531,6 +547,7 @@ export abstract class CasStoreClient extends StoreClient {
       nextState: prepared.nextState,
       changedPaths: prepared.changedPaths,
       stepId: params.stepId,
+      lease: params.lease,
       result,
     });
 
@@ -542,7 +559,7 @@ export abstract class CasStoreClient extends StoreClient {
       params.snapshot,
       committed.status === "conflict"
         ? committed.snapshot
-        : await this.getOrInsertStore(params.definition, params.id, stepKey)
+        : await this.getOrInsertStore(params)
     );
   }
 
@@ -551,14 +568,14 @@ export abstract class CasStoreClient extends StoreClient {
     id: string;
     snapshot: StoreSnapshot<unknown>;
     stepId?: StoreStepId;
+    lease?: ExecutionLease;
   }): Promise<StoreDeleteFromResult> {
     const applied = await this.getAppliedResult(params);
     if (applied) return applied.result as StoreDeleteFromResult;
 
     assertStoreSnapshotInstanceId(params.snapshot);
 
-    const stepKey = params.stepId?.stepKey;
-    let current = await this.getOrInsertStore(params.definition, params.id, stepKey);
+    let current = await this.getOrInsertStore(params);
     while (sameStoreVersion(current, params.snapshot)) {
       const result: StoreDeleteFromResult = { deleted: true };
       const committed = await this.commitStoreDeletion({
@@ -566,6 +583,7 @@ export abstract class CasStoreClient extends StoreClient {
         id: params.id,
         expected: params.snapshot,
         stepId: params.stepId,
+        lease: params.lease,
         result,
       });
 
@@ -576,7 +594,7 @@ export abstract class CasStoreClient extends StoreClient {
       current =
         committed.status === "conflict"
           ? committed.snapshot
-          : await this.getOrInsertStore(params.definition, params.id, stepKey);
+          : await this.getOrInsertStore(params);
     }
     return {
       deleted: false,
@@ -597,6 +615,7 @@ export abstract class CasStoreClient extends StoreClient {
       selected: NonNullable<R>
     ) => void;
     stepId?: StoreStepId;
+    lease?: ExecutionLease;
   }): Promise<StoreTakeResult<R>> {
     const applied = await this.getAppliedResult(params);
     if (applied) return applied.result as StoreTakeResult<R>;
@@ -620,6 +639,7 @@ export abstract class CasStoreClient extends StoreClient {
             definition: params.definition,
             id: params.id,
             snapshot: detach(snapshot),
+            lease: params.lease,
           });
           if (stored.instanceId !== snapshot.instanceId) {
             snapshot = existing(stored as StoreSnapshot<StoreState<Schema>>);
@@ -664,6 +684,7 @@ export abstract class CasStoreClient extends StoreClient {
         nextState: prepared.nextState,
         changedPaths: prepared.changedPaths,
         stepId: params.stepId,
+        lease: params.lease,
         result,
       });
 
@@ -701,17 +722,20 @@ export abstract class CasStoreClient extends StoreClient {
     };
   }
 
-  private async getOrInsertStore<Schema extends StandardSchemaV1>(
-    definition: StoreDefinition<Schema>,
-    id: string,
-    stepKey?: string
-  ): Promise<StoreSnapshot<StoreState<Schema>>> {
-    const snapshot = await this.readOrInitialize(definition, id, stepKey);
+  private async getOrInsertStore<Schema extends StandardSchemaV1>(params: {
+    definition: StoreDefinition<Schema>;
+    id: string;
+    stepId?: StoreStepId;
+    lease?: ExecutionLease;
+  }): Promise<StoreSnapshot<StoreState<Schema>>> {
+    const { definition, id, stepId, lease } = params;
+    const snapshot = await this.readOrInitialize(definition, id, stepId?.stepKey);
     if (!snapshot.created) return detach(snapshot);
     return (await this.insertStore({
       definition,
       id,
       snapshot: detach(snapshot),
+      lease,
     })) as StoreSnapshot<StoreState<Schema>>;
   }
 

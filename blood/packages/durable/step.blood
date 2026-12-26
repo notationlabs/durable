@@ -98,6 +98,9 @@ pub shareable service Step {
     /// Records an attempt that isn't done, and ends the delivery until `wake_at` or until
     /// something else wakes the execution.
     fn hold(step: OpenStep, response: str, wake_at: Option<u64>) fails { Stopped }
+    /// The lease for a write that can happen before a step has a record,
+    /// such as inserting the initial state of a missing store.
+    fn lease_for_write() -> Lease fails { Stopped }
     /// The record of an attempt, for a kind of step that stores it in one transaction with
     /// changes of its own. Tell the engine with `wrote` how that went.
     fn prepare(step: OpenStep, done: bool, response: str) -> StepWrite fails { Stopped }
@@ -694,6 +697,14 @@ pub layer Step.Live: Step needs { Heap, Clock } {
             }
             r.wrote(record)
             r.suspend(wake_at)?
+        }
+    }
+
+    fn lease_for_write() -> Lease fails { Stopped } {
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.assert_can_write()?
+            r.delivery.lease.clone()
         }
     }
 

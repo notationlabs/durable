@@ -66,10 +66,10 @@ Each claim issues a fencing token strictly greater than every previous token for
 
 These operations check the token inside the same transaction as their write. If the lease is not current, they change nothing and raise `durable.LeaseLost`:
 
-- renewing and releasing a lease;
-- recording the outcome of a delivery;
-- recording a step, a change of a store or a cancellation;
-- starting a child.
+- Renew or release a lease
+- Record a delivery’s outcome, a step or a cancellation
+- Create, change or delete a store during a delivery, or register a store waiter
+- Start a child
 
 When a delivery loses its lease, it ends at its next step record. A block that is already running is not interrupted.
 
