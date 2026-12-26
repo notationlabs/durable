@@ -5,10 +5,11 @@
   "scripts": {
     "build": "mkdir -p build && blood build signup_worker --target wasm32-unknown-unknown --emit cdylib -o build/signup.wasm",
     "dev": "wrangler dev",
-    "types": "wrangler types"
+    "types": "wrangler types",
+    "typecheck": "wrangler types && tsc --noEmit"
   },
   "dependencies": {
-    "@notation/durable": "^0.12.0",
+    "@notation/durable": "file:../../../packages/durable",
     "@notation/durable-blood-cloudflare": "file:../../packages/cloudflare/worker"
   },
   "devDependencies": {
