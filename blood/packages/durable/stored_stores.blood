@@ -208,6 +208,11 @@ priv fn differs_at(old: std.json.Value, new: std.json.Value, path: std.json.Valu
         let a = fields_of(old)
         let b = fields_of(new)
         if a.is_object() && b.is_object() {
+            // Older TypeScript selectors rounded large decimal property names.
+            // The saved number can refer to more than one key in this object.
+            if key.is_number() && (key.as_u64() ?? std.u64.MAX) > MAX_SAFE {
+                return old.encode() != new.encode()
+            }
             let name = if key.is_number() { key.encode() } else { key.as_str() ?? return true }
             let left = a.get_view(name)
             let right = b.get_view(name)

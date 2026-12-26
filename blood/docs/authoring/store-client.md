@@ -48,4 +48,6 @@ A reader can observe an empty queue just before another process enqueues a job. 
 
 Blood watches the whole value. TypeScript may leave narrower paths. Call `durable.changed_store_paths(before, after)?` with the two encoded states to obtain the JSON array of changed paths for a remote mutation. A change to a watched value, its ancestor or its descendants can require a wake. Keep the waiter until its step finishes or its branch is abandoned. Deletion wakes and removes waiters together so they can observe a new instance.
 
+An empty path means the whole state. A decimal property such as `"2"` uses the number `2`. A name with a leading zero, like `"02"`, or a decimal above `9007199254740991` stays a string. An older TypeScript worker may have rounded such a large key. If the recorded number is ambiguous, wake the reader when that object changes.
+
 Run `stores` and `StateContest` from [Conformance](./conformance.md) with two connections.

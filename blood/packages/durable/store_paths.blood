@@ -16,10 +16,9 @@ priv fn below(path: str, segment: str) -> str {
 }
 
 priv fn property_path(path: str, name: str) -> str {
-    // The TypeScript selector uses numbers for canonical index strings, even
-    // when the container is a plain object. "01" remains a string.
+    // TypeScript keeps "01" and integers outside the safe range as strings.
     let n = std.num.parse_u64(name) ?? return below(path, std.json.encode(name))
-    if "$n" == name { below(path, name) } else { below(path, std.json.encode(name)) }
+    if n <= MAX_SAFE && "$n" == name { below(path, name) } else { below(path, std.json.encode(name)) }
 }
 
 priv fn changed_below(mut paths: Vec<str>, path: str, old: std.json.Value, new: std.json.Value) {
