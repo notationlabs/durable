@@ -42,6 +42,48 @@ blood build coordinated.main -o /tmp/coordinated
 STATE_URL=https://state.example.com/shop /tmp/coordinated
 ```
 
+## Use a separate project
+
+Copy `main.blood` from `blood/examples/coordinated` into a new directory. This program needs the HTTP client and DNS lookup. It keeps no local database.
+
+```blood [standalone/coordinated/package.blood]
+Package {
+    name: "coordinated"
+    entry: "coordinated.main"
+    deps: [
+        Dep {
+            name: "durable"
+            source: .Git { url: "https://github.com/notationlabs/durable.git", branch: "main", path: "blood/packages/durable" }
+            caps: [.Clock, .Random, .Scheduler]
+        }
+        Dep {
+            name: "durable_host"
+            source: .Git { url: "https://github.com/notationlabs/durable.git", branch: "main", path: "blood/packages/host" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+        Dep {
+            name: "durable_remote"
+            source: .Git { url: "https://github.com/notationlabs/durable.git", branch: "main", path: "blood/packages/remote" }
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+        Dep {
+            name: "http"
+            source: .Blood
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+    ]
+    grants: [
+        Grant { via: ["durable", "durable_db"], caps: [.Clock] }
+        Grant { via: ["durable", "sql"], caps: [.Clock] }
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+```
+
+Save the manifest as `package.blood` beside `main.blood`. Use the same [Git revision](../core/quickstart.md#use-durable-in-a-separate-project) for all three Durable packages. Run `blood pkg lock` and commit the lock file. Build the program with `blood build coordinated.main -o coordinated`.
+
 ## Run workflows
 
 Each dispatcher task gets its own step history and router. They share the connection. Use the same lease duration in `Steps` and `work`.

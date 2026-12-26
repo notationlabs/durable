@@ -2,7 +2,7 @@
 // compiler processes may follow a local Git URL through sibling dependencies.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -16,19 +16,25 @@ const rev = git("rev-parse", "HEAD");
 const source = (file) => git("show", rev + ":blood/" + file);
 const local = 'url: ' + JSON.stringify(pathToFileURL(root).href) + ', rev: "' + rev + '"';
 const published = 'url: "https://github.com/notationlabs/durable.git", branch: "main"';
-const manifest = source("docs/standalone/package.blood").replaceAll(published, local);
-assert.equal(manifest.split(local).length - 1, 3);
-const dir = mkdtempSync(join(tmpdir(), "durable-git-"));
+function localManifest(path) {
+  const manifest = source(path).replaceAll(published, local);
+  assert.equal(manifest.split(local).length - 1, 3);
+  return manifest;
+}
+
+const manifest = localManifest("docs/standalone/package.blood");
+const temp = mkdtempSync(join(tmpdir(), "durable-git-"));
+const dir = join(temp, "local");
 const options = {
   cwd: dir,
   env: { ...process.env, BLOOD_PKG_ALLOW_LOCAL: "1" },
   stdio: "inherit",
 };
 
-function install(contents, names) {
-  writeFileSync(join(dir, "package.blood"), contents);
-  execFileSync("blood", ["pkg", "lock"], options);
-  const lock = readFileSync(join(dir, "package.lock"), "utf8");
+function install(contents, names, cwd = dir) {
+  writeFileSync(join(cwd, "package.blood"), contents);
+  execFileSync("blood", ["pkg", "lock"], { ...options, cwd });
+  const lock = readFileSync(join(cwd, "package.lock"), "utf8");
   for (const name of names) {
     const entry = lock.split("LockedDep {").find((dep) => dep.includes('name: "' + name + '"'));
     assert.ok(entry?.includes('commit: "' + rev + '"'), name + " did not resolve at " + rev);
@@ -37,6 +43,7 @@ function install(contents, names) {
 
 const native = ["durable", "durable_db", "durable_host", "durable_sqlite"];
 try {
+  mkdirSync(dir);
   console.log("Installing Durable from local Git revision", rev);
   for (const file of ["email.blood", "main.blood", "onboarding.blood"]) {
     writeFileSync(join(dir, file), source("docs/code/quickstart/" + file) + "\n");
@@ -71,6 +78,14 @@ try {
   install(all, [...native, ...extra.map((name) => "durable_" + name)]);
   execFileSync("blood", ["check", "--all-errors"], options);
   console.log("Verified all eight Durable packages outside the workspace");
+
+  const worker = join(temp, "worker");
+  mkdirSync(worker);
+  writeFileSync(join(worker, "main.blood"), source("examples/coordinated/main.blood") + "\n");
+  const remote = localManifest("docs/standalone/coordinated/package.blood");
+  install(remote, ["durable", "durable_db", "durable_host", "durable_remote"], worker);
+  execFileSync("blood", ["build", "coordinated.main", "-o", join(worker, "coordinated")], { ...options, cwd: worker });
+  console.log("Built the standalone remote worker without a SQLite adapter");
 } finally {
-  rmSync(dir, { recursive: true, force: true });
+  rmSync(temp, { recursive: true, force: true });
 }
