@@ -2059,7 +2059,52 @@ export function registerExecutionClientConformance({
         expect(await claimedIds(runtime)).toEqual(["stale-waiter"]);
       });
 
-      it("applies a stale holder's idempotent store update once and returns the recorded result to the current holder", async (ctx) => {
+      it("fences store creation, mutation, deletion and waiter registration at the write", async (ctx) => {
+        const { runtime } = ctx;
+        const id = "stale-store";
+        await admit(runtime, id);
+        const { stale, current } = await reclaim(ctx, id);
+        const store = { definition: Store, id };
+        const lost = { name: "LeaseLostError" };
+        const stepId = { executionId: id, stepKey: "append" };
+        await expect(runtime.stores.getStore({ ...store, lease: stale })).rejects.toMatchObject(lost);
+        expect(await runtime.stores.listStores(Store)).not.toContain(id);
+
+        const snapshot = await runtime.stores.getStore({ ...store, lease: current });
+        const update = {
+          ...store,
+          stepId,
+          lease: stale,
+          updater(draft: MessagesState) {
+            draft.messages.push({ id: "stale" });
+          },
+        };
+        await expect(runtime.stores.updateStore(update)).rejects.toMatchObject(lost);
+        await expect(runtime.stores.updateStoreFrom({ ...update, snapshot })).rejects.toMatchObject(lost);
+        await expect(runtime.stores.deleteStoreFrom({
+          ...store,
+          stepId: { executionId: id, stepKey: "delete" },
+          snapshot,
+          lease: stale,
+        })).rejects.toMatchObject(lost);
+        await expect(runtime.stores.registerWaiter({
+          ...waiter(id, snapshot.instanceId, snapshot.version),
+          lease: stale,
+        })).rejects.toMatchObject(lost);
+        expect(await runtime.stores.getStore(store)).toEqual(snapshot);
+
+        const result = await runtime.stores.updateStore({
+          ...store,
+          stepId,
+          lease: current,
+          updater(draft) {
+            draft.messages.push({ id: "current" });
+          },
+        });
+        expect(result).toMatchObject({ state: { messages: [{ id: "current" }] }, version: 1 });
+      });
+
+      it("returns the receipt for an idempotent store update made without a lease", async (ctx) => {
         const { runtime } = ctx;
         await admit(runtime, "store-receipt");
         await runtime.stores.getStore({
@@ -2068,7 +2113,7 @@ export function registerExecutionClientConformance({
         });
         const { stale, current } = await reclaim(ctx, "store-receipt");
         const stepId = { executionId: "store-receipt", stepKey: "append" };
-        // Store updates are not fenced: the stale holder's commit applies.
+        // An independent store client can supply a receipt key without a lease.
         const staleResult = await runtime.stores.updateStore({
           definition: Store,
           id: "store-receipt",
@@ -2080,6 +2125,7 @@ export function registerExecutionClientConformance({
         const currentResult = await runtime.stores.updateStore({
           definition: Store,
           id: "store-receipt",
+          lease: current,
           stepId,
           updater(draft) {
             draft.messages.push({ id: "current" });

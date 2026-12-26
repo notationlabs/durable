@@ -28,7 +28,10 @@ pub layer Stores: durable.Stores needs { Connection, std.sys.Random } {
         stored(ask("stores", "insertStore", "{${store(key)},\"snapshot\":{${snapshot(first)?}}}")?)?
     }
     fn write(key: durable.StoreKey, seen: durable.StoredState, change: durable.StoreChange) -> bool fails { durable.Infrastructure } {
-        commit(key, seen, change, "", .None)?
+        commit(key, seen, change, "", .None) catch {
+            durable.LeaseLost {} => fail problem("unexpected lease rejection for an external store write"),
+            _ => ?,
+        }
     }
     fn ids(name: str) -> Vec<str> fails { durable.Infrastructure } {
         let ids: Vec<str> = []
@@ -40,6 +43,11 @@ pub layer Stores: durable.Stores needs { Connection, std.sys.Random } {
     fn remove(key: durable.StoreKey) fails { durable.Infrastructure } {
         let _ = ask("stores", "deleteStore", "{${store(key)}}")?
     }
+}
+
+fn create_step_store(lease: durable.Lease, key: durable.StoreKey, first: durable.StoredState) -> durable.StoredState needs { Connection } fails { durable.Infrastructure, durable.LeaseLost } {
+    let input = "{${store(key)},\"lease\":${lease_json(lease)},\"snapshot\":{${snapshot(first)?}}}"
+    stored(fenced("stores", "insertStore", input)?)?
 }
 
 fn receipt_of(key: durable.StoreKey, id: str, step_key: str) -> Option<str> needs { Connection } fails { durable.Infrastructure } {
@@ -55,21 +63,21 @@ priv fn committed(v: std.json.Value) -> bool fails { durable.Infrastructure } {
     }
 }
 
-priv fn commit(key: durable.StoreKey, seen: durable.StoredState, change: durable.StoreChange, step: str, receipt: Option<str>) -> bool needs { Connection } fails { durable.Infrastructure } {
+priv fn commit(key: durable.StoreKey, seen: durable.StoredState, change: durable.StoreChange, step: str, receipt: Option<str>) -> bool needs { Connection } fails { durable.Infrastructure, durable.LeaseLost } {
     let target = "${store(key)}$step"
     let expected = snapshot(seen)?
     let result = record(receipt ?? durable.UNDEFINED)?
     if change is .Replace { state } {
         let next = record(state)?
         let paths = durable.changed_store_paths(seen.state, next)?
-        return committed(ask("stores", "commitStoreMutation", "{$target,\"expected\":{$expected,\"created\":${seen.is_missing}},\"nextState\":$next,\"changedPaths\":$paths,\"result\":$result}")?)?
+        return committed(fenced("stores", "commitStoreMutation", "{$target,\"expected\":{$expected,\"created\":${seen.is_missing}},\"nextState\":$next,\"changedPaths\":$paths,\"result\":$result}")?)?
     }
     if seen.is_missing {
-        let made = ask("stores", "insertStore", "{$target,\"snapshot\":{$expected}}")?
+        let made = fenced("stores", "insertStore", "{$target,\"snapshot\":{$expected}}")?
         if string(made, "instanceId")? != seen.instance { return false }
     }
     if change is .Delete {
-        return committed(ask("stores", "commitStoreDeletion", "{$target,\"expected\":{$expected},\"result\":$result}")?)?
+        return committed(fenced("stores", "commitStoreDeletion", "{$target,\"expected\":{$expected},\"result\":$result}")?)?
     }
     true
 }
@@ -77,7 +85,8 @@ priv fn commit(key: durable.StoreKey, seen: durable.StoredState, change: durable
 fn commit_step(step: durable.StepWrite, workflow_id: str, key: durable.StoreKey, seen: durable.StoredState, change: durable.StoreChange, receipt: Option<str>) -> bool needs { Connection, durable.Heap } fails { durable.LeaseLost, durable.Infrastructure } {
     let id = step.lease.execution_id
     let name = step.record.key
-    let owner = ",\"stepId\":${identity(id, name)}"
+    let lease = lease_json(step.lease)
+    let owner = ",\"stepId\":${identity(id, name)},\"lease\":$lease"
     if !commit(key, seen, change, owner, receipt)? { return false }
     // The receipt makes a redelivery safe between the store and heap writes.
     // Record the wait's deadline before the store can wake it.
@@ -86,7 +95,7 @@ fn commit_step(step: durable.StepWrite, workflow_id: str, key: durable.StoreKey,
     if change is .Watch {
         let waiter = "\"workflowId\":${q(workflow_id)},\"executionId\":${q(id)},\"stepKey\":${q(name)}"
         let target = "\"storeName\":${q(key.name)},\"storeId\":${q(key.id)},\"instanceId\":${q(seen.instance)}"
-        let _ = ask("stores", "registerWaiter", "{$waiter,$target,\"sinceVersion\":${seen.version},\"readPaths\":[[]]}")?
+        let _ = fenced("stores", "registerWaiter", "{$waiter,$target,\"lease\":$lease,\"sinceVersion\":${seen.version},\"readPaths\":[[]]}")?
     }
     true
 }

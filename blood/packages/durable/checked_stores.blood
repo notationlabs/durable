@@ -114,7 +114,7 @@ pub layer StoreSteps.Checked: StoreSteps needs { Worlds, Outside, Explorer, Heap
         read_checked(key)
     }
     fn new_instance() -> str { instance_checked() }
-    fn create(key: StoreKey, first: StoredState) -> StoredState { create_checked(key, first) }
+    fn create(_lease: Lease, key: StoreKey, first: StoredState) -> StoredState { create_checked(key, first) }
     fn receipt(_key: StoreKey, _execution_id: str, _step_key: str) -> Option<str> { .None }
 
     fn write(step: StepWrite, _workflow_id: str, key: StoreKey, seen: StoredState, change: StoreChange, _receipt: Option<str>) -> bool fails { LeaseLost, Infrastructure } {

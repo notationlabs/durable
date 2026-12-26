@@ -3,7 +3,7 @@ namespace remote_probe
 // Run with npm test remote in probes/cloudflare. The probe connects to
 // the real TypeScript RuntimeObject in a local workerd process.
 
-priv fn exercise() needs { durable_remote.Connection, durable.Executions, durable.Leases, durable.Clock, durable.Heap, std.sys.Stdio } fails { durable.Infrastructure, durable.TriggerError, durable.ExecutionPruned, durable.LeaseLost, durable.ListRequestError } {
+priv fn exercise() needs { durable_remote.Connection, durable.Executions, durable.Leases, durable.Clock, durable.Heap, durable.StoreSteps, durable.Stores, std.sys.Stdio } fails { durable.Infrastructure, durable.TriggerError, durable.ExecutionPruned, durable.LeaseLost, durable.ListRequestError } {
     durable_remote.Connection.ping()?
     let request = durable.Trigger { workflow_id: "ship", params: "{\"sku\":\"a\"}" }.once("order").with_context("user", "ada")
     assert !durable.Executions.trigger(request)?.existing
@@ -26,6 +26,12 @@ priv fn exercise() needs { durable_remote.Connection, durable.Executions, durabl
         _ => ?,
     }
     assert stale
+    let key = durable.StoreKey { name: "test", id: "stale" }
+    let refused = try {
+        let _ = durable.StoreSteps.create(renewed, key, durable.StoredState { state: "{}", instance: "i", version: 0 })?
+        false
+    } catch { durable.LeaseLost {} => true, _ => ? }
+    assert refused && durable.Stores.read(key)?.is_none()
     let order = durable.Executions.poll("order")? ?? fail durable.Infrastructure { message: "missing order" }
     assert order.outcome == .Some(durable.RunOutcome.Completed("3"))
     let lost = try { durable.Leases.release(renewed)?; false } catch {

@@ -73,8 +73,8 @@ priv struct StoreWrite {
 priv layer StoreSteps: durable.StoreSteps needs { Host } {
     fn read(key: durable.StoreKey) -> Option<durable.StoredState> fails { durable.Infrastructure } { look("read-store", key)? }
     fn new_instance() -> str fails { durable.Infrastructure } { look("new-instance", true)? }
-    fn create(key: durable.StoreKey, first: durable.StoredState) -> durable.StoredState fails { durable.Infrastructure } {
-        look("create-store", StoreAndState { key: key.clone(), first: first.clone() })?
+    fn create(_lease: durable.Lease, key: durable.StoreKey, first: durable.StoredState) -> durable.StoredState fails { durable.LeaseLost, durable.Infrastructure } {
+        ask("create-store", StoreAndState { key: key.clone(), first: first.clone() })?
     }
     fn receipt(key: durable.StoreKey, _execution_id: str, step_key: str) -> Option<str> fails { durable.Infrastructure } {
         look("read-receipt", ReceiptOf { key: key.clone(), step_key: step_key.clone() })?

@@ -7,6 +7,7 @@ import {
   encodeThrownValue,
   isLeaseLost,
   type EffectOutcome,
+  type ExecutionLease,
   type HeapRecord,
   type StoreClient,
   type StoreDeletion,
@@ -42,6 +43,7 @@ type StoreOperations = {
     definition: { name: string };
     id: string;
     snapshot: StoreSnapshot<unknown>;
+    lease: ExecutionLease;
   }): Promise<StoreSnapshot<unknown>>;
   getAppliedStoreStep(params: {
     definition: { name: string };
@@ -140,7 +142,9 @@ export class Runtime {
           if (!operation) throw new Error(`The module asked for "${what}", which this version of the Worker doesn't have`);
           return ok(JSON.stringify((await operation(JSON.parse(text))) ?? null));
         } catch (err) {
-          if (err === LOST) return LEASE_LOST;
+          if (err === LOST || (err instanceof Error && err.name === "LeaseLostError")) {
+            return LEASE_LOST;
+          }
           this.failure ??= InfrastructureError.is(err) ? err : new InfrastructureError(err);
           return broken(this.failure.message);
         }
@@ -257,6 +261,7 @@ export class Runtime {
       definition: { name: key.name },
       id: key.id,
       stepId: { executionId, stepKey: record.key },
+      lease: this.#params.lease,
     };
     const previous = decode(seen.state);
     this.#assertRunning();
@@ -289,6 +294,7 @@ export class Runtime {
       // store can wake the execution. A change since `seen` wakes it at once.
       await this.#stores.registerWaiter({
         workflowId: write.workflow_id,
+        lease: this.#params.lease,
         executionId,
         stepKey: record.key,
         storeName: key.name,
@@ -363,6 +369,7 @@ export class Runtime {
           definition: { name: key.name },
           id: key.id,
           snapshot: toSnapshot(first),
+          lease: this.#params.lease,
         })
       ),
     "read-receipt": async ({ key, step_key }: { key: StoreKey; step_key: string }) => {

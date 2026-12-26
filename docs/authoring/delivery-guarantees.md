@@ -51,10 +51,12 @@ Every fenced operation checks `isLeaseCurrent(state, lease)` inside the same ato
 | `acknowledge` | `ExecutionClient` |
 | `writeStep` | `HeapClient` |
 | `recordCancellation` | `HeapClient` |
+| `start` during a delivery | `ExecutionClient` |
+| Store creation, mutation, deletion and waiter registration during a delivery | `StoreClient` |
 
 `isLeaseCurrent` verifies matching execution ID, non-null lease expiration, and equal `leaseToken` while intentionally ignoring clock expiration checks.
 
-When a fenced check fails or the execution record does not exist, the method mutates nothing and returns `{ status: "lost" }` (`LeaseLost`). Keep the check and the mutation inside one atomic database operation:
+A failed check leaves storage unchanged. Lease operations and heap writes return `{ status: "lost" }` (`LeaseLost`). Child starts, store writes and replay history reads throw `LeaseLostError`. The following acknowledgement checks the lease and changes the execution in one transaction.
 
 ```ts [src/fenced-write.ts]
 import {
@@ -93,11 +95,11 @@ Inside the delivery, the SDK driver throws `InfrastructureError` wrapping `Lease
 
 The default `abortGracePeriod` is `1_000` ms, exported as `DEFAULT_ABORT_GRACE_PERIOD`.
 
-## Why unfenced writes are safe
+## Retrying writes after a crash
 
 Fencing tokens guarantee that only one delivery's step records and outcome are committed. They do not stop a step function that already began executing before losing its lease from running external code twice – Notation Durable provides at-least-once step execution and relies on [External Effects](../core/external-effects.md) for idempotent side effects.
 
-Non-fenced runtime methods are safe when called late by a paused delivery because each is idempotent by key:
+A worker can lose its lease after a write commits and before it records the step result. The next delivery uses the same key to recover the result.
 
 | Write | Idempotency guarantee |
 | :--- | :--- |
