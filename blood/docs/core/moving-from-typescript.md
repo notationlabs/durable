@@ -4,6 +4,8 @@ You can rewrite a TypeScript workflow in Blood and deploy it while executions of
 
 This works because both languages store the same tables, step records and values. A [replay]{term} finds a step by its [step key]{term}, so the rewritten workflow has to use the same keys.
 
+**Check the keys before moving a running workflow.** Blood requires a key on every step. TypeScript can generate a key from a call site when you omit one. Giving that step a new name in Blood will not match its existing record. Let those executions finish on the original worker. For new executions, give the steps explicit keys in TypeScript and test with `requireStepKeys: true` before rewriting them.
+
 ## A workflow in both languages
 
 This workflow reserves stock, waits two days, and books a courier. If no courier takes the order, it releases the stock:
@@ -83,7 +85,9 @@ One order ships and the other releases its stock. The test checks that each rese
 | The step keys, and the kind of each step | `durable.Step.run("reserve-stock")` |
 | The IDs of [patches](./replay-stability.md#patches) | `durable.Step.patched("send-receipt")` |
 | The `name` of each error | `@durable.Failure(name: "NoCourierError")` |
-| The names of stores | `@durable.Store(name: "conversation")` |
+| Store names and IDs | `@durable.Store(name: "conversation")` and the same argument to `Step.store` |
+| Payment or other effect | Preserve `effect_id`, `operation` and the encoded `input` in [EffectRequest](./external-effects.md) |
+| A request to start a child | Preserve its workflow ID, params and whether the child is [detached](./child-workflows.md) |
 | The field names of results and states | `@std.Json(rename: "holdId")` |
 
 A rewrite follows the same rules as [any other deploy](./replay-stability.md). If a recorded step is missing in the new code, or its record does not fit the type, the execution is parked with a [divergence](./replay-stability.md#divergence). It continues when you have corrected the code and [cleared the divergence](./replay-stability.md#divergence-clearing-a-divergence).
@@ -151,9 +155,10 @@ A child can run in the other language than its parent. See [Children in another 
 
 If you have rewritten every workflow of the app:
 
-1. Test the rewrite with [`durable.check`](./testing.md), and with a copy of your database.
-2. Stop the TypeScript dispatcher.
-3. Start the [Blood worker](../environments/running-a-program.md) with the same database file on the same computer. With [Cloudflare coordination](../environments/cloudflare-coordination.md), connect to the same deployment URL instead.
+1. Test the rewrite with [`durable.check`](./testing.md). Rehearse with a consistent backup of the database and test implementations of your activities. A replay can reach a new step and make a real call.
+2. Stop the TypeScript dispatcher and let its active deliveries finish. Keep the database in place.
+3. Start the [Blood worker](../environments/running-a-program.md) with the same file on the same computer. For [Cloudflare coordination](../environments/cloudflare-coordination.md), update the state Worker in place first. The native client requires a runtime that advertises `delivery-leases`.
+4. Check a suspended execution by its original ID. Confirm it resumes at the expected wait or step. Use `Executions.list` with `diverged: .Some(true)` to find executions that need attention.
 
 The app can still start executions and change stores from TypeScript. It writes to the same tables.
 
@@ -182,11 +187,11 @@ export const dispatcher = new ExecutionDispatcher(runtime, {
 
 ::
 
-A workflow can also stay in both workers. The two versions can take turns on the same execution, because each [delivery]{term} has a [lease]{term}.
+When both workers know the same workflow and can read each other’s records, they can take turns on an execution. Each [delivery]{term} has a [lease]{term}. A worker that died after making a call can leave no record of it. Use the same idempotency key with the provider in both versions.
 
 ### Moving back
 
-A TypeScript worker can continue the executions that Blood has started or continued. To undo the deploy, stop the Blood worker and start the TypeScript dispatcher again. If you have changed the workflow in Blood since, the TypeScript code needs the same change.
+A TypeScript worker can resume an execution that Blood started or continued. To undo the deploy, stop the Blood worker and start the TypeScript dispatcher again. If you have changed the workflow in Blood since, the TypeScript code needs the same change.
 
 ## Current limits
 
