@@ -27,8 +27,8 @@ The suites are test dependencies of your package:
 ```blood [package.blood]
 test_caps: [.Clock, .Env, .Fs, .Random, .Scheduler]
 test_deps: [
-    Dep { name: "durable", caps: [.Clock] }
-    Dep { name: "durable_conformance", caps: [.Clock] }
+    Dep { name: "durable", caps: [.Clock, .Random, .Scheduler] }
+    Dep { name: "durable_conformance", caps: [.Clock, .Random, .Scheduler, .Stdio] }
 ```
 
 ## Running a suite

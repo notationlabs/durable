@@ -8,9 +8,12 @@ nice -n 10 blood check
 nice -n 10 blood lint
 nice -n 10 blood test
 nice -n 10 bun docs/check.ts refused quickstart
+nice -n 10 bash verify.sh package
 ```
 
 The docs checker matches code excerpts to real files. The last two arguments also check compiler refusals and run the quickstart. The [conformance suites](../authoring/conformance.md) test storage with two connections, reopenings, time changes and injected failures.
+
+The package check builds a separate project from the current Git commit. It replaces the repository URL with a local file URL and sets `BLOOD_PKG_ALLOW_LOCAL=1` for the test compiler only. It checks the resulting dependency revisions, quickstart output and access to every Durable package. Commit the files you want to exercise first.
 
 ## Switch languages during an execution
 

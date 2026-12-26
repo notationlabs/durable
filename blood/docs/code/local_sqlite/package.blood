@@ -2,7 +2,7 @@ Package {
     name: "local_sqlite"
     test_caps: [.Env, .Fs]
     deps: [
-        Dep { name: "durable", caps: [.Clock] }
-        Dep { name: "durable_sqlite", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "durable", caps: [.Clock, .Random, .Scheduler] }
+        Dep { name: "durable_sqlite", caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio] }
     ]
 }

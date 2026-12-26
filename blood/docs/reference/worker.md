@@ -15,7 +15,7 @@ Use `durable.work` to run workflows until the program stops. Use `durable.dispat
 | `dispatcher.serve { worker => try serve(worker) }?` | Starts the tasks of a dispatcher you created. Call once. Run it in a sibling task if you also call `tick` or `stop`. |
 | `durable.Dispatcher.close(move dispatcher)` | Consumes the dispatcher after its tasks have finished. |
 
-For a native SQLite worker, provide `durable_host.Serving` and `durable_sqlite.File` around `work`. Inside the callback provide `durable.Worker`, your activity layers and each workflow's `.Route`. See [Running a Program](../environments/running-a-program.md).
+For a native SQLite worker, provide `durable_host.Serving` and `durable_sqlite.File` in `main`. Run `work` inside `durable_host.with_signals` with `durable_host.Signals(move stop)`. Inside the callback provide `durable.Worker`, your activity layers and each workflow's `.Route`. See [Running a Program](../environments/running-a-program.md).
 
 ## DispatcherOptions
 
@@ -52,7 +52,7 @@ To stop claiming and then wait for outstanding work, call `stop` followed by `dr
 `durable_host.Processes(dispatcher, options)` implements `durable.Router`. The parent claims, renews and acknowledges. The child runs the workflow with its own connection to the same storage. Each delivery starts a fresh child.
 
 ```blood [main.blood]
-priv fn serve(worker: durable.Dispatcher, options: durable_host.ProcessOptions) needs { durable_db.Connection, durable_host.Serving } fails { durable.Infrastructure } {
+priv fn serve(worker: durable.Dispatcher, options: durable_host.ProcessOptions) needs { durable_db.Connection, durable_host.Live, durable.Shutdown } fails { durable.Infrastructure } {
     provide { durable.Client, durable_host.Processes(worker, options) } {
         worker.run()?
     }

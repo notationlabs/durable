@@ -3,17 +3,29 @@ namespace durable_host
 test "SIGTERM and SIGINT request shutdown and restore the default signal action" {
     provide { std.sys.Signals.Test } {
         for signal in [std.sys.Signal.Term, std.sys.Signal.Int] {
+            let done = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move done)
+            let stop = std.sync.Shared.new(std.sync.WaitFlag.new())
+            defer drop_stop(move stop)
             let watcher = std.sys.Signals.open([.Term, .Int])?
-            let held = std.sync.Mutex.new(Option<std.sys.SignalWatcher>.Some(move watcher))
-            assert !has_signal(held)
             assert std.sys.Signals.Test.is_watching(signal)
+            assert !stop.with({ flag => flag.is_set() })
             std.sys.Signals.Test.inject(signal)
-            assert has_signal(held)
+            watch_signals(move watcher, done, stop)?
             assert !std.sys.Signals.Test.is_watching(signal)
-            assert has_signal(held)
-            let remaining = std.sync.Mutex.into_inner(move held)
-            match move remaining { .Some(w) => std.sys.Signals.close(move w)?, .None => () }
+            assert stop.with({ flag => flag.is_set() })
         }
+    }
+}
+
+test "finishing the application closes both watches without a stop request" {
+    provide { std.sys.Signals.Test, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let requested = with_signals() { move stop =>
+            provide { Signals(move stop) } { durable.Shutdown.is_requested() }
+        }?
+        assert !requested
+        assert !std.sys.Signals.Test.is_watching(.Term)
+        assert !std.sys.Signals.Test.is_watching(.Int)
     }
 }
 

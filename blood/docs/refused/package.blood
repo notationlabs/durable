@@ -1,7 +1,7 @@
 Package {
     name: "refused"
     deps: [
-        Dep { name: "durable", caps: [.Clock] }
+        Dep { name: "durable", caps: [.Clock, .Random, .Scheduler] }
         Dep { name: "durable_db", caps: [.Clock] }
         Dep { name: "durable_host", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "durable_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

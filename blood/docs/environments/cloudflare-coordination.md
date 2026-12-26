@@ -21,12 +21,15 @@ Keep the same URL when switching languages. For example, `https://state.example.
 The example in `blood/examples/coordinated` reads the deployment URL and token from the environment. Its connection lasts until the worker stops.
 
 ```blood [main.blood]
-pub fn main() fails { durable.Infrastructure, std.tasks.Cancelled } {
+pub fn main() fails { durable.Infrastructure } {
     provide { std.sys.SystemEnv, durable_host.Serving, http.DnsLookup } {
         let url = std.os.env("STATE_URL") ?? fail durable.Infrastructure { message: "set STATE_URL to the deployment URL" }
         let token = std.os.env("STATE_TOKEN") ?? fail durable.Infrastructure { message: "set STATE_TOKEN to the bearer token" }
         provide { durable_remote.Connect(.{ url, token }) } {
-            run()?
+            let result = durable_host.with_signals() { move stop =>
+                provide { durable_host.Signals(move stop) } { try run() }
+            }?
+            result?
         }
     }
 }
@@ -46,7 +49,7 @@ Each dispatcher task gets its own step history and router. They share the connec
 ```blood [main.blood (worker)]
 const LEASE_MS: u64 = 30_000
 // ...
-pub fn serve(worker: durable.Dispatcher) needs { durable_remote.Connection, durable_host.Serving } fails { durable.Infrastructure } {
+pub fn serve(worker: durable.Dispatcher) needs { durable_remote.Connection, durable_host.Live, durable.Shutdown } fails { durable.Infrastructure } {
     provide {
         durable_remote.Client, durable.Step.Live, durable.Step.HandsOver,
         durable_remote.Steps(LEASE_MS), durable.Log.Live, durable.Router.Empty, pack.Route,
@@ -55,9 +58,12 @@ pub fn serve(worker: durable.Dispatcher) needs { durable_remote.Connection, dura
     }
 }
 
-pub fn run() needs { durable_remote.Connection, durable_host.Serving } fails { durable.Infrastructure, std.tasks.Cancelled } {
+pub fn run() needs { durable_remote.Connection, durable_host.Live, durable.Shutdown } fails { durable.Infrastructure } {
     race {
-        durable_remote.watch()?,
+        durable_remote.watch() catch {
+            std.tasks.Cancelled {} => fail durable.Infrastructure { message: "worker interrupted" },
+            _ => ?,
+        },
         durable.work(.{ concurrency: 2, lease_ms: LEASE_MS, poll_ms: 1_000, filter: .{ workflow_ids: .Some(["pack"]) } }) { worker => try serve(worker) }?,
     }
 }

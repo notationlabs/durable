@@ -25,14 +25,14 @@ priv layer Everybody: durable_http.Observation {
 priv const DAY: u64 = 86_400_000
 
 /// Runs workflows on one thread.
-priv fn work(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Serving } fails { durable.Infrastructure } {
+priv fn work(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Live, durable.Shutdown } fails { durable.Infrastructure } {
     provide { durable.Worker, Email.Printed, approval.expense.Route } {
         worker.run()?
     }
 }
 
 /// Serves the routes until the program has to stop.
-priv fn listen(port: u16) needs { durable_db.Connection, durable_host.Serving } fails { durable.Infrastructure } {
+priv fn listen(port: u16) needs { durable_db.Connection, durable_host.Live, durable.Shutdown } fails { durable.Infrastructure } {
     provide { durable.Client, durable_http.Trigger.Admit, Everybody } {
         durable_http.serve(.{ base_path: "/durable" }, http.ServerConfig { port })?
     }
@@ -48,6 +48,14 @@ priv fn parse_port(text: str) -> u16 fails { durable.Infrastructure } {
         fail durable.Infrastructure { message: "$text isn't a port. Choose a number from 1 to 65535" }
     }
     port.to_u16()
+}
+
+priv fn run(port: u16, options: durable.DispatcherOptions) needs { durable_db.Connection, durable_host.Live, durable.Shutdown } fails { durable.Infrastructure } {
+    // Both stop on shutdown. A failure in one stops the other.
+    let _ = all {
+        listen(port)?,
+        durable.work(options) { worker => try work(worker) }?,
+    }
 }
 
 pub fn main() fails { durable.Infrastructure } {
@@ -67,12 +75,11 @@ pub fn main() fails { durable.Infrastructure } {
             lease_ms: 2_000,
             retain: .Some(.{ default: .{ completed: .Some(7 * DAY), failed: .Some(30 * DAY), cancelled: .Some(7 * DAY) } }),
         }
-        // Both end when the program has to stop. If one of them fails, the other one stops too.
-        provide { durable_host.Signals, durable_sqlite.File(args[0], .{}) } {
-            let _ = all {
-                listen(port)?,
-                durable.work(options) { worker => try work(worker) }?,
-            }
+        provide { std.sys.Signals.Live, durable_sqlite.File(args[0], .{}) } {
+            let result = durable_host.with_signals() { move stop =>
+                provide { durable_host.Signals(move stop) } { try run(port, options) }
+            }?
+            result?
         }
     }
 }

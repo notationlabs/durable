@@ -12,7 +12,7 @@ Pair it with [Local SQLite](./local-sqlite.md) on a single machine.
 
 ```blood [main.blood]
 /// Runs workflows on one thread.
-priv fn work(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Serving } fails { durable.Infrastructure } {
+priv fn work(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Live, durable.Shutdown } fails { durable.Infrastructure } {
     provide { durable.Worker, Email.Printed, approval.expense.Route } {
         worker.run()?
     }
@@ -43,11 +43,19 @@ The worker has one more thread than `concurrency`, which renews the leases. With
 This program serves the [HTTP routes](../core/http-server.md) and runs the workflows. `all` runs both, and returns when both have ended:
 
 ```blood [main.blood]
-provide { durable_host.Signals, durable_sqlite.File(args[0], .{}) } {
+priv fn run(port: u16, options: durable.DispatcherOptions) needs { durable_db.Connection, durable_host.Live, durable.Shutdown } fails { durable.Infrastructure } {
+    // Both stop on shutdown. A failure in one stops the other.
     let _ = all {
         listen(port)?,
         durable.work(options) { worker => try work(worker) }?,
     }
+}
+// ...
+provide { std.sys.Signals.Live, durable_sqlite.File(args[0], .{}) } {
+    let result = durable_host.with_signals() { move stop =>
+        provide { durable_host.Signals(move stop) } { try run(port, options) }
+    }?
+    result?
 }
 ```
 
@@ -55,7 +63,7 @@ The worker and the server share the database connection. `listen` provides the r
 
 ```blood [main.blood]
 /// Serves the routes until the program has to stop.
-priv fn listen(port: u16) needs { durable_db.Connection, durable_host.Serving } fails { durable.Infrastructure } {
+priv fn listen(port: u16) needs { durable_db.Connection, durable_host.Live, durable.Shutdown } fails { durable.Infrastructure } {
     provide { durable.Client, durable_http.Trigger.Admit, Everybody } {
         durable_http.serve(.{ base_path: "/durable" }, http.ServerConfig { port })?
     }
@@ -67,10 +75,12 @@ The package `durable_host` connects a program to the computer:
 | Layer | What it does |
 | :--- | :--- |
 | `durable_host.Live` | A bundle with the threads, files, network and clock of the computer. It prints log events on stderr |
-| `durable_host.Signals` | Lets `SIGTERM` and Ctrl-C [stop](#graceful-shutdown) the worker and the server |
-| `durable_host.Serving` | A bundle with both |
+| `durable_host.Serving` | Adds `std.sys.Signals.Live` to `Live` so the entry point can watch signals |
+| `durable_host.Signals(move stop)` | Gives the worker and server a shared `durable.Shutdown` request |
 
-A program with a worker or a server provides `durable_host.Serving` in `main`, as the [Quickstart](../core/quickstart.md) does. The example server has a command that only changes a store and ends by itself. It therefore provides `Live` in `main`, and `Signals` only where it serves.
+The application installs the signal service in `main`. Use `durable_host.Serving` as in the [Quickstart](../core/quickstart.md), or add `std.sys.Signals.Live` to `durable_host.Live` only when starting the server. The approval command does no signal handling.
+
+`durable_host.with_signals` opens the watcher and runs its callback in a task. It needs at least two task carriers. The watcher stays on its original thread. Move the shared flag into `durable_host.Signals` inside the callback and return the result of `try run(...)`. The outer `result?` propagates the application's failure after the watcher has closed.
 
 Build the example from the folder `blood` of the repository, and start it with a file and a port:
 
@@ -125,7 +135,7 @@ layer `durable.Step.HandsOver` needs `durable.Shutdown`, which nothing provides 
 
 ::
 
-Do not provide `durable_host.Signals` in a program that calls neither `durable.work` nor `durable_http.serve`. The program would then ignore the first `SIGTERM`.
+Call `with_signals` only around work that checks `durable.Shutdown`. Other commands should retain the usual action of the first signal.
 
 ### After a crash
 

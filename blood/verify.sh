@@ -10,8 +10,8 @@ export WRANGLER_SEND_METRICS=false
 
 suite=${1:-all}
 case "$suite" in
-  all|core|interop|cloudflare|recovery) ;;
-  *) echo "Usage: bash verify.sh [all|core|interop|cloudflare|recovery]" >&2; exit 2 ;;
+  all|core|package|interop|cloudflare|recovery) ;;
+  *) echo "Usage: bash verify.sh [all|core|package|interop|cloudflare|recovery]" >&2; exit 2 ;;
 esac
 out=$(mktemp -d "${TMPDIR:-/tmp}/durable-checks.XXXXXXXX")
 trap 'rm -r -- "$out"' EXIT
@@ -21,6 +21,10 @@ if [[ "$suite" = all || "$suite" = core ]]; then
   blood lint
   blood test
   bun docs/check.ts refused quickstart
+fi
+
+if [[ "$suite" = all || "$suite" = package ]]; then
+  node probes/package.mjs
 fi
 
 if [[ "$suite" = all || "$suite" = interop ]]; then
