@@ -137,16 +137,22 @@ Wrangler runs `npm run build` before it starts or deploys the Worker, which runs
 blood build signup_worker --target wasm32-unknown-unknown --emit cdylib -o build/signup.wasm
 ```
 
-`@notation/durable-blood-cloudflare` is not published yet. The example installs it from the folder `blood/packages/cloudflare/worker` of the repository.
+The example installs the bridge from `blood/packages/cloudflare/worker` and the TypeScript runtime from `packages/durable`. Use the same checkout for both. The bridge passes the delivery lease when it reads history or starts a child.
 
 ### Run it
 
-Start the Worker on your computer, from the folder of the example:
+From the root of the Durable repository, build the TypeScript package first. The example needs Node.js, pnpm and Blood on your path.
 
 ```sh [Terminal]
-npm install
+pnpm install --frozen-lockfile --filter '!@notation/durable-docs'
+pnpm --filter @notation/durable build
+cd blood/examples/signup
+npm ci
+npm run typecheck
 npm run dev
 ```
+
+After changing the runtime or bridge, rebuild the runtime and run `npm ci` again to refresh the local copies.
 
 In another terminal, start the workflow:
 
