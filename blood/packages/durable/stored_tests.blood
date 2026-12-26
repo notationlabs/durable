@@ -420,3 +420,33 @@ test "a value in the context replaces the earlier one with its name" {
     let t = order("x").with_context("user", "a").with_context<u64>("tries", 1).with_context("user", "b")
     assert t.context == "[[\"tries\",1],[\"user\",\"b\"]]"
 }
+
+test "an ignored insert without an existing row cannot acknowledge a trigger or step" {
+    provide { durable_sqlite.Memory, durable_db.Over, TestWorker } {
+        sql.exec_script("CREATE TRIGGER skip BEFORE INSERT ON executions BEGIN SELECT RAISE(IGNORE); END;")?
+        assert (try refusal_code(order("x"))).is_err()
+        assert status_of("x")? == "missing"
+        sql.exec_script("DROP TRIGGER skip; CREATE TRIGGER skip_step BEFORE INSERT ON step_responses BEGIN SELECT RAISE(IGNORE); END;")?
+        let _ = Executions.trigger(order("x"))?
+        let lease = claim_only()?
+        let record = step("a", 0, true, "one")
+        let refused = try { let _ = write(lease, record)?; false } catch {
+            Infrastructure { .. } => true,
+            _ => ?,
+        }
+        assert refused
+        assert Heap.read_steps("x")?.steps.is_empty()
+        sql.exec_script("DROP TRIGGER skip_step")?
+        assert write(lease, record)? == record
+        assert write(lease, step("a", 0, true, "two"))? == record
+    }
+}
+
+test "opening an existing schema restores missing waiter indexes" {
+    provide { durable_sqlite.Memory, durable_db.Over } {
+        let _ = prepare_tables()?
+        sql.exec_script("DROP INDEX idx_store_waiters_step")?
+        let _ = prepare_tables()?
+        assert sql"SELECT count(*) FROM sqlite_schema WHERE name = 'idx_store_waiters_step'".scalar<u64>()? == 1
+    }
+}

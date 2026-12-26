@@ -97,7 +97,9 @@ priv fn store_trigger(trigger: Trigger) -> TriggerAck needs { sql.Db, Clock, std
     // so of two equal triggers at the same time one finds the other's execution.
     let found = try {
         sql.tx_write { tx =>
-            if insert_execution(tx, state)? { Option<ExecutionState>.None } else { load_execution(tx, id)? }
+            if insert_execution(tx, state)? { return Option<ExecutionState>.None }
+            // An ignored insert with no existing row did not admit this execution.
+            .Some(load_execution(tx, id)? ?? fail sql.Error.Internal)
         }?
     } catch { e => fail storage_failed(e) }
     let .Some(earlier) = found else {
