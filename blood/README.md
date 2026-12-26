@@ -32,7 +32,7 @@ The [quickstart](docs/core/quickstart.md) prints two emails three seconds apart 
 
 ## Check a release locally
 
-The cross-language checks use the TypeScript packages from the same checkout. Use the repository’s pnpm version, Node with `node:sqlite`, Bun, npm and the `sqlite3` command. The Cloudflare checks run local workerd processes.
+The cutover example installs the published TypeScript v0.12.0 package. The rest of the cross-language checks use TypeScript from the same checkout. Use the repository’s pnpm version, Node with `node:sqlite`, Bun, npm and the `sqlite3` command. The Cloudflare checks run local workerd processes.
 
 From the repository root, prepare the dependencies and the local runtime.
 
@@ -41,6 +41,7 @@ pnpm --filter '!@notation/durable-docs' install --frozen-lockfile
 pnpm --filter './packages/*' --workspace-concurrency=1 run build
 cd blood
 blood pkg fetch
+(cd docs/code/moving_from_typescript && npm ci --ignore-scripts)
 (cd probes/cloudflare && npm ci)
 (cd examples/signup && npm ci)
 ```
