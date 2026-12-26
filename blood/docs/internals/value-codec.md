@@ -9,7 +9,7 @@
 - Sort object keys by UTF-16 code units, as JavaScript does. Array order stays significant.
 - Convert numbers to the representation the other runtime expects. Safe short integers, booleans, null and empty containers can bypass the full tree walk.
 - Use `$type` tags for values outside ordinary JSON. If application data has a field named `$type`, wrap that object so the field is still data.
-- Keep a distinction between an explicit `null` and the `undefined` tag of a call with no result.
+- Omit object properties marked `.Missing`. Store `.Undefined` with the same `undefined` tag as a call without a result. An explicit `.Null` stays `null`.
 
 `decode_value<T>` undoes the stored representation and decodes the result into `T`. A failure to fit a previously recorded response can indicate a deployment incompatible with existing history. See [Step Values](../core/step-values.md) for the types and limits.
 

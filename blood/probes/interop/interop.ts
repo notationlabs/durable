@@ -60,6 +60,7 @@ const router = createWorkflowRouter({
         tags: new Set(["é", "😀", "\u{ffff}"]),
         limits: new Map([["day", 1e21], ["hour", 5e-7]]),
         address: { city: 'Zürich "HB"', zip: null },
+        nickname: undefined,
         note: "line\n\u{1}",
       };
     });
@@ -430,12 +431,24 @@ async function withTypescript<T>(path: string, now: number, body: (runtime: Sqli
 }
 
 async function trigger(language: Language, path: string, workflowId: string) {
-  if (language === "blood" && binary) return blood("trigger", path, String(START), workflowId, "x");
-  const params = workflowId === "placeOrder" ? { customerId: "c-1", itemCount: 2, gift: null } : undefined;
-  const context = workflowId === "placeOrder" ? { trace: "t-1" } : undefined;
+  const fromBlood = language === "blood" && binary !== undefined;
+  const isOrder = workflowId === "placeOrder";
+  if (fromBlood) {
+    blood("trigger", path, String(START), workflowId, "x");
+    if (!isOrder) return;
+  }
+  const params = isOrder ? { customerId: "c-1", itemCount: 2, gift: undefined } : undefined;
+  const context = isOrder ? { trace: "t-1" } : undefined;
   await withTypescript(path, START, async (runtime) => {
-    await createLocalSdk<any>(runtime as unknown as Runtime).trigger({ workflowId, params, context, executionId: "x" } as any);
+    const sdk = createLocalSdk<any>(runtime as unknown as Runtime);
+    const ack = await sdk.trigger({ workflowId, params, context, executionId: "x", idempotent: fromBlood } as any);
+    if (fromBlood && ack.status !== "existing") {
+      throw new Error("TypeScript did not recognise the Blood trigger");
+    }
   });
+  if (binary && language === "ts" && isOrder) {
+    blood("repeat", path, String(START), workflowId, "x");
+  }
 }
 
 async function cancel(language: Language, path: string, now: number) {

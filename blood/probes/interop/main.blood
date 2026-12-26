@@ -13,6 +13,7 @@ layer At(ms: u64): durable.Clock { fn now() -> u64 { ms } }
 ///     deliver DB CALLS NOW            makes one delivery of what is due at NOW, with one step in it
 ///     claim DB CALLS NOW              only takes the lease
 ///     trigger DB NOW WORKFLOW ID      starts an execution
+///     repeat DB NOW WORKFLOW ID       repeats an idempotent trigger from TypeScript
 ///     cancel DB NOW ID                cancels an execution
 ///     work DB MS                      delivers what is due for some time, next to a worker of
 ///                                     TypeScript, with one step in each delivery
@@ -54,9 +55,9 @@ fn run(args: Vec<str>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.s
     let now = std.num.parse_u64(args[time_at]) ?? fail durable.Infrastructure { message: "NOW has to be a number" }
     provide { durable_sqlite.File(args[1], .{}), At(now), durable.Stored } {
         match args[0] {
-            "trigger" => {
+            "trigger" | "repeat" => {
                 let trigger = match args[3] {
-                    "placeOrder" => order.trigger("c-1", 2, .None).with_context("trace", "t-1"),
+                    "placeOrder" => order.trigger("c-1", 2, .Undefined).with_context("trace", "t-1"),
                     "failsLate" => fails_late.trigger(()),
                     "exhausts" => exhausts.trigger(()),
                     "diverges" => diverges.trigger(()),
@@ -78,7 +79,11 @@ fn run(args: Vec<str>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.s
                     "cancelsItself" => cancels_itself.trigger(()),
                     _ => cancels.trigger(()),
                 }
-                let _ = durable.Executions.trigger(trigger.with_id(args[4]))?
+                if args[0] == "repeat" {
+                    assert durable.Executions.trigger(trigger.once(args[4]))?.existing
+                } else {
+                    let _ = durable.Executions.trigger(trigger.with_id(args[4]))?
+                }
             },
             "cancel" => { let _ = durable.Executions.cancel(args[3], .{ reason: .Some("no longer needed") })? },
             "claim" => { let _ = durable.Leases.claim_due(.{})? },

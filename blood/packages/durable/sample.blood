@@ -69,6 +69,19 @@ impl Sample for bool {
     }
 }
 
+impl<T: Sample> Sample for Optional<T> {
+    fn sample(i: u64) -> Option<Self> {
+        if i == 0 { return .Some(.Missing) }
+        if i == 1 { return .Some(.Undefined) }
+        if i == 2 { return .Some(.Null) }
+        let value: Option<T> = Sample.sample(i - 3)
+        match move value {
+            .Some(v) => .Some(.Value(move v)),
+            .None => .None,
+        }
+    }
+}
+
 impl<T: Sample> Sample for Option<T> {
     fn sample(i: u64) -> Option<Self> {
         if i == 0 {

@@ -39,6 +39,8 @@ struct Customer {
     limits: durable.Entries<str, f64>
     address: Address
     note: Option<str>
+    nickname: durable.Optional<str> = .Missing
+    phone: durable.Optional<str> = .Missing
 }
 
 @derive(Eq, durable.Failure)
@@ -53,7 +55,7 @@ enum ShopFailure {
 fn order(
     @durable.Workflow(id: "placeOrder", version: 3, name: "customerId") customer: str,
     @durable.Workflow(name: "itemCount") items: u64,
-    gift: Option<bool>,
+    gift: durable.Optional<bool>,
 ) -> Customer needs { durable.Step, World } fails { ShopFailure, durable.RetryableError, durable.WorkflowCancelled, durable.Stopped } {
     let found = durable.Step.run("load-customer") {
         let _ = World.call("load")
@@ -65,6 +67,7 @@ fn order(
             tags: durable.Values { values: ["é", "😀", "\u{ffff}"] },
             limits: durable.Entries { entries: [("day", 1e21), ("hour", 5e-7)] },
             address: Address { city: "Zürich \"HB\"", zip: .None },
+            nickname: .Undefined,
             note: .Some("line\n\u{1}"),
         }
     }?
@@ -91,7 +94,7 @@ fn order(
     durable.Step.delay("no-wait", 0)?
     durable.Step.run("finish") {
         let _ = World.call("finish")
-        Customer { note: .Some("$why $n ${gift ?? false} ${durable.Step.open_key() ?? ""}"), ..found.clone() }
+        Customer { note: .Some("$why $n ${gift is .Value(true)} ${durable.Step.open_key() ?? ""}"), ..found.clone() }
     }?
 }
 
