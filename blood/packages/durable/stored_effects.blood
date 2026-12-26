@@ -175,7 +175,7 @@ priv fn settle_in_tx(tx: sql.Tx, request: StoredRequest, outcome: EffectOutcome)
     }
     let now = Clock.now()
     if row.status == "pending" {
-        let _ = tx.exec(sql"UPDATE effects SET status = $status, result = $result WHERE rowid = ${row.row}")?
+        write_one_row(tx, sql"UPDATE effects SET status = $status, result = $result WHERE rowid = ${row.row}")?
         for w in tx.query_as<IdRow>(sql"SELECT DISTINCT execution_id FROM effect_waiters WHERE effect_id = $id")? {
             let _ = wake_execution(tx, w.execution_id, now, now)?
         }
@@ -186,7 +186,10 @@ priv fn settle_in_tx(tx: sql.Tx, request: StoredRequest, outcome: EffectOutcome)
     if first == outcome || (first is .Failed(_) && outcome is .Failed(_)) {
         return Settlement { stands: first, is_conflict: false }
     }
-    let _ = tx.exec(sql"INSERT INTO effect_conflicts (effect_id, status, result, conflicting_status, conflicting_result, reported_at) VALUES ($id, ${first.status()}, ${first.text()}, $status, $result, $now) ON CONFLICT (effect_id, conflicting_result) DO NOTHING")?
+    let inserted = tx.exec(sql"INSERT INTO effect_conflicts (effect_id, status, result, conflicting_status, conflicting_result, reported_at) VALUES ($id, ${first.status()}, ${first.text()}, $status, $result, $now) ON CONFLICT (effect_id, conflicting_result) DO NOTHING")?
+    if inserted == 0 {
+        let _ = tx.scalar<i64>(sql"SELECT 1 FROM effect_conflicts WHERE effect_id = $id AND conflicting_result = $result")?
+    }
     Settlement { stands: first, is_conflict: true }
 }
 
@@ -231,7 +234,10 @@ priv fn store_watch(effect_id: str, execution_id: str, step_key: str) needs { sq
     try {
         sql.tx_write { tx =>
             let row = load_effect_row(tx, effect_id)? ?? fail Infrastructure { message: "Effect \"$effect_id\" does not exist: begin it first" }
-            let _ = tx.exec(sql"INSERT INTO effect_waiters (effect_id, execution_id, step_key) VALUES ($effect_id, $execution_id, $step_key) ON CONFLICT (effect_id, execution_id, step_key) DO NOTHING")?
+            let inserted = tx.exec(sql"INSERT INTO effect_waiters (effect_id, execution_id, step_key) VALUES ($effect_id, $execution_id, $step_key) ON CONFLICT (effect_id, execution_id, step_key) DO NOTHING")?
+            if inserted == 0 {
+                let _ = tx.scalar<i64>(sql"SELECT 1 FROM effect_waiters WHERE effect_id = $effect_id AND execution_id = $execution_id AND step_key = $step_key")?
+            }
             if row.status != "pending" {
                 let now = Clock.now()
                 let _ = wake_execution(tx, execution_id, now, now)?
