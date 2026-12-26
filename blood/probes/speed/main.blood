@@ -224,11 +224,27 @@ priv fn trigger_all(
     workflow: str,
     params: str,
     count: u64,
-) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { durable.Infrastructure, durable.TriggerError, sql.Error } {
+    writers: u64,
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { durable.Infrastructure, durable.TriggerError } {
     provide { durable_sqlite.File(file, .{}), durable.Clock.System, durable.Stored } {
         let began = std.sys.Clock.now()
-        for _ in 0..count {
-            let _ = durable.Executions.trigger(.{ workflow_id: workflow.clone(), params: params.clone() })?
+        if writers == 1 {
+            for _ in 0..count {
+                let _ = durable.Executions.trigger(.{ workflow_id: workflow.clone(), params: params.clone() })?
+            }
+        } else {
+            let _ = std.tasks.all_n(writers, writers) { i =>
+                try {
+                    let index = i
+                    while index < count {
+                        let _ = durable.Executions.trigger(.{ workflow_id: workflow.clone(), params: params.clone() }) catch {
+                            durable.TriggerError { message, .. } => fail durable.Infrastructure { message },
+                            _ => ?,
+                        }
+                        index += writers
+                    }
+                }
+            }?
         }
         std.sys.Clock.now() - began
     }
@@ -252,8 +268,9 @@ priv fn run(
     count: u64,
     workers: u64,
     shares: bool = true,
+    writers: u64 = 1,
 ) -> Measured needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { durable.Infrastructure, durable.TriggerError, sql.Error } {
-    let trigger_ns = trigger_all(file, workflow, params, count)?
+    let trigger_ns = trigger_all(file, workflow, params, count, writers)?
     let tally: std.sync.Mutex<Tally> = std.sync.Mutex.new(Tally {})
     let dispatcher = durable.Dispatcher.new(.{ concurrency: workers })
     let said = race { wait_for(tally, count), serve_all(file, shares, dispatcher, tally) }
@@ -276,10 +293,10 @@ priv fn run(
 
 /// What a program leaves in its file after `count` finished executions of three steps.
 /// There are as many stores and effects, and a tenth as many executions that wait.
-priv fn fill(file: str, count: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { durable.Infrastructure, sql.Error } {
+priv fn fill(file: str, count: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { durable.Infrastructure, sql.Error } {
     let rows: Vec<u64> = [i for i in 0..count]
     let steps: Vec<u64> = [i for i in 0..count * 3]
-    let waiting: Vec<u64> = [i for i in 0..count / 10]
+    let waiting: Vec<u64> = [i for i in 0..((count + 9) / 10)]
     provide { durable_sqlite.File(file, .{}), durable.Clock.System, durable.Stored, durable_db.Over } {
         let _ = sql.insert_many("executions", ["execution_id", "workflow_id", "params", "context", "status", "outcome", "admitted_at", "updated_at"], rows.view_of()) { i, mut v =>
             for x in [sql.Val.Text("old-$i"), .Text("chain"), .Text("{\"steps\":3}"), .Text("[]"), .Text("completed"), .Text("3"), .Int(1), .Int(2)] {
@@ -381,12 +398,13 @@ priv fn measure(
     }
     if a.wants("burst") {
         let m = run(file, "chain", chain.params(1), 200, 10)?
-        say("burst: trigger, $label", per_s(200, m.trigger_ms), "triggers/s")
+        say("burst: trigger one at a time, $label", per_s(200, m.trigger_ms), "triggers/s")
         say("burst: 1 step, 10 at a time, $label", per_s(200, m.run_ms), "executions/s")
         let shared = run(file, "chain", chain.params(1), 100, 4)?
         say("burst: 1 step, 4 at a time, $label", per_s(100, shared.run_ms), "executions/s")
-        let three = run(file, "chain", chain.params(3), 100, 10)?
-        say("burst: 3 steps, 10 at a time, $label", per_s(100, three.run_ms), "executions/s")
+        let three = run(file, "chain", chain.params(3), 200, 10, true, 10)?
+        say("burst: trigger 10 at a time, $label", per_s(200, three.trigger_ms), "triggers/s")
+        say("burst: 3 steps, 10 at a time, $label", per_s(200, three.run_ms), "executions/s")
     }
     if a.wants("stores") {
         let m = run(file, "stores", stores.params(20), 2, 1)?

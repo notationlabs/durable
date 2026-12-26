@@ -8,7 +8,7 @@ nice -n 10 blood build speed.main -o /tmp/durable-speed
 nice -n 10 node probes/speed/measure.mjs /tmp/durable-speed --rounds=5
 ```
 
-The script alternates the order of the two programs. It writes each sample to standard error and a table of medians to standard output. A ratio above 1 means Blood ran faster. Append scenario names to run a subset. Use `--old=N` for the number of prior executions, `--long=N` for the replay length and `--nodes=N` for the smaller graph.
+The script alternates the order of the two programs. It writes each sample to standard error and a table of medians to standard output. A ratio above 1 means Blood ran faster. Append scenario names to run a subset. Use `--old=N` for the number of prior executions, `--long=N` for the replay length and `--nodes=N` for the smaller graph. Choose a multiple of five with at least 40 nodes.
 
 | Scenario | Measurement |
 | --- | --- |
@@ -21,7 +21,7 @@ The script alternates the order of the two programs. It writes each sample to st
 
 ## Timing boundaries
 
-Admission timing starts after the database opens. Processing throughput runs from the first workflow entry through the final committed acknowledgement. A failed execution or an unexpected delivery count fails the benchmark. Each store execution updates its own counter. Each effect uses the execution ID to distinguish independent payments.
+Admission timing starts after the database opens. The probe submits 200 requests one at a time and another 200 from ten clients sharing the connection. Each client waits for a trigger acknowledgement before making its next request. Processing throughput runs from the first workflow entry through the final committed acknowledgement. A failed execution or an unexpected delivery count fails the benchmark. Each store execution updates its own counter. Each effect uses the execution ID to distinguish independent payments.
 
 For `long`, the probe records the time inside each of two deliveries separately. The first delivery writes the steps and suspends on a delay. The second replays the history. The two measurements exclude time spent asleep, dispatcher polling and the final acknowledgement.
 

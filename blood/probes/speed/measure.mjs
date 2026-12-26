@@ -13,6 +13,14 @@ for (const arg of options) {
   if (!/^(?:chain|burst|commit|effects|stores|graph|long|--(?:long|nodes|old)=\d+)$/.test(arg)) {
     throw new Error(`Unknown option or scenario: ${arg}`);
   }
+  const [name, raw] = arg.split("=");
+  if (raw !== undefined) {
+    const value = Number(raw);
+    if (!Number.isSafeInteger(value) || (name === "--long" && value < 1) ||
+        (name === "--nodes" && (value < 40 || value % 5 !== 0))) {
+      throw new Error(`Invalid size: ${arg}. Use a positive replay length and at least 40 nodes in multiples of 5.`);
+    }
+  }
 }
 const programs = {
   Blood: [resolve(binary), ...options],
