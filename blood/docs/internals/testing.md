@@ -31,12 +31,18 @@ The cutover example pins the TypeScript package to v0.12.0. It hands two orders 
 
 The probes run both implementations and vary the language between deliveries. They compare calls, outcomes and database rows. A workflow can finish with the right result and still have a broken receipt or a leaked waiter. The mixed-worker cases also check the file with SQLite.
 
+When an execution changes languages during a race, distinguish the order in which calls start from the decision saved by the winner. In the `news` graph a child join and a timer can start in either order. With a handoff after each step, the worker can die after recording just the join or just the timer. The next delivery can then have a different winner.
+
+The graph tests check each new delivery against the steps already saved in that execution. They check the winner against the waits recorded at the time of the crash and check for stale waiters at the end. After a decision, switching languages must leave the same records and activity calls as continuing in the original language.
+
 ```sh
 nice -n 19 blood build http_probe.server.main -o /tmp/http-server
 nice -n 19 blood build http_probe.client.main -o /tmp/http-client
 nice -n 19 node ../node_modules/tsx/dist/cli.mjs probes/http/interop.ts /tmp/http-server /tmp/http-client
 (cd probes/cloudflare && npm ci && nice -n 19 npm test)
 ```
+
+For the complete Cloudflare check, install the dependencies in `examples/signup` with `npm ci` too. Run `nice -n 19 bash verify.sh cloudflare` from `blood/`. Wrangler generates the Worker types before TypeScript checks the probes. The bundler and compiler resolve the same package sources through `probes/tsconfig.json`.
 
 The Cloudflare tests use local `workerd`. They cover WebAssembly workflows, dispatch destinations and a native worker connected to a Durable Object. They cannot establish production resource limits.
 
