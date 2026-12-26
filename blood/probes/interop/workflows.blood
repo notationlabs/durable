@@ -37,6 +37,8 @@ struct Customer {
     born: durable.Date
     tags: durable.Values<str>
     limits: durable.Entries<str, f64>
+    regions: durable.Entries<Vec<u64>, str>
+    visits: durable.Values<durable.Date>
     address: Address
     note: Option<str>
     nickname: durable.Optional<str> = .Missing
@@ -66,6 +68,8 @@ fn order(
             born: durable.Date { ms: 951_782_400_123 },
             tags: durable.Values { values: ["é", "😀", "\u{ffff}"] },
             limits: durable.Entries { entries: [("day", 1e21), ("hour", 5e-7)] },
+            regions: durable.Entries { entries: [([1], "first"), ([1], "second")] },
+            visits: durable.Values { values: [durable.Date { ms: 3 }, durable.Date { ms: 3 }] },
             address: Address { city: "Zürich \"HB\"", zip: .None },
             nickname: .Undefined,
             note: .Some("line\n\u{1}"),
