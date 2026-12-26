@@ -13,7 +13,7 @@
 import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { WorkflowRunner, type Runtime } from "../../../packages/core/src/index";
+import { InfrastructureError, WorkflowRunner, type Runtime } from "../../../packages/core/src/index";
 import {
   WorkflowCancelledError,
   WorkflowEffectError,
@@ -366,7 +366,7 @@ type Happening =
   /** The worker dies after it started a child for the step. */
   | { startsAndDies: { stepKey: string; workflowId: string; how: string } }
   /** The execution is cancelled after the worker took the lease, so the delivery doesn't know. */
-  | { cancelsLate: true }
+  | { cancelsLate: true; force: boolean }
   /** The worker takes the lease and dies, and the lease has to expire. */
   | { dies: true }
   /** Like `dies`, after the step has changed its own tables. The native Blood has one write for both. */
@@ -427,7 +427,7 @@ async function deliver(language: Language, path: string, now: number, id: string
   const late = happenings.flatMap((what) => ("cancelsLate" in what ? [what] : []))[0];
   if (language === "blood" && binary) {
     if (child) return binary.run("start", path, callsPath, String(now), id, child.stepKey, child.workflowId, child.how);
-    if (late) return binary.run("late", path, callsPath, String(now), id);
+    if (late) return binary.run("late", path, callsPath, String(now), id, String(late.force));
     return binary.run(how === "runs" ? "deliver" : "claim", path, callsPath, String(now), id, String(whole));
   }
   await withTypescript(path, now, async (runtime) => {
@@ -439,7 +439,7 @@ async function deliver(language: Language, path: string, now: number, id: string
     }
     if (how === "dies") return;
     const { workflowId, executionId, params, context, cancellation } = await runtime.executions.get(id);
-    if (late) await runtime.executions.cancel({ executionId: id, reason: "stop" });
+    if (late) await runtime.executions.cancel({ executionId: id, reason: "stop", force: late.force });
     if (how === "losesRecord") {
       runtime.heap.writeStep = async () => {
         throw new Error("the worker died");
@@ -455,8 +455,12 @@ async function deliver(language: Language, path: string, now: number, id: string
         ...(whole ? {} : { deadline: now }),
         ...(cancellation ? { cancellation } : {}),
       });
+      if (late?.force) throw new Error("A revoked delivery returned an outcome");
       await runtime.executions.acknowledge({ lease, outcome });
     } catch (err) {
+      if (late?.force && InfrastructureError.is(err) && err.cause instanceof Error && err.cause.name === "LeaseLostError") {
+        return;
+      }
       if (how !== "losesRecord") throw err;
     }
   });
@@ -522,10 +526,7 @@ type Scene = {
   also?: string[];
   /** Changes the language only next to this delivery. A long scene takes too long otherwise. */
   around?: number;
-  /**
-   * A delivery runs all the steps it can, and not just one. An execution with several waits in
-   * branches needs that, because each look at a wait is a step.
-   */
+  /** Run until the workflow suspends. Calls in different branches can arrive in either order. */
   whole?: boolean;
 };
 
@@ -560,6 +561,7 @@ async function play(scene: Scene, plan: Plan): Promise<{ lines: string[]; delive
       now = Math.max(now, Number(due.next_claim_at));
       await deliver(language, path, now, due.execution_id, happenings, scene.whole ?? false);
     }
+    if (deliveries === 80) throw new Error(scene.name + " did not settle in 80 deliveries");
     return { lines: read(path, !scene.whole), deliveries };
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -876,13 +878,14 @@ const scenes: Scene[] = [
       ends: "cancelled",
     }))
   ),
-  // By force, Blood starts no child after the end of the parent, and TypeScript does.
-  ...[0, 1].map((n) => ({
-    name: `a cancellation during delivery ${n} of a parent`,
-    starts: one("cleans"),
-    before: { [n]: [{ cancelsLate: true } as const] },
-    ends: "cancelled",
-  })),
+  ...[0, 1].flatMap((n) =>
+    [false, true].map((force) => ({
+      name: `a cancellation${force ? " by force" : ""} during delivery ${n} of a parent`,
+      starts: one("cleans"),
+      before: { [n]: [{ cancelsLate: true, force } as const] },
+      ends: "cancelled",
+    }))
+  ),
 ];
 /** A worker of each language works on the same file at the same time, with whole deliveries. */
 async function shareFile(count: number) {

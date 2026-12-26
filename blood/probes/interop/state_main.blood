@@ -8,8 +8,8 @@ namespace interop.state
 //         takes the lease and dies
 //     start DB CALLS NOW ID KEY WORKFLOW HOW
 //         starts a child for a step, and dies
-//     late DB CALLS NOW ID
-//         makes a delivery of one step, and cancels the execution after the claim
+//     late DB CALLS NOW ID FORCE
+//         cancels after the claim. A forced cancellation must stop the delivery before replay.
 //     trigger DB NOW WORKFLOW ID PARAMS
 //     cancel DB NOW ID FORCE
 //     store DB NOW WHAT ID ARG
@@ -67,8 +67,9 @@ fn run(args: Vec<str>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.s
                 match args[0] {
                     "deliver" => deliver(args[2], args[5] == "true", claimed)?,
                     "late" => {
-                        let _ = durable.Executions.cancel(args[4], .{ reason: .Some("stop") })?
-                        deliver(args[2], false, claimed)?
+                        let force = args[5] == "true"
+                        let _ = durable.Executions.cancel(args[4], .{ reason: .Some("stop"), force })?
+                        deliver(args[2], false, claimed, force)?
                     },
                     "start" => {
                         let child = durable.ChildRequest { workflow_id: args[6].clone(), params: work.params(args[7]) }
@@ -126,7 +127,7 @@ fn refusal(trigger: durable.Trigger) -> str needs { durable.Executions } fails {
     "accepted"
 }
 
-fn deliver(calls: str, is_whole: bool, claimed: durable.Claimed) needs { std.tasks.Tasks, durable_db.Connection, durable.Clock, durable.Leases, durable.Heap, durable.EffectSteps, durable.Children, std.sys.Fs, std.sys.Random } fails { durable.Infrastructure } {
+fn deliver(calls: str, is_whole: bool, claimed: durable.Claimed, revoked: bool = false) needs { std.tasks.Tasks, durable_db.Connection, durable.Clock, durable.Leases, durable.Heap, durable.EffectSteps, durable.Children, std.sys.Fs, std.sys.Random } fails { durable.Infrastructure } {
     provide {
         interop.World.File(calls),
         StopsIf(!is_whole),
@@ -161,12 +162,17 @@ fn deliver(calls: str, is_whole: bool, claimed: durable.Claimed) needs { std.tas
         pairs.Route,
         shares_state.Route,
     } {
+        if claimed.deliveries.len() != 1 { fail durable.Infrastructure { message: "expected one delivery" } }
         for delivery in claimed.deliveries {
             try {
                 let outcome = durable.Router.deliver(delivery)?
+                if revoked { fail durable.Infrastructure { message: "a revoked delivery returned an outcome" } }
                 durable.Leases.acknowledge(delivery.lease, outcome)?
             } catch {
-                durable.LeaseLost {} => fail durable.Infrastructure { message: "the lease was lost" },
+                durable.LeaseLost {} => {
+                    if revoked { return }
+                    fail durable.Infrastructure { message: "the lease was lost" }
+                },
                 durable.Infrastructure { message } => fail durable.Infrastructure { message },
             }
         }
