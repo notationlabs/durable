@@ -198,14 +198,12 @@ priv const FULL_TABLES: str = """
         step_key TEXT NOT NULL,
         PRIMARY KEY (target_execution_id, execution_id, step_key)
     ) WITHOUT ROWID;
-    CREATE INDEX IF NOT EXISTS idx_join_waiters_step ON join_waiters(execution_id, step_key);
     CREATE TABLE IF NOT EXISTS effect_waiters (
         effect_id TEXT NOT NULL,
         execution_id TEXT NOT NULL,
         step_key TEXT NOT NULL,
         PRIMARY KEY (effect_id, execution_id, step_key)
     ) WITHOUT ROWID;
-    CREATE INDEX IF NOT EXISTS idx_effect_waiters_step ON effect_waiters(execution_id, step_key);
     CREATE TABLE IF NOT EXISTS store_waiters (
         workflow_id TEXT NOT NULL,
         execution_id TEXT NOT NULL,
@@ -216,7 +214,6 @@ priv const FULL_TABLES: str = """
         read_paths TEXT NOT NULL,
         PRIMARY KEY (store_name, store_id, execution_id, step_key)
     ) WITHOUT ROWID;
-    CREATE INDEX IF NOT EXISTS idx_store_waiters_step ON store_waiters(execution_id, step_key);
     CREATE TABLE IF NOT EXISTS stores (
         instance_id TEXT PRIMARY KEY,
         store_name TEXT NOT NULL,
@@ -225,7 +222,6 @@ priv const FULL_TABLES: str = """
         state TEXT NOT NULL,
         UNIQUE (store_name, store_id)
     );
-    CREATE INDEX IF NOT EXISTS idx_stores_store_id ON stores(store_id);
     CREATE TABLE IF NOT EXISTS store_applied_steps (
         store_name TEXT NOT NULL,
         store_id TEXT NOT NULL,
@@ -234,7 +230,6 @@ priv const FULL_TABLES: str = """
         result TEXT NOT NULL,
         PRIMARY KEY (store_name, store_id, execution_id, step_key)
     ) WITHOUT ROWID;
-    CREATE INDEX IF NOT EXISTS idx_store_applied_steps_execution ON store_applied_steps(execution_id);
     CREATE TABLE IF NOT EXISTS effects (
         effect_id TEXT PRIMARY KEY,
         operation TEXT NOT NULL,
@@ -255,6 +250,11 @@ priv const FULL_TABLES: str = """
 
 /// These come after the added columns. The last one is only for `bsqlite`.
 priv const INDEXES: str = """
+    CREATE INDEX IF NOT EXISTS idx_join_waiters_step ON join_waiters(execution_id, step_key);
+    CREATE INDEX IF NOT EXISTS idx_effect_waiters_step ON effect_waiters(execution_id, step_key);
+    CREATE INDEX IF NOT EXISTS idx_store_waiters_step ON store_waiters(execution_id, step_key);
+    CREATE INDEX IF NOT EXISTS idx_stores_store_id ON stores(store_id);
+    CREATE INDEX IF NOT EXISTS idx_store_applied_steps_execution ON store_applied_steps(execution_id);
     CREATE INDEX IF NOT EXISTS idx_executions_next_claim_at ON executions(next_claim_at) WHERE next_claim_at IS NOT NULL;
     CREATE INDEX IF NOT EXISTS idx_executions_workflow_id ON executions(workflow_id);
     CREATE INDEX IF NOT EXISTS idx_executions_status ON executions(status);
@@ -620,7 +620,9 @@ pub fn write_step(tx: sql.Tx, lease: Lease, record: StepRecord, workflow_version
 pub fn write_step_checked(tx: sql.Tx, id: str, held: LeaseStepRow, record: StepRecord, workflow_version: u64) -> StepRecord needs { sql.Db } fails { sql.Error } {
     let inserted = tx.exec(sql"INSERT INTO step_responses (execution_id, step_key, step_attempt, step_done, step_response, step_kind) VALUES ($id, ${record.key}, ${record.attempt}, ${record.done}, ${record.response}, ${record.kind}) ON CONFLICT (execution_id, step_key, step_attempt) DO NOTHING")?
     if inserted == 0 {
-        return stored_attempt(tx, id, record)? ?? record.clone()
+        // A trigger can ignore an insert even when there was no conflict.
+        // Only an actual row can stand in for the attempted write.
+        return stored_attempt(tx, id, record)? ?? fail sql.Error.Internal
     }
     let set_version = held.workflow_version.is_none()
     let reset_counts = record.done && (held.unacknowledged_delivery_count > 0 || held.expired_delivery_count > 0)
