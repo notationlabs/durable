@@ -102,7 +102,7 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 | `listStores`, `deleteStore` | `durable.Stores.list<T>()`, `durable.Stores.delete<T>(id)` | Works |
 | `StoreValidationError`, and a schema with rules | The type of the state | Different. There is no check beyond the type. A stored state that doesn't fit parks the execution with the code `STORE_SCHEMA_CHANGED`, which only Blood has |
 | `INVALID_STEP_VALUE` for a state | `durable.InvalidValue` in a workflow, and `durable.Infrastructure` outside one | Works. The store doesn't change |
-| `Date`, `Map`, `Set` and `bigint` in a state | `durable.Date` and the other types in `values.blood` | Works |
+| `Date`, `Map`, `Set` and `bigint` in a state | `durable.Date`, `Entries`, `Values` and `BigInt` | Works. Entries with separate object keys stay distinct even when their contents match |
 | `deleteExecutionData` | None | Not needed. `Pruning.prune` deletes the data in the write that makes the tombstone |
 
 ## Checking
