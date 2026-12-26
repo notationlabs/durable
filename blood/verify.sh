@@ -40,8 +40,10 @@ if [[ "$suite" = all || "$suite" = interop ]]; then
 fi
 
 if [[ "$suite" = all || "$suite" = cloudflare ]]; then
+  (cd examples/signup && npm run typecheck)
+  node ../node_modules/typescript/bin/tsc -p probes --noEmit
   (cd probes/cloudflare && npm test)
-  (cd examples/signup && npm run typecheck && npm run build)
+  (cd examples/signup && npm run build)
 fi
 
 if [[ "$suite" = all || "$suite" = recovery ]]; then

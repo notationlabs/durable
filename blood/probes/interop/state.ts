@@ -519,7 +519,7 @@ type Scene = {
   name: string;
   starts: Start[];
   /** What happens before the delivery with this number. It can also come when nothing is due. */
-  before?: Record<number, Happening[]>;
+  before?: Partial<Record<number, Happening[]>>;
   /** What happens when nothing is due any more, each by the next language of the plan. */
   lastly?: Happening[];
   /** What the first execution has to end with, so that a scene can't pass by doing nothing. */
@@ -990,7 +990,7 @@ export async function main(): Promise<number> {
   if (!runs && !handoffs) {
     throw new Error(`No comparisons matched "${only ?? ""}"`);
   }
-  console.log(`${runs} runs compared, ${failures} different`);
+  if (runs) console.log(`${runs} runs compared, ${failures} different`);
   return failures;
 }
 
