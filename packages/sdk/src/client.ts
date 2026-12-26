@@ -5,6 +5,7 @@ export {
   ExecutionAdmissionError,
   ExecutionCancelRequestError,
   ExecutionListRequestError,
+  ExecutionPrunedError,
   WorkflowCancelledError,
   WorkflowReplayError,
   registerErrorClass,
