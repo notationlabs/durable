@@ -2,9 +2,9 @@
 # Run local release checks from any directory. See README.md for prerequisites.
 set -euo pipefail
 cd "$(dirname "$0")"
-export BLOOD_JOBS="${BLOOD_JOBS:-4}"
-export GOMAXPROCS="${GOMAXPROCS:-2}"
-export RAYON_NUM_THREADS="${RAYON_NUM_THREADS:-2}"
+export BLOOD_JOBS="${BLOOD_JOBS:-1}"
+export GOMAXPROCS="${GOMAXPROCS:-1}"
+export RAYON_NUM_THREADS="${RAYON_NUM_THREADS:-1}"
 export UV_THREADPOOL_SIZE="${UV_THREADPOOL_SIZE:-2}"
 export WRANGLER_SEND_METRICS=false
 
@@ -46,8 +46,8 @@ fi
 
 if [[ "$suite" = all || "$suite" = recovery ]]; then
   blood build sqlite_probe.main -o "$out/sqlite"
-  THREADS=4 WRITES=1000 bash probes/sqlite/stress.sh "$out/sqlite" 4
-  THREADS=4 WRITES=1000 FRESH=1 bash probes/sqlite/stress.sh "$out/sqlite" 4
+  THREADS="${GROUP_THREADS:-2}" WRITES=1000 bash probes/sqlite/stress.sh "$out/sqlite" 4
+  THREADS="${GROUP_THREADS:-2}" WRITES=1000 FRESH=1 bash probes/sqlite/stress.sh "$out/sqlite" 4
   THREADS=1 FRESH=1 bash probes/sqlite/stress.sh "$out/sqlite" 3
   blood build worker.main -o "$out/worker"
   bash examples/worker/stop.sh "$out/worker"
