@@ -24,8 +24,8 @@ namespace durable
 /// An enum with other failures can have a variant for it, with
 /// `@durable.Failure(name: "WorkflowValueError")`.
 ///
-/// A `.Some` with such a number in an `Option<f64>` can't be told from `.None`, and is
-/// recorded as that.
+/// In `Option<f64>` and `Option<f32>`, `std.Json` writes a non-finite number as
+/// `null` and reads it back as `.None`. Use [[durable.Optional]] to reject it.
 @derive(Eq, Failure, Sample)
 @Failure(name: "WorkflowValueError")
 pub struct InvalidValue {

@@ -321,7 +321,16 @@ pub enum Optional<T> {
 impl<T: std.Json> std.Json for Optional<T> {
     fn to_json(x: Optional<T>, mut out: [u8], mut at: u64) {
         match x {
-            .Value(v) => std.Json.to_json(v, mut out, mut at),
+            .Value(v) => {
+                let start = at
+                std.Json.to_json(v, mut out, mut at)
+                // A non-finite float writes the same four bytes as .Null. Only the
+                // inner type can reject it, before Optional reads the null.
+                if at == start + 4 && std.json.encode(v) == "null" && (try std.json.decode<T>("null")).is_err() {
+                    at = start
+                    std.Json.to_json(invalid("", NOT_FINITE), mut out, mut at)
+                }
+            },
             .Null => std.Json.to_json(std.json.Value.Null, mut out, mut at),
             .Undefined => std.Json.to_json(marked("undefined", "value", .Null), mut out, mut at),
             .Missing => std.Json.to_json(marked("missing", "value", .Null), mut out, mut at),
