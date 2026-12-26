@@ -65,9 +65,9 @@ test "the checker lets a deadline pass while the worker is gone" {
             if end is .Done(false) && Bank.pay_count(path) > 0 { .Some("paid, but too late") } else { .None }
         }).text() == """
             paid, but too late
-              Bank.pay "a" -> ok, then the worker dies
               the worker stops
               1000 ms pass
+              Bank.pay "a" -> ok, then the worker dies
             """
         check(.{ crashes: 0, cancels: false }, { => pays_in_time.run(()) }, { path, end =>
             if end is .Done(false) && Bank.pay_count(path) > 0 { .Some("paid, but too late") } else { .None }
