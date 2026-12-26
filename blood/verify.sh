@@ -28,6 +28,8 @@ if [[ "$suite" = all || "$suite" = package ]]; then
 fi
 
 if [[ "$suite" = all || "$suite" = interop ]]; then
+  blood build moving_from_typescript.main -o "$out/moving"
+  bun docs/code/moving_from_typescript/move.ts "$out/moving"
   blood build interop.main -o "$out/workflows"
   bun probes/interop/interop.ts "$out/workflows"
   blood build interop.state.main -o "$out/state"

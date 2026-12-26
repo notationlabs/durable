@@ -5,7 +5,7 @@ namespace moving_from_typescript
 priv layer Warehouse.Printed: Warehouse needs { std.sys.Stdio } {
     fn reserve(order: str, _quantity: u64) -> Hold {
         std.sys.Stdio.eprintln("reserve $order")
-        Hold { hold_id: "hold-$order", expires_at: durable.Date { ms: 1_800_000_000_000 }, shelf: .None }
+        Hold { hold_id: "hold-$order", expires_at: durable.Date { ms: 1_800_000_000_000 } }
     }
     fn release(hold_id: str) { std.sys.Stdio.eprintln("release $hold_id") }
 }

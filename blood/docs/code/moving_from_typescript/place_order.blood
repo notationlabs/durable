@@ -29,7 +29,7 @@ pub struct Hold {
     pub hold_id: str
     @std.Json(rename: "expiresAt")
     pub expires_at: durable.Date
-    pub shelf: Option<str>
+    pub shelf: durable.Optional<str> = .Missing
 }
 
 @derive(Eq, std.Json)

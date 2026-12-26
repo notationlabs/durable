@@ -18,11 +18,16 @@ The package check builds a separate project from the current Git commit. It repl
 ## Switch languages during an execution
 
 ```sh
+(cd docs/code/moving_from_typescript && npm ci --ignore-scripts)
+nice -n 10 blood build moving_from_typescript.main -o /tmp/moving
+nice -n 10 bun docs/code/moving_from_typescript/move.ts /tmp/moving
 nice -n 10 blood build interop.main -o /tmp/interop
 nice -n 10 bun probes/interop/interop.ts /tmp/interop
 nice -n 10 blood build interop.state.main -o /tmp/interop-state
 nice -n 10 bun probes/interop/state.ts /tmp/interop-state
 ```
+
+The cutover example pins the TypeScript package to v0.12.0. It hands two orders over during a two-day wait in each direction and checks the original reservation rows, provider calls and final outcomes.
 
 The probes run both implementations and vary the language between deliveries. They compare calls, outcomes and database rows. A workflow can finish with the right result and still have a broken receipt or a leaked waiter. The mixed-worker cases also check the file with SQLite.
 

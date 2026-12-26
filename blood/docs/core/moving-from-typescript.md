@@ -61,6 +61,18 @@ pub fn place_order(
 
 Suppose that order 42 has reserved its stock in TypeScript, and waits in `packing` when you deploy the Blood worker. Two days later, the Blood worker replays the order. It reads the record of `reserve-stock`, does not call the warehouse again, and books the courier.
 
+### Try the cutover
+
+Run these commands from `blood/`. The example uses TypeScript v0.12.0 and two temporary SQLite files. It advances the TypeScript runtime clock so you can test the handoff without waiting two days.
+
+```sh [Terminal]
+(cd docs/code/moving_from_typescript && npm ci --ignore-scripts)
+blood build moving_from_typescript.main -o /tmp/moving
+bun docs/code/moving_from_typescript/move.ts /tmp/moving
+```
+
+One order ships and the other releases its stock. The test checks that each reservation happens once, its step record stays the same through the switch and both languages omit `shelf` when it has no value.
+
 ## What has to stay the same
 
 | In TypeScript | In Blood |
@@ -87,7 +99,7 @@ pub struct Hold {
     pub hold_id: str
     @std.Json(rename: "expiresAt")
     pub expires_at: durable.Date
-    pub shelf: Option<str>
+    pub shelf: durable.Optional<str> = .Missing
 }
 
 @derive(Eq, std.Json)
