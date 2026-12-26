@@ -64,6 +64,15 @@ pub fn work(
     serve: Dispatcher -> std.Result<(), Infrastructure> from {},
 ) needs { std.tasks.Tasks } fails { Infrastructure } {
     let dispatcher = Dispatcher.new(options)
+    defer Dispatcher.close(move dispatcher)
+    dispatcher.serve(serve)?
+}
+
+/// Runs the tasks of this dispatcher until stop or shutdown. Call once per dispatcher.
+pub fn Dispatcher.serve(
+    dispatcher: Dispatcher,
+    serve: Dispatcher -> std.Result<(), Infrastructure> from {},
+) needs { std.tasks.Tasks } fails { Infrastructure } {
     let failure: Option<str> = .None
     scope {
         let tasks: Vec<std.tasks.Task<Option<str>, std.tasks.NoError>> = Vec.new_linear()
@@ -86,7 +95,6 @@ pub fn work(
             }
         }
     }
-    Dispatcher.close(move dispatcher)
     if failure is .Some(message) {
         fail Infrastructure { message: message.clone() }
     }

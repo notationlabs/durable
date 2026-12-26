@@ -23,6 +23,9 @@ pub fn serve(options: RouteOptions, move config: http.ServerConfig) needs { Serv
 pub fn serve_with_port(options: RouteOptions, move config: http.ServerConfig, ready: u16 -> ()) needs { Server } fails { durable.Infrastructure } {
     let address = "${std.sys.Ipv4Addr.from_bits(config.addr)}"
     let port = config.port
+    if durable.Executions.generation().is_some() {
+        config.tick_ms = .Some(std.num.min(5, config.tick_ms ?? 5))
+    }
     try {
         provide { Routes(options.clone()), http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
             let (server, handle) = http.BoundServer.bind(server_config(options, move config)) catch {

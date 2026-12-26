@@ -25,6 +25,7 @@ priv struct OpenWait {
     /// The clock's time in nanoseconds, as are the others.
     deadline: u64
     next_read: u64
+    generation: Option<u64>
     /// The response to give if the next read fails.
     last: str
 }
@@ -81,6 +82,8 @@ pub layer Routes(move options: RouteOptions): http.Exchange, http.Ticker
         if http.unmatched_response(req) is .Some(response) {
             return .Reply(move response)
         }
+        // Snapshot before reading storage so a completion during the read is visible.
+        let generation = durable.Executions.generation()
         let answer = answer_request(req, checked.max_wait) catch {
             durable.Infrastructure { message } => return .Reply(internal_error(message)),
         }
@@ -97,6 +100,7 @@ pub layer Routes(move options: RouteOptions): http.Exchange, http.Ticker
                 let now = std.sys.Clock.now()
                 let wait = OpenWait {
                     request_id: meta.request_id,
+                    generation,
                     execution_id,
                     deadline: now + durable.nanos_of(timeout),
                     next_read: now + durable.nanos_of(std.num.min(timeout, checked.poll_interval)),
@@ -114,7 +118,8 @@ pub layer Routes(move options: RouteOptions): http.Exchange, http.Ticker
         let now = std.sys.Clock.now()
         let found = std.sync.Shared.with_mutex(waits) { mut w => find_wait(w, meta.request_id) }
         let .Some(wait) = found else { return .Abort }
-        if now < wait.next_read { return .Wait }
+        let generation = durable.Executions.generation()
+        if now < wait.next_read && generation == wait.generation { return .Wait }
         match continue_wait(wait, now) {
             .Some(body) => std.sync.Shared.with_mutex(waits) { mut w =>
                 remove_wait(mut w, meta.request_id)
@@ -123,7 +128,7 @@ pub layer Routes(move options: RouteOptions): http.Exchange, http.Ticker
             },
             .None => {
                 let next = std.num.min(now + durable.nanos_of(checked.poll_interval), wait.deadline)
-                std.sync.Shared.with_mutex(waits) { mut w => delay_wait(mut w, meta.request_id, next) }
+                std.sync.Shared.with_mutex(waits) { mut w => delay_wait(mut w, meta.request_id, next, generation) }
                 .Wait
             },
         }
@@ -207,9 +212,12 @@ priv fn end_waits(mut w: Waits) {
     }
 }
 
-priv fn delay_wait(mut w: Waits, request_id: u64, next_read: u64) {
+priv fn delay_wait(mut w: Waits, request_id: u64, next_read: u64, generation: Option<u64>) {
     for wait in mut w.open {
-        if wait.request_id == request_id { wait.next_read = next_read }
+        if wait.request_id == request_id {
+            wait.next_read = next_read
+            wait.generation = generation
+        }
     }
 }
 

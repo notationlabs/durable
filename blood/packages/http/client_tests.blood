@@ -386,3 +386,27 @@ test "a result can be larger than the usual limit of the HTTP client" {
         }
     }
 }
+
+test "a delivery notification ends an HTTP wait before the next database poll" {
+    let finished = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move finished)
+    provide { Net, http.ClientFetch(fetch_config()), Storage, durable.Executions.Notified(finished.share()), Trigger.Admit, Observation.Open } {
+        let options = RouteOptions { max_wait: 5_000, poll_interval: 4_000 }
+        let ready: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move ready)
+        scope {
+            let server = fork { run_server(options, ready) }
+            defer std.tasks.Task.cancel(move server)
+            let client = client_of(ready.recv()?, options)
+            client.trigger(.{ workflow_id: "w", execution_id: .Some("early") })?
+            let started = std.sys.Clock.now()
+            let task = fork {
+                end_later("early", 150, .Completed("7"))
+                let _ = finished.with { n => n.fetch_add(1, std.sync.Ordering.SeqCst) }
+            }
+            defer std.tasks.Task.cancel(move task)
+            assert client.wait_for_result<u64>("early")? == 7
+            assert std.sys.Clock.now() - started < 2_000_000_000
+        }
+    }
+}
