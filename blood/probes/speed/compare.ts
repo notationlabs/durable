@@ -94,12 +94,21 @@ function open(path: string) {
 }
 
 /** Triggers the executions, and then runs them with `concurrency` at the same time. */
-async function run(path: string, workflowId: string, params: any, count: number, concurrency: number) {
+async function run(path: string, workflowId: string, params: any, count: number, concurrency: number, writers = 1) {
   const db = open(path);
   const runtime = new SqliteRuntime(db) as Runtime;
   const sdk = createLocalSdk<any>(runtime);
   const began = performance.now();
-  for (let i = 0; i < count; i++) await sdk.trigger({ workflowId, params } as any);
+  const admit = async (i: number) => {
+    for (let index = i; index < count; index += writers) {
+      await sdk.trigger({ workflowId, params } as any);
+    }
+  };
+  if (writers === 1) {
+    await admit(0);
+  } else {
+    await Promise.all(Array.from({ length: writers }, (_, i) => admit(i)));
+  }
   const triggerMs = performance.now() - began;
 
   const runner = new WorkflowRunner(runtime, { router: router as any, logger });
@@ -187,12 +196,13 @@ async function measure(path: string, label: string) {
   }
   if (wants("burst")) {
     const one = await run(path, "chain", { steps: 1 }, 200, 10);
-    say(`burst: trigger, ${label}`, 200_000 / one.triggerMs, "triggers/s");
+    say(`burst: trigger one at a time, ${label}`, 200_000 / one.triggerMs, "triggers/s");
     say(`burst: 1 step, 10 at a time, ${label}`, 200_000 / one.runMs, "executions/s");
     const four = await run(path, "chain", { steps: 1 }, 100, 4);
     say(`burst: 1 step, 4 at a time, ${label}`, 100_000 / four.runMs, "executions/s");
-    const three = await run(path, "chain", { steps: 3 }, 100, 10);
-    say(`burst: 3 steps, 10 at a time, ${label}`, 100_000 / three.runMs, "executions/s");
+    const three = await run(path, "chain", { steps: 3 }, 200, 10, 10);
+    say(`burst: trigger 10 at a time, ${label}`, 200_000 / three.triggerMs, "triggers/s");
+    say(`burst: 3 steps, 10 at a time, ${label}`, 200_000 / three.runMs, "executions/s");
   }
   if (wants("stores")) {
     const m = await run(path, "stores", { changes: 20 }, 2, 1);
