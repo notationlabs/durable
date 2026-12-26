@@ -27,7 +27,7 @@ pub fn serve_with_port(options: RouteOptions, move config: http.ServerConfig, re
         config.tick_ms = .Some(std.num.min(5, config.tick_ms ?? 5))
     }
     try {
-        provide { Routes(options.clone()), http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        provide { Routes(options.clone()), http.SseHub.None, http.PipeLane.None } {
             let (server, handle) = http.BoundServer.bind(server_config(options, move config)) catch {
                 std.sys.IoError { kind, .. } => fail durable.Infrastructure {
                     message: "the HTTP server can't listen on $address:$port: ${kind.message()}",

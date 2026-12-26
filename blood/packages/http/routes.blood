@@ -18,41 +18,27 @@ pub struct BadRouteOptions {
     pub message: str
 }
 
-/// A wait that is still open.
+/// A bounded wait has a deadline. The legacy events request waits for the
+/// final outcome, whose status code depends on how the execution ends.
 priv struct OpenWait {
-    request_id: u64
+    meta: http.RequestMeta
     execution_id: str
-    /// The clock's time in nanoseconds, as are the others.
-    deadline: u64
+    deadline: Option<u64>
     next_read: u64
     generation: Option<u64>
-    /// The response to give if the next read fails.
-    last: str
-}
-
-/// The response to a wait that is over, while it is sent.
-priv struct Sending {
-    request_id: u64
-    body: Vec<u8>
-    sent: u64
 }
 
 priv struct Waits {
+    reactor: Option<u64> = .None
     open: Vec<OpenWait> = []
-    sending: Vec<Sending> = []
-    /// The program has to stop, so no wait stays open.
-    are_over: bool = false
+    ready: Vec<http.OffloadResult<http.Outcome>> = []
+    stopping: bool = false
 }
 
 priv enum Answer {
     Reply(http.Response)
-    /// The execution is active, and the request can wait for it.
-    Wait { execution_id: str, timeout: u64, last: str }
+    Wait { execution_id: str, timeout: Option<u64> }
 }
-
-/// The server closes the connection if a pull gives it more than 256 KiB that the caller
-/// isn't ready to read.
-priv const PART_BYTES: u64 = 65_536
 
 priv const TRIGGER: u32 = 1
 priv const POLL: u32 = 2
@@ -62,13 +48,10 @@ priv const EVENTS: u32 = 5
 priv const CANCEL: u32 = 6
 priv const CLEAR_DIVERGENCE: u32 = 7
 
-/// The routes, for a server of your own. `serve` is simpler. An open wait reads its
-/// execution on the server's tick, so the server needs the `tick_ms` that
-/// `server_config` sets.
-///
-/// The layer also stops the server when the program has to stop. It first answers the
-/// open waits with `timed-out`, and a client then asks again.
-pub layer Routes(move options: RouteOptions): http.Exchange, http.Ticker
+/// Use with the tick interval from server_config. The worker lane defers
+/// responses on the reactor until the status and body are both known.
+/// Waiting for an execution does not occupy a thread.
+pub layer Routes(move options: RouteOptions): http.Exchange, http.Ticker, http.WorkerLane
     needs { durable.Executions, Trigger, Observation, durable.Shutdown, std.sys.Clock, std.Log }
     fails { BadRouteOptions } {
     let checked: RouteOptions = check_options(move options)?
@@ -79,75 +62,116 @@ pub layer Routes(move options: RouteOptions): http.Exchange, http.Ticker
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        if http.unmatched_response(req) is .Some(response) {
-            return .Reply(move response)
-        }
-        // Snapshot before reading storage so a completion during the read is visible.
-        let generation = durable.Executions.generation()
-        let answer = answer_request(req, checked.max_wait) catch {
-            durable.Infrastructure { message } => return .Reply(internal_error(message)),
-        }
-        match move answer {
+        if http.unmatched_response(req) is .Some(response) { return .Reply(move response) }
+        let result = answer_or_error(req, checked.max_wait)
+        match move result {
             .Reply(response) => .Reply(move response),
-            .Wait { execution_id, timeout, last } => {
-                let head = http.ResponseHead.ok().with_content_type("application/json") catch {
-                    e => return .Reply(internal_error("$e")),
+            .Wait { execution_id, timeout } => {
+                // A single-shot exchange has no reactor to resume the wait.
+                let wait = open_wait(meta, execution_id, timeout, checked.poll_interval, .None)
+                loop {
+                    let now = std.sys.Clock.now()
+                    let stopping = durable.Shutdown.is_requested() || std.tasks.scope_cancelled()
+                    let current = continue_wait(wait, now, stopping)
+                    match move current {
+                        .Some(response) => return move response,
+                        .None => (),
+                    }
+                    let next = next_poll(now, checked.poll_interval, wait.deadline)
+                    std.sys.Clock.sleep(std.time.nanos(next - now))
                 }
-                let are_over = std.sync.Shared.with_mutex(waits) { mut w => w.are_over }
-                if are_over {
-                    return .Reply(json_response(200, move last))
-                }
-                let now = std.sys.Clock.now()
-                let wait = OpenWait {
-                    request_id: meta.request_id,
-                    generation,
-                    execution_id,
-                    deadline: now + durable.nanos_of(timeout),
-                    next_read: now + durable.nanos_of(std.num.min(timeout, checked.poll_interval)),
-                    last,
-                }
-                std.sync.Shared.with_mutex(waits) { mut w => w.open.push(wait.clone()) }
-                .Pull { head }
             },
         }
     }
 
-    fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
-        let sent = std.sync.Shared.with_mutex(waits) { mut w => send_part(mut w, meta.request_id, mut out) }
-        if sent is .Some(step) { return step }
-        let now = std.sys.Clock.now()
-        let found = std.sync.Shared.with_mutex(waits) { mut w => find_wait(w, meta.request_id) }
-        let .Some(wait) = found else { return .Abort }
-        let generation = durable.Executions.generation()
-        if now < wait.next_read && generation == wait.generation { return .Wait }
-        match continue_wait(wait, now) {
-            .Some(body) => std.sync.Shared.with_mutex(waits) { mut w =>
-                remove_wait(mut w, meta.request_id)
-                w.sending.push(Sending { request_id: meta.request_id, body: std.bytes.of_str(body), sent: 0 })
-                send_part(mut w, meta.request_id, mut out) ?? .Abort
-            },
-            .None => {
-                let next = std.num.min(now + durable.nanos_of(checked.poll_interval), wait.deadline)
-                std.sync.Shared.with_mutex(waits) { mut w => delay_wait(mut w, meta.request_id, next, generation) }
-                .Wait
-            },
+    fn is_active() -> bool { true }
+    fn is_closed() -> bool { false }
+    // A delayed result can be as large as an immediate /poll response.
+    fn max_response_bytes() -> u64 { std.u64.MAX }
+
+    fn claim_reactor(reactor_id: u64, move wake: http.OffloadWake) -> bool {
+        // The reactor checks for completions on its own ticks.
+        wake.release()
+        std.sync.Shared.with_mutex(waits) { mut w =>
+            if w.reactor.is_some() { return false }
+            w.reactor = .Some(reactor_id)
+            true
         }
+    }
+
+    fn release_reactor(reactor_id: u64) {
+        std.sync.Shared.with_mutex(waits) { mut w =>
+            if w.reactor == .Some(reactor_id) { w = Waits {} }
+        }
+    }
+
+    fn try_submit(reactor_id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move _body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        let owns = std.sync.Shared.with_mutex(waits) { mut w => w.reactor == .Some(reactor_id) }
+        if !owns {
+            return .Err((http.Overloaded { in_flight: 0, max_in_flight: 0, retry_after_secs: .None }, move req))
+        }
+        // Snapshot before reading storage so a completion during the read is visible.
+        std.sync.Shared.with_mutex(waits) { mut w =>
+            let generation = durable.Executions.generation()
+            let result = answer_or_error(req, checked.max_wait)
+            match move result {
+                .Reply(response) => w.ready.push(http.OffloadResult<http.Outcome> { conn, value: .Reply(move response) }),
+                .Wait { execution_id, timeout } => {
+                    w.open.push(open_wait(meta, execution_id, timeout, checked.poll_interval, generation))
+                },
+            }
+        }
+        .Ok(())
+    }
+
+    fn drain_into(reactor_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        std.sync.Shared.with_mutex(waits) { mut w =>
+            if w.reactor != .Some(reactor_id) { return 0u64 }
+            let before = out.len()
+            for item in move std.mem.take(mut w.ready) { out.push(move item) }
+            if w.open.is_empty() { return out.len() - before }
+            let now = std.sys.Clock.now()
+            let generation = durable.Executions.generation()
+            for item in move std.mem.take(mut w.open) {
+                let wait = move item
+                if !w.stopping && now < wait.next_read && generation == wait.generation {
+                    w.open.push(move wait)
+                    continue
+                }
+                let current = continue_wait(wait, now, w.stopping)
+                match move current {
+                    .Some(response) => out.push(http.OffloadResult<http.Outcome> { conn: wait.meta.conn_id, value: move response }),
+                    .None => {
+                        wait.next_read = next_poll(now, checked.poll_interval, wait.deadline)
+                        wait.generation = generation
+                        w.open.push(move wait)
+                    },
+                }
+            }
+            out.len() - before
+        }
+    }
+
+    fn in_flight() -> u64 {
+        std.sync.Shared.with_mutex(waits) { mut w => w.open.len() + w.ready.len() }
     }
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
-        std.sync.Shared.with_mutex(waits) { mut w => remove_wait(mut w, meta.request_id) }
+        std.sync.Shared.with_mutex(waits) { mut w =>
+            w.open.retain { wait => wait.meta.request_id != meta.request_id }
+            w.ready.retain { item => item.conn.raw() != meta.conn_id.raw() }
+        }
     }
 
-    // After `.Stop` the server has no more ticks, so it doesn't ask an open wait again, and
-    // cuts it after its `drain_ms`. So the open waits are answered before that.
     fn on_tick(_now_ms: u64) -> http.TickAction {
         if !durable.Shutdown.is_requested() && !std.tasks.scope_cancelled() { return .Continue }
         std.sync.Shared.with_mutex(waits) { mut w =>
-            end_waits(mut w)
-            if w.open.is_empty() { .Stop } else { .Continue }
+            w.stopping = true
+            if w.open.is_empty() && w.ready.is_empty() { .Stop } else { .Continue }
         }
     }
 }
+
 
 /// Adds the `tick_ms` that open waits need.
 pub fn server_config(options: RouteOptions, move config: http.ServerConfig) -> http.ServerConfig {
@@ -158,9 +182,9 @@ pub fn server_config(options: RouteOptions, move config: http.ServerConfig) -> h
 priv fn add_routes(mut b: http.RouterBuilder, base: str) fails { http.RouteConflict } {
     b.add(.Post, "$base/trigger", TRIGGER)?
     b.add(.Post, "$base/poll", POLL)?
-    b.add(.Post, "$base/wait", WAIT)?
+    b.add_with_plan(.Post, "$base/wait", WAIT, .Worker {})?
     b.add(.Post, "$base/list", LIST)?
-    b.add(.Post, "$base/events", EVENTS)?
+    b.add_with_plan(.Post, "$base/events", EVENTS, .Worker {})?
     b.add(.Post, "$base/cancel", CANCEL)?
     b.add(.Post, "$base/clear-divergence", CLEAR_DIVERGENCE)?
 }
@@ -179,46 +203,36 @@ priv fn check_options(move options: RouteOptions) -> RouteOptions fails { BadRou
     options
 }
 
-priv fn find_wait(w: Waits, request_id: u64) -> Option<OpenWait> {
-    for wait in w.open {
-        if wait.request_id == request_id { return .Some(wait.clone()) }
-    }
-    .None
-}
-
-priv fn remove_wait(mut w: Waits, request_id: u64) {
-    w.open.retain { wait => wait.request_id != request_id }
-    w.sending.retain { answer => answer.request_id != request_id }
-}
-
-/// Writes the next part of a response to `out`. It is `.None` if the wait isn't over.
-priv fn send_part(mut w: Waits, request_id: u64, mut out: std.bytes.Bytes) -> Option<http.PullStep> {
-    for answer in mut w.sending {
-        if answer.request_id != request_id { continue }
-        let end = std.num.min(answer.sent + PART_BYTES, answer.body.len())
-        out.push_bytes(answer.body[answer.sent..end])
-        answer.sent = end
-        return .Some(if end == answer.body.len() { .Done } else { .More })
-    }
-    .None
-}
-
-/// Makes the next pull of every open wait answer it.
-priv fn end_waits(mut w: Waits) {
-    w.are_over = true
-    for wait in mut w.open {
-        wait.next_read = 0
-        wait.deadline = 0
+priv fn answer_or_error(req: http.Request, max_wait: u64) -> Answer needs { durable.Executions, Trigger, Observation, std.Log } {
+    answer_request(req, max_wait) catch {
+        durable.Infrastructure { message } => .Reply(internal_error(message)),
     }
 }
 
-priv fn delay_wait(mut w: Waits, request_id: u64, next_read: u64, generation: Option<u64>) {
-    for wait in mut w.open {
-        if wait.request_id == request_id {
-            wait.next_read = next_read
-            wait.generation = generation
-        }
+priv fn open_wait(
+    meta: http.RequestMeta,
+    execution_id: str,
+    timeout: Option<u64>,
+    interval: u64,
+    generation: Option<u64>,
+) -> OpenWait needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let deadline: Option<u64> = match timeout {
+        .Some(ms) => .Some(std.u64.saturating_add(now, durable.nanos_of(ms))),
+        .None => .None,
     }
+    OpenWait {
+        meta,
+        execution_id: execution_id.clone(),
+        deadline,
+        next_read: next_poll(now, interval, deadline),
+        generation,
+    }
+}
+
+priv fn next_poll(now: u64, interval: u64, deadline: Option<u64>) -> u64 {
+    let next = std.u64.saturating_add(now, durable.nanos_of(interval))
+    std.num.min(next, deadline ?? std.u64.MAX)
 }
 
 priv fn read_stored(execution_id: str) -> Option<View> needs { durable.Executions } fails { durable.Infrastructure } {
@@ -230,25 +244,20 @@ priv fn read_stored(execution_id: str) -> Option<View> needs { durable.Execution
     .Some(.Live(execution))
 }
 
-/// Reads the execution of an open wait. It is the response's body once the wait is
-/// over.
-///
-/// The status `200` has been sent, so a read that fails can't respond `500`. The
-/// wait ends as `timed-out` with the last view instead. A client then repeats the
-/// request, and gets the `500` if the storage still fails.
-priv fn continue_wait(wait: OpenWait, now: u64) -> Option<str> needs { durable.Executions, std.Log } {
+priv fn continue_wait(wait: OpenWait, now: u64, stopping: bool) -> Option<http.Outcome> needs { durable.Executions, std.Log } {
     let found = read_stored(wait.execution_id) catch {
-        durable.Infrastructure { message } => {
-            std.Log.error(message)
-            return .Some(wait.last.clone())
-        },
+        durable.Infrastructure { message } => return .Some(.Reply(internal_error(message))),
     }
-    // A pruned execution leaves a tombstone, so this doesn't happen.
-    let .Some(view) = found else { return .Some(wait.last.clone()) }
+    let .Some(view) = found else { return .Some(.Reply(not_found(wait.execution_id))) }
+    let .Some(end) = wait.deadline else {
+        if events_response(view) is .Some(response) { return .Some(.Reply(move response)) }
+        return if stopping { .Some(.Abort) } else { .None }
+    }
     if view is .Live(execution) && !execution.status.is_terminal() {
-        return if now >= wait.deadline { .Some(envelope_json("timed-out", execution)) } else { .None }
+        if !stopping && now < end { return .None }
+        return .Some(.Reply(json_response(200, envelope_json("timed-out", execution))))
     }
-    .Some(view_json(view))
+    .Some(.Reply(json_response(200, view_json(view))))
 }
 
 /// Logs the reason, and keeps it out of the response.
@@ -395,11 +404,13 @@ priv fn answer_execution(
         return .Reply(json_response(200, "{\"status\":\"$status\"}"))
     }
     let .Some(view) = read_stored(id)? else { return .Reply(not_found(id)) }
-    if route == EVENTS { return .Reply(events_response(view)) }
+    if route == EVENTS {
+        if events_response(view) is .Some(response) { return .Reply(move response) }
+        return .Wait { execution_id: id, timeout: .None }
+    }
     if route == WAIT && view is .Live(execution) && !execution.status.is_terminal() {
-        let last = envelope_json("timed-out", execution)
-        if timeout == 0 { return .Reply(json_response(200, move last)) }
-        return .Wait { execution_id: id, timeout, last }
+        if timeout == 0 { return .Reply(json_response(200, envelope_json("timed-out", execution))) }
+        return .Wait { execution_id: id, timeout: .Some(timeout) }
     }
     .Reply(json_response(200, view_json(view)))
 }
@@ -417,23 +428,19 @@ priv fn read_timeout(body: std.json.Value, max_wait: u64) -> u64 fails { BadRequ
     std.num.min(timeout.ceil().to_u64(), max_wait)
 }
 
-/// The deprecated route, which has the result as its whole body. It can't wait: the
-/// status depends on the outcome, and the server sends the status before a wait.
-priv fn events_response(view: View) -> http.Response {
+/// The deprecated route sends the raw outcome once it is available.
+priv fn events_response(view: View) -> Option<http.Response> {
     match view {
-        .Pruned(t) => error_response(
+        .Pruned(t) => .Some(error_response(
             410,
             "EXECUTION_PRUNED",
             "Execution \"${t.execution_id}\" ended ${t.terminal_status.as_str()} and was pruned; its outcome is no longer kept",
-        ),
+        )),
         .Live(execution) => match execution.outcome {
-            .Some(.Completed(result)) => json_response(200, result.clone()),
-            .Some(.Failed(error)) => json_response(500, error.encode()),
-            .Some(.Cancelled { reason, source }) => json_response(500, durable.cancelled_error_of(reason, source).encode()),
-            _ => {
-                let message = "Execution \"${execution.execution_id}\" is still ${execution.status.as_str()}. Use /wait to wait for it"
-                error_response(503, "EXECUTION_ACTIVE", message).with_header("Retry-After", "1")
-            },
+            .Some(.Completed(result)) => .Some(json_response(200, result.clone())),
+            .Some(.Failed(error)) => .Some(json_response(500, error.encode())),
+            .Some(.Cancelled { reason, source }) => .Some(json_response(500, durable.cancelled_error_of(reason, source).encode())),
+            _ => .None,
         },
     }
 }

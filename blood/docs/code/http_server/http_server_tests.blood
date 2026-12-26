@@ -45,6 +45,6 @@ test "users see only their own executions" {
         assert post("token-ada", "list", "{}").starts_with("403 ")
 
         assert post("token-ada", "trigger", "{").starts_with("400 ") && post("nobody", "trigger", "{").starts_with("400 ")
-        assert post("token-ada", "events", known).starts_with("503 ")
+        assert post("token-bo", "events", known).starts_with("403 ")
     }
 }

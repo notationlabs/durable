@@ -13,11 +13,11 @@ The direct client keeps HTTP errors distinct from workflow errors. A generic pro
 
 ## Open waits
 
-The server reads the execution once. For an active execution and a positive timeout, `http.Exchange` starts a pull response with a 200 status. The server remembers the request ID, execution ID, next read, deadline, local notification counter and latest encoded view.
+An open `/wait` or `/events` request uses the server’s `http.WorkerLane`. The reactor can serve other requests while it waits. It keeps the request and connection IDs, execution ID, time of the next read, local notification counter and, for `/wait`, a deadline.
 
-A tick checks the next read time. If a local dispatcher notified the server, the wait can read again immediately. Reading the counter before the execution prevents a completion during the read from being missed. The body is sent in parts. Closing a request removes its state even when the client disconnects.
+On each tick the server checks which requests need another read. A local dispatcher can signal a completion and bring the read forward. The server samples the counter before reading storage so it sees any completion during that read on the next tick. Closing the connection removes the request.
 
-The status is already on the wire when a later storage read fails. The Blood route logs the failure and returns the latest view as a timeout. The TypeScript route can still return 500 in this case. The legacy `/events` endpoint needs a status based on the final outcome and therefore cannot use this pull response for a live execution.
+The server sends the status and body together. A storage failure on any read returns 500 with `INTERNAL_ERROR`. A `/wait` timeout returns 200 with the latest execution view. The deprecated `/events` route waits for the raw outcome and uses its status to choose the response code.
 
 ## Testing both directions
 
