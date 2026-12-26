@@ -222,7 +222,7 @@ The old code has to be available to the test, so a team has to keep each version
 - **A service call outside a block compiles.** Each replay repeats it. The checker reports it.
 - **Example values.** If a workflow branches on a number or on text, the author has to implement `durable.Sample` to supply values for each branch.
 - **Endless loops.** A loop with no end has no full proof. The checker says that it found no broken rule within its limits.
-- **Speed.** Each different history is a separate path for the checker. The speed of the runtime is in the findings of [PLAN.md](PLAN.md#speed).
+- **Speed.** Each different history is a separate path for the checker. See [the speed measurements](FINDINGS.md#speed).
 
 ## Machine workflows
 
@@ -276,7 +276,6 @@ Code that does not compile cannot be a test in Blood. `bun docs/check.ts refused
 - The runtime passes the conformance suites on a file and in memory, and the suites find planted mistakes.
 - A workflow can change between a TypeScript worker and a Blood worker at each step. `probes/interop` compares the records.
 - The same works on Cloudflare in `workerd`, with the TypeScript dispatcher and Blood as WebAssembly. `probes/cloudflare` tests it.
-
 - A native worker can exchange deliveries with a TypeScript worker on the same local `RuntimeObject`.
 - An isolated delivery runs in a child process. The parent survives a child crash and can stop a child after lease loss.
 
