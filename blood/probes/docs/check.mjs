@@ -107,30 +107,38 @@ async function navigate(page, width) {
   const steps = base + "/core/steps";
   const blood = base + "/blood/core/steps";
   await page.setViewportSize({ width, height: 720 });
+  // Back and the keyboard can change the URL before the article module loads.
+  const example = (name) => page.locator("article").filter({ hasText: name }).first().waitFor();
   await page.goto(blood, { waitUntil: "networkidle" });
+  await example("deploy_site");
   await switchFor(page, "Blood");
   await page.evaluate(() => scrollTo(0, 620));
   await page.waitForFunction(() => scrollY > 200);
   const compact = await switchFor(page, "Blood");
   await compact.getByRole("link", { name: "TypeScript" }).click();
   await page.waitForURL(steps);
+  await example("deploySite");
   await page.waitForFunction(() => scrollY === 0);
   const tabs = await switchFor(page, "TypeScript");
   await tabs.getByRole("link", { name: "Blood" }).focus();
   await page.keyboard.press("Enter");
   await page.waitForURL(blood);
+  await example("deploy_site");
   await page.reload({ waitUntil: "networkidle" });
+  await example("deploy_site");
   await switchFor(page, "Blood");
   await page.goBack();
   await page.waitForURL(steps);
+  await example("deploySite");
   await switchFor(page, "TypeScript");
 
   await page.goto(base + "/core/moving-to-blood", { waitUntil: "networkidle" });
   const guide = await switchFor(page, "TypeScript");
   await guide.getByRole("link", { name: "Blood" }).click();
   await page.waitForURL(base + "/blood/core/moving-from-typescript");
+  await page.locator("article h1").filter({ hasText: "Moving from TypeScript" }).waitFor();
   await switchFor(page, "Blood");
-  await page.goto(base);
+  await page.goto(base, { waitUntil: "networkidle" });
   await page.waitForURL(base + "/blood/" + site.defaultSlug);
 }
 
