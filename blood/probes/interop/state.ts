@@ -28,7 +28,7 @@ import {
 } from "../../../packages/sdk/src/index";
 import { createSqliteDb } from "../../../packages/sqlite-runtime/src/bun";
 import { SqliteRuntime } from "../../../packages/sqlite-runtime/src/index";
-import { binary, bloodRouter, only } from "./side";
+import { binary, bloodRouter, only, finishScene } from "./side";
 import { branchScenes, branchWorkflows } from "./state_branches";
 
 const quiet = { info() {}, warn() {}, debug() {}, error: () => {} } as any;
@@ -610,6 +610,7 @@ async function compareAll(scene: Scene) {
     for (const line of missing) console.log(`  - ${line.slice(0, 1500)}`);
     for (const line of extra) console.log(`  + ${line.slice(0, 1500)}`);
   }
+  await finishScene?.();
   console.log(`${ok ? "ok" : "FAIL"} ${scene.name}: ${base.deliveries} deliveries, ${plans.length} ways to share them`);
 }
 

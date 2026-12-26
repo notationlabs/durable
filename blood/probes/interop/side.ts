@@ -4,6 +4,9 @@
  */
 export const [binary, only] = process.argv.slice(2);
 
+/** A Worker waits for its pending storage writes between scenes. */
+export const finishScene: (() => Promise<void>) | undefined = undefined;
+
 /** What the workflows in Blood call, by name. */
 export type Functions = Record<string, (input: any) => unknown>;
 

@@ -24,7 +24,7 @@ import {
 } from "../../../packages/sdk/src/index";
 import { createSqliteDb } from "../../../packages/sqlite-runtime/src/bun";
 import { SqliteRuntime } from "../../../packages/sqlite-runtime/src/index";
-import { binary, bloodRouter, only } from "./side";
+import { binary, bloodRouter, only, finishScene } from "./side";
 
 const quiet = { info() {}, warn() {}, debug() {}, error: console.error } as any;
 type Language = "ts" | "blood";
@@ -574,6 +574,7 @@ async function compareAll(name: string, workflowId: string, more: Pick<Plan, "ca
     const got = await play(workflowId, { ...plan, ...more });
     compare(`${name}: ${what}`, base.rows, got.rows);
   }
+  await finishScene?.();
   console.log(`${failures === before ? "ok" : "FAIL"} ${name}: ${base.rows.execution.divergence_code ?? base.rows.execution.status}, ${base.deliveries} deliveries, ${plans.length} ways to share them`);
 }
 

@@ -8,7 +8,9 @@ export const binary = undefined;
 
 /** A pattern for the names of scenes. */
 export let only: string | undefined;
-export function choose(pattern: string | undefined) {
+export let finishScene: () => Promise<void>;
+export function choose(pattern: string | undefined, sync: () => Promise<void>) {
+  finishScene = sync;
   only = pattern;
 }
 
