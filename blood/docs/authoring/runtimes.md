@@ -4,7 +4,7 @@
 
 A [runtime]{term} persists workflow executions, step records, stores, external effects, and [waiters]{term} across processes. In Blood, a runtime is a set of layers, and a program chooses them in `provide`.
 
-Durable for Blood ships one runtime, which keeps everything in SQLite. `durable_sqlite.File` lets several processes on a machine share a file, and `durable_sqlite.Memory` is for tests.
+Use `durable_sqlite.File` for processes that share a file on the same machine, and `durable_sqlite.Memory` for tests. For a native process backed by a Cloudflare Durable Object, provide [`durable_remote.Client` and `durable_remote.Steps`](../reference/remote.md). The table below shows the local SQLite layers.
 
 ## The services of a runtime
 
