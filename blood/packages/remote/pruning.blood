@@ -1,0 +1,51 @@
+namespace durable_remote
+
+priv fn policy(p: durable.RetentionPolicy) -> str {
+    let fields = optional("completed", p.completed)
+    fields.push(optional("failed", p.failed))
+    fields.push(optional("cancelled", p.cancelled))
+    "{\"pruneExecutionStores\":${p.prune_own_stores}$fields}"
+}
+
+priv fn retention(r: durable.Retention) -> str {
+    let seen: Set<str> = Set.new()
+    let workflows: Vec<str> = []
+    for item in r.workflows {
+        if !seen.contains(item.workflow_id) {
+            seen.insert(item.workflow_id.clone())
+            workflows.push("${q(item.workflow_id)}:${policy(item.policy)}")
+        }
+    }
+    let fields = std.text.join(workflows, ",")
+    let map = if seen.contains("$$type") { "{\"$$type\":\"object\",\"value\":{$fields}}" } else { "{$fields}" }
+    "{\"default\":${policy(r.default)},\"workflows\":$map}"
+}
+
+// The tombstone keeps its pending mark until every client has cleaned up.
+// The next pass can repeat any of these calls after a disconnect.
+priv fn clean(id: str, pending: std.json.Value) needs { Connection } fails { durable.Infrastructure } {
+    let own = field(pending, "deleteExecutionStore")?.as_bool() ?? fail problem("missing store retention policy")
+    let _ = ask("heap", "deleteSteps", "{\"executionId\":${q(id)}}")?
+    let _ = ask("stores", "deleteExecutionData", "{\"executionId\":${q(id)},\"deleteExecutionStore\":$own}")?
+    let _ = ask("effects", "deleteWaitersForExecution", q(id))?
+    let _ = ask("joins", "deleteWaitersForExecution", q(id))?
+    let _ = ask("executions", "finishPrune", q(id))?
+}
+
+pub layer Pruning: durable.Pruning needs { Connection } {
+    fn prune(retain: durable.Retention, limit: u64) -> durable.PruneResult fails { durable.Infrastructure } {
+        if limit == 0 { fail problem("a prune limit must be positive") }
+        let pruned = list(ask("executions", "prune", "{\"retain\":${retention(retain)},\"limit\":$limit}")?)?
+        let result = durable.PruneResult { pruned: pruned.len(), cleaned: 0, failed: [] }
+        for pending in list(ask("executions", "listPendingPrunes", "{\"limit\":$limit}")?)? {
+            let id = string(pending, "executionId")?
+            try {
+                clean(id, pending)?
+                result.cleaned += 1
+            } catch {
+                durable.Infrastructure { message } => result.failed.push(durable.FailedPrune { execution_id: id.clone(), message: message.clone() }),
+            }
+        }
+        result
+    }
+}

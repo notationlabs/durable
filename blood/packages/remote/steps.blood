@@ -1,0 +1,73 @@
+namespace durable_remote
+
+/// Start and observe executions, manage stores, inspect effects and prune.
+pub bundle Client = { Runtime, Stores, Effects, Pruning, Heap }
+
+/// Provide after Client and durable.Step.Live. Use the dispatcher's lease
+/// duration. RuntimeObject checks a lease on renewal and on each heap write.
+/// A store receipt, effect ID or child request ID protects the intervening write.
+pub layer Steps(lease_ms: u64): durable.StoreSteps, durable.EffectSteps, durable.Children needs {
+    Connection, durable.Leases, durable.Stores, durable.Heap, durable.Step, std.Log,
+} {
+    fn read(key: durable.StoreKey) -> Option<durable.StoredState> fails { durable.Infrastructure } {
+        durable.Stores.read(key)?
+    }
+    fn new_instance() -> str fails { durable.Infrastructure } { durable.Stores.new_instance()? }
+    fn create(key: durable.StoreKey, first: durable.StoredState) -> durable.StoredState fails { durable.Infrastructure } {
+        durable.Stores.create(key, first)?
+    }
+    fn receipt(key: durable.StoreKey, execution_id: str, step_key: str) -> Option<str> fails { durable.Infrastructure } {
+        receipt_of(key, execution_id, step_key)?
+    }
+    fn write(step: durable.StepWrite, workflow_id: str, key: durable.StoreKey, seen: durable.StoredState, change: durable.StoreChange, receipt: Option<str>) -> bool fails { durable.LeaseLost, durable.Infrastructure } {
+        let _ = durable.Leases.renew(step.lease, lease_ms)?
+        commit_step(step, workflow_id, key, seen, change, receipt)?
+    }
+
+    fn begin(request: durable.StoredRequest) -> durable.EffectBegun fails { durable.Infrastructure } {
+        let key = durable.Step.open_key() ?? fail problem("an effect needs an open step")
+        let target = "\"effectId\":${q(request.effect_id)},\"operation\":${q(request.operation)},\"input\":${record(request.input)?}"
+        let row = ask("effects", "begin", "{$target,\"executionId\":${q(durable.Step.event().execution_id)},\"stepKey\":${q(key)}}")?
+        match string(row, "status")? {
+            "new" => .New,
+            "pending" => .Pending,
+            "rejected" => .Mismatch,
+            _ => .Ended(effect(row)?),
+        }
+    }
+    fn before_call(lease: durable.Lease, _effect_id: str, _is_limited: bool) fails { durable.LeaseLost, durable.Infrastructure } {
+        let _ = durable.Leases.renew(lease, lease_ms)?
+    }
+    fn settle(request: durable.StoredRequest, outcome: durable.EffectOutcome) -> durable.EffectOutcome fails { durable.Infrastructure } {
+        settle_effect(request, outcome)?
+    }
+    fn watch(effect_id: str, execution_id: str, step_key: str) fails { durable.Infrastructure } {
+        let _ = ask("effects", "watch", "{\"effectId\":${q(effect_id)},\"executionId\":${q(execution_id)},\"stepKey\":${q(step_key)}}")?
+    }
+
+    fn start(lease: durable.Lease, step_key: str, child: durable.ChildRequest) -> durable.Started fails { durable.LeaseLost, durable.Infrastructure } {
+        let _ = durable.Leases.renew(lease, lease_ms)?
+        let target = "\"workflowId\":${q(child.workflow_id)},\"params\":${record(child.params)?},\"detached\":${child.detached}"
+        let row = ask("executions", "start", "{\"requestId\":${identity(lease.execution_id, step_key)},$target}")?
+        if string(row, "status")? == "accepted" { return .Child(string(row, "executionId")?) }
+        let message = string(row, "message")?
+        if string(row, "code")? == "START_REQUEST_MISMATCH" {
+            let prefix = "already started workflow \""
+            let start = (message.find(prefix) ?? fail problem(message)) + prefix.len()
+            let end = message.rfind("\" with different") ?? fail problem(message)
+            if end < start { fail problem(message) }
+            return .Mismatch(message[start..end].clone())
+        }
+        .Refused(message)
+    }
+    fn look(join: durable.JoinRequest) -> durable.JoinTarget fails { durable.Infrastructure } {
+        let row = ask("joins", "join", "{\"targetExecutionId\":${q(join.target)},\"executionId\":${q(join.execution_id)},\"stepKey\":${q(join.step_key)}}")?
+        match string(row, "status")? {
+            "waiting" => .Active,
+            "pruned" => .Pruned,
+            "not-found" => .Missing,
+            "terminal" => .Ended(terminal(field(row, "outcome")?)?),
+            _ => fail problem("invalid join status"),
+        }
+    }
+}

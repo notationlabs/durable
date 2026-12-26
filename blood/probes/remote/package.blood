@@ -1,9 +1,10 @@
-/// Finds out whether a native program can use the `RuntimeObject` of TypeScript.
+/// Runs native workflows against a TypeScript RuntimeObject in local workerd.
 Package {
     name: "remote_probe"
     deps: [
         Dep { name: "durable", caps: [.Clock] }
         Dep { name: "durable_remote", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

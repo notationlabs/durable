@@ -1,0 +1,45 @@
+namespace durable_remote
+
+fn effect(row: std.json.Value) -> durable.EffectOutcome fails { durable.Infrastructure } {
+    match string(row, "status")? {
+        "settled" => .Settled(value(field(row, "result")?)?),
+        "failed" => .Failed(value(field(row, "error")?)?),
+        _ => fail problem("invalid effect outcome"),
+    }
+}
+
+pub layer Effects: durable.Effects needs { Connection } {
+    fn read(effect_id: str) -> Option<durable.EffectRecord> fails { durable.Infrastructure } {
+        let row = ask("effects", "getEffect", q(effect_id))?
+        if missing(row) { return .None }
+        let out = durable.EffectRecord {
+            request: durable.StoredRequest {
+                effect_id: string(row, "effectId")?, operation: string(row, "operation")?,
+                input: value(field(row, "input")?)?,
+            },
+            outcome: .None, conflicts: [],
+        }
+        if string(row, "status")? != "pending" { out.outcome = .Some(effect(row)?) }
+        for report in list(field(row, "conflicts")?)? {
+            out.conflicts.push(durable.EffectConflict {
+                outcome: effect(field(report, "outcome")?)?,
+                conflicting: effect(field(report, "conflictingOutcome")?)?,
+                reported_at: time(report, "reportedAt")?,
+            })
+        }
+        .Some(out)
+    }
+}
+
+fn settle_effect(request: durable.StoredRequest, outcome: durable.EffectOutcome) -> durable.EffectOutcome needs { Connection, std.Log } fails { durable.Infrastructure } {
+    let fields = match outcome {
+        .Settled(result) => "\"status\":\"settled\",\"result\":${record(result)?}",
+        .Failed(error) => "\"status\":\"failed\",\"error\":${record(error)?}",
+    }
+    let reply = ask("effects", "settle", "{\"effectId\":${q(request.effect_id)},\"operation\":${q(request.operation)},$fields}")?
+    if string(reply, "status")? == "conflict" {
+        std.Log.warn("Effect \"${request.effect_id}\" settled with a different outcome. The first outcome stands.")
+        return effect(field(reply, "outcome")?)?
+    }
+    effect(reply)?
+}
