@@ -939,6 +939,9 @@ async function shareFile(count: number) {
 /** Switch workers before and after the decision, checking the saved steps at every handoff. */
 async function checkGraphHandoffs() {
   let count = 0;
+  let differentRecords = 0;
+  let differentCalls = 0;
+  let differentWinners = 0;
   for (const crash of [0, 1, 2, 3, 4, 5, 6]) {
     for (const approves of [false, true]) {
       const name = `a graph handoff after a crash in delivery ${crash}${approves ? " with approval" : ""}`;
@@ -950,15 +953,24 @@ async function checkGraphHandoffs() {
         ends: "completed",
       };
       const start = count;
+      let typescript: { records: string; calls: string; winner: number } | undefined;
       async function run(first: Language, language: Plan["language"], description: string) {
         const history = new GraphHistory(crash, approves);
         try {
           const result = await play(scene, { first, language }, history);
-          if (history.decidedAt === undefined || history.decidedAt >= result.deliveries) {
+          const decision = history.decision;
+          if (!decision || decision.delivery >= result.deliveries) {
             throw new Error("The graph needs a delivery after the race decision");
           }
+          // The first run stays in TypeScript. Count differences from its schedule
+          // separately from violations of the history in the current execution.
+          const records = JSON.stringify(result.lines.filter((line) => !line.startsWith("calls:")));
+          typescript ??= { records, calls: decision.calls, winner: decision.index };
+          if (records !== typescript.records) differentRecords++;
+          if (decision.calls !== typescript.calls) differentCalls++;
+          if (decision.index !== typescript.winner) differentWinners++;
           count++;
-          return { ...result, decidedAt: history.decidedAt };
+          return { records, calls: decision.calls, decidedAt: decision.delivery, deliveries: result.deliveries };
         } catch (error) {
           throw new Error(`${name}, ${description}: ${error}`, { cause: error });
         }
@@ -969,7 +981,7 @@ async function checkGraphHandoffs() {
         for (let n = 1; n < base.deliveries; n++) {
           const what = `${n} deliveries in ${first}`;
           const got = await run(first, (i) => (i < n ? first : other(first)), what);
-          if (n >= base.decidedAt && JSON.stringify(got.lines) !== JSON.stringify(base.lines)) {
+          if (n >= base.decidedAt && (got.records !== base.records || got.calls !== base.calls)) {
             throw new Error(`${name}, ${what}: replay after the decision changed the records or calls`);
           }
         }
@@ -977,6 +989,10 @@ async function checkGraphHandoffs() {
       await finishScene?.();
       console.log(`ok ${name}: ${count - start} runs`);
     }
+  }
+  if (count) {
+    console.log(`Checked ${count} graph runs against their saved history`);
+    console.log(`Compared with TypeScript alone, ${differentRecords} runs had different rows, ${differentCalls} had different calls and ${differentWinners} had different winners`);
   }
   return count;
 }
@@ -986,7 +1002,6 @@ export async function main(): Promise<number> {
   for (const scene of [...scenes, ...branchScenes(START)]) await compareAll(scene);
   if (binary) await shareFile(100);
   const handoffs = await checkGraphHandoffs();
-  if (handoffs) console.log(`Checked ${handoffs} graph runs against their saved history`);
   if (!runs && !handoffs) {
     throw new Error(`No comparisons matched "${only ?? ""}"`);
   }
