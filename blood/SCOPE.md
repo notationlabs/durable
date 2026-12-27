@@ -279,4 +279,4 @@ Code that does not compile cannot be a test in Blood. `bun docs/check.ts refused
 - A native worker can exchange deliveries with a TypeScript worker on the same local `RuntimeObject`.
 - An isolated delivery runs in a child process. The parent survives a child crash and can stop a child after lease loss.
 
-See [Findings](FINDINGS.md) for the measured results and [Parity](PARITY.md) for API differences. Cloudflare verification covers local workerd only. The compatibility requirements are in [the design](PLAN.md#compatibility-with-typescript).
+See [Findings](FINDINGS.md) for the measured results and [Parity](PARITY.md) for API differences. We ran the Cloudflare verification suites in local `workerd` and benchmarked `inDispatcher` on a deployed Worker. The compatibility requirements are in [the design](PLAN.md#compatibility-with-typescript).

@@ -7,7 +7,7 @@ Workflows in Blood run on Cloudflare Workers as a WebAssembly module. The Worker
 This page explains what is different for Blood. The [TypeScript page](../../../docs/environments/cloudflare-execution.md) describes the dispatcher, its destinations and its limits, and everything there applies here too.
 
 > [!NOTE]
-> This has been tested in `workerd`, the runtime of Cloudflare Workers, on a local computer. It has not been deployed to Cloudflare yet.
+> We benchmarked Blood workflows with `inDispatcher` on a deployed Cloudflare Worker. We tested the other destinations in local `workerd`.
 
 ## Quick setup
 
