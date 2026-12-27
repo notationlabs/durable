@@ -6,7 +6,7 @@ Durable workflows and shared state for TypeScript and [Blood](blood/README.md).
 - Share transactional stores between workflows and HTTP handlers
 - Test multi-day workflows in memory with a fake clock
 - Use lookup-before-retry effects for once-only calls, and run typed step DAGs
-- Start a workflow in TypeScript and finish it in Blood on the same database
+- Interoperable TypeScript and Blood runtimes sharing the same SQLite schema, value codec and HTTP protocol
 
 ## TypeScript
 
