@@ -139,7 +139,9 @@ Releases use the pok-plugins `release()` flow configured in `pok.config.ts`.
 - Package and inspect every publish target without contacting npm: `pok publish --dry-run`
 - Release every version that isn't on npm yet: `pok publish` (installs and rebuilds first)
 
-Every manifest is versioned in lockstep. Only `@notation/durable` and `@notation/durable-conformance` are published.
+Every manifest is versioned in lockstep. Only `@notation/durable` and `@notation/durable-conformance` are published to npm.
+
+The Blood packages have the same version. Blood users install them from the Git tag, so they need no publish step. `pok version` also updates `blood/packages/*/package.blood` and the tag in the Blood docs.
 
 ### Coding Guidelines
 

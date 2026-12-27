@@ -2,7 +2,7 @@
 /// dispatcher of Durable. `worker/index.ts` is the JavaScript side.
 Package {
     name: "durable_cloudflare"
-    version: "0.1.0"
+    version: "0.12.1"
     deps: [Dep { name: "durable", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }]
     ffi: Ffi {
         symbols: [
