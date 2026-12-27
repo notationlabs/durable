@@ -1,8 +1,11 @@
 # Notation Durable
 
-Notation Durable is a workflow and state library for TypeScript and [Blood](blood/README.md).
+Notation Durable is a workflow and durable state library for TypeScript and [Blood](blood/README.md). It runs on Bun, Node, Cloudflare Workers and native Blood using a local SQLite file or a Cloudflare Durable Object, with no separate database server or message queue.
 
-This onboarding workflow sends a welcome email and follows up three days later. Durable saves each step’s result, so restarting the worker during the wait won’t resend the welcome email or reset the timer.
+- The runtime saves each step result before advancing, so a worker can replay a workflow after a crash, restart or multi-day delay without repeating finished steps.
+- No worker runs while a workflow waits on a delay, a poll or a store.
+- Workflows and application code share typed durable stores, and a workflow can pause until a store matches a condition.
+- The runtime supports retries, concurrent branches, child workflows and external effects that check whether an operation already ran before retrying.
 
 ## TypeScript
 
