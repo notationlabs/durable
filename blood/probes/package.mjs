@@ -15,7 +15,8 @@ const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8"
 const rev = git("rev-parse", "HEAD");
 const source = (file) => git("show", rev + ":blood/" + file);
 const local = 'url: ' + JSON.stringify(pathToFileURL(root).href) + ', rev: "' + rev + '"';
-const published = 'url: "https://github.com/notationlabs/durable.git", branch: "main"';
+const { version } = JSON.parse(git("show", rev + ":packages/durable/package.json"));
+const published = 'url: "https://github.com/notationlabs/durable.git", tag: "v' + version + '"';
 function localManifest(path, packages) {
   const manifest = source(path).replaceAll(published, local);
   assert.equal(manifest.split(local).length - 1, packages);

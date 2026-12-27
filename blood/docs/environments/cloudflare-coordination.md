@@ -53,12 +53,12 @@ Package {
     deps: [
         Dep {
             name: "durable"
-            source: .Git { url: "https://github.com/notationlabs/durable.git", branch: "main", path: "blood/packages/durable" }
+            source: .Git { url: "https://github.com/notationlabs/durable.git", tag: "v0.12.1", path: "blood/packages/durable" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
         Dep {
             name: "durable_remote"
-            source: .Git { url: "https://github.com/notationlabs/durable.git", branch: "main", path: "blood/packages/remote" }
+            source: .Git { url: "https://github.com/notationlabs/durable.git", tag: "v0.12.1", path: "blood/packages/remote" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
         Dep {
