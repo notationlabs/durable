@@ -1,39 +1,59 @@
 # Notation Durable
 
-Notation Durable runs workflows with durable steps, stores and external effects. Use the TypeScript library below or [Durable for Blood](blood/README.md). The same execution can move between them when the workflow ID, version, step keys and recorded values match.
+Notation Durable is a workflow and state library for TypeScript and [Blood](blood/README.md).
+
+This onboarding workflow sends a welcome email and follows up three days later. Durable saves each step’s result, so restarting the worker during the wait won’t resend the welcome email or reset the timer.
+
+## TypeScript
 
 ```sh
 npm install @notation/durable pino
 ```
 
-A workflow is an async generator function made of steps. Durable records the result of each step as it finishes, so a workflow can wait for days and survive a restart without repeating the steps that already finished:
-
 ```ts
 import { workflow } from "@notation/durable";
 import { sendEmail } from "./email.ts";
 
+const THREE_DAYS = 3 * 24 * 60 * 60 * 1000;
+
 export const onboarding = workflow<{ email: string }>(async function* (step, event) {
   const { email } = event.params;
 
-  yield* step.run("send-welcome", async () => {
-    await sendEmail(email, "Welcome to Acme");
-  });
-
-  yield* step.delay("wait", 3 * 24 * 60 * 60 * 1000);
-
-  yield* step.run("send-tips", async () => {
-    await sendEmail(email, "Tips for your first week");
-  });
+  yield* step.run("send-welcome", () => sendEmail(email, "Welcome to Acme"));
+  yield* step.delay("wait", THREE_DAYS);
+  yield* step.run("send-tips", () => sendEmail(email, "Tips for your first week"));
 });
 ```
 
-The [Quick start](https://notation.dev/durable/core/quickstart) sets up the runtime and the worker process, and starts this workflow. The [documentation](https://notation.dev/durable) covers workflows, stores, deployment and the API.
+## Blood
+
+```blood
+const THREE_DAYS: u64 = 3 * 24 * 60 * 60 * 1000
+
+@derive(durable.Activity)
+pub service Email {
+    fn send(to: str, subject: str)
+}
+
+@derive(durable.Workflow)
+pub fn onboarding(email: str) needs { Email, durable.Step } fails {
+    durable.WorkflowCancelled, durable.Stopped,
+} {
+    durable.Step.run_unit("send-welcome") { Email.send(email, "Welcome to Acme") }?
+    durable.Step.delay("wait", THREE_DAYS)?
+    durable.Step.run_unit("send-tips") { Email.send(email, "Tips for your first week") }?
+}
+```
+
+A workflow can [start in TypeScript and finish in Blood](https://notation.dev/durable/core/moving-to-blood) without a data migration. Keep the same workflow ID, version and step keys, and make sure both workers can read the saved values.
+
+[TypeScript quickstart](https://notation.dev/durable/core/quickstart) · [Blood quickstart](https://notation.dev/durable/blood/core/quickstart) · [Documentation](https://notation.dev/durable)
 
 ## Packages
 
-| Package | Is |
+| Package | Purpose |
 | --- | --- |
-| [`@notation/durable`](packages/durable) | The library |
+| [`@notation/durable`](packages/durable) | The TypeScript library |
 | [`@notation/durable-conformance`](packages/durable-conformance) | Test suites for authors of other runtimes |
 
 ## Contributing
