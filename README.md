@@ -1,11 +1,11 @@
 # Notation Durable
 
-Notation Durable is a workflow and state library for TypeScript and [Blood](blood/README.md) that runs on local SQLite or Cloudflare Workers.
+A durable workflow and state library for TypeScript and [Blood](blood/README.md).
 
-- Continues after a crash or restart
-- Waits for days with no worker running
-- Shares state between workflows and your app
-- Needs no database server or message queue
+- **No orchestration server** – Run locally on SQLite or on Cloudflare Workers without changing your workflow code.
+- **Shared durable state** – Schema-validated stores that workflows and application code read, update and wait on.
+- **In-memory tests** – Run multi-day workflows in your test runner with a fake clock, with no Docker or test server.
+- **Live language migration** – Move running workflows between TypeScript and Blood with no data migration.
 
 ## TypeScript
 
@@ -48,7 +48,7 @@ pub fn onboarding(email: str) needs { Email, durable.Step } fails {
 }
 ```
 
-A workflow can [start in TypeScript and finish in Blood](https://notation.dev/durable/core/moving-to-blood) without a data migration. Keep the same workflow ID, version and step keys, and make sure both workers can read the saved values.
+To [move a running workflow between TypeScript and Blood](https://notation.dev/durable/core/moving-to-blood), keep the same workflow ID, version and step keys, and make sure both workers can read the saved values.
 
 [TypeScript quickstart](https://notation.dev/durable/core/quickstart) · [Blood quickstart](https://notation.dev/durable/blood/core/quickstart) · [Documentation](https://notation.dev/durable)
 
