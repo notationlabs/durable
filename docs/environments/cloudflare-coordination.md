@@ -155,6 +155,10 @@ One bearer token protects every deployment on the Worker, checked in constant ti
 
 If the initial connection fails for any of these reasons, `connectRemoteRuntime` rejects with an `Error` containing the underlying socket failure in `cause`.
 
+## Upgrade the state Worker
+
+When upgrading to a release with delivery lease checks, update the state Worker first. Keep its binding and deployment ID so waiting executions continue in the same object. Older Workers can accept a connection from a TypeScript client without checking its lease on every store write, child start or replay history read. A native Blood client requires the object to advertise `delivery-leases` when it connects.
+
 ## The protocol version
 
 The client and `RuntimeObject` exchange messages versioned by `RUNTIME_PROTOCOL`, which changes only when the wire format changes (noted in the changelog). When versions differ, the runtime object refuses the connection with a message naming both versions:

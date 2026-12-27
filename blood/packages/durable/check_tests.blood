@@ -1,0 +1,195 @@
+namespace durable
+
+@derive(Eq, Failure, Sample)
+enum ShopFailure {
+    Declined
+    Busy { retry: Retry = Retry { max_attempts: 2, interval_ms: 100 } }
+}
+
+@derive(Activity)
+service Shop {
+    @durable.Activity(idempotent)
+    fn reserve(item: str) -> u64 fails { ShopFailure }
+    fn charge(pence: u64) fails { ShopFailure }
+    @durable.Activity(idempotent)
+    fn is_packed() -> bool
+}
+
+@derive(Workflow)
+fn buys(item: str) -> u64 needs { Step, Shop } fails { ShopFailure, RetryableError, WorkflowCancelled, Stopped } {
+    let n = Step.try_run("reserve", ShopFailure.raise) { try Shop.reserve(item) }?
+    Step.delay("think", 500)?
+    Step.poll("packed", .{ max_attempts: 2, interval_ms: 50 }) { Shop.is_packed() }?
+    n
+}
+
+fn once<R>(path: Path, _end: End<R>) -> Option<str> {
+    if Shop.reserve_count(path) > 1 { .Some("reserved twice") } else if Shop.charge_count(path) > 1 { .Some("charged twice") } else { .None }
+}
+
+fn no_rule<R>(_path: Path, _end: End<R>) -> Option<str> { .None }
+
+test "it proves that an idempotent call takes effect once" {
+    provide { Checker, Shop.Checked } {
+        check(.{}, { => buys.run("tea") }, { path, end =>
+            if end is .Done(_) && Shop.reserve_count(path) == 0 { .Some("done without a reservation") } else { once(path, end) }
+        })
+    }
+}
+
+fn story(rule: (Path, End<u64>) -> Option<str>) -> str {
+    provide { Checker, Shop.Checked } {
+        explore(CheckOptions { crashes: 0, cancels: false }, { => buys.run("tea") }, rule).text()
+    }
+}
+
+test "it follows delays, retries and polls" {
+    assert story({ path, end => if end is .Done(_) { .Some("done at ${path.now}") } else { .None } }) == """
+        done at 500
+          Shop.reserve "tea" -> 1
+          500 ms pass
+          Shop.is_packed -> true
+        """
+    assert story({ path, end => if end.failed_with<u64, RetryableError>() is .Some(_) { .Some("gave up at ${path.now}") } else { .None } }) == """
+        gave up at 550
+          Shop.reserve "tea" -> 1
+          500 ms pass
+          Shop.is_packed -> false
+          50 ms pass
+          Shop.is_packed -> false
+        """
+    assert story({ path, end => if end.failed_with<u64, ShopFailure>() is .Some(.Busy { .. }) { .Some("busy at ${path.now}") } else { .None } }) == """
+        busy at 100
+          Shop.reserve "tea" -> Busy {"maxAttempts":2,"retryInterval":100}
+          100 ms pass
+          Shop.reserve "tea" -> Busy {"maxAttempts":2,"retryInterval":100}
+        """
+}
+
+@derive(Workflow)
+fn pays(_p: ()) needs { Step, Shop } fails { ShopFailure, WorkflowCancelled, Stopped } {
+    Step.try_run_unit("charge", ShopFailure.raise) { try Shop.charge(100) }?
+}
+
+test "it finds a call that a crash repeats" {
+    provide { Checker, Shop.Checked } {
+        assert explore(.{}, { => pays.run(()) }, { path, end => once(path, end) }).text() == """
+            charged twice
+              Shop.charge 100 -> ok, then the worker dies
+              Shop.charge 100 -> ok
+            """
+    }
+}
+
+/// It releases what it has reserved when it is cancelled.
+@derive(Workflow)
+fn holds(_p: ()) needs { Step, Shop } fails { ShopFailure, WorkflowCancelled, Stopped } {
+    let _ = Step.try_run("reserve", ShopFailure.raise) { try Shop.reserve("tea") }?
+    Step.delay("think", 500)?
+    Step.try_run_unit("charge", ShopFailure.raise) { try Shop.charge(100) }?
+}
+
+test "it cancels before each step" {
+    provide { Checker, Shop.Checked } {
+        assert explore(.{ crashes: 0 }, { => holds.run(()) }, { path, end =>
+            if end is .Cancelled && Shop.reserve_count(path) > Shop.charge_count(path) { .Some("still reserved") } else { .None }
+        }).text() == """
+            still reserved
+              Shop.reserve "tea" -> 1
+              the execution is cancelled
+            """
+    }
+}
+
+@derive(Workflow)
+fn strays(_p: ()) -> bool needs { Step, Shop } fails { WorkflowCancelled, Stopped } {
+    let packed = Shop.is_packed()
+    Step.delay("wait", 10)?
+    packed
+}
+
+@derive(Workflow)
+fn swallows(_p: ()) needs { Step } {
+    let _: Option<()> = try Step.delay("wait", 10)
+}
+
+@derive(Workflow)
+fn repeats(_p: ()) needs { Step } fails { WorkflowCancelled, Stopped } {
+    for _ in 0..2 { Step.delay("wait", 10)? }
+}
+
+@derive(Workflow)
+fn wanders(_p: ()) needs { Step } fails { WorkflowCancelled, Stopped } {
+    if Step.now() == 0 { Step.delay("first", 10)? } else { Step.delay("other", 10)? }
+}
+
+test "it finds the mistakes that no workflow may make" {
+    provide { Checker, Shop.Checked } {
+        let options = CheckOptions { cancels: false }
+        assert explore(options, { => strays.run(()) }, { path, end => no_rule(path, end) }).text().starts_with("Shop.is_packed was called outside the block of a step")
+        assert explore(options, { => swallows.run(()) }, { path, end => no_rule(path, end) }).text().starts_with("the workflow caught `durable.Stopped`")
+        assert explore(options, { => repeats.run(()) }, { path, end => no_rule(path, end) }).text().starts_with("Step key \"wait\" is already used")
+        assert explore(options, { => wanders.run(()) }, { path, end => no_rule(path, end) }).text().starts_with("the workflow took another path when it was replayed: Step \"other\" would run, but replay did not reach recorded step \"first\"")
+    }
+}
+
+@derive(Workflow)
+fn holds_renamed(_p: ()) needs { Step, Shop } fails { ShopFailure, WorkflowCancelled, Stopped } {
+    let _ = Step.try_run("hold", ShopFailure.raise) { try Shop.reserve("tea") }?
+    Step.delay("think", 500)?
+    Step.try_run_unit("charge", ShopFailure.raise) { try Shop.charge(100) }?
+}
+
+/// It asks before it charges, but not in an execution that has charged already.
+@derive(Workflow)
+fn holds_patched(_p: ()) needs { Step, Shop } fails { ShopFailure, WorkflowCancelled, Stopped } {
+    let _ = Step.try_run("reserve", ShopFailure.raise) { try Shop.reserve("tea") }?
+    Step.delay("think", 500)?
+    if Step.patched("ask")? {
+        let _ = Step.run("ask") { Shop.is_packed() }?
+    }
+    Step.try_run_unit("charge", ShopFailure.raise) { try Shop.charge(100) }?
+}
+
+@derive(Workflow)
+fn holds_changed(_p: ()) needs { Step, Shop } fails { ShopFailure, WorkflowCancelled, Stopped } {
+    let _ = Step.try_run("reserve", ShopFailure.raise) { try Shop.reserve("tea") }?
+    Step.delay("think", 500)?
+    let _ = Step.run("ask") { Shop.is_packed() }?
+    Step.try_run_unit("charge", ShopFailure.raise) { try Shop.charge(100) }?
+}
+
+/// The step returns something else.
+@derive(Workflow)
+fn holds_retyped(_p: ()) needs { Step, Shop } fails { ShopFailure, WorkflowCancelled, Stopped } {
+    let _: str = Step.try_run("reserve", ShopFailure.raise) { let n = Shop.reserve("tea") catch { e => return .Err(e) }; .Ok("$n") }?
+    Step.delay("think", 500)?
+    Step.try_run_unit("charge", ShopFailure.raise) { try Shop.charge(100) }?
+}
+
+@derive(Workflow)
+fn buys_more(item: str, count: u64) -> u64 needs { Step, Shop } fails { ShopFailure, RetryableError, WorkflowCancelled, Stopped } {
+    buys(item)? * count
+}
+
+test "it checks a deploy" {
+    provide { Checker, Shop.Checked } {
+        let options = CheckOptions { crashes: 0, cancels: false }
+        let renamed = upgrade(options, { => holds.run(()) }, { => holds_renamed.run(()) }, { path, end => no_rule(path, end) }).text()
+        assert renamed.starts_with("the new code doesn't fit the recorded steps: Step \"hold\" would run, but replay did not reach recorded step \"reserve\"")
+        let changed = upgrade(options, { => holds.run(()) }, { => holds_changed.run(()) }, { path, end => no_rule(path, end) }).text()
+        assert changed.starts_with("the new code doesn't fit the recorded steps: Step \"ask\" would run, but replay did not reach recorded step \"charge\"")
+        let retyped = upgrade(options, { => holds.run(()) }, { => holds_retyped.run(()) }, { path, end => no_rule(path, end) }).text()
+        assert retyped.starts_with("the new code doesn't fit the recorded steps: The record of step \"reserve\"")
+        let params = upgrade(options, { => buys.run("tea") }, { => buys_more.run("tea", 2) }, { path, end => no_rule(path, end) }).text()
+        assert params.starts_with("the new code doesn't fit the stored params: The stored param `count`")
+        assert upgrade(.{}, { => holds.run(()) }, { => holds_patched.run(()) }, { path, end => no_rule(path, end) }) is .Proved { .. }
+    }
+}
+
+test "it says when it couldn't look at every path" {
+    provide { Checker, Shop.Checked } {
+        let report = explore(.{ max_calls: 1 }, { => holds.run(()) }, { path, end => no_rule(path, end) })
+        assert report is .Bounded { .. }
+    }
+}

@@ -1,0 +1,48 @@
+namespace waiting_on_state
+
+const DAY: u64 = 24 * 60 * 60_000
+
+@derive(durable.Store, std.Json)
+@durable.Store(name: "approval")
+pub struct Approval {
+    pub approved: bool = false
+}
+
+@derive(durable.Activity)
+pub service Email {
+    fn send(to: str, subject: str)
+}
+
+@derive(durable.Workflow)
+pub fn expense(
+    @durable.Workflow(name: "expenseId") expense_id: str,
+    email: str,
+) needs { Email, durable.Step, durable.StoreSteps } fails { durable.WorkflowCancelled, durable.Stopped } {
+    let approval = durable.Step.store<Approval>(expense_id)
+
+    approval.when("approved") { state => state.approved }?
+
+    durable.Step.run_unit("send-email") { Email.send(email, "Expense approved") }?
+}
+
+@derive(Eq, std.Json)
+pub enum Decision {
+    Approved
+    Expired
+}
+
+@derive(durable.Workflow)
+pub fn expense_within_two_days(
+    @durable.Workflow(name: "expenseId") expense_id: str,
+    email: str,
+) -> Decision needs { Email, durable.Step, durable.StoreSteps } fails { durable.WorkflowCancelled, durable.Stopped } {
+    let approval = durable.Step.store<Approval>(expense_id)
+
+    let approved = approval.when_by("approved", .After(2 * DAY)) { state => state.approved }?
+    if !approved {
+        return .Expired
+    }
+
+    durable.Step.run_unit("send-email") { Email.send(email, "Expense approved") }?
+    .Approved
+}

@@ -1,0 +1,117 @@
+namespace cloudflare_probe
+
+// The workflows of dispatched.mjs, which run with the dispatcher of TypeScript.
+
+/// Works in JavaScript for some time. Answers how often the step has begun.
+priv fn nap(key: str, ms: u64) -> u64 needs { durable.Step, interop.World, durable_cloudflare.Js } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.run(key) {
+        let n = interop.World.call(key)
+        let _ = try durable_cloudflare.Js.run("sleep", ms)
+        n
+    }?
+}
+
+@derive(durable.Workflow)
+fn naps(ms: u64) -> u64 needs { durable.Step, interop.World, durable_cloudflare.Js } fails { durable.WorkflowCancelled, durable.Stopped } {
+    nap("nap", ms)?
+}
+
+/// Naps several times at once.
+@derive(durable.Workflow)
+fn fans(count: u64, ms: u64) -> u64 needs { durable.Step, durable.Branches, interop.World, durable_cloudflare.Js } fails { durable.WorkflowCancelled, durable.Stopped } {
+    let keys: Vec<str> = ["nap-$i" for i in 0..count]
+    let begun = durable.Step.all_of("naps", keys) { key => nap(key, ms)? }?
+    let sum: u64 = 0
+    for n in begun { sum += n }
+    sum
+}
+
+/// A bug in a step ends the first two deliveries.
+@derive(durable.Workflow)
+fn traps(in_branch: bool) -> u64 needs { durable.Step, durable.Branches, interop.World } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.run_unit("before") { let _ = interop.World.call("before") }?
+    if in_branch {
+        let (n, _) = durable.Step.all2("both", { => trap()? }, { => durable.Step.delay("other", 10)? })?
+        return n
+    }
+    trap()?
+}
+
+priv fn trap() -> u64 needs { durable.Step, interop.World } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.run("trap") {
+        let n = interop.World.call("trap")
+        let empty: Vec<u64> = []
+        if n < 3 { empty[n] } else { n }
+    }?
+}
+
+@derive(Eq, durable.Failure)
+struct Unreachable { message: str }
+
+/// Gets a page, and reads a header.
+@derive(durable.Workflow)
+fn fetches(url: str) -> str needs { durable.Step, durable_cloudflare.Js } fails { Unreachable, durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.try_run("fetch", Unreachable.raise) {
+        let got = try durable_cloudflare.fetch(.{
+            url: url.clone(),
+            method: "POST",
+            headers: [.{ name: "x-name", value: "Ada" }],
+            body: .Some("é 😀"),
+        })
+        match got {
+            .Ok(page) => {
+                let kind = ""
+                for h in page.headers { if h.name == "x-kind" { kind = h.value.clone() } }
+                .Ok("${page.status} ${page.is_ok()} $kind ${page.body}")
+            },
+            .Err(e) => .Err(Unreachable { message: "${e.name}: ${e.message}" }),
+        }
+    }?
+}
+
+/// Calls a function that throws an error with a code and fields, and one that isn't there.
+@derive(durable.Workflow)
+fn throws(_p: ()) -> str needs { durable.Step, durable_cloudflare.Js } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.run("throw") {
+        let refused = try durable_cloudflare.Js.call<str, u64>("refuse", "ada")
+        let missing = try durable_cloudflare.Js.call<str, u64>("missing", "ada")
+        let wrong = try durable_cloudflare.Js.call<str, u64>("echo", "ada")
+        let said: Vec<str> = []
+        for answer in [refused, missing, wrong] {
+            said.push(if answer is .Err(e) { "${e.name} ${e.code ?? "-"} ${e.field<u64>("limit") ?? 0} ${e.message}" } else { "nothing" })
+        }
+        std.text.join(said, "; ")
+    }?
+}
+
+/// Waits for a workflow of either language.
+@derive(durable.Workflow)
+fn asks(child: str) -> str needs { durable.Step, durable.Children } fails { durable.ChildError, durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.call_child<str>("child", .{ workflow_id: child.clone() })?
+}
+
+/// Waits for a store that a workflow of either language changes.
+@derive(durable.Store, std.Json)
+@durable.Store(name: "gate")
+struct Gate { opener: Option<str> = .None }
+
+@derive(durable.Workflow)
+fn waits(gate: str) -> str needs { durable.Step, durable.StoreSteps } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.store<Gate>(gate).when_some("open") { g => g.opener.clone() }?
+}
+
+@derive(durable.Workflow)
+fn opens(gate: str) needs { durable.Step, durable.StoreSteps } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.store<Gate>(gate).update("open") { mut g => g.opener = .Some("b") }?
+}
+
+@derive(durable.Workflow)
+fn logs(_p: ()) -> str needs { durable.Step, durable.Log, durable_cloudflare.Js } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.run("logs") {
+        durable.Log.debug("trace", [.Str("name", "A \"B\" 😀"), .Int("delta", -2)])
+        durable.Log.info("sent", [.Uint("items", 3), .Float("seconds", 1.5)])
+        durable.Log.warn("again", [.Bool("repeated", true), .Str("executionId", "wrong")])
+        durable.Log.error("failed")
+        durable_cloudflare.Js.call<bool, str>("logs", true) ?? ""
+    }?
+}

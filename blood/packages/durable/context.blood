@@ -1,0 +1,51 @@
+namespace durable
+
+// The context of an execution is a list of `[name, value]` pairs, as TypeScript stores it.
+// The app chooses the names.
+
+/// The same trigger, with one more value in the context. It replaces an earlier value with
+/// the same name. The workflow reads it with `Step.event().value<T>(name)`.
+pub fn Trigger.with_context<T: std.Json>(t: Trigger, name: str, value: T) -> Trigger {
+    let pairs: Vec<str> = []
+    for (key, item) in context_entries(t.context) {
+        if key != name { pairs.push("[${std.json.encode(key)},${item.encode()}]") }
+    }
+    pairs.push("[${std.json.encode(name)},${encode_value(value)}]")
+    Trigger { context: "[${std.text.join(pairs, ",")}]", ..t.clone() }
+}
+
+/// The names and values. Something else than a list of pairs has none.
+priv fn context_entries(context: str) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    let .List { items } = std.json.Value.parse(context) ?? return out else { return out }
+    for i in 0..items.len() {
+        let pair = items.get(i)
+        let name = pair.at_view(0) ?? continue
+        let key = name.as_str() ?? continue
+        let value = pair.at_view(1) ?? continue
+        out.push((key, value.to_owned()))
+    }
+    out
+}
+
+/// The value called `name` in the context, or `.None` if there isn't one of that type.
+pub fn ExecutionDetails.value<T: std.Json>(d: ExecutionDetails, name: str) -> Option<T> { context_value<T>(d.context, name) }
+
+priv fn context_value<T: std.Json>(context: str, name: str) -> Option<T> {
+    for (key, value) in context_entries(context) {
+        if key == name {
+            return try decode_value<T>(value.encode())
+        }
+    }
+    .None
+}
+
+/// The names in the execution context, in the order in which they were stored.
+pub fn ExecutionDetails.context_keys(d: ExecutionDetails) -> Vec<str> {
+    [key.clone() for (key, _) in context_entries(d.context)]
+}
+
+/// The names that the workflow can read with `Event.value`.
+pub fn Event.context_keys(e: Event) -> Vec<str> {
+    [key.clone() for (key, _) in context_entries(e.context)]
+}

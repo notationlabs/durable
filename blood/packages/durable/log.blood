@@ -1,0 +1,24 @@
+namespace durable
+
+/// Logging from a workflow. A line is logged again on every delivery that
+/// reaches it.
+pub shareable service Log {
+    fn write(level: std.log.Level, message: str, fields: [std.log.Field])
+}
+
+priv const NO_FIELDS: [std.log.Field; 0] = []
+
+pub fn Log.debug(message: str, fields: [std.log.Field] = NO_FIELDS) needs { Log } { Log.write(.Debug, message, fields) }
+pub fn Log.info(message: str, fields: [std.log.Field] = NO_FIELDS) needs { Log } { Log.write(.Info, message, fields) }
+pub fn Log.warn(message: str, fields: [std.log.Field] = NO_FIELDS) needs { Log } { Log.write(.Warn, message, fields) }
+pub fn Log.error(message: str, fields: [std.log.Field] = NO_FIELDS) needs { Log } { Log.write(.Error, message, fields) }
+
+pub layer Log.Live: Log needs { std.Log } {
+    fn write(level: std.log.Level, message: str, fields: [std.log.Field]) {
+        std.Log.log(level, "durable", message, fields)
+    }
+}
+
+pub layer Log.Silent: Log {
+    fn write(_level: std.log.Level, _message: str, _fields: [std.log.Field]) {}
+}

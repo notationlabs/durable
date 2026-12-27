@@ -1,0 +1,87 @@
+namespace remote_probe
+
+@derive(Copy, std.Json)
+struct Order { boxes: u64 = 0, ready: bool = false }
+
+impl durable.Store for Order {
+    fn store_name() -> str { "orders" }
+    fn initial(_id: str) -> Order { Order {} }
+}
+
+@derive(durable.Workflow)
+fn label(order: str) -> str needs { durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.run("print") { "tracking-$order" }?
+}
+
+@derive(durable.Workflow)
+fn fulfil(order: str) -> str needs { durable.Step, durable.Children, durable.StoreSteps, durable.EffectSteps } fails {
+    durable.ChildError, durable.EffectError, durable.WorkflowCancelled, durable.Stopped,
+} {
+    let store = durable.Step.store<Order>(order)
+    store.update("pack") { mut s => s.boxes += 1 }?
+    store.when("ready") { s => s.ready }?
+    let request = durable.EffectRequest { effect_id: "post-$order", operation: "post", input: Order { boxes: 1 }, retry_in_ms: 100 }
+    durable.Step.effect_unit("post", request, { _id => .Unknown }, { _id => .Settled(()) })?
+    durable.Step.call_child<str>("label", .{ workflow_id: "label", params: label.params(order) })?
+}
+
+@derive(Copy, std.Json)
+struct Gate { open: bool = false, visits: u64 = 0 }
+
+impl durable.Store for Gate {
+    fn store_name() -> str { "gates" }
+    fn initial(_id: str) -> Gate { Gate {} }
+}
+
+@derive(durable.Workflow)
+fn handoff(_p: ()) -> str needs { durable.Step, durable.StoreSteps } fails { durable.WorkflowCancelled, durable.Stopped } {
+    let first = durable.Step.run("begin") { "Blood" }?
+    durable.Step.own_store<Gate>().when("go") { g => g.open }?
+    first
+}
+
+fn run_workflows() needs {
+    durable.Executions, durable.Leases, durable.Stores, durable.Effects, durable.StoreSteps,
+    durable.EffectSteps, durable.Pruning, durable.Router, std.tasks.Tasks, std.sys.Stdio,
+    std.Log,
+} fails { durable.Infrastructure, durable.TriggerError, durable.ExecutionPruned, durable.ListRequestError } {
+    let gate = durable.Stores.store<Gate>("from-ts")
+    gate.update { mut g => g.visits += 1 }?
+    assert durable.dispatch_due(.{})? == 0
+    gate.update { mut g => g.open = true }?
+    let _ = durable.Executions.trigger(handoff.trigger(()).once("from-blood"))?
+    assert durable.dispatch_due(.{})? == 2
+    let _ = durable.Executions.trigger(fulfil.trigger("a").once("a"))?
+    assert durable.dispatch_due(.{})? == 1
+    let orders = durable.Stores.store<Order>("a")
+    assert orders.get()?.state.boxes == 1
+    assert durable.Stores.list<Order>()? == ["a"]
+    assert durable.StoreSteps.receipt(durable.store_key<Order>("a"), "a", "pack")?.is_some()
+    orders.update { mut s => s.ready = true }?
+    assert durable.dispatch_due(.{})? == 3
+    let done = durable.Executions.poll("a")? ?? fail durable.Infrastructure { message: "order gone" }
+    assert done.outcome == .Some(durable.RunOutcome.Completed("\"tracking-a\""))
+    assert orders.get()?.state.boxes == 1
+    let posted = durable.Effects.read("post-a")? ?? fail durable.Infrastructure { message: "missing effect" }
+    assert posted.outcome == .Some(durable.EffectOutcome.Settled(durable.UNDEFINED))
+    let winner = durable.EffectSteps.settle(posted.request, .Settled("42"))?
+    assert winner == .Settled(durable.UNDEFINED)
+    let seen = durable.Effects.read("post-a")? ?? fail durable.Infrastructure { message: "missing effect" }
+    assert seen.conflicts.len() == 1
+    let _ = durable.Executions.trigger(fulfil.trigger("b").once("b"))?
+    assert durable.dispatch_due(.{})? == 1
+    let _ = durable.Executions.cancel("b", .{ reason: .Some("returned") })?
+    assert durable.dispatch_due(.{})? == 1
+    let cancelled = durable.Executions.poll("b")? ?? fail durable.Infrastructure { message: "missing cancelled order" }
+    assert cancelled.status == .Cancelled
+    assert cancelled.cancellation.is_some()
+    let retain = durable.Retention { workflows: [.{ workflow_id: "fulfil", policy: .{ completed: .Some(0), prune_own_stores: true } }] }
+    let pass = durable.Pruning.prune(retain, 10)?
+    assert pass.pruned == 1 && pass.cleaned == 1 && pass.failed.is_empty()
+    assert durable.Stores.list<Order>()? == ["b"]
+    durable.Stores.delete<Order>("b")?
+    assert durable.Stores.list<Order>()?.is_empty()
+    assert durable.Effects.read("post-a")?.is_some()
+    assert durable.Executions.list_pruned(.{})?.executions.len() == 1
+    std.sys.Stdio.eprintln("ok native workflow, waiter, effect, conflict, child, cancellation and pruning")
+}

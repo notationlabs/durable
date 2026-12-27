@@ -1,0 +1,17 @@
+namespace refused
+
+struct StockHold {
+    id: str
+    expires_at: u64
+}
+
+@derive(durable.Activity)
+service Stock {
+    fn reserve(sku: str) -> StockHold
+}
+
+@derive(durable.Workflow)
+fn reserve_stock(sku: str) -> str needs { durable.Step, Stock } fails { durable.WorkflowCancelled, durable.Stopped } {
+    let hold = durable.Step.run("reserve-stock") { Stock.reserve(sku) }?
+    hold.id
+}

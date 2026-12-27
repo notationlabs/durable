@@ -323,6 +323,7 @@ class RemoteStoreClient extends CasStoreClient {
     definition: StoreDefinition;
     id: string;
     snapshot: StoreSnapshot<unknown>;
+    lease?: ExecutionLease;
   }) {
     return this.send<StoreSnapshot<unknown>>("insertStore", {
       ...params,

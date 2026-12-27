@@ -1,3 +1,4 @@
+import { createTestSdk } from "@durable/test-utils";
 import type { WorkflowFn } from "@durable/sdk";
 import { expect, test, vi } from "vitest";
 import { createWorkflow } from "@durable/sdk";
@@ -51,27 +52,33 @@ test("deferring workflow execution", async () => {
 });
 
 test("resumes workflow after a set delay", async () => {
-  const workflow = createWorkflow(async function* (step: any) {
-    const firstExecutionTime = yield* step.run(() => {
-      return Date.now();
-    });
-
-    yield* step.delay(10);
-
-    const secondExecutionTime = yield* step.run(() => {
-      return Date.now();
-    });
-
-    return { firstExecutionTime, secondExecutionTime };
+  const start = 1_800_000_000_000;
+  let now = start;
+  const workflow = createWorkflow(async function* (step) {
+    const first = yield* step.run("before", () => now);
+    yield* step.delay("wait", 10);
+    const second = yield* step.run("after", () => now);
+    return { first, second };
+  });
+  const { runtime, dispatcher } = createTestSdk({ workflow }, { clock: () => now });
+  const executionId = "timed";
+  await runtime.executions.admit({
+    workflowId: "workflow",
+    executionId,
+    params: undefined,
+    context: new Map(),
   });
 
-  const sdk = createSdk({ workflow });
-  const result = await sdk.triggerAndWait({ workflowId: "workflow" });
+  expect(await dispatcher.tick()).toBe(1);
+  await dispatcher.drain();
+  expect(await runtime.executions.get(executionId)).toMatchObject({ status: "suspended" });
 
-  const delay = result.secondExecutionTime - result.firstExecutionTime;
-
-  expect(delay).toBeGreaterThanOrEqual(10);
-  // Wall-clock margin for slow CI runners. A wake that falls back to redelivery
-  // takes at least 1s, so this still catches a missed wake.
-  expect(delay).toBeLessThanOrEqual(20);
+  now = start + 9;
+  expect(await dispatcher.tick()).toBe(0);
+  now = start + 10;
+  expect(await dispatcher.tick()).toBe(1);
+  await dispatcher.drain();
+  expect(await runtime.executions.get(executionId)).toMatchObject({
+    outcome: { status: "completed", result: { first: start, second: start + 10 } },
+  });
 });

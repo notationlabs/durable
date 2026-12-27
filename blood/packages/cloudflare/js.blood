@@ -1,0 +1,83 @@
+namespace durable_cloudflare
+
+/// Calls the functions that the Worker gives to `bloodWorkflows`. A layer of your service
+/// uses it for everything that only JavaScript can do:
+///
+/// ```blood
+/// pub layer Email.Js: Email needs { durable_cloudflare.Js } {
+///     fn send(to: str, subject: str) fails { EmailFailed } {
+///         try { durable_cloudflare.Js.call<Message, ()>("sendEmail", Message { to, subject })? } catch {
+///             durable.Thrown { message, .. } => fail EmailFailed { message },
+///         }
+///     }
+/// }
+/// ```
+///
+/// For a test, write a layer with your own `call_text`.
+pub shareable service Js {
+    /// `input` and the answer are JSON. Use [[durable_cloudflare.Js.call]].
+    fn call_text(name: str, input: str) -> str fails { durable.Thrown }
+}
+
+/// Calls the function `name` with `input`, waits for its promise, and returns what it
+/// returned. It raises what the function threw. Both values are plain JSON, so an `Option`
+/// that is `.None` is `null` in JavaScript.
+pub fn Js.call<I: std.Json, O: std.Json>(name: str, input: I) -> O needs { Js } fails { durable.Thrown } {
+    let answer = Js.call_text(name, std.json.encode(input))?
+    std.json.decode<O>(answer) catch {
+        std.json.Bad { .. } => fail durable.Thrown.new("TypeError", "The JavaScript function \"$name\" returned $answer, which doesn't fit the type in Blood"),
+    }
+}
+
+/// Like `call`, for a function whose answer doesn't matter.
+pub fn Js.run<I: std.Json>(name: str, input: I) needs { Js } fails { durable.Thrown } {
+    let _ = Js.call_text(name, std.json.encode(input))?
+}
+
+@derive(std.Json)
+priv struct FunctionCall {
+    name: str
+    input: str
+}
+
+priv layer Functions: Js needs { Host } {
+    fn call_text(name: str, input: str) -> str fails { durable.Thrown } {
+        ask_text("call-function", std.json.encode(FunctionCall { name: name.clone(), input: input.clone() })) catch {
+            NoReply.Threw(error) => fail durable.Thrown.decode(error) ?? durable.Thrown.new("Error", error),
+            NoReply.Broken(message) => fail durable.Thrown.new("Error", message),
+            NoReply.LeaseLost => fail durable.Thrown.new("Error", "the delivery has lost its lease"),
+        }
+    }
+}
+
+@derive(Eq, std.Json)
+pub struct Header {
+    pub name: str
+    pub value: str
+}
+
+/// A request for [[durable_cloudflare.fetch]].
+@derive(Eq, std.Json)
+pub struct Request {
+    pub url: str
+    pub method: str = "GET"
+    pub headers: Vec<Header> = []
+    pub body: Option<str> = .None
+}
+
+@derive(Eq, std.Json)
+pub struct Response {
+    pub status: u16
+    pub headers: Vec<Header>
+    pub body: str
+}
+
+/// Whether the status is from 200 to 299.
+pub fn Response.is_ok(r: Response) -> bool { r.status >= 200 && r.status < 300 }
+
+/// Makes an HTTP request with the `fetch` of the Worker, and reads the whole body as text. It
+/// raises an error only if there is no response. To use a binding or to stream, pass a
+/// function to `bloodWorkflows` and call it with [[durable_cloudflare.Js.call]].
+pub fn fetch(request: Request) -> Response needs { Js } fails { durable.Thrown } {
+    Js.call<Request, Response>("fetch", request)?
+}

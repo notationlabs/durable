@@ -1,0 +1,156 @@
+namespace durable
+
+@derive(std.Json)
+priv struct Order {
+    priv total: f64
+    priv id: u64
+    priv note: Option<str>
+}
+
+test "a value has the text that JavaScript gives it" {
+    assert encode_value(Order { total: 12.0, id: 7, note: .None }) == "{\"id\":7,\"note\":null,\"total\":12}"
+    let numbers: [(f64, str); 10] = [
+        (1.0, "1"), (-0.0, "0"), (100000000000000000000.0, "100000000000000000000"), (1e21, "1e+21"), (1.5e-7, "1.5e-7"),
+        (0.000001, "0.000001"), (0.00012, "0.00012"), (-33.25, "-33.25"), (123456789012345680.0, "123456789012345680"), (1.25e300, "1.25e+300"),
+    ]
+    for (number, text) in numbers {
+        assert encode_value(number) == text
+    }
+}
+
+test "a number that JavaScript can't have is a bigint" {
+    assert encode_value(9_007_199_254_740_991u64) == "9007199254740991"
+    assert encode_value(std.i64.MIN) == "{\"$$type\":\"bigint\",\"value\":\"-9223372036854775808\"}"
+    assert decode_value<u64>(encode_value(std.u64.MAX))? == std.u64.MAX
+    assert decode_value<u64>("{\"$$type\":\"bigint\",\"value\":\"12\"}")? == 12
+}
+
+test "keys are in the order of their UTF-16 code units" {
+    assert canonical("{\"\u{1F600}\":1,\"\u{FF01}\":2,\"b\":{\"z\":[],\"a\":{}},\"B\":3}") == .Some("{\"B\":3,\"b\":{\"a\":{},\"z\":[]},\"\u{1F600}\":1,\"\u{FF01}\":2}")
+}
+
+test "a key of the app isn't read as a tag" {
+    let map: Map<str, str> = Map.new()
+    map.insert("$$type", "undefined")
+    let text = encode_value(map)
+    assert text == "{\"$$type\":\"object\",\"value\":{\"$$type\":\"undefined\"}}"
+    assert decode_value<Map<str, str>>(text)?.lookup("$$type") == .Some("undefined")
+}
+
+@derive(std.Json, Eq)
+priv struct Preference {
+    priv note: Optional<str> = .Missing
+}
+
+test "an omitted property differs from undefined, null and a value" {
+    let cases: Vec<(Optional<str>, str)> = [
+        (.Missing, "{}"),
+        (.Undefined, "{\"note\":{\"$$type\":\"undefined\"}}"),
+        (.Null, "{\"note\":null}"),
+        (.Value("x"), "{\"note\":\"x\"}"),
+    ]
+    for (note, text) in cases {
+        let value = Preference { note: note.clone() }
+        assert encode_value(value) == text
+        assert decode_value<Preference>(text)? == value
+    }
+    let items: Vec<Optional<u64>> = [.Undefined, .Null, .Value(12)]
+    assert decode_value<Vec<Optional<u64>>>(encode_value(items))? == items
+    assert encode_value(Optional<str>.Missing) == UNDEFINED
+    assert (try decode_value<Option<u64>>(UNDEFINED)).is_err()
+    assert (try decode_value<u64>("{\"$$type\":\"unknown\"}")).is_err()
+}
+
+test "JavaScript values that JSON doesn't have keep their type" {
+    assert encode_value(Date { ms: 1_700_000_000_123 }) == "{\"$$type\":\"date\",\"value\":\"2023-11-14T22:13:20.123Z\"}"
+    for ms in [0i64, 951_782_400_000, -1, 253_402_300_800_000, -62_198_755_200_000] {
+        assert decode_value<Date>(encode_value(Date { ms }))? == Date { ms }
+    }
+    assert encode_value(Date { ms: 253_402_300_800_000 }).contains("+010000-01-01T00:00:00.000Z")
+    assert (try decode_value<Date>("{\"$$type\":\"date\",\"value\":\"2023-02-30T00:00:00.000Z\"}")).is_err()
+
+    let big = "{\"$$type\":\"bigint\",\"value\":\"7\"}"
+    assert encode_value(BigInt.from_i64(7)) == big && decode_value<BigInt>(big)? == BigInt.from_i64(7)
+
+    let ages = Entries<str, u64> { entries: [("b", 1), ("a", 2)] }
+    assert encode_value(ages) == "{\"$$type\":\"map\",\"entries\":[[\"b\",1],[\"a\",2]]}"
+    assert decode_value<Entries<str, u64>>(encode_value(ages))? == ages
+    let tags = Values<str> { values: ["x"] }
+    assert encode_value(tags) == "{\"$$type\":\"set\",\"values\":[\"x\"]}"
+    assert decode_value<Values<str>>(encode_value(tags))? == tags
+}
+
+test "an integer without a tag in a record is a JavaScript number of any size" {
+    assert canonical_record("[9007199254740992,-0,1.50]") == .Some("[9007199254740992,0,1.5]")
+    assert canonical("[9007199254740992]") == .Some("[{\"$$type\":\"bigint\",\"value\":\"9007199254740992\"}]")
+}
+
+test "an outcome has an error, also if TypeScript code threw something else" {
+    for (thrown, message) in [("7", "7"), ("\"late\"", "late"), ("{\"a\":1}", "{\"a\":1}")] {
+        let text = outcome_text(.Failed(Thrown.decode(thrown)?))
+        assert text == "{\"error\":{\"$$type\":\"error\",\"message\":${std.json.encode(message)},\"name\":\"Error\"},\"status\":\"failed\"}"
+    }
+}
+
+test "distinct JavaScript objects with the same contents keep their own map and set entries" {
+    let pairs = Entries<Vec<u64>, str> { entries: [([1], "first"), ([1], "second")] }
+    assert decode_value<Entries<Vec<u64>, str>>(encode_value(pairs))? == pairs
+    let dates = Values<Date> { values: [Date { ms: 3 }, Date { ms: 3 }] }
+    assert decode_value<Values<Date>>(encode_value(dates))? == dates
+    let ids = Values<BigInt> { values: [BigInt.from_i64(7), BigInt.from_i64(7)] }
+    assert decode_value<Values<BigInt>>(encode_value(ids))?.values.len() == 1
+    let flags = Values<Optional<bool>> { values: [.Undefined, .Null, .Undefined, .Null] }
+    assert decode_value<Values<Optional<bool>>>(encode_value(flags))?.values == [.Undefined, .Null]
+}
+
+test "a primitive key or value that is there twice is written once, as JavaScript does" {
+    let entries = Entries<str, u64> { entries: [("a", 1), ("b", 2), ("a", 3)] }
+    assert decode_value<Entries<str, u64>>(encode_value(entries))?.entries == [("a", 3), ("b", 2)]
+    let values = Values<u64> { values: [3, 1, 3] }
+    assert decode_value<Values<u64>>(encode_value(values))?.values == [3, 1]
+}
+
+test "a value that a TypeScript schema rejected is a failure of its step" {
+    let text = "{\"result\":-1,\"schema\":\"rejected\",\"type\":\"step-result\"}"
+    let .Error { error, .. } = Response.parse(text)? else { fail bad_value("an error") }
+    assert (Thrown.decode(error) ?? fail bad_value("an error")).message.starts_with("The schema of the step rejected")
+    assert Response.parse("{\"result\":-1,\"schema\":\"accepted\",\"type\":\"step-result\"}")? is .Result(_)
+}
+
+test "a JavaScript bigint keeps every digit in a nested value and on replay" {
+    for digits in ["0", "3", "18446744073709551616", "-1234567890123456789012345678901234567890123456789012345678901234567890"] {
+        let stored = "[{\"$$type\":\"bigint\",\"value\":\"$digits\"}]"
+        let values = decode_value<Vec<BigInt>>(stored)?
+        assert values[0].value.to_str() == digits
+        assert encode_value(values) == stored
+    }
+    for invalid in ["+1", "1.0", "0e9", "-", "-0", "01", "2,3", ""] {
+        assert (try decode_value<Vec<BigInt>>("[{\"$$type\":\"bigint\",\"value\":\"$invalid\"}]")).is_err()
+    }
+}
+
+test "a stored application key is never interpreted as an internal marker" {
+    let text = "{\"\\u0000durable\":\"error\",\"text\":\"not a tag\"}"
+    assert canonical_record(text) == .Some(text.clone())
+    assert canonical(text) == .Some(text.clone())
+    assert encode_value(std.json.Value.parse(text)?) == text
+    let missing = "{\"x\":{\"\\u0000durable\":\"missing\",\"value\":null}}"
+    assert canonical(missing) == .Some(missing.clone()) && canonical_record(missing) == .Some(missing)
+    let hidden = "{\"\\u0000durable\":\"error\",\"text\":\"42\"}"
+    assert canonical(hidden) == .Some(hidden.clone()) && canonical_record(hidden) == .Some(hidden)
+}
+
+test "a string in a map cannot add a sibling to the enclosing object" {
+    let map = std.json.object()
+    map.push(MARK, .Str("error"))
+    map.push("text", .Str("1,\"extra\":true"))
+    let object = std.json.object()
+    object.push("payload", std.json.ObjectBuilder.finish(move map))
+    let value = std.json.ObjectBuilder.finish(move object)
+    let encoded = encode_value(value)
+    assert encoded == value.encode()
+    assert std.json.Value.parse(encoded)?.get_view("extra").is_none()
+    let error = Thrown.new("BadInput", "bad value")
+    assert encode_value(error) == error.encode()
+    assert encode_value(Thrown.decode("42")?) == "42"
+}

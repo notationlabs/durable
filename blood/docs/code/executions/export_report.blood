@@ -1,0 +1,22 @@
+namespace executions
+
+@derive(Eq, durable.Failure, durable.Sample)
+pub struct QuotaExceeded {
+    pub limit: u64
+}
+
+@derive(durable.Activity)
+pub service Reports {
+    /// Writes the CSV file, and returns its URL.
+    @durable.Activity(idempotent)
+    fn export(account_id: str, month: str) -> str fails { QuotaExceeded }
+}
+
+@derive(durable.Workflow)
+pub fn export_report(
+    @durable.Workflow(name: "accountId") account_id: str,
+    month: str,
+) -> str needs { Reports, durable.Step } fails { QuotaExceeded, durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.delay("settle", 1_000)?
+    durable.Step.try_run("export", QuotaExceeded.raise) { try Reports.export(account_id, month) }?
+}

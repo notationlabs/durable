@@ -1,0 +1,8 @@
+/// The workflow. It has a package of its own, because its tests are native programs.
+Package {
+    name: "signup"
+    deps: [
+        Dep { name: "durable", caps: [.Clock, .Random, .Scheduler] }
+        Dep { name: "durable_cloudflare", caps: [.Clock, .Random, .Scheduler], allow_ffi: true }
+    ]
+}

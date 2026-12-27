@@ -19,9 +19,10 @@ export abstract class HeapClient {
   /**
    * Reads what a delivery needs before replay: every step key the execution
    * has a record for, once each, in no particular order, and the workflow
-   * version recorded on the execution, if any. A delivery reads it once.
+   * version recorded on the execution, if any. A delivery supplies its lease
+   * so a stale worker cannot mistake pruned history for a new execution.
    */
-  abstract readHistory(params: { executionId: string }): Promise<{
+  abstract readHistory(params: { executionId: string; lease?: ExecutionLease }): Promise<{
     stepKeys: string[];
     workflowVersion?: number;
   }>;

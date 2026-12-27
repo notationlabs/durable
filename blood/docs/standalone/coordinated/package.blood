@@ -1,0 +1,33 @@
+Package {
+    name: "coordinated"
+    entry: "coordinated.main"
+    deps: [
+        Dep {
+            name: "durable"
+            source: .Git { url: "https://github.com/notationlabs/durable.git", branch: "main", path: "blood/packages/durable" }
+            caps: [.Clock, .Random, .Scheduler]
+        }
+        Dep {
+            name: "durable_host"
+            source: .Git { url: "https://github.com/notationlabs/durable.git", branch: "main", path: "blood/packages/host" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+        Dep {
+            name: "durable_remote"
+            source: .Git { url: "https://github.com/notationlabs/durable.git", branch: "main", path: "blood/packages/remote" }
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+        Dep {
+            name: "http"
+            source: .Blood
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+    ]
+    grants: [
+        Grant { via: ["durable", "durable_db"], caps: [.Clock] }
+        Grant { via: ["durable", "sql"], caps: [.Clock] }
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

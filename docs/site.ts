@@ -6,6 +6,10 @@ export default {
   root: new URL(".", import.meta.url),
   defaultSlug: "core/introduction",
   version: { packageJson: "package.json" },
+  languages: [
+    { slug: "typescript", label: "TypeScript" },
+    { slug: "blood", label: "Blood", contentDirectory: "../blood/docs" },
+  ],
   categories: [
     {
       label: "Core",
@@ -17,6 +21,12 @@ export default {
           links: [
             { label: "Introduction", slug: "core/introduction" },
             { label: "Quickstart", slug: "core/quickstart" },
+            {
+              label: "Moving to Blood",
+              slug: "core/moving-to-blood",
+              labelByLanguage: { blood: "Moving from TypeScript" },
+              slugByLanguage: { blood: "core/moving-from-typescript" },
+            },
           ],
         },
         {
@@ -70,7 +80,12 @@ export default {
           heading: "Workflow Execution",
           icon: "cpu",
           links: [
-            { label: "Bun/Node", slug: "environments/bun-and-node" },
+            {
+              label: "Bun/Node",
+              slug: "environments/bun-and-node",
+              labelByLanguage: { blood: "Running a Program" },
+              slugByLanguage: { blood: "environments/running-a-program" },
+            },
             { label: "Cloudflare", slug: "environments/cloudflare-execution" },
           ],
         },
@@ -122,9 +137,9 @@ export default {
           heading: "SDK",
           icon: "layers",
           links: [
-            { label: "@notation/durable", slug: "reference/durable" },
-            { label: "@notation/durable/client", slug: "reference/client" },
-            { label: "@notation/durable/testing", slug: "reference/testing" },
+            { label: "@notation/durable", labelByLanguage: { blood: "durable" }, slug: "reference/durable" },
+            { label: "@notation/durable/client", labelByLanguage: { blood: "Execution Clients" }, slug: "reference/client" },
+            { label: "@notation/durable/testing", labelByLanguage: { blood: "Testing Workflows" }, slug: "reference/testing" },
             { label: "Errors", slug: "reference/errors" },
           ],
         },
@@ -132,13 +147,13 @@ export default {
           heading: "Adapters & Runtime",
           icon: "cpu",
           links: [
-            { label: "@notation/durable/http", slug: "reference/http" },
-            { label: "@notation/durable/worker", slug: "reference/worker" },
-            { label: "@notation/durable/sqlite", slug: "reference/sqlite" },
-            { label: "@notation/durable/cloudflare", slug: "reference/cloudflare" },
-            { label: "@notation/durable/remote", slug: "reference/remote" },
-            { label: "@notation/durable/runtime", slug: "reference/runtime" },
-            { label: "@notation/durable-conformance", slug: "reference/conformance" },
+            { label: "@notation/durable/http", labelByLanguage: { blood: "durable_http" }, slug: "reference/http" },
+            { label: "@notation/durable/worker", labelByLanguage: { blood: "durable_host" }, slug: "reference/worker" },
+            { label: "@notation/durable/sqlite", labelByLanguage: { blood: "durable_sqlite" }, slug: "reference/sqlite" },
+            { label: "@notation/durable/cloudflare", labelByLanguage: { blood: "durable_cloudflare" }, slug: "reference/cloudflare" },
+            { label: "@notation/durable/remote", labelByLanguage: { blood: "durable_remote" }, slug: "reference/remote" },
+            { label: "@notation/durable/runtime", labelByLanguage: { blood: "Runtime Services" }, slug: "reference/runtime" },
+            { label: "@notation/durable-conformance", labelByLanguage: { blood: "durable_conformance" }, slug: "reference/conformance" },
           ],
         },
       ],

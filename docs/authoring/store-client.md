@@ -9,7 +9,10 @@
 ```ts [src/store-client.ts]
 import {
   CasStoreClient,
+  LeaseLostError,
+  isLeaseCurrent,
   storePathsIntersect,
+  type ExecutionLease,
   type StoreDefinition,
   type StoreDeletion,
   type StoreMutation,
@@ -20,6 +23,15 @@ import {
 } from "@notation/durable/runtime";
 
 export class CustomStoreClient extends CasStoreClient {
+  private checkLease(lease?: ExecutionLease, executionId?: string) {
+    if (!lease) return;
+    const id = executionId ?? lease.executionId;
+    const caller = this.db.getExecutionState(id);
+    if (!caller || !isLeaseCurrent(caller, lease)) {
+      throw new LeaseLostError(id);
+    }
+  }
+
   protected async readStore(params: {
     definition: StoreDefinition;
     id: string;
@@ -31,8 +43,10 @@ export class CustomStoreClient extends CasStoreClient {
     definition: StoreDefinition;
     id: string;
     snapshot: StoreSnapshot<unknown>;
+    lease?: ExecutionLease;
   }): Promise<StoreSnapshot<unknown>> {
     return this.db.transaction(() => {
+      this.checkLease(params.lease);
       const existing = this.db.getStore(params.definition.name, params.id);
       if (existing) return existing;
       this.db.insertStore(params.definition.name, params.id, params.snapshot);
@@ -57,6 +71,7 @@ export class CustomStoreClient extends CasStoreClient {
     mutation: StoreMutation
   ): Promise<StoreMutationCommitResult> {
     return this.db.transaction(() => {
+      this.checkLease(mutation.lease, mutation.stepId?.executionId);
       if (mutation.stepId) {
         const applied = this.db.getAppliedStep(
           mutation.definition.name,
@@ -118,6 +133,7 @@ export class CustomStoreClient extends CasStoreClient {
     deletion: StoreDeletion
   ): Promise<StoreMutationCommitResult> {
     return this.db.transaction(() => {
+      this.checkLease(deletion.lease, deletion.stepId?.executionId);
       if (deletion.stepId) {
         const applied = this.db.getAppliedStep(
           deletion.definition.name,
@@ -137,6 +153,9 @@ export class CustomStoreClient extends CasStoreClient {
         return { status: "conflict", snapshot: row };
       }
 
+      for (const waiter of this.db.getStoreWaiters(deletion.definition.name, deletion.id)) {
+        this.executions.wakeInTransaction(waiter.executionId);
+      }
       this.db.deleteStoreWaiters(deletion.definition.name, deletion.id);
       this.db.deleteStoreInstance(row.instanceId);
       if (deletion.stepId) {
@@ -153,6 +172,7 @@ export class CustomStoreClient extends CasStoreClient {
 
   async registerWaiter(waiter: StoreWaiter): Promise<void> {
     this.db.transaction(() => {
+      this.checkLease(waiter.lease, waiter.executionId);
       this.db.upsertWaiter(waiter);
       const row = this.db.getStore(waiter.storeName, waiter.storeId);
       if (!row || row.instanceId !== waiter.instanceId || row.version > waiter.sinceVersion) {
@@ -167,6 +187,9 @@ export class CustomStoreClient extends CasStoreClient {
 
   async deleteStore(params: { definition: StoreDefinition; id: string }): Promise<void> {
     this.db.transaction(() => {
+      for (const waiter of this.db.getStoreWaiters(params.definition.name, params.id)) {
+        this.executions.wakeInTransaction(waiter.executionId);
+      }
       this.db.deleteStoreByKey(params.definition.name, params.id);
       this.db.deleteStoreWaiters(params.definition.name, params.id);
     });
@@ -174,7 +197,9 @@ export class CustomStoreClient extends CasStoreClient {
 }
 ```
 
-A subclass of `CasStoreClient` implements five protected storage primitives and three public `StoreClient` methods:
+Workflow deliveries supply a `lease`. Check it in the same transaction as each insert, update, deletion and waiter registration. Even a read can insert a missing store. A changed token or an ended lease must raise `LeaseLostError` without changing the store or its waiters. External store calls have no delivery lease.
+
+A `CasStoreClient` subclass implements five protected storage primitives and four public methods. The example omits pruning. Implement `deleteExecutionData` as described in the table as well.
 
 | Method | Responsibility |
 | :--- | :--- |
@@ -182,7 +207,7 @@ A subclass of `CasStoreClient` implements five protected storage primitives and 
 | `insertStore` | Atomically insert a snapshot if missing and return the stored snapshot either way |
 | `getAppliedStoreStep` | Return a recorded `{ result }` receipt for a logical store and `stepId` or `undefined` |
 | `commitStoreMutation` | Check receipts, compare `expected`, write state, record receipt, and wake matching waiters |
-| `commitStoreDeletion` | Check receipts, compare `expected`, delete the store and waiters, and record receipt |
+| `commitStoreDeletion` | Check receipts, compare `expected`, wake all waiters, delete the store and waiters, and record the receipt |
 | `registerWaiter` | Upsert a waiter and wake immediately if the store changed or vanished since `sinceVersion` |
 | `listStores` | Return all existing store IDs for a definition sorted in ascending lexicographical order |
 | `deleteStore` | Delete the store instance and its waiters without creating the store if missing, and wake each waiter |
@@ -249,6 +274,8 @@ storePathsIntersect(readPaths, statusPaths); // false
 - `waiter.sinceVersion < version`
 - `storePathsIntersect(waiter.readPaths, mutation.changedPaths)` returns `true`
 
+A path is a list of property names and numeric indices. A decimal property such as `"2"` uses the number `2`. Keep leading zeros and values above `Number.MAX_SAFE_INTEGER` as strings. An empty path `[]` refers to the whole state.
+
 `storePathsIntersect` returns `true` when any path in `readPaths` is a prefix of any path in `changedPaths`, or vice versa. Every waiter's wake must be requested inside the same transaction as the state update so a crash can never persist a mutation while losing a wake.
 
 `registerWaiter` must close the race between reading state and recording the waiter. Inside one transaction, upsert the waiter, load the current store row, and wake the waiting execution immediately if the store is absent, recreated with a different `instanceId`, or advanced past `sinceVersion`.
@@ -259,7 +286,7 @@ Waiters are not deleted when woken or when `HeapClient.writeStep` records an unf
 
 - **`HeapClient.writeStep` with `done: true`** – Deletes waiters for the completed `stepKey` and every step named in `deleteWaitersOf`
 - **`HeapClient.recordCancellation`** – Deletes waiters for every cancelled step recorded in that write
-- **`deleteStore` and `commitStoreDeletion`** – Purges all waiters for that store name and ID
+- **`deleteStore` and `commitStoreDeletion`** – Wake the waiting executions and remove their registrations in the deletion transaction
 - **Forced `ExecutionClient.cancel`** – Purges all waiters held by the force-cancelled execution
 
 ## Synchronous guards and validation errors

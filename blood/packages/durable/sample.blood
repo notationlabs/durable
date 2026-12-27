@@ -1,0 +1,249 @@
+namespace durable
+
+/// The values that the checker tries for a type. For an enum it is every
+/// variant, and for text and numbers it is one example. For a `Vec` or a `Map` it is an
+/// empty one and those with one entry, and a `Vec` also has one with all samples of its
+/// type. A field of the type `durable.Retry` keeps its default. Implement it by hand to
+/// choose other values.
+@deriver(derive_sample, uses: [sample_at, sample_count, sample_some, sample_none])
+pub trait Sample {
+    /// Sample number `i`, or `.None` after the last one.
+    fn sample(i: u64) -> Option<Self> from {}
+}
+
+impl Sample for str {
+    fn sample(i: u64) -> Option<Self> { if i == 0 { .Some("example") } else { .None } }
+}
+
+impl Sample for () {
+    fn sample(i: u64) -> Option<Self> { if i == 0 { .Some(()) } else { .None } }
+}
+
+impl Sample for u64 {
+    fn sample(i: u64) -> Option<Self> { if i == 0 { .Some(1) } else { .None } }
+}
+
+impl Sample for i64 {
+    fn sample(i: u64) -> Option<Self> { if i == 0 { .Some(1) } else { .None } }
+}
+
+impl Sample for u8 {
+    fn sample(i: u64) -> Option<Self> { if i == 0 { .Some(1) } else { .None } }
+}
+
+impl Sample for u16 {
+    fn sample(i: u64) -> Option<Self> { if i == 0 { .Some(1) } else { .None } }
+}
+
+impl Sample for u32 {
+    fn sample(i: u64) -> Option<Self> { if i == 0 { .Some(1) } else { .None } }
+}
+
+impl Sample for i8 {
+    fn sample(i: u64) -> Option<Self> { if i == 0 { .Some(1) } else { .None } }
+}
+
+impl Sample for i16 {
+    fn sample(i: u64) -> Option<Self> { if i == 0 { .Some(1) } else { .None } }
+}
+
+impl Sample for i32 {
+    fn sample(i: u64) -> Option<Self> { if i == 0 { .Some(1) } else { .None } }
+}
+
+impl Sample for f32 {
+    fn sample(i: u64) -> Option<Self> { if i == 0 { .Some(1.0) } else { .None } }
+}
+
+impl Sample for f64 {
+    fn sample(i: u64) -> Option<Self> { if i == 0 { .Some(1.0) } else { .None } }
+}
+
+impl Sample for bool {
+    fn sample(i: u64) -> Option<Self> {
+        match i {
+            0 => .Some(true),
+            1 => .Some(false),
+            _ => .None,
+        }
+    }
+}
+
+impl<T: Sample> Sample for Optional<T> {
+    fn sample(i: u64) -> Option<Self> {
+        if i == 0 { return .Some(.Missing) }
+        if i == 1 { return .Some(.Undefined) }
+        if i == 2 { return .Some(.Null) }
+        let value: Option<T> = Sample.sample(i - 3)
+        match move value {
+            .Some(v) => .Some(.Value(move v)),
+            .None => .None,
+        }
+    }
+}
+
+impl<T: Sample> Sample for Option<T> {
+    fn sample(i: u64) -> Option<Self> {
+        if i == 0 {
+            return .Some(.None)
+        }
+        let inside: Option<T> = Sample.sample(i - 1)
+        match move inside {
+            .Some(v) => .Some(.Some(move v)),
+            .None => .None,
+        }
+    }
+}
+
+/// An empty list, a list of one for each sample of `T`, and a list with all of them.
+impl<T: Sample> Sample for Vec<T> {
+    fn sample(i: u64) -> Option<Self> {
+        let count = sample_count<T>()
+        let list: Vec<T> = []
+        if i > count && !(i == count + 1 && count > 1) {
+            return .None
+        }
+        for n in 0..count {
+            if i == n + 1 || i > count {
+                let next: Option<T> = Sample.sample(n)
+                match move next {
+                    .Some(v) => list.push(move v),
+                    .None => (),
+                }
+            }
+        }
+        .Some(move list)
+    }
+}
+
+/// An empty map, and a map of one for each sample of `V`, under the first sample of `K`.
+impl<K: Sample + std.Eq + std.Hash, V: Sample> Sample for Map<K, V> {
+    fn sample(i: u64) -> Option<Self> {
+        if i == 0 {
+            return .Some(Map.new())
+        }
+        let key: Option<K> = Sample.sample(0)
+        let inside: Option<V> = Sample.sample(i - 1)
+        match move inside {
+            .Some(v) => match move key {
+                .Some(k) => {
+                    let map: Map<K, V> = Map.new()
+                    map.insert(move k, move v)
+                    .Some(move map)
+                },
+                .None => .None,
+            },
+            .None => .None,
+        }
+    }
+}
+
+/// Two attempts, a second apart.
+impl Sample for Retry {
+    fn sample(i: u64) -> Option<Self> { if i == 0 { .Some(Retry { max_attempts: 2, interval_ms: 1_000 }) } else { .None } }
+}
+
+impl Sample for Thrown {
+    fn sample(i: u64) -> Option<Self> { if i == 0 { .Some(Thrown.new("Error", "example")) } else { .None } }
+}
+
+impl Sample for Date {
+    fn sample(i: u64) -> Option<Self> { if i == 0 { .Some(Date { ms: 0 }) } else { .None } }
+}
+
+impl Sample for BigInt {
+    fn sample(i: u64) -> Option<Self> { if i == 0 { .Some(BigInt.from_i64(1)) } else { .None } }
+}
+
+pub fn sample_count<T: Sample>() -> u64 {
+    let n: u64 = 0
+    loop {
+        let next: Option<T> = Sample.sample(n)
+        if next.is_none() {
+            return n
+        }
+        n += 1
+    }
+}
+
+/// Sample number `i / skip`, starting again after the last one. A struct uses
+/// this to combine the samples of its fields.
+pub fn sample_at<T: Sample>(i: u64, skip: u64) -> T from {} {
+    let found: Option<T> = Sample.sample(i / skip % sample_count<T>())
+    match move found {
+        .Some(v) => move v,
+        .None => sample_at<T>(0, 1),
+    }
+}
+
+pub fn sample_some<T>(move value: T) -> Option<T> { .Some(move value) }
+
+pub fn sample_none<T>() -> Option<T> { .None }
+
+pub fn derive_sample(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { sample_fn(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn sample_fn(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let self_ty = std.meta.named_ty(mut b, s.target)
+    let i = std.meta.param(mut b, 0)
+    let body = generic_call(s, mut b, "durable.sample_none", [self_ty], [])?
+    match std.meta.def_info(s, s.target).shape {
+        .Struct { fields, .. } => {
+            let (inits, total) = sample_fields(s, mut b, fields, i)?
+            let made = std.meta.push_expr(mut b, .StructInit { ty: s.target, type_args: [], fields: inits })
+            let some = generic_call(s, mut b, "durable.sample_some", [self_ty], [made])?
+            let inside = std.meta.bin(mut b, .Lt, i, total)
+            body = std.meta.if_expr(mut b, inside, some, body)
+        },
+        .Enum { variants, .. } => {
+            // The variants follow each other, so each starts where the last ends.
+            let conds: Vec<std.meta.Expr> = []
+            let values: Vec<std.meta.Expr> = []
+            let start = std.meta.u64_lit(mut b, 0)
+            for v in variants {
+                let at = std.meta.bin(mut b, .Sub, i, start)
+                let (inits, total) = sample_fields(s, mut b, v.fields, at)?
+                let made = make_variant(mut b, s.target, v, inits)
+                values.push(generic_call(s, mut b, "durable.sample_some", [self_ty], [made])?)
+                let end = std.meta.bin(mut b, .Add, start, total)
+                conds.push(std.meta.bin(mut b, .Lt, i, end))
+                start = end
+            }
+            for k in 0..values.len() {
+                let n = values.len() - 1 - k
+                body = std.meta.if_expr(mut b, conds[n], values[n], body)
+            }
+        },
+        _ => fail std.meta.Refused { field: "", reason: "this derive goes on a struct or an enum" },
+    }
+    std.meta.emit(b, [std.meta.ImplFn { name: "sample", overflow: .Default, body }])
+}
+
+/// The fields for sample number `at`, and how many samples there are.
+priv fn sample_fields(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    fields: Vec<std.meta.Field>,
+    at: std.meta.Expr,
+) -> (Vec<std.meta.FieldInit>, std.meta.Expr) fails { std.meta.Refused } {
+    let inits: Vec<std.meta.FieldInit> = []
+    let total = std.meta.u64_lit(mut b, 1)
+    for f in fields {
+        if is_policy(s, f) {
+            continue
+        }
+        let value = generic_call(s, mut b, "durable.sample_at", [f.ty], [at, total])?
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value })
+        let count = generic_call(s, mut b, "durable.sample_count", [f.ty], [])?
+        total = std.meta.bin(mut b, .Mul, total, count)
+    }
+    (inits, total)
+}
+
+/// Whether the field has a policy that the author chose, which the checker should follow.
+priv fn is_policy(s: std.meta.Schema, f: std.meta.Field) -> bool {
+    let .Named { def, .. } = std.meta.ty_node(s, f.ty) else { return false }
+    std.meta.def_info(s, def).path == "durable.Retry" && !(f.default is .Required)
+}

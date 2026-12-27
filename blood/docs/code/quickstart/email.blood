@@ -1,0 +1,7 @@
+namespace quickstart
+
+pub layer Email.Printed: Email needs { std.sys.Stdio } {
+    fn send(to: str, subject: str) {
+        std.sys.Stdio.eprintln("Sending \"$subject\" to $to")
+    }
+}

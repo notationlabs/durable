@@ -1,0 +1,65 @@
+namespace steps
+
+test "every overdue invoice gets a reminder" {
+    provide { durable.Checker, Invoices.Checked } {
+        durable.check(.{}, { => reminders.run("customer-1") }, { path, end =>
+            let overdue = if path.records.is_empty() { 0 } else { path.records[0].response.split("\"email\"").len() - 1 }
+            if end is .Done(_) && Invoices.send_reminder_count(path) < overdue {
+                .Some("forgot an invoice")
+            } else {
+                .None
+            }
+        })
+    }
+}
+
+test "the saved code is the code in the email" {
+    provide { durable.Checker, Codes.Checked } {
+        durable.check(.{ crashes: 0 }, { => verify_email.run("ada@example.com") }, { path, end =>
+            if end is .Done(_) && durable.count(path, "Codes.save \"ada@example.com\" \"example\"") != 1 {
+                .Some("saved another code")
+            } else {
+                .None
+            }
+        })
+    }
+}
+
+// Mistakes that compile, and that the checker finds.
+
+@derive(durable.Workflow)
+priv fn saves_another_code(
+    email: str,
+) needs { Codes, durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
+    let code = Codes.create()
+
+    durable.Step.run_unit("email-code") { Codes.send(email, code) }?
+    durable.Step.delay("wait", 60_000)?
+    durable.Step.run_unit("save-code") { Codes.save(email, code) }?
+}
+
+test "the checker finds a call outside a step" {
+    let report = provide { durable.Checker, Codes.Checked } {
+        durable.explore(.{}, { => saves_another_code.run("ada@example.com") }, { _path, _end => .None })
+    }
+    assert report.text().starts_with("""
+        Codes.create was called outside the block of a step, so each replay repeats it
+        """)
+}
+
+@derive(durable.Workflow)
+priv fn repeats_key(customer_id: str) needs { durable.Step, Invoices } fails { durable.WorkflowCancelled, durable.Stopped } {
+    let overdue = durable.Step.run("load-overdue") { Invoices.overdue(customer_id) }?
+    for invoice in overdue {
+        durable.Step.run_unit("remind") { Invoices.send_reminder(invoice) }?
+    }
+}
+
+test "the checker finds a key that is used twice" {
+    let report = provide { durable.Checker, Invoices.Checked } {
+        durable.explore(.{ crashes: 0 }, { => repeats_key.run("customer-1") }, { _path, _end => .None })
+    }
+    assert report.text().starts_with("""
+        Step key "remind" is already used in this execution. Give each step its own key.
+        """)
+}

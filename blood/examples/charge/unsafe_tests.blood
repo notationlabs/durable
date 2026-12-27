@@ -1,0 +1,133 @@
+namespace charge
+
+// What the checker says about effects that aren't safe.
+
+priv fn request(effect_id: str, pence: u64, max_attempts: Option<u64> = .None) -> durable.EffectRequest<Charge> {
+    durable.EffectRequest { effect_id: effect_id.clone(), operation: "charge", input: Charge { amount: pence }, retry_in_ms: 60_000, max_attempts }
+}
+
+priv fn twice(charges: u64) -> Option<str> {
+    if charges > 1 { .Some("charged twice") } else { .None }
+}
+
+/// A provider without idempotency keys, whose list of payments is behind.
+@derive(durable.Activity)
+priv service Slow {
+    fn charge(order: str) -> durable.Performed<u64, durable.NoFailure>
+    fn find(effect_id: str) -> durable.Found<u64, durable.NoFailure>
+}
+
+@derive(durable.Workflow)
+priv fn charge_slow(order: str) -> u64 needs { Slow, durable.Step, durable.EffectSteps } fails { durable.EffectError, durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.effect("charge", request("acme:slow:order-$order", 5), { id => Slow.find(id) }, { _id => Slow.charge(order) })?
+}
+
+test "a lookup that can't see a recent payment yet leads to a second one" {
+    let report = provide { durable.Checker, Slow.Checked, durable.EffectSteps.Checked } {
+        durable.explore(.{ overtakes: false, cancels: false }, { => charge_slow.run("42") }, { path, _end => twice(Slow.charge_count(path)) })
+    }
+    assert report.text() == """
+        charged twice
+          Slow.charge "42" -> 1, then the worker dies
+          Slow.find "acme:slow:order-42" -> not made, because it can't see it yet
+          Slow.charge "42" -> 1
+        """
+}
+
+/// The same provider, with a list that is always up to date.
+@derive(durable.Activity)
+priv service Prompt {
+    fn charge(order: str) -> durable.Performed<u64, durable.NoFailure>
+    @durable.Activity(strict)
+    fn find(effect_id: str) -> durable.Found<u64, durable.NoFailure>
+}
+
+@derive(durable.Workflow)
+priv fn charge_prompt(order: str) -> u64 needs { Prompt, durable.Step, durable.EffectSteps } fails { durable.EffectError, durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.effect("charge", request("acme:prompt:order-$order", 5), { id => Prompt.find(id) }, { _id => Prompt.charge(order) })?
+}
+
+priv fn check_prompt(options: durable.CheckOptions) -> str {
+    provide { durable.Checker, Prompt.Checked, durable.EffectSteps.Checked } {
+        durable.explore(options, { => charge_prompt.run("42") }, { path, end =>
+            if end is .Failed(e) { .Some(e.message.clone()) } else { twice(Prompt.charge_count(path)) }
+        })
+    }.text()
+}
+
+test "without an idempotency key, a worker that is overtaken charges a second time" {
+    assert check_prompt(.{ crashes: 0 }) == """
+        charged twice
+          the worker loses its lease before Prompt.charge "42"
+          Prompt.find "acme:prompt:order-42" -> not made
+          Prompt.charge "42" -> 1, and the worker that lost its lease makes it too
+        """
+}
+
+test "a strict lookup is enough if a worker is never overtaken" {
+    assert check_prompt(.{ crashes: 2, overtakes: false }).starts_with("proved")
+}
+
+/// A provider with idempotency keys, whose list of payments is behind.
+@derive(durable.Activity)
+priv service Keyed {
+    @durable.Activity(idempotent)
+    fn charge(effect_id: str, pence: u64) -> durable.Performed<(), durable.NoFailure>
+    fn find(effect_id: str) -> durable.Found<(), durable.NoFailure>
+}
+
+/// Wrong, because the customer may have been charged.
+@derive(durable.Workflow)
+priv fn assumes_failure(order: str) -> bool needs { Keyed, durable.Step, durable.EffectSteps } fails { durable.EffectError, durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.effect_unit("charge", request("acme:keyed:order-$order", 5, .Some(2)), { id => Keyed.find(id) }, { id => Keyed.charge(id, 5) }) catch {
+        durable.EffectError { code, .. } if code is .OutcomeUnknown => return false,
+        _ => ?,
+    }
+    true
+}
+
+test "an idempotency key makes up for a lookup that is behind" {
+    let report = provide { durable.Checker, Keyed.Checked, durable.EffectSteps.Checked } {
+        durable.explore(.{ crashes: 2 }, { => assumes_failure.run("42") }, { path, _end => twice(Keyed.charge_count(path)) })
+    }
+    assert report is .Proved { .. }
+}
+
+test "the checker finds a workflow that takes an unknown outcome for a failure" {
+    let report = provide { durable.Checker, Keyed.Checked, durable.EffectSteps.Checked } {
+        durable.explore(.{ crashes: 0 }, { => assumes_failure.run("42") }, { path, end =>
+            if end is .Done(false) && Keyed.charge_count(path) > 0 { .Some("charged, but not said") } else { .None }
+        })
+    }
+    assert report.text() == """
+        charged, but not said
+          Keyed.charge "acme:keyed:order-42" 5 -> not known, but it was ok
+          60000 ms pass
+          Keyed.find "acme:keyed:order-42" -> not known
+        """
+}
+
+/// Two steps with one effect ID, for payments of `second` and 5 pence.
+@derive(durable.Workflow)
+priv fn charges_again(order: str, second: u64) needs { Keyed, durable.Step, durable.EffectSteps } fails { durable.EffectError, durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.effect_unit("first", request("acme:keyed:order-$order", 5), { id => Keyed.find(id) }, { id => Keyed.charge(id, 5) })?
+    durable.Step.effect_unit("second", request("acme:keyed:order-$order", second), { id => Keyed.find(id) }, { id => Keyed.charge(id, second) })?
+}
+
+test "the checker finds an effect ID that is used for two different payments" {
+    let report = provide { durable.Checker, Keyed.Checked, durable.EffectSteps.Checked } {
+        durable.explore(.{ crashes: 0, cancels: false }, { => charges_again.run("42", 6) }, { _path, end =>
+            if end.failed_with<(), durable.EffectError>() is .Some(e) { .Some(e.code.as_str()) } else { .None }
+        })
+    }
+    assert report.text() == "EFFECT_REQUEST_MISMATCH\n  Keyed.charge \"acme:keyed:order-42\" 5 -> ok"
+}
+
+test "a second step with the same effect gets its outcome, and calls nothing" {
+    let report = provide { durable.Checker, Keyed.Checked, durable.EffectSteps.Checked } {
+        durable.explore(.{}, { => charges_again.run("42", 5) }, { path, end =>
+            if end is .Done(_) && Keyed.charge_count(path) != 1 { .Some("not once") } else { .None }
+        })
+    }
+    assert report is .Proved { .. }
+}

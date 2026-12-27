@@ -1,0 +1,311 @@
+namespace durable
+
+// What the runtime offers. `Executions` is for an app and its users, and `Leases` is for a
+// dispatcher. `Heap` in contract.blood is for a delivery. stored.blood implements them.
+
+/// Asks for a new execution. `<fn>.trigger` of a workflow makes one with the right ID and
+/// params:
+///
+/// ```blood
+/// durable.Executions.trigger(onboarding.trigger("ada@example.com").once("user-7"))?
+/// ```
+@derive(Eq)
+pub struct Trigger {
+    pub workflow_id: str
+    /// The arguments, as `encode_value` writes an object. `<fn>.params` of a workflow makes
+    /// it.
+    pub params: str = UNDEFINED
+    /// Other data for the workflow, as a list of `[name, value]` pairs. `with_context` adds
+    /// to it.
+    pub context: str = "[]"
+    /// Must be unused, unless the trigger is `idempotent`. An execution without
+    /// one gets a random UUID.
+    pub execution_id: Option<str> = .None
+    /// Makes it safe to repeat the trigger. When an execution has the ID already,
+    /// with the same workflow and params, nothing is started.
+    pub idempotent: bool = false
+}
+
+/// The same trigger, for an execution with this ID.
+pub fn Trigger.with_id(t: Trigger, execution_id: str) -> Trigger {
+    Trigger { execution_id: .Some(execution_id.clone()), ..t.clone() }
+}
+
+/// Like `with_id`, and safe to repeat.
+pub fn Trigger.once(t: Trigger, execution_id: str) -> Trigger {
+    Trigger { execution_id: .Some(execution_id.clone()), idempotent: true, ..t.clone() }
+}
+
+/// For the triggers that `durable.Workflow` writes.
+pub fn trigger_of(workflow_id: str, params: str) -> Trigger {
+    Trigger { workflow_id: workflow_id.clone(), params: params.clone() }
+}
+
+@derive(Eq)
+pub struct TriggerAck {
+    pub execution_id: str
+    /// The execution was there already, so the trigger started nothing.
+    pub existing: bool
+}
+
+@derive(Copy, Eq)
+pub enum TriggerErrorCode {
+    ExecutionIdConflict
+    /// Only for an idempotent trigger. The params of a pruned execution are gone, so
+    /// they can't be compared.
+    ExecutionPruned
+    ExecutionRequestMismatch
+    IdempotentTriggerRequiresId
+    InvalidExecutionEvent
+}
+
+/// The code as TypeScript and the HTTP API write it.
+pub fn TriggerErrorCode.as_str(code: TriggerErrorCode) -> str {
+    match code {
+        .ExecutionIdConflict => "EXECUTION_ID_CONFLICT",
+        .ExecutionPruned => "EXECUTION_PRUNED",
+        .ExecutionRequestMismatch => "EXECUTION_REQUEST_MISMATCH",
+        .IdempotentTriggerRequiresId => "IDEMPOTENT_TRIGGER_REQUIRES_ID",
+        .InvalidExecutionEvent => "INVALID_EXECUTION_EVENT",
+    }
+}
+
+pub fn TriggerErrorCode.parse(text: str) -> Option<TriggerErrorCode> {
+    let all: [TriggerErrorCode; 5] = [.ExecutionIdConflict, .ExecutionPruned, .ExecutionRequestMismatch, .IdempotentTriggerRequiresId, .InvalidExecutionEvent]
+    for code in all {
+        if code.as_str() == text { return .Some(code) }
+    }
+    .None
+}
+
+/// The trigger was refused, and nothing changed.
+@derive(Eq)
+pub struct TriggerError {
+    pub code: TriggerErrorCode
+    pub message: str
+}
+
+/// An execution as users see it.
+@derive(Eq)
+pub struct Execution {
+    pub execution_id: str
+    pub workflow_id: str
+    pub status: Status
+    /// How it ended. It is `Completed`, `Failed` or `Cancelled`, and only a
+    /// terminal execution has it.
+    pub outcome: Option<RunOutcome>
+    pub admitted_at: u64
+    pub updated_at: u64
+    /// Set from the first step record on.
+    pub workflow_version: Option<u64>
+    /// Set while the execution is parked, because its history doesn't fit the code.
+    pub divergence: Option<Divergence>
+    /// The step that started the execution, if a workflow did.
+    pub parent: Option<Parent> = .None
+    /// Set from the first request to cancel the execution on.
+    pub cancellation: Option<Cancellation> = .None
+    /// `.None` if the execution was read over HTTP, because the routes leave it out.
+    pub details: Option<ExecutionDetails> = .None
+}
+
+/// What only code with access to the storage sees of an execution.
+@derive(Eq)
+pub struct ExecutionDetails {
+    /// The arguments, as `encode_value` writes them.
+    pub params: str
+    /// What the trigger attached to the execution, as a list of `[name, value]` pairs.
+    /// `value` reads one.
+    pub context: str
+    /// Deliveries in a row that ended without an outcome.
+    pub unacknowledged_deliveries: u64
+    /// Those of them that ended with an expired lease, which the delivery limit
+    /// counts.
+    pub expired_deliveries: u64
+}
+
+@derive(Eq, Hash)
+pub struct Parent {
+    pub execution_id: str
+    /// The key of the step that started the execution.
+    pub step_key: str
+    /// A detached child goes on when its parent is cancelled.
+    pub detached: bool
+}
+
+@derive(Eq)
+pub struct CancelOptions {
+    pub reason: Option<str> = .None
+    /// Ends the execution at once. Its cleanup steps don't run.
+    pub force: bool = false
+}
+
+/// Which executions to list. A filter that is `.None` matches all.
+@derive(Eq)
+pub struct ListRequest {
+    pub workflow_id: Option<str> = .None
+    pub status: Option<Status> = .None
+    /// `.Some(true)` lists only the diverged executions, and `.Some(false)` only
+    /// the others.
+    pub diverged: Option<bool> = .None
+    /// The cursor of the page before.
+    pub cursor: Option<str> = .None
+    /// A limit above 1000 counts as 1000.
+    pub limit: u64 = 50
+}
+
+@derive(Eq)
+pub struct ExecutionPage {
+    /// The newest is first.
+    pub executions: Vec<Execution>
+    /// Set when there are more.
+    pub cursor: Option<str>
+    /// The IDs of executions that belong on the page, but whose rows can't be read. It is
+    /// empty if the page was read over HTTP, because the routes leave it out.
+    pub unreadable: Vec<str> = []
+}
+
+@derive(Eq)
+pub struct ListRequestError {
+    pub message: str
+}
+
+/// What is left of an execution that was pruned.
+@derive(Eq)
+pub struct Tombstone {
+    pub execution_id: str
+    pub workflow_id: str
+    /// `Completed`, `Failed` or `Cancelled`.
+    pub terminal_status: Status
+    pub pruned_at: u64
+}
+
+/// The execution has ended, and its outcome isn't kept any more.
+@derive(Eq)
+pub struct ExecutionPruned {
+    pub tombstone: Tombstone
+}
+
+pub shareable service Executions {
+    /// Changes when a local delivery ends. Read before polling to avoid missing a completion.
+    fn generation() -> Option<u64> { .None }
+    /// Stores a new execution, which is due at once.
+    fn trigger(trigger: Trigger) -> TriggerAck fails { TriggerError, Infrastructure }
+    /// `.None` means that the ID was never used.
+    fn poll(execution_id: str) -> Option<Execution> fails { ExecutionPruned, Infrastructure }
+    /// Like `poll`, but an implementation can take up to `timeout_ms` to answer while
+    /// the execution is active. The HTTP client does, so that `wait` doesn't send a
+    /// request every few milliseconds. The answer can come earlier.
+    fn poll_ended(execution_id: str, timeout_ms: Option<u64>) -> Option<Execution> fails { ExecutionPruned, Infrastructure }
+    /// Lists executions in the order in which they were stored. New executions
+    /// don't change the later pages. Pruned executions are left out.
+    fn list(request: ListRequest) -> ExecutionPage fails { ListRequestError, Infrastructure }
+    /// Lists the tombstones of the executions that were pruned, in the same order.
+    fn list_pruned(request: PrunedRequest) -> PrunedPage fails { ListRequestError, Infrastructure }
+    /// Makes a parked execution due again. Answers `.Some(false)` if it wasn't
+    /// parked, and `.None` if there is no such execution.
+    fn clear_divergence(execution_id: str) -> Option<bool> fails { Infrastructure }
+    /// Cancels an execution and its children, except the detached ones, and answers
+    /// with its state after that. `.None` means that there is no such execution.
+    ///
+    /// The workflow receives the cancellation at its next step without a result, so
+    /// that it can clean up. This doesn't wait for it. An execution that has ended
+    /// doesn't change, and a repeated request keeps the first reason.
+    fn cancel(execution_id: str, options: CancelOptions) -> Option<Execution> fails { ExecutionPruned, Infrastructure }
+}
+
+/// Which executions a dispatcher delivers. A list that is `.None` matches all, and an
+/// empty list matches none.
+@derive(Eq)
+pub struct ClaimFilter {
+    pub execution_ids: Option<Vec<str>> = .None
+    pub workflow_ids: Option<Vec<str>> = .None
+}
+
+@derive(Eq)
+pub struct ClaimRequest {
+    pub limit: u64 = 1
+    pub lease_ms: u64 = 30_000
+    pub filter: ClaimFilter = ClaimFilter {}
+    /// The delivery limit. `.None` is no limit.
+    pub max_expired_deliveries: Option<u64> = .None
+}
+
+/// An execution that a claim failed, because it reached the delivery limit.
+@derive(Eq)
+pub struct Exhausted {
+    pub execution_id: str
+    pub deliveries: u64
+}
+
+pub struct Claimed {
+    /// What to deliver. The execution that was due first is first.
+    pub deliveries: Vec<Delivery>
+    pub exhausted: Vec<Exhausted>
+    /// The IDs of executions that are due, but whose rows can't be read. They stay as they
+    /// are, and don't count towards the limit.
+    pub unreadable: Vec<str> = []
+}
+
+pub shareable service Leases {
+    /// A change asks an idle dispatcher to check for work before its next poll.
+    /// Polling still finds due timers and work whose notification was missed.
+    fn wake_count() -> Option<u64> { .None }
+
+    /// Leases executions that are due. An execution never has two live leases, however
+    /// many processes share the storage.
+    fn claim_due(request: ClaimRequest) -> Claimed fails { Infrastructure }
+    /// Extends a lease to `lease_ms` from now. A lease that has expired can still
+    /// be renewed, unless the execution was claimed again.
+    fn renew(lease: Lease, lease_ms: u64) -> Lease fails { LeaseLost, Infrastructure }
+    /// Ends a delivery that has no outcome. The execution is delivered again after
+    /// the redelivery delay.
+    fn release(lease: Lease) fails { LeaseLost, Infrastructure }
+    /// Stores the outcome of a delivery and ends its lease.
+    fn acknowledge(lease: Lease, outcome: RunOutcome) fails { LeaseLost, Infrastructure }
+}
+
+/// Waits until the execution has ended or `timeout_ms` has passed, and answers
+/// with its latest state. `.None` means that there is no such execution.
+///
+/// It reads the stored execution, so any process can have run it. It raises
+/// `ExecutionPruned` at once if the outcome isn't kept any more.
+pub fn wait(
+    execution_id: str,
+    timeout_ms: Option<u64>,
+    poll_ms: u64 = 25,
+) -> Option<Execution> needs { Executions, std.sys.Clock, std.tasks.Tasks } fails { ExecutionPruned, std.tasks.Cancelled, Infrastructure } {
+    let started = std.sys.Clock.now()
+    loop {
+        let left_ms: Option<u64> = .None
+        if timeout_ms is .Some(ms) {
+            left_ms = .Some(ms - std.num.min(ms, (std.sys.Clock.now() - started) / 1_000_000))
+        }
+        let generation = Executions.generation()
+        let execution = Executions.poll_ended(execution_id, left_ms)? ?? return .None
+        if execution.status.is_terminal() || left_ms == .Some(0) {
+            return .Some(execution)
+        }
+        let now = std.sys.Clock.now()
+        let limit = std.u64.saturating_add(started, nanos_of(timeout_ms ?? std.u64.MAX))
+        if now >= limit { return .Some(execution) }
+        let until = std.num.min(limit, std.u64.saturating_add(now, nanos_of(std.num.max(poll_ms, 1))))
+        let remaining = until - now
+        while remaining > 0 && generation == Executions.generation() {
+            let pause = if generation.is_some() { std.num.min(remaining, 5_000_000) } else { remaining }
+            std.tasks.sleep(std.time.nanos(pause))?
+            remaining = std.u64.saturating_sub(until, std.sys.Clock.now())
+        }
+    }
+}
+
+/// Triggers an execution and waits for its outcome. `<fn>.result` of the workflow
+/// turns the outcome into what the workflow returned.
+pub fn trigger_and_wait(
+    trigger: Trigger,
+) -> RunOutcome needs { Executions, std.sys.Clock, std.tasks.Tasks } fails { TriggerError, ExecutionPruned, std.tasks.Cancelled, Infrastructure } {
+    let ack = Executions.trigger(trigger)?
+    if wait(ack.execution_id, .None)? is .Some(execution) && execution.outcome is .Some(outcome) {
+        return outcome.clone()
+    }
+    fail Infrastructure { message: "execution \"${ack.execution_id}\" is gone" }
+}

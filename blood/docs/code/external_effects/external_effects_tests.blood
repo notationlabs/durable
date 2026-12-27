@@ -1,0 +1,28 @@
+namespace external_effects
+
+test "the checker finds a customer who is charged twice" {
+    let report = provide { durable.Checker, Payments.Checked } {
+        durable.explore(.{}, { => unsafe_checkout.run("42", 1200) }, { path, _end =>
+            if Payments.charge_count(path) > 1 { .Some("charged twice") } else { .None }
+        })
+    }
+    assert report.text() == """
+        charged twice
+          Payments.charge "42" 1200 -> "example", then the worker dies
+          Payments.charge "42" 1200 -> "example"
+        """
+}
+
+test "an effect charges a customer once" {
+    provide { durable.Checker, durable.EffectSteps.Checked, Provider.Checked } {
+        durable.check(.{}, { => charge_order.run("42", 1200) }, { path, end =>
+            if Provider.charge_count(path) > 1 {
+                .Some("charged twice")
+            } else if end is .Done(.Paid(_)) && Provider.charge_count(path) == 0 {
+                .Some("made up a payment")
+            } else {
+                .None
+            }
+        })
+    }
+}

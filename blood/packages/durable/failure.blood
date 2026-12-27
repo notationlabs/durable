@@ -1,0 +1,403 @@
+namespace durable
+
+// How a failure is stored. In a record it is a JavaScript error, so that the TypeScript
+// code can catch it, and so that Blood can raise what TypeScript recorded.
+
+/// How often the step that raised a failure runs, and how long it waits in between.
+///
+/// A failure with a field of this type is retried. The policy belongs to the failure, as
+/// in the TypeScript API, so each `fail` can have its own:
+///
+/// ```blood
+/// @derive(durable.Failure, durable.Sample)
+/// pub struct Unavailable {
+///     pub retry: durable.Retry = durable.Retry { max_attempts: 5, interval_ms: 60_000 }
+/// }
+/// ```
+@derive(Copy, Eq, Hash, std.Show)
+pub struct Retry {
+    /// How many times the step runs, including the first.
+    pub max_attempts: u64
+    pub interval_ms: u64
+}
+
+/// The policy with numbers that TypeScript has too. A larger one would be a `bigint` there.
+fn Retry.in_range(r: Retry) -> Retry {
+    Retry { max_attempts: std.num.min(r.max_attempts, MAX_SAFE), interval_ms: std.num.min(r.interval_ms, MAX_SAFE) }
+}
+
+/// A failure that a step or a workflow can record. `@derive(durable.Failure)` implements
+/// it for a struct, and for an enum whose variants are the different failures.
+///
+/// The record has an error with these parts:
+///
+/// - **`name`** is the name of the struct or the variant. `@durable.Failure(name: "..")` on
+///   it sets another one, such as the name of an error class in TypeScript.
+/// - **`message`** is the field `message`. Without one, it is the name.
+/// - **`code`** is the field `code`, if it has the type `str` or `Option<str>`.
+/// - The other fields are fields of the error. `@durable.Failure(name: "..")` on a field
+///   sets its name there.
+///
+/// A variant with only a [[durable.Thrown]] stands for each error that no other variant
+/// has the name of.
+///
+/// The derive also writes `<Failure>.raise`, which [[durable.Step.try_run]] takes.
+@deriver(
+    derive_failure,
+    attrs: FailureAttrs,
+    outputs: ["default", "fn {T}.raise"],
+    uses: [std.Option, Retry, Thrown, std.json.Bad, thrown_new, thrown_code, thrown_field, thrown_retry, thrown_as, is_thrown, message_of, code_of, code_or_empty, field_of, retry_of, some_of, none_of, own],
+)
+pub trait Failure {
+    fn to_thrown(e: Self) -> Thrown
+    /// `.None` if `thrown` is another failure.
+    fn from_thrown(thrown: Thrown) -> Option<Self> from {}
+    fn retry(e: Self) -> Option<Retry>
+}
+
+pub struct FailureAttrs {
+    pub name: str = ""
+}
+
+/// An error as it is recorded. As a failure, it stands for every error, such as one that
+/// TypeScript recorded and that Blood has no type for.
+@derive(Eq)
+pub struct Thrown {
+    pub name: str
+    pub message: str
+    pub code: Option<str>
+    /// The other fields of the error, as a JSON object.
+    pub fields: str
+    /// The text of an error that was read from a record. It also has the stack and the
+    /// cause. `encode` writes it again as it was, whatever the other fields say.
+    pub record: Option<str> = .None
+}
+
+pub fn thrown_new(name: str, message: str) -> Thrown {
+    Thrown { name: name.clone(), message: message.clone(), code: .None, fields: "{}", record: .None }
+}
+
+/// An error with a name and a message.
+pub fn Thrown.new(name: str, message: str) -> Thrown { thrown_new(name, message) }
+
+/// The text in a record.
+pub fn Thrown.encode(t: Thrown) -> str {
+    if t.record is .Some(text) {
+        return text.clone()
+    }
+    let code = if t.code is .Some(code) { "\"code\":${std.json.encode(code)}," } else { "" }
+    let fields = canonical_with(t.fields, .Typed) ?? "{}"
+    let shown = if fields == "{}" { "" } else { "\"fields\":$fields," }
+    "{\"$$type\":\"error\",$code$shown\"message\":${std.json.encode(t.message)},\"name\":${std.json.encode(t.name)}}"
+}
+
+/// Reads an error from a record. TypeScript can throw any value. One that isn't an error
+/// has the name `Error` here, and its text as the message.
+pub fn Thrown.decode(text: str) -> Thrown fails { std.json.Bad } {
+    let value = std.json.Value.parse(text)?
+    if !(value.get_view("$$type") is .Some(tag) && (tag.as_str() ?? "") == "error") {
+        let message = value.as_str() ?? plain(text)?
+        return Thrown { name: "Error", message, code: .None, fields: "{}", record: .Some(text.clone()) }
+    }
+    let code: Option<str> = if value.get_view("code") is .Some(code) { code.as_str() } else { .None }
+    Thrown {
+        name: (value.get("name") ?? fail bad_value("a name")).as_str() ?? fail bad_value("a name"),
+        message: (value.get("message") ?? fail bad_value("a message")).as_str() ?? fail bad_value("a message"),
+        code,
+        fields: if value.get_view("fields") is .Some(fields) { plain(fields.encode())? } else { "{}" },
+        record: .Some(text.clone()),
+    }
+}
+
+/// Reads a field of the error, such as `error.field<str>("customerId")`.
+pub fn Thrown.field<T: std.Json>(t: Thrown, name: str) -> Option<T> {
+    try field_of<T>(t, name)
+}
+
+/// The error that led to this one, if it came from a record.
+pub fn Thrown.cause(t: Thrown) -> Option<Thrown> {
+    let record = t.record ?? return .None
+    let cause: Option<Thrown> = try { .Some(Thrown.decode(raw_text(std.json.Cursor.new(std.bytes.of_str(record)).field("cause")?)?)?) } catch { std.json.Bad { .. } => .None }
+    cause
+}
+
+impl std.Show for Thrown {
+    fn show(x: Thrown, mut out: str) {
+        out.push(x.name)
+        if x.message != x.name { out.push(": ${x.message}") }
+        if x.fields != "{}" { out.push(" ${x.fields}") }
+    }
+}
+
+impl std.Json for Thrown {
+    fn to_json(x: Thrown, mut out: [u8], mut at: u64) {
+        std.Json.to_json(marked("error", "text", .Str(x.encode())), mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Thrown fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Thrown fails { std.json.Bad } {
+        let value: std.json.Value = std.Json.from_json_at(bytes, mut at, depth)?
+        Thrown.decode(unmarked(value, "error", "text")?.as_str() ?? fail bad_value("an error"))?
+    }
+    fn absent() -> Thrown fails { std.json.Bad } { fail bad_value("an error") }
+}
+
+impl Failure for Thrown {
+    fn to_thrown(e: Thrown) -> Thrown { e.clone() }
+    fn from_thrown(thrown: Thrown) -> Option<Thrown> { .Some(thrown.clone()) }
+    fn retry(_e: Thrown) -> Option<Retry> { .None }
+}
+
+pub fn Thrown.raise(move e: Thrown) fails { Thrown } { fail move e }
+
+/// The error of the TypeScript API that a step retries. A failure of your own with a
+/// [[durable.Retry]] says more about what went wrong. A poll raises it after its last
+/// attempt.
+@derive(Eq, Failure, Sample)
+pub struct RetryableError {
+    pub message: str
+    pub retry: Retry
+}
+
+// What the derive calls.
+
+pub fn thrown_code(move t: Thrown, code: Option<str>) -> Thrown {
+    t.code = code.clone()
+    move t
+}
+
+/// A field with a value that a record can't have is left out, as in TypeScript.
+pub fn thrown_field<T: std.Json>(move t: Thrown, name: str, value: T) -> Thrown {
+    if problem_in(encode_value(value)).is_some() {
+        return move t
+    }
+    t.fields = with_param(t.fields, name, value)
+    move t
+}
+
+pub fn thrown_retry(move t: Thrown, retry: Retry) -> Thrown {
+    let policy = retry.in_range()
+    thrown_field(thrown_field(move t, "maxAttempts", policy.max_attempts), "retryInterval", policy.interval_ms)
+}
+
+pub fn is_thrown(t: Thrown, name: str) -> bool { t.name == name }
+
+pub fn message_of(t: Thrown) -> str { t.message.clone() }
+
+pub fn code_of(t: Thrown) -> Option<str> { t.code.clone() }
+
+pub fn code_or_empty(t: Thrown) -> str { t.code.clone() ?? "" }
+
+pub fn field_of<T: std.Json>(t: Thrown, name: str) -> T fails { std.json.Bad } {
+    let found = try std.json.Cursor.new(std.bytes.of_str(t.fields)).field(name)
+    if found.is_err() {
+        // An `Option` can be missing.
+        return std.json.decode<T>("null")?
+    }
+    found?.decode<T>()?
+}
+
+/// TypeScript allows an interval with a fraction, and any finite number for both.
+pub fn retry_of(t: Thrown) -> Retry fails { std.json.Bad } {
+    Retry { max_attempts: whole_ms(field_of<f64>(t, "maxAttempts")?), interval_ms: whole_ms(field_of<f64>(t, "retryInterval")?) }
+}
+
+pub fn thrown_as(t: Thrown) -> Thrown { t.clone() }
+
+pub fn some_of<T>(move value: T) -> Option<T> { .Some(move value) }
+
+pub fn none_of<T>() -> Option<T> { .None }
+
+pub fn derive_failure(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { failure_items(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+/// One failure: the struct, or a variant of the enum.
+priv struct Case {
+    name: str
+    fields: std.Vec<std.meta.Field>
+    pat: std.meta.Pat
+    variant: Option<std.meta.Variant>
+}
+
+priv enum Role { Message, Code, OptionalCode, Retry, Other }
+
+priv fn failure_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let info = std.meta.def_info(s, s.target)
+    let self_ty = std.meta.named_ty(mut b, s.target)
+    let thrown = std.meta.param(mut b, 0)
+    let cases: Vec<Case> = []
+    match info.shape {
+        .Struct { fields, .. } => {
+            let name = std.meta.attr_str(std.meta.def_attrs(s, s.target), "name", info.name)?
+            let bound = bind_fields(mut b, fields)
+            let pat = std.meta.push_pat(mut b, .Struct { ty: s.target, fields: bound })
+            cases.push(Case { name, fields: fields.clone(), pat, variant: .None })
+        },
+        .Enum { variants, .. } => {
+            for v in variants {
+                let name = std.meta.attr_str(v.attrs, "name", v.name)?
+                let bound = bind_fields(mut b, v.fields)
+                let pat = std.meta.push_pat(mut b, .Variant { ty: s.target, variant: v.name.clone(), fields: bound })
+                cases.push(Case { name, fields: v.fields.clone(), pat, variant: .Some(v.clone()) })
+            }
+        },
+        _ => fail std.meta.Refused { field: "", reason: "a failure is a struct or an enum" },
+    }
+
+    let to_arms: Vec<std.meta.MatchArm> = []
+    let retry_arms: Vec<std.meta.MatchArm> = []
+    // The last arm is for an error that no case has the name of.
+    let revived = generic_call(s, mut b, "durable.none_of", [self_ty], [])?
+    let names: Set<str> = Set.new()
+    for case in cases {
+        if catches_all(s, case) {
+            let value = generic_call(s, mut b, "durable.thrown_as", [], [thrown])?
+            let made = make_case(s, mut b, case, [std.meta.FieldInit { name: case.fields[0].name.clone(), value }])
+            revived = generic_call(s, mut b, "durable.some_of", [self_ty], [made])?
+        }
+    }
+    let retry_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.Retry")?)
+    let bad = std.meta.declared_use(s, "std.json.Bad")?
+    for case in cases {
+        let never = generic_call(s, mut b, "durable.none_of", [retry_ty], [])?
+        if catches_all(s, case) {
+            let error = std.meta.local(mut b, bound_name(case.fields[0]))
+            to_arms.push(std.meta.arm(mut b, case.pat, generic_call(s, mut b, "durable.thrown_as", [], [error])?))
+            retry_arms.push(std.meta.arm(mut b, case.pat, never))
+            continue
+        }
+        if !names.insert(case.name.clone()) {
+            fail std.meta.Refused { field: case.name.clone(), reason: "two failures have this name, so a record can't tell them apart" }
+        }
+        let name = std.meta.str_lit(mut b, case.name)
+        let message = name
+        let code: Option<std.meta.Expr> = .None
+        let retry: Option<std.meta.Expr> = .None
+        let others: Vec<(str, std.meta.Field)> = []
+        let inits: Vec<std.meta.FieldInit> = []
+        for f in case.fields {
+            let value = std.meta.local(mut b, bound_name(f))
+            let stored = std.meta.str_lit(mut b, std.meta.attr_str(f.attrs, "name", f.name)?)
+            let read = match role_of(s, f) {
+                .Message => {
+                    message = value
+                    generic_call(s, mut b, "durable.message_of", [], [thrown])?
+                },
+                .Code => {
+                    let owned = generic_call(s, mut b, "durable.own", [], [value])?
+                    code = .Some(generic_call(s, mut b, "durable.some_of", [f.ty], [owned])?)
+                    generic_call(s, mut b, "durable.code_or_empty", [], [thrown])?
+                },
+                .OptionalCode => {
+                    code = .Some(value)
+                    generic_call(s, mut b, "durable.code_of", [], [thrown])?
+                },
+                .Retry => {
+                    retry = .Some(value)
+                    propagate(mut b, generic_call(s, mut b, "durable.retry_of", [], [thrown])?)
+                },
+                .Other => {
+                    others.push((std.meta.attr_str(f.attrs, "name", f.name)?, f.clone()))
+                    propagate(mut b, generic_call(s, mut b, "durable.field_of", [f.ty], [thrown, stored])?)
+                },
+            }
+            inits.push(std.meta.FieldInit { name: f.name.clone(), value: read })
+        }
+        let made = generic_call(s, mut b, "durable.thrown_new", [], [name, message])?
+        if code is .Some(value) {
+            made = generic_call(s, mut b, "durable.thrown_code", [], [made, value])?
+        }
+        if retry is .Some(value) {
+            made = generic_call(s, mut b, "durable.thrown_retry", [], [made, value])?
+        }
+        for (stored, f) in others {
+            let key = std.meta.str_lit(mut b, stored)
+            let value = std.meta.local(mut b, bound_name(f))
+            made = generic_call(s, mut b, "durable.thrown_field", [f.ty], [made, key, value])?
+        }
+        to_arms.push(std.meta.arm(mut b, case.pat, made))
+        let policy = never
+        if retry is .Some(value) {
+            let copied = std.meta.copy_expr(mut b, value)
+            policy = generic_call(s, mut b, "durable.some_of", [retry_ty], [copied])?
+        }
+        retry_arms.push(std.meta.arm(mut b, case.pat, policy))
+
+        let whole = make_case(s, mut b, case, inits)
+        let read = generic_call(s, mut b, "durable.some_of", [self_ty], [whole])?
+        if needs_try(s, case) {
+            let pat = std.meta.push_pat(mut b, .Struct { ty: bad, fields: [] })
+            let nothing = generic_call(s, mut b, "durable.none_of", [self_ty], [])?
+            let arms: Vec<std.meta.MatchArm> = [std.meta.arm(mut b, pat, nothing)]
+            read = std.meta.push_expr(mut b, .Try { body: read, arms, pass_on: false })
+        }
+        let is_it = generic_call(s, mut b, "durable.is_thrown", [], [thrown, name])?
+        revived = std.meta.if_expr(mut b, is_it, read, revived)
+    }
+    let error = std.meta.param(mut b, 0)
+    let to_thrown = std.meta.match_expr(mut b, error, to_arms)
+    let retry = std.meta.match_expr(mut b, error, retry_arms)
+    let unit = std.meta.push_ty(mut b, .Unit)
+    let raise = std.meta.push_expr(mut b, .Fail { value: error })
+    std.meta.items(b, [
+        .Impl {
+            trait_def: s.trait_def,
+            self_type: self_ty,
+            fns: [
+                std.meta.ImplFn { name: "to_thrown", overflow: .Default, body: to_thrown },
+                std.meta.ImplFn { name: "from_thrown", overflow: .Default, body: revived },
+                std.meta.ImplFn { name: "retry", overflow: .Default, body: retry },
+            ],
+        },
+        .Fn {
+            name: "${info.name}.raise",
+            params: [std.meta.ParamSig { name: "e", ty: self_ty, convention: .Move, attrs: [], refined: .None }],
+            return_type: unit,
+            needs: [],
+            overflow: .Default,
+            body: raise,
+        },
+    ])
+}
+
+priv fn bound_name(f: std.meta.Field) -> str { "field_${f.name}" }
+
+priv fn bind_fields(mut b: std.meta.Builder, fields: Vec<std.meta.Field>) -> Vec<std.meta.PatField> {
+    [std.meta.PatField { name: f.name.clone(), pat: std.meta.bind_pat(mut b, bound_name(f)) } for f in fields]
+}
+
+priv fn catches_all(s: std.meta.Schema, case: Case) -> bool {
+    case.variant.is_some() && case.fields.len() == 1 && path_of(s, case.fields[0].ty) == "durable.Thrown"
+}
+
+priv fn needs_try(s: std.meta.Schema, case: Case) -> bool {
+    case.fields.any({ f => role_of(s, f) is .Retry | .Other })
+}
+
+priv fn path_of(s: std.meta.Schema, ty: std.meta.Ty) -> str {
+    if std.meta.ty_node(s, ty) is .Named { def, .. } { std.meta.def_info(s, def).path.clone() } else { "" }
+}
+
+priv fn role_of(s: std.meta.Schema, f: std.meta.Field) -> Role {
+    if path_of(s, f.ty) == "durable.Retry" {
+        return .Retry
+    }
+    match f.name {
+        "message" if std.meta.is_str(s, f.ty) => .Message,
+        "code" if std.meta.is_str(s, f.ty) => .Code,
+        "code" if is_option_of_str(s, f.ty) => .OptionalCode,
+        _ => .Other,
+    }
+}
+
+priv fn is_option_of_str(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    if std.meta.instance_item(s, ty, "std.Option") is .Some(item) { std.meta.is_str(s, item) } else { false }
+}
+
+priv fn make_case(s: std.meta.Schema, mut b: std.meta.Builder, case: Case, inits: Vec<std.meta.FieldInit>) -> std.meta.Expr {
+    if case.variant is .Some(v) {
+        return make_variant(mut b, s.target, v, inits)
+    }
+    std.meta.push_expr(mut b, .StructInit { ty: s.target, type_args: [], fields: inits.clone() })
+}

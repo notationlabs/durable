@@ -230,3 +230,59 @@ test("diffStorePaths: compares Maps, Sets and Dates by content", () => {
   );
   expect(diffStorePaths(makeLedger(), next)).toHaveLength(3);
 });
+
+test("store path segments keep numeric property names beyond the safe integer range", () => {
+  const key = "9007199254740993";
+  const state = { [key]: 0, "9007199254740992": 0 };
+  const { readPaths } = trackStoreSelector(state, (item) => item[key]);
+  const changed = diffStorePaths(state, { ...state, [key]: 1 });
+  const other = diffStorePaths(state, { ...state, "9007199254740992": 1 });
+  expect(readPaths).toEqual([[key]]);
+  expect(storePathsIntersect(readPaths, changed)).toBe(true);
+  expect(storePathsIntersect(readPaths, other)).toBe(false);
+  // An existing waiter may have been recorded by a release that rounded the key.
+  expect(wakes([Number(key)], changed)).toBe(true);
+  expect(wakes([Number(key)], [["0" + key]])).toBe(false);
+  expect(wakes(["01"], [[1]])).toBe(false);
+  const overflow = "9".repeat(320);
+  expect(wakes(JSON.parse(JSON.stringify([Number(overflow)])), [[overflow]])).toBe(true);
+});
+
+test("a selector on a primitive root observes the whole value", () => {
+  const { readPaths } = trackStoreSelector(0, (value: number) => value > 2);
+  expect(storePathsIntersect(readPaths, diffStorePaths(0, 3))).toBe(true);
+});
+
+test("root array waiters see length changes and removed items", () => {
+  const { readPaths } = trackStoreSelector([1], (items) => items.length);
+  const { draft, writePaths } = trackStoreUpdater([1]);
+  draft[1] = 2;
+  expect(storePathsIntersect(readPaths, writePaths())).toBe(true);
+  expect(storePathsIntersect(readPaths, diffStorePaths([1], [1, 2]))).toBe(true);
+  const truncated = trackStoreUpdater([1, 2]);
+  truncated.draft.length = 1;
+  expect(wakes([1], truncated.writePaths())).toBe(true);
+  expect(wakes([], diffStorePaths([], {}))).toBe(true);
+});
+
+test("store waiters see added and removed properties whose value is undefined", () => {
+  const empty: { message?: string } = {};
+  const present = { message: undefined };
+  for (const selector of [
+    (state: typeof empty) => Object.keys(state).length > 0,
+    (state: typeof empty) => "message" in state,
+    (state: typeof empty) => Object.hasOwn(state, "message"),
+  ]) {
+    const { readPaths } = trackStoreSelector(empty, selector);
+    expect(storePathsIntersect(readPaths, diffStorePaths(empty, present))).toBe(true);
+    expect(storePathsIntersect(readPaths, diffStorePaths(present, empty))).toBe(true);
+  }
+});
+
+test("paths containing a zero byte cannot mask a nested write", () => {
+  const before = { "a\u0000b": 0, a: { b: 0 } };
+  const after = { "a\u0000b": 1, a: { b: 1 } };
+  const changes = diffStorePaths(before, after);
+  expect(wakes(["a\u0000b"], changes)).toBe(true);
+  expect(wakes(["a", "b"], changes)).toBe(true);
+});

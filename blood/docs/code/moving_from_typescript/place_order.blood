@@ -1,0 +1,66 @@
+namespace moving_from_typescript
+
+priv const DAY: u64 = 24 * 60 * 60 * 1000
+
+/// Reserves the stock, and books a courier two days later.
+@derive(durable.Workflow)
+pub fn place_order(
+    @durable.Workflow(id: "place-order", name: "orderId") order: str,
+    quantity: u64,
+) -> Placed needs { Warehouse, Courier, durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
+    let hold = durable.Step.run("reserve-stock") { Warehouse.reserve(order, quantity) }?
+
+    durable.Step.delay("packing", 2 * DAY)?
+
+    durable.Step.try_run_unit("book-courier", NoCourier.raise) { try Courier.book(order) } catch {
+        NoCourier { .. } => {
+            durable.Step.run_unit("release-stock") { Warehouse.release(hold.hold_id) }?
+            return Placed { status: .Cancelled }
+        },
+        _ => ?,
+    }
+
+    Placed { status: .Shipped }
+}
+
+@derive(Eq, std.Json, durable.Sample)
+pub struct Hold {
+    @std.Json(rename: "holdId")
+    pub hold_id: str
+    @std.Json(rename: "expiresAt")
+    pub expires_at: durable.Date
+    pub shelf: durable.Optional<str> = .Missing
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Status {
+    Shipped
+    Cancelled
+}
+
+@derive(Eq, std.Json)
+pub struct Placed {
+    pub status: Status
+}
+
+@derive(Eq, durable.Failure, durable.Sample)
+@durable.Failure(name: "NoCourierError")
+pub struct NoCourier {
+    pub message: str
+    pub postcode: str
+}
+
+@derive(durable.Activity)
+pub service Warehouse {
+    @durable.Activity(idempotent)
+    fn reserve(order: str, quantity: u64) -> Hold
+    @durable.Activity(idempotent)
+    fn release(hold_id: str)
+}
+
+@derive(durable.Activity)
+pub service Courier {
+    @durable.Activity(idempotent)
+    fn book(order: str) fails { NoCourier }
+}

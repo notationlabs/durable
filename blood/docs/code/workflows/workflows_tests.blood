@@ -1,0 +1,60 @@
+namespace workflows
+
+priv layer Invoices.Fake: Invoices {
+    fn render_pdf(invoice_id: str) -> str { "https://example.com/$invoice_id.pdf" }
+}
+
+priv layer Mailer.Fake: Mailer {
+    fn send(_to: str, _attachment: str) {}
+}
+
+/// A log that a test can read.
+priv layer Lines(move lines: std.sync.Shared<std.sync.Mutex<Vec<str>>>): durable.Log {
+    fn write(level: std.log.Level, message: str, fields: [std.log.Field]) {
+        assert level is .Info && fields.len == 1
+        assert fields[0] is .Str("invoiceId", "inv-42")
+        std.sync.Shared.with_mutex(lines) { mut l => l.push(message.clone()) }
+    }
+}
+
+test "a trigger gets a typed result, and the workflow gets the context" {
+    let lines = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move lines)
+    provide {
+        durable_sqlite.Memory,
+        durable.TestWorker,
+        Lines(lines.share()),
+        Invoices.Fake,
+        Mailer.Fake,
+        send_invoice.Route,
+        send_reminder.Route,
+    } {
+        let reminder = remind("ada@example.com", "user-7")?
+        let invoice = durable.Executions.trigger(send_invoice.trigger("inv-42", "ada@example.com"))?
+        let lost = durable.Executions.trigger(durable.Trigger { workflow_id: "missing" })?
+        assert durable.dispatch_due(.{})? == 3
+
+        let reminded = durable.Executions.poll(reminder)? ?? fail durable.Infrastructure { message: "gone" }
+        assert reminded.outcome is .Some(o) && send_reminder.result(o)? == "$reminder was requested by user-7"
+        let sent = durable.Executions.poll(invoice.execution_id)? ?? fail durable.Infrastructure { message: "gone" }
+        assert sent.outcome is .Some(o) && send_invoice.result(o)? == Sent { sent_to: "ada@example.com" }
+        assert std.sync.Shared.with_mutex(lines) { mut l => l.clone() } == ["Sent invoice"]
+
+        let missing = durable.Executions.poll(lost.execution_id)? ?? fail durable.Infrastructure { message: "gone" }
+        assert missing.outcome is .Some(.Failed(e)) && e.message == "No workflow registered for \"missing\""
+    }
+}
+
+test "an execution that was stored under an old ID still runs" {
+    provide {
+        durable_sqlite.Memory,
+        durable.TestWorker,
+        Mailer.Fake,
+        send_reminder.Route,
+        durable.Router.Renamed("remind", send_reminder.id()),
+    } {
+        let ack = durable.Executions.trigger(durable.Trigger { workflow_id: "remind", params: send_reminder.params("ada@example.com") })?
+        assert durable.dispatch_due(.{})? == 1
+        assert durable.Executions.poll(ack.execution_id)? is .Some(e) && e.status == .Completed
+    }
+}

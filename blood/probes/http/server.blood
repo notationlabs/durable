@@ -1,0 +1,124 @@
+namespace http_probe.server
+
+// A server with a database in memory, for `interop.ts`. The workflow ID says what
+// happens to an execution within 50 ms of its admission. No workflow code runs.
+
+pub fn main() needs { std.sys.Env } {
+    let port = std.num.parse_u64(std.os.args().get_cloned(0) ?? "0") ?? 0
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, durable.Shutdown.Never } {
+        try {
+            provide { durable_sqlite.Memory, FrozenClock, durable.Stored, durable_http.Trigger.Admit, OwnersOnly } {
+                run(port.to_u16())?
+            }
+        } catch {
+            durable.Infrastructure { message } => std.sys.Stdio.eprintln(message),
+        }
+    }
+}
+
+/// `interop.ts` expects that the divergence was detected at 1.
+layer FrozenClock: durable.Clock {
+    fn now() -> u64 { 1 }
+}
+
+/// Refuses callers whose token is `intruder`.
+layer OwnersOnly: durable_http.Observation {
+    fn decide(
+        req: http.Request,
+        _request: durable_http.ObservationRequest,
+    ) -> durable_http.Decision fails { durable.Infrastructure } {
+        if req.bearer() == .Some("intruder") { .Forbidden } else { .Allow }
+    }
+}
+
+fn run(port: u16) needs {
+    durable_http.Server,
+    durable.Leases,
+    durable.Pruning,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { durable.Infrastructure } {
+    let options = durable_http.RouteOptions { base_path: "/durable", max_wait: 300, poll_interval: 5 }
+    scope {
+        let worker = fork { deliver_all() }
+        defer std.tasks.Task.cancel(move worker)
+        durable_http.serve_with_port(options, http.ServerConfig { port }) { port =>
+            // `interop.ts` waits for this line, and stops if it doesn't come.
+            let _ = try std.sys.Stdio.write_out("listening $port\n")
+        }?
+    }
+}
+
+/// Runs until the process is killed.
+priv fn deliver_all() needs { durable.Leases, durable.Pruning, std.sys.Clock, std.sys.Stdio } {
+    while !std.tasks.scope_cancelled() {
+        std.sys.Clock.sleep(std.time.millis(50))
+        deliver_due() catch {
+            durable.Infrastructure { message } => std.sys.Stdio.eprintln(message),
+        }
+    }
+}
+
+priv fn deliver_due() needs { durable.Leases, durable.Pruning } fails { durable.Infrastructure } {
+    for delivery in durable.Leases.claim_due(.{ limit: 100 })?.deliveries {
+        durable.Leases.acknowledge(delivery.lease, outcome_of(delivery)) catch {
+            // A forced cancellation has ended it.
+            durable.LeaseLost {} => continue,
+            _ => ?,
+        }
+        if delivery.workflow_id == "prune" {
+            // No other execution is deleted, because the default is to keep them.
+            // A wait that reads the execution before this sees `completed`. The check for
+            // a pruned execution then fails, which is rare. Run the script again.
+            let policy = durable.RetentionPolicy { completed: .Some(0) }
+            let _ = durable.Pruning.prune(.{ default: .{}, workflows: [.{ workflow_id: "prune", policy }] }, 100)?
+        }
+    }
+}
+
+@derive(durable.Failure)
+struct CardDeclinedError {
+    message: str
+    code: str
+    pence: u64
+    at: durable.Date
+}
+
+priv fn outcome_of(delivery: durable.Delivery) -> durable.RunOutcome {
+    match delivery.workflow_id {
+        "echo" => .Completed(delivery.params.clone()),
+        "context" => .Completed(delivery.context.clone()),
+        "large" => .Completed(durable.encode_value(Large { n: 18_446_744_073_709_551_615 })),
+        "decline" => .Failed(durable.Failure.to_thrown(CardDeclinedError {
+            message: "card declined",
+            code: "CARD_DECLINED",
+            pence: 1200,
+            at: durable.Date { ms: 0 },
+        })),
+        "bare-failure" => .Failed(durable.Thrown.new("Declined", "Declined")),
+        "throw" => .Failed(thrown_in(delivery.params)),
+        "prune" => .Completed(durable.UNDEFINED),
+        "diverge" if delivery.cancellation is .None => .Diverged(durable.Divergence {
+            code: "NONDETERMINISTIC_REPLAY",
+            step_key: .Some("charge"),
+            message: "Replay diverged",
+            detected_at: 1,
+        }),
+        _ => .Suspended(.None),
+    }
+}
+
+@derive(std.Json)
+struct Large {
+    n: u64
+}
+
+/// The param `error`, as a step of a TypeScript workflow records what it caught.
+priv fn thrown_in(params: str) -> durable.Thrown {
+    try {
+        let error = std.json.Value.parse(params)?.get("error") ?? std.json.Value.Null
+        durable.Thrown.decode(error.encode())?
+    } catch {
+        std.json.Bad { .. } => durable.Thrown.new("Error", "the params have no error"),
+    }
+}

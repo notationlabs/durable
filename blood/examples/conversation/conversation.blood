@@ -1,0 +1,77 @@
+namespace conversation
+
+// The conversation from the TypeScript docs. An HTTP handler puts messages in the
+// inbox, and a workflow answers them.
+
+pub const MINUTE: u64 = 60_000
+
+@derive(std.Json, Eq)
+pub struct Message {
+    pub id: str
+    pub text: str
+}
+
+@derive(durable.Store, std.Json)
+pub struct Conversation {
+    pub is_open: bool = true
+    pub inbox: Vec<Message> = []
+    pub answered: Vec<Message> = []
+}
+
+/// Moves the oldest message out of the inbox.
+pub fn Conversation.next_message(mut c: Conversation) -> Option<Message> {
+    let message = c.inbox.remove(0) ?? return .None
+    c.answered.push(message.clone())
+    .Some(message)
+}
+
+/// Closes the conversation, unless a message is waiting.
+pub fn Conversation.close_if_read(mut c: Conversation) {
+    c.is_open = !c.inbox.is_empty()
+}
+
+@derive(durable.Activity)
+pub service Replies {
+    @durable.Activity(idempotent)
+    fn send(conversation: str, message: str)
+}
+
+/// Answers the messages of a conversation, and closes it after 30 minutes without a
+/// new one. Returns how many it answered.
+@derive(durable.Workflow)
+pub fn answer_messages(
+    id: str,
+) -> u64 needs { Replies, durable.Step, durable.StoreSteps } fails { durable.WorkflowCancelled, durable.Stopped } {
+    let conversation = durable.Step.store<Conversation>(id)
+    let answered: u64 = 0
+    let turn: u64 = 0
+    loop {
+        turn += 1
+        let has_message = conversation.when_by("wait:$turn", .After(30 * MINUTE)) { c => !c.inbox.is_empty() }?
+        if has_message {
+            let message = conversation.take("take:$turn") { mut c => c.next_message() }?
+            durable.Step.run_unit("reply:$turn") { Replies.send(id, message.text) }?
+            answered += 1
+            continue
+        }
+        // A message can arrive between the end of the wait and this change.
+        let after = conversation.update_and_get("close:$turn") { mut c => c.close_if_read() }?
+        if !after.state.is_open {
+            return answered
+        }
+    }
+}
+
+/// Puts a message in the inbox, for an HTTP handler. It is safe to repeat. Answers
+/// `false` if the conversation is closed.
+pub fn post_message(
+    conversation: str,
+    message: Message,
+) -> bool needs { durable.Stores } fails { durable.Infrastructure } {
+    durable.Stores.store<Conversation>(conversation).update { mut c =>
+        if c.is_open && !c.inbox.contains(message) && !c.answered.contains(message) {
+            c.inbox.push(message.clone())
+        }
+        c.is_open
+    }?
+}

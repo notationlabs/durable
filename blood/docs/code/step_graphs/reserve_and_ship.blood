@@ -1,0 +1,36 @@
+namespace step_graphs
+
+@derive(durable.Activity)
+pub shareable service Warehouse {
+    @durable.Activity(idempotent)
+    fn reserve(order_id: str)
+}
+
+@derive(durable.Activity)
+pub shareable service Courier {
+    @durable.Activity(idempotent)
+    fn create_label(order_id: str)
+
+    @durable.Activity(idempotent)
+    fn ship(order_id: str)
+}
+
+@derive(durable.Workflow)
+pub fn reserve_and_ship(
+    order_id: str,
+) needs { Warehouse, Courier, durable.Step, durable.Branches } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.graph("reserve-and-ship") { g =>
+        let reserved = false
+
+        let reserve = g.node("reserve") { =>
+            durable.Step.run_unit("reserve") { Warehouse.reserve(order_id) }?
+            reserved = true
+        }?
+        let _ = g.after("ship", reserve) { _ =>
+            durable.Step.run_unit("label") { Courier.create_label(order_id) }?
+            if reserved {
+                durable.Step.run_unit("ship") { Courier.ship(order_id) }?
+            }
+        }?
+    }?
+}

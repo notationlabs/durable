@@ -1,6 +1,6 @@
 # Notation Durable
 
-Notation Durable is a TypeScript workflow and state library that runs locally or anywhere with SQLite.
+Notation Durable runs workflows with durable steps, stores and external effects. Use the TypeScript library below or [Durable for Blood](blood/README.md). The same execution can move between them when the workflow ID, version, step keys and recorded values match.
 
 ```sh
 npm install @notation/durable pino

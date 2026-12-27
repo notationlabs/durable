@@ -1,0 +1,18 @@
+namespace retention
+
+pub const DAY: u64 = 24 * 60 * 60_000
+
+pub fn policy() -> durable.Retention {
+    durable.Retention {
+        default: .{ completed: .Some(7 * DAY), failed: .Some(30 * DAY), cancelled: .Some(7 * DAY) },
+        workflows: [
+            // Keep payments for a year, for audit.
+            .{ workflow_id: charge_order.id(), policy: .{ completed: .Some(365 * DAY), failed: .Some(365 * DAY) } },
+        ],
+    }
+}
+
+/// The options for `durable.work`.
+pub fn options() -> durable.DispatcherOptions {
+    durable.DispatcherOptions { retain: .Some(policy()), prune_ms: 5 * 60_000 }
+}

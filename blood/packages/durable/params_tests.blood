@@ -1,0 +1,101 @@
+namespace durable
+
+// What a deploy that changes the params of a workflow does to its executions.
+
+@derive(Workflow)
+fn waits_a_day(order: str) -> str needs { Step } fails { WorkflowCancelled, Stopped } {
+    Step.delay("wait", 100)?
+    order.clone()
+}
+
+@derive(Workflow)
+fn takes_a_note(order: str, note: Option<str>) -> str needs { Step } fails { WorkflowCancelled, Stopped } {
+    Step.delay("wait", 100)?
+    "$order ${note ?? "without a note"}"
+}
+
+@derive(Workflow)
+fn takes_an_amount(order: str, pence: u64) -> str needs { Step } fails { WorkflowCancelled, Stopped } {
+    Step.delay("wait", 100)?
+    "$order $pence"
+}
+
+/// It has no step, and doesn't list `Stopped`.
+@derive(Workflow)
+fn only_adds(a: u64, b: u64) -> u64 { a + b }
+
+@derive(Copy)
+enum Code {
+    First
+    WithNote
+    WithAmount
+}
+
+/// Delivers an execution of `waits_a_day` with other code. If it `has_begun`, the first
+/// code has recorded a step before.
+fn after_deploy(code: Code, has_begun: bool) -> RunOutcome fails { LeaseLost, Infrastructure } {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { History.Store(h.share()), Step.Live } {
+        let delivery = delivery_of("workflow", waits_a_day.params("42"))
+        if has_begun {
+            let _ = waits_a_day.deliver(delivery)?
+            std.sync.Shared.with_mutex(h) { mut history => history.now = 100 }
+        }
+        match code {
+            .First => waits_a_day.deliver(delivery)?,
+            .WithNote => takes_a_note.deliver(delivery)?,
+            .WithAmount => takes_an_amount.deliver(delivery)?,
+        }
+    }
+}
+
+test "an execution in progress goes on when a deploy adds an optional param" {
+    assert after_deploy(.First, true)? == .Completed("\"42\"")
+    assert after_deploy(.WithNote, true)? == .Completed("\"42 without a note\"")
+    assert after_deploy(.WithNote, false)? is .Suspended(.Some(100))
+}
+
+test "an execution in progress is parked when its params don't fit the new code" {
+    assert after_deploy(.WithAmount, true)? is .Diverged(d) && d.code == PARAMS_SCHEMA_CHANGED && d.message.contains("`pence`")
+}
+
+test "an execution that was triggered with the wrong params fails" {
+    assert after_deploy(.WithAmount, false)? is .Failed(e) && e.name == "InvalidParams" && e.field<str>("param") == .Some("pence")
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { History.Store(h.share()), Step.Live } {
+        assert only_adds.deliver(delivery_of("adds", "{\"a\":1}"))? is .Failed(e) && e.name == "InvalidParams"
+        assert only_adds.deliver(delivery_of("adds", only_adds.params(1, 2)))? == .Completed("3")
+    }
+}
+
+fn deploy(code: Code) -> str {
+    provide { Checker } {
+        upgrade(.{}, { => waits_a_day.run("42") }, { => match code {
+            .First => waits_a_day.run("42"),
+            .WithNote => takes_a_note.run("42", .Some("ring twice")),
+            .WithAmount => takes_an_amount.run("42", 1200),
+        } }, { _path, end => if end is .Done("42 ring twice") { .Some("used an argument that isn't stored") } else { .None } })
+    }.text()
+}
+
+test "an upgrade gives the stored params to the new code" {
+    assert deploy(.First).starts_with("proved")
+    assert deploy(.WithNote).starts_with("proved")
+    assert deploy(.WithAmount).starts_with("the new code doesn't fit the stored params")
+}
+
+@derive(Workflow)
+fn preference(note: Optional<str>) -> Optional<str> { note.clone() }
+
+test "parameters preserve absent, undefined and null on replay" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    assert preference.params(.Missing) == "{}"
+    assert preference.params(.Undefined) == "{\"note\":$UNDEFINED}"
+    assert preference.params(.Null) == "{\"note\":null}"
+    provide { History.Store(h.share()), Step.Live } {
+        assert preference.deliver(delivery_of("prefs", "{}"))? == .Completed(UNDEFINED)
+    }
+}

@@ -1,0 +1,59 @@
+namespace durable_http
+
+/// Serves the routes until the program has to stop, or until the scope
+/// that calls it is cancelled. Requests that have begun are answered first.
+///
+/// ```blood
+/// provide { durable_sqlite.File("app.db", .{}), durable.Client, durable_http.Trigger.Admit, RequireOwner } {
+///     durable_http.serve(.{ base_path: "/durable" }, http.ServerConfig { port: 8080 })?
+/// }
+/// ```
+///
+/// Only programs on the same computer can connect, unless the `addr` of the config
+/// says otherwise. `http.ANY_ADDR` accepts connections from everywhere.
+///
+/// All requests share one thread, so a policy that calls another service delays
+/// every other request.
+pub fn serve(options: RouteOptions, move config: http.ServerConfig) needs { Server } fails { durable.Infrastructure } {
+    serve_with_port(options, move config) { _ => {} }?
+}
+
+/// Like `serve`, and calls `ready` with the port once the server accepts connections.
+/// A test can then use the port 0, for which the system chooses a free port.
+pub fn serve_with_port(options: RouteOptions, move config: http.ServerConfig, ready: u16 -> ()) needs { Server } fails { durable.Infrastructure } {
+    let address = "${std.sys.Ipv4Addr.from_bits(config.addr)}"
+    let port = config.port
+    if durable.Executions.generation().is_some() {
+        config.tick_ms = .Some(std.num.min(5, config.tick_ms ?? 5))
+    }
+    try {
+        provide { Routes(options.clone()), http.SseHub.None, http.PipeLane.None } {
+            let (server, handle) = http.BoundServer.bind(server_config(options, move config)) catch {
+                std.sys.IoError { kind, .. } => fail durable.Infrastructure {
+                    message: "the HTTP server can't listen on $address:$port: ${kind.message()}",
+                },
+            }
+            defer handle.release()
+            std.Log.info("Listening on http://$address:${handle.port()}")
+            ready(handle.port())
+            server.run()?
+        }
+    } catch {
+        BadRouteOptions { message } | durable.Infrastructure { message } => fail durable.Infrastructure { message },
+        std.sys.IoError { kind, .. } => fail durable.Infrastructure { message: "the HTTP server failed: ${kind.message()}" },
+        // The layer `Routes` has checked the paths, so this doesn't happen.
+        _ => fail durable.Infrastructure { message: "the routes don't fit together" },
+    }
+}
+
+/// What `serve` needs from the program.
+pub bundle Server = {
+    durable.Executions,
+    Trigger,
+    Observation,
+    durable.Shutdown,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.Log,
+}

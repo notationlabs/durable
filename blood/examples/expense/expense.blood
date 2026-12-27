@@ -1,0 +1,29 @@
+namespace expense
+
+@derive(std.Json, durable.Sample)
+pub enum Decision {
+    Approved { by: str, in_full: bool }
+    Rejected
+}
+
+@derive(durable.Activity)
+pub service Manager {
+    fn decide(expense: str) -> Decision
+}
+
+@derive(durable.Activity)
+pub service Bank {
+    /// It isn't idempotent, so a crash can pay twice.
+    fn pay(expense: str)
+}
+
+@derive(durable.Workflow)
+pub fn claim(expense: str) -> bool needs { Manager, Bank, durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
+    match durable.Step.run("decide", { => Manager.decide(expense) })? {
+        .Approved { .. } => {
+            durable.Step.run_unit("pay") { Bank.pay(expense) }?
+            true
+        },
+        .Rejected => false,
+    }
+}

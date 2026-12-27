@@ -240,7 +240,7 @@ Invalid cancellation arguments fail locally with `ExecutionCancelRequestError` b
 
 ## Clearing a divergence
 
-`clearDivergence(executionId)` removes a parked execution's `divergence` and makes it due now. It resolves with `{ status: "cleared" }`, `{ status: "not-diverged" }`, or `undefined` for an unknown ID. See [Replay Stability](./replay-stability.md#clearing-a-divergence).
+`clearDivergence(executionId)` removes a parked execution's `divergence` and makes it due now. It resolves with `{ status: "cleared" }`, `{ status: "not-diverged" }`, or `undefined` for an unknown ID. See [Replay Stability](./replay-stability.md#divergence-clearing-a-divergence).
 
 ## Writing SDK-agnostic helpers
 

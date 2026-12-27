@@ -1,0 +1,101 @@
+namespace remote_probe
+
+// Run with npm test remote in probes/cloudflare. The probe connects to
+// the real TypeScript RuntimeObject in a local workerd process.
+
+priv fn exercise() needs { durable_remote.Connection, durable.Executions, durable.Leases, durable.Clock, durable.Heap, durable.StoreSteps, durable.Stores, std.sys.Stdio } fails { durable.Infrastructure, durable.TriggerError, durable.ExecutionPruned, durable.LeaseLost, durable.ListRequestError } {
+    durable_remote.Connection.ping()?
+    let request = durable.Trigger { workflow_id: "ship", params: "{\"sku\":\"a\"}" }.once("order").with_context("user", "ada")
+    assert !durable.Executions.trigger(request)?.existing
+    assert durable.Executions.trigger(request)?.existing
+    let orders = durable.Executions.list(.{ workflow_id: .Some("ship") })?
+    assert orders.executions.len() == 1
+    let batch = durable.Leases.claim_due(.{ limit: 2, lease_ms: 5_000, filter: .{ execution_ids: .Some(["order"]) } })?
+    assert batch.deliveries.len() == 1
+    let d = batch.deliveries[0]
+    assert d.params == request.params && d.context == request.context
+    let renewed = durable.Leases.renew(d.lease, 30_000)?
+    assert renewed.expires_at > durable.Clock.now()
+    let record = durable.StepRecord { key: "pack", kind: .Some("run"), attempt: 0, done: true, response: "{\"result\":3,\"type\":\"step-result\"}" }
+    assert durable.Heap.write_step(renewed, record, 2)? == record
+    let history = durable.Heap.read_steps("order", .Some(renewed.clone()))?
+    assert history.steps == [record] && history.workflow_version == .Some(2)
+    durable.Leases.acknowledge(renewed, .Completed("3"))?
+    let stale = try { let _ = durable.Heap.read_steps("order", .Some(renewed.clone()))?; false } catch {
+        durable.LeaseLost {} => true,
+        _ => ?,
+    }
+    assert stale
+    let key = durable.StoreKey { name: "test", id: "stale" }
+    let refused = try {
+        let _ = durable.StoreSteps.create(renewed, key, durable.StoredState { state: "{}", instance: "i", version: 0 })?
+        false
+    } catch { durable.LeaseLost {} => true, _ => ? }
+    assert refused && durable.Stores.read(key)?.is_none()
+    let order = durable.Executions.poll("order")? ?? fail durable.Infrastructure { message: "missing order" }
+    assert order.outcome == .Some(durable.RunOutcome.Completed("3"))
+    let lost = try { durable.Leases.release(renewed)?; false } catch {
+        durable.LeaseLost {} => true,
+        _ => ?,
+    }
+    assert lost
+    std.sys.Stdio.eprintln("ok remote trigger, context, list, claim, renew, step, replay, outcome and stale lease")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, log.Stderr(.{}), http.LiteralLookup } {
+        let args = std.os.args()
+        let config = durable_remote.Options {
+            url: args[0].clone(), token: args[1].clone(),
+            dial: .{ allow_insecure: true, allow_private_ips: true },
+            heartbeat_ms: 1_000, reconnect_ms: 3_000,
+        }
+        try {
+            let refused = try {
+                provide { durable_remote.Connect(.{ token: "wrong", ..config.clone() }) } { durable_remote.Connection.ping()? }
+                false
+            } catch { durable.Infrastructure { .. } => true }
+            assert refused
+            let old = try {
+                provide { durable_remote.Connect(.{ url: "${config.url}/old", ..config.clone() }) } { false }
+            } catch { durable.Infrastructure { message } => message.contains("Upgrade the state Worker") }
+            assert old
+            std.sys.Stdio.eprintln("ok refused a runtime without delivery lease checks")
+            provide {
+                durable_remote.Connect(config.clone()), durable_remote.Client,
+                durable.Step.Live, durable_remote.Steps(30_000),
+                durable.Router.Empty, label.Route, fulfil.Route, handoff.Route,
+            } {
+                exercise()?
+                run_workflows()?
+                let observed = durable.Leases.wake_count()
+                provide { durable_remote.Connect(config), durable_remote.Runtime } {
+                    let _ = durable.Executions.trigger(label.trigger("wake").once("wake"))?
+                }
+                let start = std.sys.Clock.now()
+                while observed == durable.Leases.wake_count() {
+                    assert std.sys.Clock.now() - start < 2_000_000_000
+                    std.sys.Clock.sleep(std.time.millis(5))
+                }
+                assert durable.dispatch_due(.{})? == 1
+                std.sys.Stdio.eprintln("ok pushed wake from another connection")
+                assert durable_remote.Connection.closed().is_none()
+                let ack = durable.Executions.trigger(coordinated.pack.trigger("m").once("monitored"))?
+                provide { durable.Shutdown.Never } {
+                    race {
+                        coordinated.run()?,
+                        {
+                            let got = durable.wait(ack.execution_id, .Some(6_000), 100)? ?? fail durable.Infrastructure { message: "execution missing" }
+                            assert got.outcome == .Some(durable.RunOutcome.Completed(durable.encode_value("parcel-m")))
+                        },
+                    }
+                }
+                std.sys.Stdio.eprintln("ok shared remote connection with dispatcher and renewal tasks")
+            }
+            0
+        } catch {
+            durable.Infrastructure { message } => { std.sys.Stdio.eprintln(message); 1 },
+            _ => { std.sys.Stdio.eprintln("unexpected runtime rejection"); 1 },
+        }
+    }
+}

@@ -5,12 +5,14 @@ import {
   StoreValidationError,
   WorkflowValueError,
   type ExecutionClient,
+  type ExecutionLease,
   type JoinClient,
   type StoreClient,
   type StoreWaiter,
 } from "@durable/core";
 
 export type RuntimeClients = {
+  lease: ExecutionLease;
   stores: StoreClient;
   executions: ExecutionClient;
   joins: JoinClient;

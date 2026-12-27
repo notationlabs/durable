@@ -1,0 +1,71 @@
+namespace cloudflare_probe
+
+priv layer JsWorld: interop.World needs { durable_cloudflare.Js } {
+    fn call(name: str) -> u64 { durable_cloudflare.Js.call<str, u64>("call", name) ?? 0 }
+    fn change() -> str { durable_cloudflare.Js.call<bool, str>("change", true) ?? "" }
+}
+
+@export("durable_deliver")
+pub fn deliver() {
+    provide {
+        durable_cloudflare.Worker,
+        JsWorld,
+        interop.order.Route,
+        interop.fails_late.Route,
+        interop.exhausts.Route,
+        interop.cancels.Route,
+        interop.diverges.Route,
+        interop.checks.Route,
+        interop.rejects.Route,
+        interop.settles.Route,
+        interop.races.Route,
+        interop.all_fail.Route,
+        interop.deploys.Route,
+        interop.dag_fails.Route,
+        interop.cancels_branches.Route,
+        interop.cancels_dag.Route,
+        interop.changes_branches.Route,
+        interop.patches_branch.Route,
+        interop.repeats_key.Route,
+        interop.fractions.Route,
+        interop.invalid_step.Route,
+        interop.invalid_result.Route,
+        interop.cancels_itself.Route,
+        interop.state.tour.Route,
+        interop.state.unrecordable.Route,
+        interop.state.approval.Route,
+        interop.state.timed.Route,
+        interop.state.takes.Route,
+        interop.state.cancelled.Route,
+        interop.state.pay.Route,
+        interop.state.work.Route,
+        interop.state.quiet.Route,
+        interop.state.parent.Route,
+        interop.state.middle.Route,
+        interop.state.top.Route,
+        interop.state.family.Route,
+        interop.state.joins.Route,
+        interop.state.cleans.Route,
+        interop.state.first_of.Route,
+        interop.state.last_waits.Route,
+        interop.state.together.Route,
+        interop.state.fails_beside.Route,
+        interop.state.nested.Route,
+        interop.state.news.Route,
+        interop.state.pairs.Route,
+        interop.state.shares_state.Route,
+        interop.shares.Route,
+        interop.shares_branches.Route,
+        logs.Route,
+        naps.Route,
+        fans.Route,
+        traps.Route,
+        fetches.Route,
+        throws.Route,
+        asks.Route,
+        waits.Route,
+        opens.Route,
+    } {
+        durable_cloudflare.serve()
+    }
+}

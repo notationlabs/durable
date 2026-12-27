@@ -1,0 +1,89 @@
+namespace stability
+
+// The workflows of docs/core/replay-stability.md. Each is the code of
+// `place-order` after another deploy.
+
+@derive(durable.Activity)
+pub service Warehouse {
+    @durable.Activity(idempotent)
+    fn reserve(order: str)
+}
+
+@derive(durable.Activity)
+pub service Payments {
+    @durable.Activity(idempotent)
+    fn charge(order: str)
+
+    @durable.Activity(idempotent)
+    fn charge_with_tax(order: str)
+}
+
+@derive(durable.Activity)
+pub service Mail {
+    @durable.Activity(idempotent)
+    fn receipt(order: str)
+}
+
+const DAY: u64 = 24 * 60 * 60_000
+
+@derive(durable.Workflow)
+pub fn place_order(
+    @durable.Workflow(version: 2) order: str,
+) -> str needs { Warehouse, Payments, durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.run_unit("reserve-stock") { Warehouse.reserve(order) }?
+    durable.Step.run_unit("charge") { Payments.charge(order) }?
+    durable.Step.delay("courier", 2 * DAY)?
+    "shipped"
+}
+
+/// Charges tax, and breaks the orders in progress.
+@derive(durable.Workflow)
+pub fn charges_tax(
+    order: str,
+) -> str needs { Warehouse, Payments, durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.run_unit("reserve-stock") { Warehouse.reserve(order) }?
+    durable.Step.run_unit("charge-v3") { Payments.charge_with_tax(order) }?
+    durable.Step.delay("courier", 2 * DAY)?
+    "shipped"
+}
+
+/// Charges tax on new orders only.
+@derive(durable.Workflow)
+pub fn charges_tax_from_version_3(
+    @durable.Workflow(version: 3) order: str,
+) -> str needs { Warehouse, Payments, durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.run_unit("reserve-stock") { Warehouse.reserve(order) }?
+    if durable.Step.event().workflow_version < 3 {
+        durable.Step.run_unit("charge") { Payments.charge(order) }?
+    } else {
+        durable.Step.run_unit("charge-v3") { Payments.charge_with_tax(order) }?
+    }
+    durable.Step.delay("courier", 2 * DAY)?
+    "shipped"
+}
+
+/// Sends a receipt, and breaks the orders in progress.
+@derive(durable.Workflow)
+pub fn sends_receipt(
+    order: str,
+) -> str needs { Warehouse, Payments, Mail, durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.run_unit("reserve-stock") { Warehouse.reserve(order) }?
+    durable.Step.run_unit("charge") { Payments.charge(order) }?
+    durable.Step.run_unit("receipt") { Mail.receipt(order) }?
+    durable.Step.delay("courier", 2 * DAY)?
+    "shipped"
+}
+
+/// Sends a receipt for an order that hasn't come to the courier yet.
+@derive(durable.Workflow)
+pub fn sends_receipt_with_patch(
+    order: str,
+) -> str needs { Warehouse, Payments, Mail, durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.run_unit("reserve-stock") { Warehouse.reserve(order) }?
+    durable.Step.run_unit("charge") { Payments.charge(order) }?
+    if durable.Step.patched("send-receipt")? {
+        durable.Step.run_unit("receipt") { Mail.receipt(order) }?
+    }
+    durable.Step.delay("courier", 2 * DAY)?
+    "shipped"
+}

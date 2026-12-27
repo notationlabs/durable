@@ -27,7 +27,7 @@ type HeapRecord = {
 
 ## Reading history
 
-`readHistory({ executionId })` is read-only and unfenced. A delivery reads it once at the start, before replay. Return each recorded `stepKey` once, in any order. Include `workflowVersion` only when the execution has one recorded.
+A delivery calls `readHistory({ executionId, lease })` once before replay. Check the supplied lease with the history read or immediately after reading the keys. A stale worker could otherwise take a pruned history for a new execution. Calls outside a delivery can omit the lease to inspect storage. Return each recorded `stepKey` once, in any order. Include `workflowVersion` only when the execution has one recorded.
 
 ## Reading the latest attempt
 

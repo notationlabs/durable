@@ -1,0 +1,166 @@
+namespace durable
+
+// Stores in the checker. They are in the `World` of a path, so that each path has
+// its own.
+
+/// What can happen to the stores of a workflow while it runs. It is for the checker,
+/// and an app writes a layer for it that calls the code it has outside the workflow:
+///
+/// ```blood
+/// layer Office: durable.Outside needs { durable.Stores } {
+///     fn events() -> Vec<str> { ["the manager approves"] }
+///     fn happen(_event: str) fails { durable.Infrastructure } { approve("7")? }
+/// }
+/// ```
+///
+/// The checker tries each event at each point where the workflow could notice the
+/// difference: before each operation on a store, during each wait, when its deadline
+/// has passed, and never. An event happens at most once, so list it twice if it can
+/// happen twice.
+///
+/// An event is tried as a whole. The checker doesn't try what the workflow does
+/// between two operations of the same event.
+pub shareable service Outside {
+    fn events() -> Vec<str>
+    fn happen(event: str) fails { Infrastructure }
+}
+
+/// Nothing changes the stores except the workflow.
+pub layer Outside.Quiet: Outside {
+    fn events() -> Vec<str> { [] }
+    fn happen(_event: str) {}
+}
+
+@derive(Eq, std.Json)
+pub struct KeptStore {
+    pub key: StoreKey
+    pub stored: StoredState
+}
+
+priv fn World.find_store(w: World, key: StoreKey) -> Option<u64> {
+    for i in 0..w.stores.len() {
+        if w.stores[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn read_checked(key: StoreKey) -> Option<StoredState> needs { Worlds } {
+    let w = Worlds.world()
+    let at = w.find_store(key) ?? return .None
+    .Some(w.stores[at].stored.clone())
+}
+
+priv fn instance_checked() -> str needs { Worlds } {
+    let w = Worlds.world()
+    w.made += 1
+    Worlds.set_world(w)
+    "instance-${w.made}"
+}
+
+priv fn create_checked(key: StoreKey, first: StoredState) -> StoredState needs { Worlds } {
+    if read_checked(key) is .Some(found) {
+        return found.clone()
+    }
+    let w = Worlds.world()
+    let stored = StoredState { is_missing: false, ..first.clone() }
+    w.stores.push(KeptStore { key: key.clone(), stored: stored.clone() })
+    Worlds.set_world(w)
+    stored
+}
+
+priv fn write_checked(key: StoreKey, seen: StoredState, change: StoreChange) -> bool needs { Worlds } {
+    if seen.is_missing && !create_checked(key, seen).is_same(seen) {
+        return false
+    }
+    let w = Worlds.world()
+    let at = w.find_store(key) ?? return false
+    if !w.stores[at].stored.is_same(seen) {
+        return false
+    }
+    match change {
+        .Keep | .Watch => (),
+        .Replace(state) => {
+            w.stores[at].stored.state = state.clone()
+            w.stores[at].stored.version += 1
+        },
+        .Delete => { let _ = w.stores.remove(at) ?? return false },
+    }
+    Worlds.set_world(w)
+    true
+}
+
+pub layer Stores.Checked: Stores needs { Worlds } {
+    fn read(key: StoreKey) -> Option<StoredState> { read_checked(key) }
+    fn new_instance() -> str { instance_checked() }
+    fn create(key: StoreKey, first: StoredState) -> StoredState { create_checked(key, first) }
+    fn write(key: StoreKey, seen: StoredState, change: StoreChange) -> bool { write_checked(key, seen, change) }
+
+    fn ids(name: str) -> Vec<str> {
+        let ids = [s.key.id.clone() for s in Worlds.world().stores if s.key.name == name]
+        ids.sort()
+        ids
+    }
+
+    fn remove(key: StoreKey) {
+        let w = Worlds.world()
+        w.stores = w.stores.filter { s => s.key != key }
+        Worlds.set_world(w)
+    }
+}
+
+pub layer StoreSteps.Checked: StoreSteps needs { Worlds, Outside, Explorer, Heap } {
+    fn read(key: StoreKey) -> Option<StoredState> fails { Infrastructure } {
+        while let_happen()? {}
+        read_checked(key)
+    }
+    fn new_instance() -> str { instance_checked() }
+    fn create(_lease: Lease, key: StoreKey, first: StoredState) -> StoredState { create_checked(key, first) }
+    fn receipt(_key: StoreKey, _execution_id: str, _step_key: str) -> Option<str> { .None }
+
+    fn write(step: StepWrite, _workflow_id: str, key: StoreKey, seen: StoredState, change: StoreChange, _receipt: Option<str>) -> bool fails { LeaseLost, Infrastructure } {
+        if !write_checked(key, seen, change) {
+            return false
+        }
+        if change is .Watch {
+            let w = Worlds.world()
+            w.wait(step.record.key, .Store { key: key.clone(), state: seen.state.clone(), instance: seen.instance.clone() })
+            Worlds.set_world(w)
+        }
+        let _ = Heap.write_step(step.lease, step.record, step.workflow_version)?
+        true
+    }
+}
+
+/// Asks the checker which event happens next, and makes it happen. Answers `false` if
+/// it is none.
+priv fn let_happen() -> bool needs { Worlds, Outside, Explorer } fails { Infrastructure } {
+    let events = Outside.events()
+    let happened = Worlds.world().happened
+    let left = [i for i in 0..events.len() if !happened.contains(i)]
+    // The delivery stands for the wake by an event, so one of them has to happen.
+    let is_woken = Worlds.take_wake()
+    if left.is_empty() && !is_woken {
+        return false
+    }
+    let choices: Vec<Option<u64>> = if is_woken { [] } else { [.None] }
+    for i in left { choices.push(.Some(i)) }
+    let outcomes = [Outcome { name: if choice is .Some(i) { events[i].clone() } else { "" } } for choice in choices]
+    let chosen = Explorer.choose(Question { call: "events", idempotent: false, outcomes, looks: true })
+    let event = (choices.get_cloned(chosen) ?? return false) ?? return false
+    let w = Worlds.world()
+    w.happened.push(event)
+    Worlds.set_world(w)
+    Outside.happen(events[event])?
+    true
+}
+
+/// What the checker needs for a workflow with stores, next to `Checker` and a layer
+/// for `Outside`.
+pub bundle CheckedStores = { Stores.Checked, StoreSteps.Checked }
+
+/// The state of a store at this point, or `.None` if there is no such store. It is
+/// for the rules of a check.
+pub fn Path.store<T: Store + std.Json>(p: Path, id: str) -> Option<T> {
+    let at = p.world.find_store(store_key<T>(id)) ?? return .None
+    try decode_value<T>(p.world.stores[at].stored.state)
+}

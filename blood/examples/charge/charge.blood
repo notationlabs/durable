@@ -1,0 +1,52 @@
+namespace charge
+
+// The Blood version of `chargeOrder` in docs/core/external-effects.md.
+
+@derive(Eq, durable.Failure, durable.Sample)
+pub struct Declined {
+    pub reason: str
+}
+
+/// A payment provider that takes an idempotency key, and can find a payment by it.
+@derive(durable.Activity)
+pub service Payments {
+    @durable.Activity(idempotent)
+    fn charge(effect_id: str, order: str, pence: u64) -> durable.Performed<str, Declined>
+
+    /// The provider lists a payment as soon as it accepts it.
+    @durable.Activity(strict)
+    fn find_charge(effect_id: str) -> durable.Found<str, Declined>
+}
+
+@derive(Eq, std.Json)
+pub enum Receipt {
+    Paid(str)
+    Declined
+    /// The customer may have been charged, so a person has to look.
+    NeedsReview
+}
+
+@derive(std.Json)
+priv struct Charge {
+    amount: u64
+}
+
+@derive(durable.Workflow)
+pub fn charge_order(
+    order: str,
+    pence: u64,
+) -> Receipt needs { durable.Step, durable.EffectSteps, Payments } fails { durable.EffectError, durable.WorkflowCancelled, durable.Stopped } {
+    let request = durable.EffectRequest {
+        effect_id: "acme:charge:order-$order",
+        operation: "charge-v1",
+        input: Charge { amount: pence },
+        retry_in_ms: 60_000,
+        max_attempts: .Some(5),
+    }
+    let charge = durable.Step.try_effect("charge", request, Declined.raise, { id => Payments.find_charge(id) }, { id => Payments.charge(id, order, pence) }) catch {
+        Declined { .. } => return .Declined,
+        durable.EffectError { code, .. } if code is .OutcomeUnknown => return .NeedsReview,
+        _ => ?,
+    }
+    .Paid(charge)
+}

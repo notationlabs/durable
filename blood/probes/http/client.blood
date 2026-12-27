@@ -1,0 +1,164 @@
+namespace http_probe.client
+
+// Calls the TypeScript server that `interop.ts` starts, and prints a line for
+// each check.
+
+@derive(std.Json, Eq)
+struct Receipt {
+    total: u64
+    note: Option<str> = .None
+}
+
+@derive(durable.Failure, Eq)
+struct CardDeclinedError {
+    message: str
+    code: str
+    pence: u64
+}
+
+/// The result of `special`, which has a value of each kind that JSON doesn't have.
+@derive(std.Json, Eq)
+struct Special {
+    at: durable.Date
+    big: durable.BigInt
+    gone: durable.Optional<u64>
+    map: durable.Entries<str, u64>
+    set: durable.Values<u64>
+}
+
+pub fn main() needs { std.sys.Env } {
+    let url = std.os.args().get_cloned(0) ?? ""
+    let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(config) } {
+        let client = durable_http.Client.new(url)
+        check_all(client) catch {
+            durable.TriggerError { message, .. } => say(false, "rejected: $message"),
+            durable_http.RequestError { status: .Some(status), message, .. } => say(false, "HTTP $status: $message"),
+            durable_http.RequestError { message, .. } => say(false, "no answer: $message"),
+            durable.ListRequestError { message } => say(false, "bad list: $message"),
+            durable.NoResult.Failed(failure) => say(false, "failed: $failure"),
+            durable.NoResult.Cancelled { .. } => say(false, "cancelled"),
+            durable.NoResult.Unfinished => say(false, "unfinished"),
+            durable.ExecutionPruned { .. } => say(false, "pruned"),
+            durable_http.UnknownExecution {} => say(false, "unknown"),
+        }
+    }
+}
+
+fn say(ok: bool, what: str) needs { std.sys.Stdio } {
+    let mark = if ok { "ok" } else { "FAIL" }
+    std.sys.Stdio.write_out("$mark $what\n") catch { std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("can't write to $path") }
+}
+
+fn start(
+    client: durable_http.Client,
+    workflow: str,
+    params: Option<str>,
+) -> str needs { http.Client } fails {
+    durable.TriggerError,
+    durable_http.RequestError,
+} {
+    client.trigger(.{ workflow_id: workflow.clone(), params: params.clone() ?? durable.UNDEFINED })?.execution_id
+}
+
+fn check_all(client: durable_http.Client) needs { http.Client, std.sys.Clock, std.sys.Stdio } fails {
+    durable.TriggerError,
+    durable_http.RequestError,
+    durable.ListRequestError,
+    durable.NoResult,
+    durable.ExecutionPruned,
+    durable_http.UnknownExecution,
+} {
+    let receipt = Receipt { total: 7, note: .Some("caf\u{e9}") }
+    let echo = start(client, "echo", .Some(durable.encode_value(receipt)))?
+    say(client.wait_for_result<Receipt>(echo)? == receipt, "a result has the shape of the params")
+
+    let large = Receipt { total: 18_446_744_073_709_551_615 }
+    let exact = start(client, "echo", .Some(durable.encode_value(large)))?
+    say(client.wait_for_result<Receipt>(exact)?.total == large.total, "a u64 beyond 2^53 is exact")
+
+    say(client.wait_for_result<durable.Optional<u64>>(start(client, "echo", .None)?)? is .Undefined, "a trigger without params has an undefined result")
+
+    let sent = Special {
+        at: durable.Date { ms: 1_793_275_200_123 },
+        big: durable.BigInt.parse("1234567890123456789012345678901234567890") ?? fail durable_http.RequestError { status: .None, code: .None, message: "invalid test bigint" },
+        gone: .Undefined,
+        map: durable.Entries { entries: [("a", 1)] },
+        set: durable.Values { values: [3, 1] },
+    }
+    let special = start(client, "special", .None)?
+    let made = client.wait_for_result<Special>(special)?
+    say(made.at == sent.at && made.gone is .Undefined && made.map == sent.map && made.set == sent.set, "dates, maps and sets of TypeScript have their types")
+    say(made.big == durable.BigInt.from_i64(9_007_199_254_740_993), "a bigint of TypeScript is exact")
+    let echoed = start(client, "echo", .Some(durable.encode_value(sent)))?
+    say(client.wait_for_result<Special>(echoed)? == sent, "TypeScript gives back dates, bigints, maps and sets")
+
+    let with_context = durable.Trigger { workflow_id: "context", params: durable.UNDEFINED }.with_context("user", "ada").with_context("$$type", durable.Date { ms: 0 })
+    let context = client.wait_for_result<Vec<std.json.Value>>(client.trigger(with_context)?.execution_id)?
+    say(context.len() == 2, "the context reaches a TypeScript server")
+
+    let decline = start(client, "decline", .None)?
+    let failure: Option<durable.Thrown> = try { client.wait_for_result<Receipt>(decline)?; .None } catch {
+        durable.NoResult.Failed(error) => .Some(error.clone()),
+        _ => ?,
+    }
+    let want = CardDeclinedError { message: "card declined", code: "CARD_DECLINED", pence: 1200 }
+    say(failure is .Some(e) && durable.Failure.from_thrown<CardDeclinedError>(e) == .Some(want), "a TypeScript error is a Blood failure")
+    say(failure is .Some(e) && e.cause() is .Some(cause) && cause.message == "no money", "the cause of a TypeScript error is kept")
+
+    let gone = start(client, "prune", .None)?
+    let tombstone: Option<durable.Tombstone> = .None
+    // The execution ends before it is pruned.
+    for _ in 0..100 {
+        tombstone = try { client.wait(gone, .None)?; .None } catch {
+            durable.ExecutionPruned { tombstone } => .Some(tombstone.clone()),
+            _ => ?,
+        }
+        if tombstone.is_some() { break }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    say(tombstone is .Some(t) && t.workflow_id == "prune" && t.terminal_status == .Completed, "a pruned execution of TypeScript has a tombstone")
+    say(client.list_pruned(.{})?.executions.any({ t => t.execution_id == gone }), "the tombstones of TypeScript are listed")
+    let again: Option<durable.TriggerErrorCode> = try { client.trigger(.{ workflow_id: "prune", execution_id: .Some(gone.clone()), idempotent: true })?; .None } catch {
+        durable.TriggerError { code, .. } => .Some(code),
+        _ => ?,
+    }
+    say(again == .Some(durable.TriggerErrorCode.ExecutionPruned), "an idempotent trigger can't match a pruned execution")
+
+    let hold = start(client, "hold", .None)?
+    let waited = client.wait(hold, .Some(700))?
+    say(waited is .Some(e) && e.status == .Suspended && e.execution_id == hold, "a wait outlasts the server's maxWait")
+    let asked = client.cancel(hold, .{ reason: .Some("abandoned") })?
+    say(asked is .Some(e) && !e.status.is_terminal() && e.cancellation is .Some(_), "a cancel is requested")
+    let ended = client.cancel(hold, .{ force: true })?
+    say(
+        ended is .Some(e) && e.outcome == .Some(durable.RunOutcome.Cancelled { reason: .Some("abandoned"), source: .None }),
+        "a forced cancel ends the execution",
+    )
+    say(client.clear_divergence(hold)? == .Some(false), "there is no divergence to clear")
+
+    say(client.poll("unknown")? is .None, "an unknown ID is None")
+    let page = client.list(.{ limit: 2 })?
+    say(page.executions.len() == 2 && page.cursor is .Some(_), "a page has a cursor")
+    let rest = client.list(.{ cursor: page.cursor.clone(), status: .Some(.Completed) })?
+    say(rest.executions.len() == 6, "a cursor and a filter work together")
+    let refused = try { client.list(.{ limit: 0 })?; false } catch {
+        durable.ListRequestError { .. } => true,
+        _ => ?,
+    }
+    say(refused, "a bad list request is refused")
+
+    let order = durable.Trigger {
+        execution_id: .Some("order-42"),
+        workflow_id: "hold",
+        params: "{\"b\":1.50,\"a\":1e3}",
+        idempotent: true,
+    }
+    client.trigger(order)?
+    say(client.trigger(order)?.existing, "a repeat is existing")
+    let conflict: Option<durable.TriggerErrorCode> = try { client.trigger(durable.Trigger { idempotent: false, ..order })?; .None } catch {
+        durable.TriggerError { code, .. } => .Some(code),
+        _ => ?,
+    }
+    say(conflict == .Some(durable.TriggerErrorCode.ExecutionIdConflict), "a used ID is a conflict")
+}

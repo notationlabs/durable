@@ -1,0 +1,2 @@
+this `fail` raises a type the signature does not name
+handle this failure inside the callback (for example with `try { ... } catch { ... }`), or use a callback contract that permits forwarding

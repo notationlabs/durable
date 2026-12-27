@@ -1,0 +1,13 @@
+/// The SQLite database that Durable keeps its state in, over `bsqlite`.
+Package {
+    name: "durable_sqlite"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio]
+    test_caps: [.Env, .Fs, .Scheduler]
+    deps: [
+        Dep { name: "durable", caps: [.Clock, .Random, .Scheduler] }
+        Dep { name: "durable_db", caps: [.Clock] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

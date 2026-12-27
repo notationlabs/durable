@@ -1,0 +1,78 @@
+namespace durable
+
+// Makes a delivery of a workflow with branches. branch.blood says how the runs work together.
+
+/// Runs a workflow once. `durable.Workflow` writes a layer of it for each workflow, because a
+/// thread can't take a closure.
+pub shareable service Turns {
+    fn run(delivery: Delivery) -> Finished
+}
+
+/// For a workflow without branches, which `deliver` runs itself.
+pub fn no_turns(_delivery: Delivery) -> Finished { .Stopped }
+
+/// Runs the workflow again and again, and each call of a branch on a thread or in another copy
+/// of the program, until the delivery is over. Returns how the last run ended.
+pub fn drive(delivery: Delivery) -> Finished needs { Turns, Step, Branches, std.tasks.Tasks } {
+    if Branches.errand() is .Some(errand) {
+        Step.resume(errand.progress)
+        Step.begin_run(.Some(errand.number))
+        let _ = Turns.run(delivery)
+        while Step.is_rehearsing() {
+            Step.begin_run(.None)
+            let _ = Turns.run(delivery)
+        }
+        Step.end_call()
+        Branches.land(Step.landing(errand))
+        return .Stopped
+    }
+    let is_remote = Branches.is_remote()
+    let at_once = std.num.max(Branches.at_once(), 1)
+    Step.allow_chaining(!is_remote && at_once > 1 && Step.can_chain())
+    // A thread sends something when its call is recorded.
+    let inbox: std.sync.Channel<bool> = std.sync.Channel.unbounded()
+    let finished: Finished = .Stopped
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        let next: Move = .Runs
+        loop {
+            match next {
+                .Runs => {
+                    Step.begin_run(.None)
+                    finished = Turns.run(delivery)
+                },
+                .Calls(call) => {
+                    let number = call.number
+                    if is_remote {
+                        Branches.send(Errand { number, progress: Step.progress() })
+                    } else {
+                        let task = fork { make_call(number, delivery, inbox) }
+                        tasks.push_linear(move task)
+                    }
+                },
+                .Waits => {
+                    if is_remote {
+                        Step.landed(Branches.next_landing())
+                    } else {
+                        let _ = inbox.recv() ?? false
+                        // Drain every other completion that has already landed so one main run
+                        // processes the whole wave.
+                        while inbox.try_recv().is_ok() {}
+                    }
+                },
+                .Ends => break,
+            }
+            next = Step.next_move(at_once)
+        }
+        tasks.drain_with { move task => std.tasks.Task.join_ok(move task) }
+    }
+    std.sync.Channel.release(move inbox)
+    finished
+}
+
+priv fn make_call(number: u64, delivery: Delivery, inbox: std.sync.Channel<bool>) needs { Turns, Step } {
+    Step.begin_run(.Some(number))
+    let _ = Turns.run(delivery)
+    Step.end_call()
+    let _ = inbox.try_send(true)
+}

@@ -1,0 +1,1 @@
+no impl of `std.Json` for `refused.StockHold` (refused.reserve_stock)

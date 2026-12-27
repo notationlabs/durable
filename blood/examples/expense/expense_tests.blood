@@ -1,0 +1,28 @@
+namespace expense
+
+priv fn explore(crashes: u64, cancels: bool) -> durable.Report {
+    provide { durable.Checker, Manager.Checked, Bank.Checked } {
+        durable.explore(.{ crashes, cancels }, { => claim.run("7") }, { path, end =>
+            if Bank.pay_count(path) > 1 {
+                .Some("paid twice")
+            } else if end is .Done(false) && Bank.pay_count(path) > 0 {
+                .Some("paid a rejected claim")
+            } else {
+                .None
+            }
+        })
+    }
+}
+
+test "the checker tries every decision" {
+    // The start, three decisions, and a payment after two of them.
+    assert explore(0, false) is .Proved(6)
+    // It can also be cancelled at the start, and after each of the five records.
+    assert explore(0, true) is .Proved(12)
+}
+
+test "a payment that isn't idempotent can be made twice" {
+    let text = explore(1, true).text()
+    assert text.starts_with("paid twice")
+    assert text.contains("Bank.pay \"7\" -> ok, then the worker dies")
+}

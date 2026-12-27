@@ -1,0 +1,85 @@
+namespace stores
+
+/// Somebody opens the conversation "busy" again while it is summarized.
+priv layer Assistant.Fake: Assistant needs { durable.Stores } {
+    fn summarize(messages: Vec<Message>) -> str {
+        if messages[0].text == "busy" {
+            open_again() catch { durable.Infrastructure { message } => return message }
+        }
+        "${messages.len()} messages"
+    }
+}
+
+priv fn open_again() needs { durable.Stores } fails { durable.Infrastructure } {
+    durable.Stores.store<Conversation>("busy").update { mut state => state.status = .Open }?
+}
+
+priv bundle Runtime = {
+    durable_sqlite.Memory,
+    durable.TestWorker,
+    Assistant.Fake,
+    append_message.Route,
+    read_conversation.Route,
+    record_entry.Route,
+    close_conversation.Route,
+    withdraw.Route,
+}
+
+priv fn run(trigger: durable.Trigger) -> durable.RunOutcome needs { durable.Executions, durable.Leases, durable.Router, std.tasks.Tasks, std.Log } fails { durable.TriggerError, durable.ExecutionPruned, durable.Infrastructure } {
+    let ack = durable.Executions.trigger(trigger)?
+    let _ = durable.dispatch_due(.{})?
+    let execution = durable.Executions.poll(ack.execution_id)? ?? fail durable.Infrastructure { message: "gone" }
+    execution.outcome.clone() ?? fail durable.Infrastructure { message: "not ended" }
+}
+
+test "executions share a conversation" {
+    provide { Runtime } {
+        assert append_message.result(run(append_message.trigger("7", "hello"))?)? == 1
+        assert append_message.result(run(append_message.trigger("7", "again"))?)? == 2
+        let read = read_conversation.result(run(read_conversation.trigger("7"))?)?
+        assert read.version == 2 && read.message is .Some(message) && message.text == "again"
+    }
+}
+
+test "an entry counts once" {
+    provide { Runtime } {
+        assert record_entry.result(run(record_entry.trigger("e1", "tea", 250))?)? == 250
+        assert record_entry.result(run(record_entry.trigger("e1", "tea", 250))?)? == 250
+        assert record_entry.result(run(record_entry.trigger("e2", "tea", -50))?)? == 200
+    }
+}
+
+test "a conversation is closed only if nobody has written since the snapshot" {
+    provide { Runtime } {
+        let _ = run(append_message.trigger("7", "hello"))?
+        assert close_conversation.result(run(close_conversation.trigger("7"))?)?
+        let closed = durable.Stores.store<Conversation>("7").get()?
+        assert closed.state.status == .Closed && closed.state.messages[1].text == "1 messages"
+
+        let _ = run(append_message.trigger("busy", "busy"))?
+        assert !close_conversation.result(run(close_conversation.trigger("busy"))?)?
+        assert durable.Stores.store<Conversation>("busy").get()?.state.status == .Open
+    }
+}
+
+test "an account that would be overdrawn stays as it was" {
+    provide { Runtime } {
+        durable.Stores.store<Account>("7").update { mut state => state.cents = 300 }?
+        assert withdraw.result(run(withdraw.trigger("7", 100))?)? == 200
+        let is_refused = try {
+            let _ = withdraw.result(run(withdraw.trigger("7", 500))?)?
+            false
+        } catch {
+            Overdrawn { message } => message == "Only 200 cents are left",
+            _ => ?,
+        }
+        assert is_refused && durable.Stores.store<Account>("7").get()?.state.cents == 200
+    }
+}
+
+test "the first state can depend on the ID" {
+    provide { Runtime } {
+        let found = durable.Stores.store<Profile>("7").get()?
+        assert found.state.name == "user 7" && found.version == 0
+    }
+}

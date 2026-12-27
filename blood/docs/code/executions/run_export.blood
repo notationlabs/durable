@@ -1,0 +1,8 @@
+namespace executions
+
+pub fn run_export(
+    account_id: str,
+    month: str,
+) -> str needs { durable.Executions, std.sys.Clock, std.tasks.Tasks } fails { QuotaExceeded, durable.NotCompleted } {
+    export_report.trigger_and_wait(account_id, month)?
+}

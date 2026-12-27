@@ -1,0 +1,826 @@
+namespace durable
+
+// The tables of the runtime, and the building blocks for a change to them. The tables are
+// those of packages/sqlite-runtime, so that both runtimes can use the same file.
+//
+// Each function here that takes a `sql.Tx` runs in the caller's transaction, so a
+// caller can change its own tables and the state of an execution in one commit. A wait
+// has to read what it waits for and register its waiter in one `tx_write`, so that a
+// change can't fall between them. See `Stored` for how a layer creates its tables.
+//
+// `bsqlite` uses an index for a `SELECT`, but it reads the whole table for an `UPDATE` or a
+// `DELETE`, unless the condition is a rowid or the primary key of a table `WITHOUT ROWID`.
+// So a change finds its rows with a `SELECT` first. `bsqlite` also doesn't use an index
+// that has a `WHERE`, so the claims have an index of their own here.
+
+/// The columns that TypeScript has added to `executions` since the first version, in the
+/// order in which it adds them.
+priv const ADDED_COLUMNS: str = """
+expired_delivery_count INTEGER NOT NULL DEFAULT 0
+parent_detached INTEGER NOT NULL DEFAULT 0
+cancellation_reason TEXT
+cancellation_source TEXT
+cancellation_forced INTEGER
+cancellation_requested_at INTEGER
+cancellation_delivered_at INTEGER
+begun_lease_token INTEGER
+lease_slot INTEGER
+lease_duration INTEGER
+workflow_version INTEGER
+divergence_code TEXT
+divergence_step_key TEXT
+divergence_message TEXT
+divergence_detected_at INTEGER
+pruned_at INTEGER
+prune_cleanup_pending INTEGER NOT NULL DEFAULT 0
+prune_execution_stores INTEGER NOT NULL DEFAULT 0
+"""
+
+/// The initial tables from the first version of the TypeScript runtime, kept so tests
+/// can verify that `prepare_tables` migrates an older database.
+priv const TABLES: str = """
+    CREATE TABLE IF NOT EXISTS executions (
+        execution_id TEXT PRIMARY KEY,
+        workflow_id TEXT NOT NULL,
+        params TEXT NOT NULL,
+        context TEXT NOT NULL,
+        status TEXT NOT NULL,
+        outcome TEXT,
+        admitted_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        due_at INTEGER,
+        claimed_due_at INTEGER,
+        lease_token INTEGER NOT NULL DEFAULT 0,
+        lease_expires_at INTEGER,
+        unacknowledged_delivery_count INTEGER NOT NULL DEFAULT 0,
+        redeliver_at INTEGER,
+        next_claim_at INTEGER,
+        parent_execution_id TEXT,
+        parent_step_key TEXT
+    );
+    CREATE TABLE IF NOT EXISTS step_responses (
+        execution_id TEXT NOT NULL,
+        step_key TEXT NOT NULL,
+        step_attempt INTEGER NOT NULL,
+        step_done BOOL NOT NULL,
+        step_response TEXT NOT NULL,
+        PRIMARY KEY (execution_id, step_key, step_attempt)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS start_requests (
+        caller_execution_id TEXT NOT NULL,
+        step_key TEXT NOT NULL,
+        workflow_id TEXT NOT NULL,
+        params TEXT,
+        execution_id TEXT NOT NULL,
+        PRIMARY KEY (caller_execution_id, step_key)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS join_waiters (
+        target_execution_id TEXT NOT NULL,
+        execution_id TEXT NOT NULL,
+        step_key TEXT NOT NULL,
+        PRIMARY KEY (target_execution_id, execution_id, step_key)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS idx_join_waiters_step ON join_waiters(execution_id, step_key);
+    CREATE TABLE IF NOT EXISTS effect_waiters (
+        effect_id TEXT NOT NULL,
+        execution_id TEXT NOT NULL,
+        step_key TEXT NOT NULL,
+        PRIMARY KEY (effect_id, execution_id, step_key)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS idx_effect_waiters_step ON effect_waiters(execution_id, step_key);
+    CREATE TABLE IF NOT EXISTS store_waiters (
+        workflow_id TEXT NOT NULL,
+        execution_id TEXT NOT NULL,
+        step_key TEXT NOT NULL,
+        store_name TEXT NOT NULL,
+        store_id TEXT NOT NULL,
+        since_version INTEGER NOT NULL,
+        read_paths TEXT NOT NULL,
+        PRIMARY KEY (store_name, store_id, execution_id, step_key)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS idx_store_waiters_step ON store_waiters(execution_id, step_key);
+    CREATE TABLE IF NOT EXISTS stores (
+        instance_id TEXT PRIMARY KEY,
+        store_name TEXT NOT NULL,
+        store_id TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        UNIQUE (store_name, store_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_stores_store_id ON stores(store_id);
+    CREATE TABLE IF NOT EXISTS store_applied_steps (
+        store_name TEXT NOT NULL,
+        store_id TEXT NOT NULL,
+        execution_id TEXT NOT NULL,
+        step_key TEXT NOT NULL,
+        result TEXT NOT NULL,
+        PRIMARY KEY (store_name, store_id, execution_id, step_key)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS idx_store_applied_steps_execution ON store_applied_steps(execution_id);
+    CREATE TABLE IF NOT EXISTS effects (
+        effect_id TEXT PRIMARY KEY,
+        operation TEXT NOT NULL,
+        input TEXT NOT NULL,
+        status TEXT NOT NULL,
+        result TEXT
+    );
+    CREATE TABLE IF NOT EXISTS effect_conflicts (
+        effect_id TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'settled',
+        result TEXT NOT NULL,
+        conflicting_status TEXT NOT NULL DEFAULT 'settled',
+        conflicting_result TEXT NOT NULL,
+        reported_at INTEGER NOT NULL,
+        PRIMARY KEY (effect_id, conflicting_result)
+    );
+    """
+
+/// All tables with every current column, so a new database needs no `ALTER TABLE`.
+priv const FULL_TABLES: str = """
+    CREATE TABLE IF NOT EXISTS executions (
+        execution_id TEXT PRIMARY KEY,
+        workflow_id TEXT NOT NULL,
+        params TEXT NOT NULL,
+        context TEXT NOT NULL,
+        status TEXT NOT NULL,
+        outcome TEXT,
+        admitted_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        due_at INTEGER,
+        claimed_due_at INTEGER,
+        lease_token INTEGER NOT NULL DEFAULT 0,
+        lease_expires_at INTEGER,
+        unacknowledged_delivery_count INTEGER NOT NULL DEFAULT 0,
+        redeliver_at INTEGER,
+        next_claim_at INTEGER,
+        parent_execution_id TEXT,
+        parent_step_key TEXT,
+        expired_delivery_count INTEGER NOT NULL DEFAULT 0,
+        parent_detached INTEGER NOT NULL DEFAULT 0,
+        cancellation_reason TEXT,
+        cancellation_source TEXT,
+        cancellation_forced INTEGER,
+        cancellation_requested_at INTEGER,
+        cancellation_delivered_at INTEGER,
+        begun_lease_token INTEGER,
+        lease_slot INTEGER,
+        lease_duration INTEGER,
+        workflow_version INTEGER,
+        divergence_code TEXT,
+        divergence_step_key TEXT,
+        divergence_message TEXT,
+        divergence_detected_at INTEGER,
+        pruned_at INTEGER,
+        prune_cleanup_pending INTEGER NOT NULL DEFAULT 0,
+        prune_execution_stores INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS step_responses (
+        execution_id TEXT NOT NULL,
+        step_key TEXT NOT NULL,
+        step_attempt INTEGER NOT NULL,
+        step_done BOOL NOT NULL,
+        step_response TEXT NOT NULL,
+        step_kind TEXT,
+        PRIMARY KEY (execution_id, step_key, step_attempt)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS start_requests (
+        caller_execution_id TEXT NOT NULL,
+        step_key TEXT NOT NULL,
+        workflow_id TEXT NOT NULL,
+        params TEXT,
+        execution_id TEXT NOT NULL,
+        detached INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (caller_execution_id, step_key)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS join_waiters (
+        target_execution_id TEXT NOT NULL,
+        execution_id TEXT NOT NULL,
+        step_key TEXT NOT NULL,
+        PRIMARY KEY (target_execution_id, execution_id, step_key)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS effect_waiters (
+        effect_id TEXT NOT NULL,
+        execution_id TEXT NOT NULL,
+        step_key TEXT NOT NULL,
+        PRIMARY KEY (effect_id, execution_id, step_key)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS store_waiters (
+        workflow_id TEXT NOT NULL,
+        execution_id TEXT NOT NULL,
+        step_key TEXT NOT NULL,
+        store_name TEXT NOT NULL,
+        store_id TEXT NOT NULL,
+        since_version INTEGER NOT NULL,
+        read_paths TEXT NOT NULL,
+        PRIMARY KEY (store_name, store_id, execution_id, step_key)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS stores (
+        instance_id TEXT PRIMARY KEY,
+        store_name TEXT NOT NULL,
+        store_id TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        UNIQUE (store_name, store_id)
+    );
+    CREATE TABLE IF NOT EXISTS store_applied_steps (
+        store_name TEXT NOT NULL,
+        store_id TEXT NOT NULL,
+        execution_id TEXT NOT NULL,
+        step_key TEXT NOT NULL,
+        result TEXT NOT NULL,
+        PRIMARY KEY (store_name, store_id, execution_id, step_key)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS effects (
+        effect_id TEXT PRIMARY KEY,
+        operation TEXT NOT NULL,
+        input TEXT NOT NULL,
+        status TEXT NOT NULL,
+        result TEXT
+    );
+    CREATE TABLE IF NOT EXISTS effect_conflicts (
+        effect_id TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'settled',
+        result TEXT NOT NULL,
+        conflicting_status TEXT NOT NULL DEFAULT 'settled',
+        conflicting_result TEXT NOT NULL,
+        reported_at INTEGER NOT NULL,
+        PRIMARY KEY (effect_id, conflicting_result)
+    );
+    """
+
+/// These come after the added columns. The last one is only for `bsqlite`.
+priv const INDEXES: str = """
+    CREATE INDEX IF NOT EXISTS idx_join_waiters_step ON join_waiters(execution_id, step_key);
+    CREATE INDEX IF NOT EXISTS idx_effect_waiters_step ON effect_waiters(execution_id, step_key);
+    CREATE INDEX IF NOT EXISTS idx_store_waiters_step ON store_waiters(execution_id, step_key);
+    CREATE INDEX IF NOT EXISTS idx_stores_store_id ON stores(store_id);
+    CREATE INDEX IF NOT EXISTS idx_store_applied_steps_execution ON store_applied_steps(execution_id);
+    CREATE INDEX IF NOT EXISTS idx_executions_next_claim_at ON executions(next_claim_at) WHERE next_claim_at IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_executions_workflow_id ON executions(workflow_id);
+    CREATE INDEX IF NOT EXISTS idx_executions_status ON executions(status);
+    CREATE INDEX IF NOT EXISTS idx_executions_parent ON executions(parent_execution_id) WHERE parent_execution_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_executions_diverged ON executions(divergence_code) WHERE divergence_code IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_executions_unpruned_terminal ON executions(updated_at) WHERE pruned_at IS NULL AND status IN ('completed', 'failed', 'cancelled');
+    CREATE INDEX IF NOT EXISTS idx_executions_prune_cleanup_pending ON executions(prune_cleanup_pending) WHERE prune_cleanup_pending = 1;
+    CREATE INDEX IF NOT EXISTS idx_blood_executions_claim ON executions(next_claim_at, execution_id);
+    """
+
+@derive(sql.Row)
+priv struct SchemaRow {
+    name: str
+}
+
+priv const EXPECTED_TABLES: [str; 10] = [
+    "executions", "step_responses", "start_requests", "join_waiters", "effect_waiters",
+    "store_waiters", "stores", "store_applied_steps", "effects", "effect_conflicts",
+]
+
+priv const EXPECTED_INDEXES: [str; 13] = [
+    "idx_join_waiters_step", "idx_effect_waiters_step", "idx_store_waiters_step",
+    "idx_stores_store_id", "idx_store_applied_steps_execution",
+    "idx_executions_next_claim_at", "idx_executions_workflow_id", "idx_executions_status",
+    "idx_executions_parent", "idx_executions_diverged", "idx_executions_unpruned_terminal",
+    "idx_executions_prune_cleanup_pending", "idx_blood_executions_claim",
+]
+
+/// Creates the tables that are missing, and the columns that a file from an earlier version
+/// of the TypeScript runtime doesn't have. Several processes can do this at once.
+pub fn prepare_tables() -> bool needs { durable_db.Connection } fails { Infrastructure } {
+    let rows = provide { durable_db.Over } {
+        try { sql"SELECT name FROM sqlite_schema WHERE type IN ('table', 'index')".query_as<SchemaRow>()? } catch { e => fail storage_failed(e) }
+    }
+    if rows.is_empty() {
+        return prepare_tables_from("$FULL_TABLES $INDEXES")?
+    }
+    let names: Set<str> = Set.new()
+    for row in rows { let _ = names.insert(std.text.ascii_lower_str(row.name)) }
+    for name in EXPECTED_TABLES {
+        if !names.contains(name) {
+            let _ = prepare_tables_from(FULL_TABLES)?
+            break
+        }
+    }
+    provide { durable_db.Over } {
+        try {
+            let current = sql.tx { tx => missing_columns(tx)?.is_empty() }?
+            if !current {
+                // Another process may already have migrated the file while we
+                // waited for the write lock.
+                sql.tx_write { tx =>
+                    for (table, column) in missing_columns(tx)? {
+                        let _ = tx.exec(sql"ALTER TABLE ${sql.unsafe_raw(table)} ADD COLUMN ${sql.unsafe_raw(column)}")?
+                    }
+                }?
+            }
+        } catch { e => fail storage_failed(e) }
+    }
+    for name in EXPECTED_INDEXES {
+        if !names.contains(name) { return prepare_tables_from(INDEXES)? }
+    }
+    true
+}
+
+priv fn missing_columns(tx: sql.Tx) -> Vec<(str, str)> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<(str, str)> = []
+    let executions = tx.query_as<SchemaRow>(sql"PRAGMA table_info(executions)")?
+    for line in ADDED_COLUMNS.trim().lines() {
+        let name = line.split(" ")[0].clone()
+        if !has_column(executions, name) { out.push(("executions", line.clone())) }
+    }
+    if !has_column(tx.query_as<SchemaRow>(sql"PRAGMA table_info(step_responses)")?, "step_kind") {
+        out.push(("step_responses", "step_kind TEXT"))
+    }
+    if !has_column(tx.query_as<SchemaRow>(sql"PRAGMA table_info(start_requests)")?, "detached") {
+        out.push(("start_requests", "detached INTEGER NOT NULL DEFAULT 0"))
+    }
+    let conflicts = tx.query_as<SchemaRow>(sql"PRAGMA table_info(effect_conflicts)")?
+    if !has_column(conflicts, "status") { out.push(("effect_conflicts", "status TEXT NOT NULL DEFAULT 'settled'")) }
+    if !has_column(conflicts, "conflicting_status") { out.push(("effect_conflicts", "conflicting_status TEXT NOT NULL DEFAULT 'settled'")) }
+    out
+}
+
+priv fn has_column(columns: Vec<SchemaRow>, name: str) -> bool {
+    columns.any { column => std.text.eq_ignore_ascii_case(column.name, name) }
+}
+
+/// Runs a script of `CREATE ... IF NOT EXISTS` statements. A layer calls it for
+/// its own tables in a `let` step.
+pub fn prepare_tables_from(script: str) -> bool needs { durable_db.Connection } fails { Infrastructure } {
+    try { durable_db.Connection.exec_script("BEGIN IMMEDIATE; $script COMMIT;")? } catch { e => fail storage_failed(e) }
+    true
+}
+
+pub fn storage_failed(e: sql.Error) -> Infrastructure {
+    Infrastructure { message: "the storage failed: $e" }
+}
+
+@derive(sql.Row)
+priv struct ExecutionRow {
+    execution_id: str
+    workflow_id: str
+    params: str
+    context: str
+    status: str
+    outcome: Option<str>
+    admitted_at: StoredMs
+    updated_at: StoredMs
+    due_at: Option<StoredMs>
+    claimed_due_at: Option<StoredMs>
+    lease_token: u64
+    lease_expires_at: Option<StoredMs>
+    unacknowledged_delivery_count: u64
+    expired_delivery_count: u64
+    redeliver_at: Option<StoredMs>
+    parent_execution_id: Option<str>
+    parent_step_key: Option<str>
+    parent_detached: bool
+    cancellation_reason: Option<str>
+    cancellation_source: Option<str>
+    cancellation_forced: Option<bool>
+    cancellation_requested_at: Option<StoredMs>
+    cancellation_delivered_at: Option<StoredMs>
+    workflow_version: Option<u64>
+    divergence_code: Option<str>
+    divergence_step_key: Option<str>
+    divergence_message: Option<str>
+    divergence_detected_at: Option<StoredMs>
+    pruned_at: Option<StoredMs>
+    /// The place in the order in which the executions were stored.
+    sequence: u64
+}
+
+priv fn row_columns() -> sql.Query {
+    sql"execution_id, workflow_id, params, context, status, outcome, admitted_at, updated_at, due_at, claimed_due_at, lease_token, lease_expires_at, unacknowledged_delivery_count, expired_delivery_count, redeliver_at, parent_execution_id, parent_step_key, parent_detached, cancellation_reason, cancellation_source, cancellation_forced, cancellation_requested_at, cancellation_delivered_at, workflow_version, divergence_code, divergence_step_key, divergence_message, divergence_detected_at, pruned_at, rowid AS sequence"
+}
+
+priv fn row_state(r: ExecutionRow) -> ExecutionState fails { sql.Error } {
+    let parent: Option<Parent> = .None
+    if r.parent_execution_id is .Some(id) && r.parent_step_key is .Some(key) {
+        parent = .Some(Parent { execution_id: id.clone(), step_key: key.clone(), detached: r.parent_detached })
+    }
+    let cancellation: Option<Cancellation> = .None
+    if r.cancellation_requested_at is .Some(at) {
+        cancellation = .Some(Cancellation {
+            reason: r.cancellation_reason.clone(),
+            source: r.cancellation_source.clone(),
+            forced: r.cancellation_forced ?? false,
+            requested_at: at.ms,
+            delivered_at: stored_ms(r.cancellation_delivered_at),
+        })
+    }
+    let divergence: Option<Divergence> = .None
+    if r.divergence_code is .Some(code) {
+        divergence = .Some(Divergence {
+            code: code.clone(),
+            step_key: r.divergence_step_key.clone(),
+            message: r.divergence_message.clone() ?? "",
+            detected_at: stored_ms(r.divergence_detected_at) ?? 0,
+        })
+    }
+    ExecutionState {
+        execution_id: r.execution_id.clone(),
+        workflow_id: r.workflow_id.clone(),
+        params: r.params.clone(),
+        context: r.context.clone(),
+        status: Status.parse(r.status) ?? fail sql.Error.Decode,
+        outcome: r.outcome.clone(),
+        admitted_at: r.admitted_at.ms,
+        updated_at: r.updated_at.ms,
+        due_at: stored_ms(r.due_at),
+        claimed_due_at: stored_ms(r.claimed_due_at),
+        lease_token: r.lease_token,
+        lease_expires_at: stored_ms(r.lease_expires_at),
+        unacknowledged: r.unacknowledged_delivery_count,
+        expired: r.expired_delivery_count,
+        redeliver_at: stored_ms(r.redeliver_at),
+        workflow_version: r.workflow_version,
+        divergence,
+        cancellation,
+        parent,
+        pruned_at: stored_ms(r.pruned_at),
+    }
+}
+
+pub fn load_execution(tx: sql.Tx, execution_id: str) -> Option<ExecutionState> needs { sql.Db } fails { sql.Error } {
+    let (_, state) = load_execution_with_rowid(tx, execution_id)? ?? return .None
+    .Some(state)
+}
+
+pub fn load_execution_with_rowid(tx: sql.Tx, execution_id: str) -> Option<(u64, ExecutionState)> needs { sql.Db } fails { sql.Error } {
+    let row = tx.query_opt<ExecutionRow>(sql"SELECT ${row_columns()} FROM executions WHERE execution_id = $execution_id")? ?? return .None
+    .Some((row.sequence, row_state(row)?))
+}
+
+/// Stores a new execution. Answers `false` if the ID is in use, and changes nothing.
+pub fn insert_execution(tx: sql.Tx, e: ExecutionState) -> bool needs { sql.Db } fails { sql.Error } {
+    let parent_id: Option<str> = .None
+    let parent_key: Option<str> = .None
+    let detached = false
+    if e.parent is .Some(p) {
+        parent_id = .Some(p.execution_id.clone())
+        parent_key = .Some(p.step_key.clone())
+        detached = p.detached
+    }
+    let x = extras_of(e)
+    let inserted = tx.exec(sql"INSERT INTO executions (execution_id, workflow_id, params, context, admitted_at, parent_execution_id, parent_step_key, parent_detached, status, outcome, updated_at, due_at, claimed_due_at, lease_token, lease_expires_at, unacknowledged_delivery_count, expired_delivery_count, redeliver_at, next_claim_at, workflow_version, cancellation_reason, cancellation_source, cancellation_forced, cancellation_requested_at, cancellation_delivered_at, divergence_code, divergence_step_key, divergence_message, divergence_detected_at) VALUES (${e.execution_id}, ${e.workflow_id}, ${e.params}, ${e.context}, ${e.admitted_at}, $parent_id, $parent_key, $detached, ${e.status.as_str()}, ${e.outcome}, ${e.updated_at}, ${e.due_at}, ${e.claimed_due_at}, ${e.lease_token}, ${e.lease_expires_at}, ${e.unacknowledged}, ${e.expired}, ${e.redeliver_at}, ${e.next_claim_at()}, ${e.workflow_version}, ${x.reason}, ${x.source}, ${x.forced}, ${x.requested_at}, ${x.delivered_at}, ${x.code}, ${x.step_key}, ${x.message}, ${x.detected_at}) ON CONFLICT (execution_id) DO NOTHING")?
+    inserted > 0
+}
+
+/// The columns of what an execution can have none of.
+priv struct Extras {
+    reason: Option<str> = .None
+    source: Option<str> = .None
+    forced: Option<bool> = .None
+    requested_at: Option<u64> = .None
+    delivered_at: Option<u64> = .None
+    code: Option<str> = .None
+    step_key: Option<str> = .None
+    message: Option<str> = .None
+    detected_at: Option<u64> = .None
+}
+
+priv fn extras_of(e: ExecutionState) -> Extras {
+    let out = Extras {}
+    if e.cancellation is .Some(c) {
+        out.reason = c.reason.clone()
+        out.source = c.source.clone()
+        out.forced = .Some(c.forced)
+        out.requested_at = .Some(c.requested_at)
+        out.delivered_at = c.delivered_at
+    }
+    if e.divergence is .Some(d) {
+        out.code = .Some(d.code.clone())
+        out.step_key = d.step_key.clone()
+        out.message = .Some(d.message.clone())
+        out.detected_at = .Some(d.detected_at)
+    }
+    out
+}
+
+// A trigger can ignore a write without a SQLite error. A required change
+// must roll back with the rest of the transaction if it didn't happen.
+priv fn write_one_row(tx: sql.Tx, query: sql.Query) needs { sql.Db } fails { sql.Error } {
+    if tx.exec(query)? != 1 { fail sql.Error.Internal }
+}
+
+/// Writes what can change of an execution, which has to exist.
+pub fn save_execution(tx: sql.Tx, e: ExecutionState) needs { sql.Db } fails { sql.Error } {
+    let rowid = tx.scalar<u64>(sql"SELECT rowid FROM executions WHERE execution_id = ${e.execution_id}")?
+    save_execution_at(tx, rowid, e)?
+}
+
+/// Writes what can change of an execution at its known `rowid`.
+pub fn save_execution_at(tx: sql.Tx, rowid: u64, e: ExecutionState) needs { sql.Db } fails { sql.Error } {
+    let x = extras_of(e)
+    write_one_row(tx, sql"UPDATE executions SET status = ${e.status.as_str()}, outcome = ${e.outcome}, updated_at = ${e.updated_at}, due_at = ${e.due_at}, claimed_due_at = ${e.claimed_due_at}, lease_token = ${e.lease_token}, lease_expires_at = ${e.lease_expires_at}, unacknowledged_delivery_count = ${e.unacknowledged}, expired_delivery_count = ${e.expired}, redeliver_at = ${e.redeliver_at}, next_claim_at = ${e.next_claim_at()}, workflow_version = ${e.workflow_version}, cancellation_reason = ${x.reason}, cancellation_source = ${x.source}, cancellation_forced = ${x.forced}, cancellation_requested_at = ${x.requested_at}, cancellation_delivered_at = ${x.delivered_at}, divergence_code = ${x.code}, divergence_step_key = ${x.step_key}, divergence_message = ${x.message}, divergence_detected_at = ${x.detected_at} WHERE rowid = $rowid")?
+}
+
+/// Writes an execution whose `cancellation` and `divergence` columns were not cleared.
+/// Skips `cancellation_*` and `divergence_*` (avoiding `idx_executions_divergence` writes)
+/// when both remain `.None`.
+pub fn save_outcome_at(tx: sql.Tx, rowid: u64, e: ExecutionState) needs { sql.Db } fails { sql.Error } {
+    if e.cancellation.is_none() && e.divergence.is_none() {
+        write_one_row(tx, sql"UPDATE executions SET status = ${e.status.as_str()}, outcome = ${e.outcome}, updated_at = ${e.updated_at}, due_at = ${e.due_at}, claimed_due_at = ${e.claimed_due_at}, lease_token = ${e.lease_token}, lease_expires_at = ${e.lease_expires_at}, unacknowledged_delivery_count = ${e.unacknowledged}, expired_delivery_count = ${e.expired}, redeliver_at = ${e.redeliver_at}, next_claim_at = ${e.next_claim_at()}, workflow_version = ${e.workflow_version} WHERE rowid = $rowid")?
+        return
+    }
+    save_execution_at(tx, rowid, e)?
+}
+
+/// A native claim has no dispatcher slot. Clear any previous slot and record
+/// the new duration in the same write as the token, as TypeScript does.
+pub fn save_claimed_at(tx: sql.Tx, rowid: u64, e: ExecutionState, duration: u64) needs { sql.Db } fails { sql.Error } {
+    write_one_row(tx, sql"UPDATE executions SET due_at = ${e.due_at}, claimed_due_at = ${e.claimed_due_at}, lease_token = ${e.lease_token}, lease_expires_at = ${e.lease_expires_at}, lease_slot = NULL, lease_duration = ${std.num.min(duration, LAST_MS)}, unacknowledged_delivery_count = ${e.unacknowledged}, expired_delivery_count = ${e.expired}, redeliver_at = ${e.redeliver_at}, next_claim_at = ${e.next_claim_at()} WHERE rowid = $rowid")?
+}
+
+/// Writes only the columns that `ExecutionState.renew` changes.
+pub fn save_renewed_at(tx: sql.Tx, rowid: u64, e: ExecutionState) needs { sql.Db } fails { sql.Error } {
+    write_one_row(tx, sql"UPDATE executions SET lease_expires_at = ${e.lease_expires_at}, next_claim_at = ${e.next_claim_at()} WHERE rowid = $rowid")?
+}
+
+@derive(Copy, sql.Row)
+pub struct LeaseStepRow {
+    pub row: u64
+    pub lease_token: u64
+    pub lease_expires_at: Option<StoredMs>
+    pub workflow_version: Option<u64>
+    pub unacknowledged_delivery_count: u64
+    pub expired_delivery_count: u64
+}
+
+/// Checks `lease` without decoding all 30 columns of `executions`.
+pub fn load_lease_step(tx: sql.Tx, lease: Lease) -> LeaseStepRow needs { sql.Db } fails { LeaseLost, sql.Error } {
+    let row = tx.query_opt<LeaseStepRow>(sql"SELECT rowid AS row, lease_token, lease_expires_at, workflow_version, unacknowledged_delivery_count, expired_delivery_count FROM executions WHERE execution_id = ${lease.execution_id}")? ?? fail LeaseLost {}
+    if row.lease_expires_at.is_none() || row.lease_token != lease.token {
+        fail LeaseLost {}
+    }
+    row
+}
+
+@derive(sql.Row)
+priv struct IdRow {
+    execution_id: str
+}
+
+@derive(sql.Row)
+priv struct StepRow {
+    step_key: str
+    step_kind: Option<str>
+    step_attempt: u64
+    step_done: bool
+    step_response: str
+}
+
+priv fn row_record(r: StepRow) -> StepRecord {
+    StepRecord {
+        key: r.step_key.clone(),
+        kind: r.step_kind.clone(),
+        attempt: r.step_attempt,
+        done: r.step_done,
+        response: r.step_response.clone(),
+    }
+}
+
+/// The execution, if `lease` is its current lease. Every write of a delivery
+/// checks this in the transaction of the write.
+pub fn load_held(tx: sql.Tx, lease: Lease) -> ExecutionState needs { sql.Db } fails { LeaseLost, sql.Error } {
+    let (_, e) = load_held_with_rowid(tx, lease)?
+    e
+}
+
+pub fn load_held_with_rowid(tx: sql.Tx, lease: Lease) -> (u64, ExecutionState) needs { sql.Db } fails { LeaseLost, sql.Error } {
+    if load_execution_with_rowid(tx, lease.execution_id)? is .Some((rowid, e)) && e.is_held_by(lease) {
+        return (rowid, e.clone())
+    }
+    fail LeaseLost {}
+}
+
+/// What is stored already for the same attempt at the same step.
+pub fn stored_attempt(tx: sql.Tx, execution_id: str, record: StepRecord) -> Option<StepRecord> needs { sql.Db } fails { sql.Error } {
+    let row = tx.query_opt<StepRow>(sql"SELECT step_key, step_kind, step_attempt, step_done, step_response FROM step_responses WHERE execution_id = $execution_id AND step_key = ${record.key} AND step_attempt = ${record.attempt}")? ?? return .None
+    .Some(row_record(row))
+}
+
+/// Stores an attempt at a step, and removes the waiters of a step that is done.
+/// Answers with the stored attempt, which is an earlier write if there was one.
+pub fn write_step(tx: sql.Tx, lease: Lease, record: StepRecord, workflow_version: u64) -> StepRecord needs { sql.Db } fails { LeaseLost, sql.Error } {
+    let held = load_lease_step(tx, lease)?
+    write_step_checked(tx, lease.execution_id, held, record, workflow_version)?
+}
+
+/// Stores an attempt after `held` has already proved the lease in this transaction.
+pub fn write_step_checked(tx: sql.Tx, id: str, held: LeaseStepRow, record: StepRecord, workflow_version: u64) -> StepRecord needs { sql.Db } fails { sql.Error } {
+    let inserted = tx.exec(sql"INSERT INTO step_responses (execution_id, step_key, step_attempt, step_done, step_response, step_kind) VALUES ($id, ${record.key}, ${record.attempt}, ${record.done}, ${record.response}, ${record.kind}) ON CONFLICT (execution_id, step_key, step_attempt) DO NOTHING")?
+    if inserted == 0 {
+        // A trigger can ignore an insert even when there was no conflict.
+        // Only an actual row can stand in for the attempted write.
+        return stored_attempt(tx, id, record)? ?? fail sql.Error.Internal
+    }
+    let set_version = held.workflow_version.is_none()
+    let reset_counts = record.done && (held.unacknowledged_delivery_count > 0 || held.expired_delivery_count > 0)
+    if set_version || reset_counts {
+        let ver = held.workflow_version ?? workflow_version
+        let unack = if record.done { 0u64 } else { held.unacknowledged_delivery_count }
+        let exp = if record.done { 0u64 } else { held.expired_delivery_count }
+        write_one_row(tx, sql"UPDATE executions SET workflow_version = $ver, unacknowledged_delivery_count = $unack, expired_delivery_count = $exp WHERE rowid = ${held.row}")?
+    }
+    if record.done {
+        remove_step_waiters(tx, id, record)?
+    }
+    record.clone()
+}
+
+/// Removes waiters that `record` could have registered. Steps at attempt 0 whose kind
+/// never registers a waiter skip the waiter tables altogether.
+priv fn remove_step_waiters(tx: sql.Tx, execution_id: str, record: StepRecord) needs { sql.Db } fails { sql.Error } {
+    if record.attempt == 0 {
+        if record.kind is .Some(kind) {
+            match kind {
+                "run" | "poll" | "delay" | "patched" | "result" | "start" | "store.get" | "store.select" | "store.update" | "store.updateFrom" | "store.deleteFrom" => return,
+                "effect" => {
+                    remove_effect_waiters(tx, execution_id, .Some(record.key.clone()))?
+                    return
+                },
+                "join" | "call" => {
+                    remove_join_waiters(tx, execution_id, .Some(record.key.clone()))?
+                    return
+                },
+                "store.when" | "store.take" => {
+                    remove_store_waiters(tx, execution_id, .Some(record.key.clone()))?
+                    return
+                },
+                _ => (),
+            }
+        }
+    }
+    remove_waiters(tx, execution_id, .Some(record.key.clone()))?
+}
+
+/// Like `write_step`, for a decision that ends the steps `held`. It removes what they wait for.
+pub fn write_decision(tx: sql.Tx, lease: Lease, record: StepRecord, workflow_version: u64, held: Vec<str>) -> StepRecord needs { sql.Db } fails { LeaseLost, sql.Error } {
+    let stored = write_step(tx, lease, record, workflow_version)?
+    if stored == record {
+        for key in held { remove_waiters(tx, lease.execution_id, .Some(key.clone()))? }
+    }
+    stored
+}
+
+@derive(sql.Row)
+priv struct WaiterRow {
+    step_key: str
+    target: str
+}
+
+@derive(sql.Row)
+priv struct StoreWaiterRow {
+    step_key: str
+    store_name: str
+    store_id: str
+}
+
+priv fn remove_join_waiters(tx: sql.Tx, execution_id: str, key: Option<str>) needs { sql.Db } fails { sql.Error } {
+    let rows = if key is .Some(k) {
+        tx.query_as<WaiterRow>(sql"SELECT step_key, target_execution_id AS target FROM join_waiters WHERE execution_id = $execution_id AND step_key = $k")?
+    } else {
+        tx.query_as<WaiterRow>(sql"SELECT step_key, target_execution_id AS target FROM join_waiters WHERE execution_id = $execution_id")?
+    }
+    for w in rows {
+        write_one_row(tx, sql"DELETE FROM join_waiters WHERE target_execution_id = ${w.target} AND execution_id = $execution_id AND step_key = ${w.step_key}")?
+    }
+}
+
+priv fn remove_effect_waiters(tx: sql.Tx, execution_id: str, key: Option<str>) needs { sql.Db } fails { sql.Error } {
+    let rows = if key is .Some(k) {
+        tx.query_as<WaiterRow>(sql"SELECT step_key, effect_id AS target FROM effect_waiters WHERE execution_id = $execution_id AND step_key = $k")?
+    } else {
+        tx.query_as<WaiterRow>(sql"SELECT step_key, effect_id AS target FROM effect_waiters WHERE execution_id = $execution_id")?
+    }
+    for w in rows {
+        write_one_row(tx, sql"DELETE FROM effect_waiters WHERE effect_id = ${w.target} AND execution_id = $execution_id AND step_key = ${w.step_key}")?
+    }
+}
+
+priv fn remove_store_waiters(tx: sql.Tx, execution_id: str, key: Option<str>) needs { sql.Db } fails { sql.Error } {
+    let rows = if key is .Some(k) {
+        tx.query_as<StoreWaiterRow>(sql"SELECT step_key, store_name, store_id FROM store_waiters WHERE execution_id = $execution_id AND step_key = $k")?
+    } else {
+        tx.query_as<StoreWaiterRow>(sql"SELECT step_key, store_name, store_id FROM store_waiters WHERE execution_id = $execution_id")?
+    }
+    for w in rows {
+        write_one_row(tx, sql"DELETE FROM store_waiters WHERE store_name = ${w.store_name} AND store_id = ${w.store_id} AND execution_id = $execution_id AND step_key = ${w.step_key}")?
+    }
+}
+
+/// Removes what a step waits for, or what all steps of the execution wait for.
+pub fn remove_waiters(tx: sql.Tx, execution_id: str, key: Option<str>) needs { sql.Db } fails { sql.Error } {
+    remove_join_waiters(tx, execution_id, key)?
+    remove_effect_waiters(tx, execution_id, key)?
+    remove_store_waiters(tx, execution_id, key)?
+}
+
+// What follows can change an execution on behalf of another one, such as a waiter of an
+// execution that ends. A row that can't be read must not undo the change of the other one, so
+// the same changes are also here as SQL, which leaves the columns alone that it doesn't need.
+// It happens after a manual change, or if a later version of the runtime stores something new.
+
+priv fn is_active() -> sql.Query { sql"status NOT IN ('completed', 'failed', 'cancelled')" }
+
+/// Makes an execution due at `at`, unless it is due earlier. Answers `false` if it
+/// has ended or there is none.
+pub fn wake_execution(tx: sql.Tx, execution_id: str, at: u64, now: u64) -> bool needs { sql.Db } fails { sql.Error } {
+    let found = load_execution_with_rowid(tx, execution_id) catch {
+        sql.Error.Decode => return wake_unread(tx, execution_id, at, now)?,
+        e => fail e,
+    }
+    let (rowid, e) = found ?? return false
+    if !e.wake(at, now) {
+        return false
+    }
+    write_one_row(tx, sql"UPDATE executions SET due_at = ${e.due_at}, updated_at = ${e.updated_at}, next_claim_at = ${e.next_claim_at()} WHERE rowid = $rowid")?
+    true
+}
+
+/// Does what `ExecutionState.wake` does.
+priv fn wake_unread(tx: sql.Tx, execution_id: str, at: u64, now: u64) -> bool needs { sql.Db } fails { sql.Error } {
+    let row = tx.query_opt<RowidRow>(sql"SELECT rowid AS row FROM executions WHERE execution_id = $execution_id AND ${is_active()}")? ?? return false
+    write_one_row(tx, sql"UPDATE executions SET due_at = min(coalesce(due_at, $at), $at), updated_at = $now WHERE rowid = ${row.row}")?
+    // While there is a lease, the time of the next claim only depends on the lease.
+    let _ = tx.exec(sql"UPDATE executions SET next_claim_at = max(due_at, coalesce(redeliver_at, 0)) WHERE rowid = ${row.row} AND lease_expires_at IS NULL AND divergence_code IS NULL")?
+    true
+}
+
+/// Saves an execution that has just ended. Its own waiters go, and the executions that
+/// joined it wake. Their waiters stay until the join is recorded.
+pub fn save_ended(tx: sql.Tx, e: ExecutionState, now: u64) needs { sql.Db } fails { sql.Error } {
+    save_execution(tx, e)?
+    announce_end(tx, e.execution_id, now)?
+}
+
+pub fn save_ended_at(tx: sql.Tx, rowid: u64, e: ExecutionState, now: u64) needs { sql.Db } fails { sql.Error } {
+    save_outcome_at(tx, rowid, e)?
+    announce_end(tx, e.execution_id, now)?
+}
+
+priv fn announce_end(tx: sql.Tx, execution_id: str, now: u64) needs { sql.Db } fails { sql.Error } {
+    remove_waiters(tx, execution_id, .None)?
+    for waiter in tx.query_as<IdRow>(sql"SELECT DISTINCT execution_id FROM join_waiters WHERE target_execution_id = $execution_id")? {
+        let _ = wake_execution(tx, waiter.execution_id, now, now)?
+    }
+}
+
+/// Cancels an execution and its descendants, except those below a detached child or
+/// one that has ended.
+pub fn cancel_execution(tx: sql.Tx, execution_id: str, request: CancelRequest, now: u64) needs { sql.Db } fails { sql.Error } {
+    let found = load_execution_with_rowid(tx, execution_id) catch {
+        sql.Error.Decode => {
+            if cancel_unread(tx, execution_id, request, now)? is .Some(inherited) {
+                cancel_children(tx, execution_id, inherited, now)?
+            }
+            return
+        },
+        e => fail e,
+    }
+    let (rowid, e) = found ?? return
+    if !e.cancel(request, now) {
+        return
+    }
+    if e.status.is_terminal() {
+        save_ended_at(tx, rowid, e, now)?
+    } else {
+        save_execution_at(tx, rowid, e)?
+    }
+    cancel_children(tx, execution_id, e.inherited_request(), now)?
+}
+
+priv fn cancel_children(tx: sql.Tx, execution_id: str, request: CancelRequest, now: u64) needs { sql.Db } fails { sql.Error } {
+    for child in tx.query_as<IdRow>(sql"SELECT execution_id FROM executions WHERE parent_execution_id = $execution_id AND parent_detached = 0 ORDER BY rowid")? {
+        cancel_execution(tx, child.execution_id, request, now)?
+    }
+}
+
+@derive(sql.Row)
+priv struct RequestedRow {
+    row: u64
+    is_requested: bool
+    reason: Option<str>
+    source: Option<str>
+}
+
+/// Does what `ExecutionState.cancel` does. Answers with the request for the children, or
+/// `.None` if nothing has changed.
+priv fn cancel_unread(tx: sql.Tx, execution_id: str, request: CancelRequest, now: u64) -> Option<CancelRequest> needs { sql.Db } fails { sql.Error } {
+    let row = tx.query_opt<RequestedRow>(sql"SELECT rowid AS row, cancellation_requested_at IS NOT NULL AS is_requested, cancellation_reason AS reason, cancellation_source AS source FROM executions WHERE execution_id = $execution_id AND ${is_active()}")? ?? return .None
+    if row.is_requested && !request.force {
+        return .None
+    }
+    let reason = if row.is_requested { row.reason.clone() } else { request.reason.clone() }
+    let source = if row.is_requested { row.source.clone() } else { request.source.clone() }
+    write_one_row(tx, sql"UPDATE executions SET cancellation_reason = $reason, cancellation_source = $source, cancellation_forced = ${request.force}, cancellation_requested_at = coalesce(cancellation_requested_at, $now) WHERE rowid = ${row.row}")?
+    if request.force {
+        let outcome = outcome_text(.Cancelled { reason: reason.clone(), source: source.clone() })
+        write_one_row(tx, sql"UPDATE executions SET status = 'cancelled', outcome = $outcome, updated_at = $now, due_at = NULL, claimed_due_at = NULL, lease_token = lease_token + 1, lease_expires_at = NULL, unacknowledged_delivery_count = 0, expired_delivery_count = 0, redeliver_at = NULL, next_claim_at = NULL, divergence_code = NULL, divergence_step_key = NULL, divergence_message = NULL, divergence_detected_at = NULL WHERE rowid = ${row.row}")?
+        announce_end(tx, execution_id, now)?
+    } else {
+        let _ = wake_unread(tx, execution_id, now, now)?
+    }
+    .Some(CancelRequest { reason, source: .Some(source ?? execution_id.clone()), force: request.force })
+}

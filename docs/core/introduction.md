@@ -16,6 +16,8 @@ Notation Durable is a TypeScript workflow and state library that runs locally or
 
 ::
 
+A workflow with explicit step keys can [move to Blood](./moving-to-blood.md) while it is running. The two workers use the same execution records.
+
 ## Workflows
 
 A workflow is an async generator function wrapped with `workflow()`. Each durable action inside the generator runs through `yield*`, which records the step result before the function advances to the next line.

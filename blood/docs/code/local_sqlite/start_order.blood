@@ -1,0 +1,17 @@
+namespace local_sqlite
+
+@derive(durable.Workflow)
+pub fn ship(order: str) -> str needs { durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.delay("settle", 0)?
+    "shipped $order"
+}
+
+/// Saves an order in the database, for any process that shares the file.
+pub fn start_order(
+    file: str,
+    order: str,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { durable.TriggerError, durable.Infrastructure } {
+    provide { durable_sqlite.File(file, .{}), durable.Client } {
+        let _ = durable.Executions.trigger(ship.trigger(order).with_id(order))?
+    }
+}

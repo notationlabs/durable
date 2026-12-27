@@ -1,0 +1,7 @@
+namespace introduction
+
+@derive(durable.Store, std.Json)
+@durable.Store(name: "approval")
+pub struct Approval {
+    pub approved: bool = false
+}

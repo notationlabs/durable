@@ -1,0 +1,4 @@
+Package {
+    name: "steps"
+    deps: [Dep { name: "durable", caps: [.Clock, .Random, .Scheduler] }]
+}

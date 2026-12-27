@@ -1,0 +1,88 @@
+namespace shipping
+
+@derive(Eq, durable.Failure, durable.Sample)
+pub struct Lost {}
+
+@derive(Eq, durable.Failure, durable.Sample)
+pub struct Refused {}
+
+@derive(durable.Activity)
+pub service Courier {
+    @durable.Activity(idempotent)
+    fn buy_label(order: str) -> str fails { Refused }
+
+    @durable.Activity(idempotent)
+    fn collect(label: str) fails { Lost }
+}
+
+@derive(durable.Activity)
+pub service Orders {
+    @durable.Activity(idempotent)
+    fn cancel(order: str)
+
+    @durable.Activity(idempotent)
+    fn send_receipt(order: str)
+
+    @durable.Activity(idempotent)
+    fn write_audit_entry(order: str)
+
+    @durable.Activity(idempotent)
+    fn send_delay_notice(order: str)
+}
+
+/// Ships an order, and returns its tracking number.
+@derive(durable.Workflow, durable.Child)
+pub fn ship_order(
+    order: str,
+) -> str needs { Courier, durable.Step } fails { Lost, Refused, durable.WorkflowCancelled, durable.Stopped } {
+    let label = durable.Step.try_run("buy-label", Refused.raise) { try Courier.buy_label(order) }?
+    durable.Step.delay("until-pickup", 60_000)?
+    durable.Step.try_run_unit("collect", Lost.raise) { try Courier.collect(label) }?
+    label
+}
+
+/// Writes an entry in the audit log. `place_order_with_receipt` starts it as a detached child, so it goes on
+/// when the order is cancelled.
+@derive(durable.Workflow, durable.Child)
+pub fn audit_order(order: str) needs { Orders, durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.run_unit("write-entry") { Orders.write_audit_entry(order) }?
+}
+
+/// Cancels the order if it can't be shipped.
+@derive(durable.Workflow)
+pub fn place_order(
+    order: str,
+) -> Option<str> needs { Orders, durable.Step, durable.Children } fails { durable.ChildError, durable.WorkflowCancelled, durable.Stopped } {
+    try { .Some(ship_order.call("ship", ship_order.child(order))?) } catch {
+        Lost {} | Refused {} => {
+            durable.Step.run_unit("cancel") { Orders.cancel(order) }?
+            .None
+        },
+        _ => ?,
+    }
+}
+
+/// Sends the receipt while the order is on its way.
+@derive(durable.Workflow)
+pub fn place_order_with_receipt(
+    order: str,
+) -> str needs { Orders, durable.Step, durable.Children } fails { Lost, Refused, durable.ChildError, durable.WorkflowCancelled, durable.Stopped } {
+    let _ = audit_order.start("audit", audit_order.child(order).as_detached())?
+    let shipment = ship_order.start("ship", ship_order.child(order))?
+    durable.Step.run_unit("send-receipt") { Orders.send_receipt(order) }?
+    ship_order.join("shipped", shipment)?
+}
+
+const DAY: u64 = 86_400_000
+
+/// Tells the customer about a delay after three days.
+@derive(durable.Workflow)
+pub fn place_order_with_deadline(
+    order: str,
+) -> Option<str> needs { Orders, durable.Step, durable.Children } fails { Lost, Refused, durable.ChildError, durable.WorkflowCancelled, durable.Stopped } {
+    let tracking = ship_order.call_by("ship", .After(3 * DAY), ship_order.child(order))?
+    if tracking.is_none() {
+        durable.Step.run_unit("send-delay-notice") { Orders.send_delay_notice(order) }?
+    }
+    tracking
+}

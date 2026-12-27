@@ -1,3 +1,4 @@
+import type { ExecutionLease } from "./execution";
 import type { StandardSchemaV1 } from "@standard-schema/spec";
 import { durableValueCodec, type Durable, type IfDurable } from "./durable-value";
 import { WorkflowValueError, registerErrorClass } from "./errors";
@@ -100,6 +101,8 @@ export type StoreTakeResult<R> =
     };
 
 export type StoreWaiter = {
+  /** Check the delivery lease in the write that registers this waiter. */
+  lease?: ExecutionLease;
   workflowId: string;
   executionId: string;
   stepKey: string;
@@ -119,8 +122,8 @@ export type StoreMutationCommitResult =
 /**
  * The error a connector throws, and commits nothing, when a commit's `stepId`
  * names a pruned execution. The check must be in the commit's atomic write.
- * Store commits are not fenced by the lease, so without it a stale holder
- * could apply a step's update again after cleanup deleted the step's receipt.
+ * A caller can supply a receipt key without a lease. Reject a pruned key
+ * even after cleanup has deleted the receipt for the original write.
  * The rejection is an infrastructure error, so the stale delivery stops
  * without acknowledging.
  */
@@ -149,6 +152,7 @@ export type StoreMutation = {
   nextState: unknown;
   changedPaths: StorePath[];
   stepId?: StoreStepId;
+  lease?: ExecutionLease;
   result: unknown;
 };
 
@@ -157,6 +161,7 @@ export type StoreDeletion = {
   id: string;
   expected: StoreSnapshot<unknown>;
   stepId?: StoreStepId;
+  lease?: ExecutionLease;
   result: StoreDeleteFromResult;
 };
 
@@ -256,6 +261,7 @@ export abstract class StoreClient {
   abstract getStore<Schema extends StandardSchemaV1>(params: {
     definition: StoreDefinition<Schema>;
     id: string;
+    lease?: ExecutionLease;
   }): Promise<StoreSnapshot<StoreState<Schema>>>;
 
   /**
@@ -278,6 +284,7 @@ export abstract class StoreClient {
     id: string;
     updater: (draft: Draft<StoreState<Schema>>) => void | StoreState<Schema>;
     stepId?: StoreStepId;
+    lease?: ExecutionLease;
   }): Promise<StoreUpdateResult<StoreState<Schema>>>;
 
   /**
@@ -293,6 +300,7 @@ export abstract class StoreClient {
     snapshot: StoreSnapshot<StoreState<Schema>>;
     updater: (draft: Draft<StoreState<Schema>>) => void | StoreState<Schema>;
     stepId?: StoreStepId;
+    lease?: ExecutionLease;
   }): Promise<StoreUpdateFromResult<StoreState<Schema>>>;
 
   /**
@@ -322,6 +330,7 @@ export abstract class StoreClient {
       selected: NonNullable<R>
     ) => void;
     stepId?: StoreStepId;
+    lease?: ExecutionLease;
   }): Promise<StoreTakeResult<R>>;
 
   /**
@@ -364,6 +373,7 @@ export abstract class StoreClient {
     id: string;
     snapshot: StoreSnapshot<unknown>;
     stepId?: StoreStepId;
+    lease?: ExecutionLease;
   }): Promise<StoreDeleteFromResult>;
 
   /**
@@ -395,12 +405,14 @@ export abstract class CasStoreClient extends StoreClient {
   /**
    * Atomically inserts `snapshot` as a store's initial state unless the store
    * exists, and returns the store's snapshot after the write: `snapshot` if it
-   * was inserted, otherwise the existing store's.
+   * was inserted, otherwise the existing store's. A delivery supplies a lease.
+   * Verify it in the same transaction as each insert, mutation and deletion.
    */
   protected abstract insertStore(params: {
     definition: StoreDefinition;
     id: string;
     snapshot: StoreSnapshot<unknown>;
+    lease?: ExecutionLease;
   }): Promise<StoreSnapshot<unknown>>;
 
   protected abstract getAppliedStoreStep(params: {
@@ -440,8 +452,9 @@ export abstract class CasStoreClient extends StoreClient {
   async getStore<Schema extends StandardSchemaV1>(params: {
     definition: StoreDefinition<Schema>;
     id: string;
+    lease?: ExecutionLease;
   }): Promise<StoreSnapshot<StoreState<Schema>>> {
-    return this.getOrInsertStore(params.definition, params.id);
+    return this.getOrInsertStore(params);
   }
 
   async updateStore<Schema extends StandardSchemaV1>(params: {
@@ -449,6 +462,7 @@ export abstract class CasStoreClient extends StoreClient {
     id: string;
     updater: (draft: Draft<StoreState<Schema>>) => void | StoreState<Schema>;
     stepId?: StoreStepId;
+    lease?: ExecutionLease;
   }): Promise<StoreUpdateResult<StoreState<Schema>>> {
     const applied = await this.getAppliedResult(params);
     if (applied) {
@@ -476,6 +490,7 @@ export abstract class CasStoreClient extends StoreClient {
         nextState: prepared.nextState,
         changedPaths: prepared.changedPaths,
         stepId: params.stepId,
+        lease: params.lease,
         result,
       });
 
@@ -498,6 +513,7 @@ export abstract class CasStoreClient extends StoreClient {
     snapshot: StoreSnapshot<StoreState<Schema>>;
     updater: (draft: Draft<StoreState<Schema>>) => void | StoreState<Schema>;
     stepId?: StoreStepId;
+    lease?: ExecutionLease;
   }): Promise<StoreUpdateFromResult<StoreState<Schema>>> {
     const applied = await this.getAppliedResult(params);
     if (applied) {
@@ -507,7 +523,7 @@ export abstract class CasStoreClient extends StoreClient {
     assertStoreSnapshotInstanceId(params.snapshot);
 
     const stepKey = params.stepId?.stepKey;
-    const current = await this.getOrInsertStore(params.definition, params.id, stepKey);
+    const current = await this.getOrInsertStore(params);
     if (!sameStoreVersion(current, params.snapshot)) {
       return storeUpdateConflict(params.snapshot, current);
     }
@@ -531,6 +547,7 @@ export abstract class CasStoreClient extends StoreClient {
       nextState: prepared.nextState,
       changedPaths: prepared.changedPaths,
       stepId: params.stepId,
+      lease: params.lease,
       result,
     });
 
@@ -542,7 +559,7 @@ export abstract class CasStoreClient extends StoreClient {
       params.snapshot,
       committed.status === "conflict"
         ? committed.snapshot
-        : await this.getOrInsertStore(params.definition, params.id, stepKey)
+        : await this.getOrInsertStore(params)
     );
   }
 
@@ -551,14 +568,14 @@ export abstract class CasStoreClient extends StoreClient {
     id: string;
     snapshot: StoreSnapshot<unknown>;
     stepId?: StoreStepId;
+    lease?: ExecutionLease;
   }): Promise<StoreDeleteFromResult> {
     const applied = await this.getAppliedResult(params);
     if (applied) return applied.result as StoreDeleteFromResult;
 
     assertStoreSnapshotInstanceId(params.snapshot);
 
-    const stepKey = params.stepId?.stepKey;
-    let current = await this.getOrInsertStore(params.definition, params.id, stepKey);
+    let current = await this.getOrInsertStore(params);
     while (sameStoreVersion(current, params.snapshot)) {
       const result: StoreDeleteFromResult = { deleted: true };
       const committed = await this.commitStoreDeletion({
@@ -566,6 +583,7 @@ export abstract class CasStoreClient extends StoreClient {
         id: params.id,
         expected: params.snapshot,
         stepId: params.stepId,
+        lease: params.lease,
         result,
       });
 
@@ -576,7 +594,7 @@ export abstract class CasStoreClient extends StoreClient {
       current =
         committed.status === "conflict"
           ? committed.snapshot
-          : await this.getOrInsertStore(params.definition, params.id, stepKey);
+          : await this.getOrInsertStore(params);
     }
     return {
       deleted: false,
@@ -597,6 +615,7 @@ export abstract class CasStoreClient extends StoreClient {
       selected: NonNullable<R>
     ) => void;
     stepId?: StoreStepId;
+    lease?: ExecutionLease;
   }): Promise<StoreTakeResult<R>> {
     const applied = await this.getAppliedResult(params);
     if (applied) return applied.result as StoreTakeResult<R>;
@@ -620,6 +639,7 @@ export abstract class CasStoreClient extends StoreClient {
             definition: params.definition,
             id: params.id,
             snapshot: detach(snapshot),
+            lease: params.lease,
           });
           if (stored.instanceId !== snapshot.instanceId) {
             snapshot = existing(stored as StoreSnapshot<StoreState<Schema>>);
@@ -664,6 +684,7 @@ export abstract class CasStoreClient extends StoreClient {
         nextState: prepared.nextState,
         changedPaths: prepared.changedPaths,
         stepId: params.stepId,
+        lease: params.lease,
         result,
       });
 
@@ -701,17 +722,20 @@ export abstract class CasStoreClient extends StoreClient {
     };
   }
 
-  private async getOrInsertStore<Schema extends StandardSchemaV1>(
-    definition: StoreDefinition<Schema>,
-    id: string,
-    stepKey?: string
-  ): Promise<StoreSnapshot<StoreState<Schema>>> {
-    const snapshot = await this.readOrInitialize(definition, id, stepKey);
+  private async getOrInsertStore<Schema extends StandardSchemaV1>(params: {
+    definition: StoreDefinition<Schema>;
+    id: string;
+    stepId?: StoreStepId;
+    lease?: ExecutionLease;
+  }): Promise<StoreSnapshot<StoreState<Schema>>> {
+    const { definition, id, stepId, lease } = params;
+    const snapshot = await this.readOrInitialize(definition, id, stepId?.stepKey);
     if (!snapshot.created) return detach(snapshot);
     return (await this.insertStore({
       definition,
       id,
       snapshot: detach(snapshot),
+      lease,
     })) as StoreSnapshot<StoreState<Schema>>;
   }
 
@@ -934,6 +958,8 @@ export function cloneStoreState<T>(state: T): T {
  */
 export function diffStorePaths(previous: unknown, next: unknown): StorePath[] {
   const paths: StorePath[] = [];
+  // A selector can distinguish a missing property from an own value of undefined.
+  const absent = Symbol("absent property");
 
   function visit(left: unknown, right: unknown, path: StorePath) {
     if (Object.is(left, right)) return;
@@ -948,12 +974,19 @@ export function diffStorePaths(previous: unknown, next: unknown): StorePath[] {
       return;
     }
 
-    const keys = new Set([...Object.keys(left), ...Object.keys(right)]);
+    if (Array.isArray(left) !== Array.isArray(right)) {
+      paths.push(path);
+      return;
+    }
+    if (Array.isArray(left) && Array.isArray(right) && left.length !== right.length) {
+      paths.push([...path, "length"]);
+    }
 
+    const keys = new Set([...Object.keys(left), ...Object.keys(right)]);
     for (const key of keys) {
       visit(
-        (left as Record<string, unknown>)[key],
-        (right as Record<string, unknown>)[key],
+        Object.hasOwn(left, key) ? left[key] : absent,
+        Object.hasOwn(right, key) ? right[key] : absent,
         [...path, arrayKeyToPathSegment(key)]
       );
     }
@@ -1017,6 +1050,22 @@ export function trackStoreSelector<T, R>(
         const child = Reflect.get(target, property, receiver);
         return track(child, nextPath);
       },
+      has(target, property) {
+        if (typeof property === "string") {
+          paths.push([...path, arrayKeyToPathSegment(property)]);
+        }
+        return Reflect.has(target, property);
+      },
+      getOwnPropertyDescriptor(target, property) {
+        if (typeof property === "string") {
+          paths.push([...path, arrayKeyToPathSegment(property)]);
+        }
+        return Reflect.getOwnPropertyDescriptor(target, property);
+      },
+      ownKeys(target) {
+        paths.push(path);
+        return Reflect.ownKeys(target);
+      },
       set() {
         throw new Error("Store selectors must not mutate state");
       },
@@ -1029,6 +1078,7 @@ export function trackStoreSelector<T, R>(
     return proxy;
   }
 
+  if (!isDiffableObject(state)) paths.push([]);
   const result = selector(track(state, []) as Readonly<T>);
 
   return {
@@ -1088,6 +1138,20 @@ export function trackStoreUpdater<T>(target: T): TrackedStoreUpdater<T> {
     paths.push([...path, arrayKeyToPathSegment(String(property))]);
   }
 
+  // Setting an index can grow an array without invoking the length trap.
+  // Truncating it can remove items without invoking deleteProperty.
+  function recordResize(target: object, path: StorePath, property: PropertyKey, value: unknown) {
+    if (!Array.isArray(target) || typeof property !== "string") return;
+    if (property === "length") {
+      if (typeof value !== "number" || value < target.length) paths.push(path);
+      return;
+    }
+    const index = arrayKeyToPathSegment(property);
+    if (typeof index === "number" && index >= target.length && index < 0xffffffff) {
+      paths.push([...path, "length"]);
+    }
+  }
+
   function track(value: unknown, path: StorePath): unknown {
     if (!isDiffableObject(value)) return value;
     if (isOpaqueValue(value)) {
@@ -1114,6 +1178,7 @@ export function trackStoreUpdater<T>(target: T): TrackedStoreUpdater<T> {
       },
       set(target, property, value) {
         record(path, property);
+        recordResize(target, path, property, value);
         // Unwrap so the raw draft never stores a proxy wrapper, and set on
         // the raw target (no proxy receiver) so the draft receives the
         // mutation directly.
@@ -1126,6 +1191,7 @@ export function trackStoreUpdater<T>(target: T): TrackedStoreUpdater<T> {
       defineProperty(target, property, descriptor) {
         record(path, property);
         if ("value" in descriptor) {
+          recordResize(target, path, property, descriptor.value);
           descriptor = { ...descriptor, value: unwrapTrackedValue(descriptor.value) };
         }
         return Reflect.defineProperty(target, property, descriptor);
@@ -1155,13 +1221,19 @@ export function storePathsIntersect(
 }
 
 function collapseStorePaths(paths: StorePath[]): StorePath[] {
-  const unique = new Map(paths.map((path) => [path.join("\u0000"), path]));
+  const unique = new Map(paths.map((path) => [JSON.stringify(path), path]));
   return [...unique.values()];
 }
 
 function isPathPrefix(prefix: StorePath, path: StorePath): boolean {
   if (prefix.length > path.length) return false;
-  return prefix.every((segment, index) => segment === path[index]);
+  return prefix.every((segment, index) => {
+    const other = path[index];
+    if (segment === other) return true;
+    if (typeof segment === "string") return matchesRoundedKey(segment, other);
+    if (typeof other === "string") return matchesRoundedKey(other, segment);
+    return false;
+  });
 }
 
 function isDiffableObject(value: unknown): value is Record<string, unknown> {
@@ -1183,6 +1255,16 @@ function sameEncoding(left: unknown, right: unknown) {
 }
 
 function arrayKeyToPathSegment(key: string): string | number {
-  if (/^(0|[1-9]\d*)$/.test(key)) return Number(key);
-  return key;
+  if (!/^(0|[1-9]\d*)$/.test(key)) return key;
+  const index = Number(key);
+  return Number.isSafeInteger(index) ? index : key;
+}
+
+// Existing waiters may have lost precision when older versions converted
+// decimal keys to numbers. JSON serialized an overflowed number as null.
+function matchesRoundedKey(key: string, segment: string | number | null) {
+  if (typeof segment === "string" || Number.isSafeInteger(segment)) return false;
+  if (!/^[1-9]\d{15,}$/.test(key)) return false;
+  const index = Number(key);
+  return segment === null ? !Number.isFinite(index) : segment === index;
 }

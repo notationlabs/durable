@@ -1,0 +1,54 @@
+namespace sqlite_probe
+
+// The stress test kills processes that each have several writers on one connection.
+priv fn count(worker: str, seq: u64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { tx =>
+        let n = tx.scalar<i64>(sql"SELECT n FROM counter")? + 1
+        let _ = tx.exec(sql"UPDATE counter SET n = $n")?
+        let _ = tx.exec(sql"INSERT INTO log(n, worker, seq, pad) VALUES ($n, $worker, $seq, hex(randomblob(200)))")?
+        n
+    }?
+}
+
+priv fn write_range(worker: str, start: u64, end: u64) needs { durable_db.Connection, std.sys.Stdio } fails { sql.Error } {
+    provide { durable_db.Over } {
+        for seq in start..end {
+            let n = count(worker, seq)?
+            // A later worker might reuse a lost counter value. Check the writer and sequence too.
+            std.sys.Stdio.write_out("$n|$worker|$seq\n") catch { _ => fail sql.Error.Internal }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() < 3 || args.len() > 4 {
+            std.sys.Stdio.eprintln("usage: probe FILE WORKER WRITES [THREADS]")
+            return 2
+        }
+        let writes = std.num.parse_u64(args[2]) ?? return 2
+        let threads = if args.len() == 4 { std.num.parse_u64(args[3]) ?? return 2 } else { 1u64 }
+        if threads == 0 || threads > 64 || writes == 0 || writes > 1_000_000 { return 2 }
+        try {
+            provide { durable_sqlite.File(args[0], .{ busy_ms: 10_000 }) } {
+                provide { durable_db.Over } {
+                    sql.exec_script("CREATE TABLE IF NOT EXISTS counter(id INTEGER PRIMARY KEY, n INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS log(n INTEGER PRIMARY KEY, worker TEXT NOT NULL, seq INTEGER NOT NULL, pad TEXT, UNIQUE(worker, seq)); INSERT OR IGNORE INTO counter(id, n) VALUES (1, 0)")?
+                }
+                let _ = std.tasks.all_n(threads, threads) { i =>
+                    try write_range(args[1], i * writes / threads, (i + 1) * writes / threads)
+                }?
+            }
+            0
+        } catch {
+            durable.Infrastructure { message } => {
+                std.sys.Stdio.eprintln("${args[1]}: $message")
+                1
+            },
+            e => {
+                std.sys.Stdio.eprintln("${args[1]}: $e")
+                1
+            },
+        }
+    }
+}

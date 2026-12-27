@@ -1,0 +1,159 @@
+namespace durable
+
+/// A service that the steps of a workflow call. It writes a layer `<Service>.Checked`, which
+/// stands for the real layer in `durable.check`. Each of its calls returns every sample of
+/// the result and raises every sample of the failures, so these types need `durable.Sample`.
+///
+/// ```blood
+/// @derive(durable.Activity)
+/// pub service Crm {
+///     @durable.Activity(idempotent)
+///     fn create(email: str) -> str fails { CrmFailure }
+/// }
+/// ```
+///
+/// `idempotent` says that the other system recognises a repeated call, and answers it as it
+/// did the first time.
+///
+/// The calls of an effect return [[durable.Performed]] and [[durable.Found]]. The checker
+/// then remembers whether the operation was made, so that a lookup answers what fits:
+///
+/// ```blood
+/// @derive(durable.Activity)
+/// pub service Payments {
+///     @durable.Activity(idempotent)
+///     fn charge(effect_id: str, pence: u64) -> durable.Performed<str, Declined>
+///     @durable.Activity(strict)
+///     fn find_charge(effect_id: str) -> durable.Found<str, Declined>
+/// }
+/// ```
+///
+/// `strict` says that the other system finds an operation as soon as it was made. Without
+/// it, the checker also tries that a lookup comes too early and answers `NotFound`.
+///
+/// The derive also writes `<Service>.<op>_count`, which says how many times a call has taken
+/// effect on a path of the checker.
+///
+/// The derive changes nothing in production, so a service without it works too, but not in
+/// the checker.
+@deriver(
+    derive_activity,
+    attrs: ActivityAttrs,
+    outputs: ["layer {T}.Checked", "fn {T}.{op}_count"],
+    uses: [Step, Explorer, Path, with_arg, ask_call, ok_outcomes, unit_outcomes, failed_outcomes, count, sample_at, sample_count, Worlds, Performed, Found, ask_perform, ask_lookup, performed_outcomes, performed_sample, found_outcomes, found_sample],
+)
+pub trait Activity {}
+
+pub struct ActivityAttrs {
+    pub idempotent: bool = false
+    pub strict: bool = false
+}
+
+pub fn derive_activity(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { activity_items(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn activity_items(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let ops = match info.shape {
+        .Service { ops, .. } => ops,
+        _ => fail std.meta.Refused { field: "", reason: "this derive goes on a service" },
+    }
+    let b = std.meta.builder(s)
+    let path_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.Path")?)
+    let checked: Vec<std.meta.ImplFn> = []
+    let items: Vec<std.meta.Item> = []
+    for op in ops {
+        let name = op.sig.name.clone()
+        for f in op.sig.fails {
+            if is_ending(std.meta.def_info(s, f).path) {
+                fail std.meta.Refused { field: name, reason: "take `${std.meta.def_info(s, f).path}` out of its `fails`. Only the functions of `durable.Step` raise it" }
+            }
+        }
+        let call_name = std.meta.str_lit(mut b, "${info.name}.$name")
+        let path = std.meta.param(mut b, 0)
+        items.push(.Fn {
+            name: "${info.name}.${name}_count",
+            params: [read_param("path", path_ty)],
+            return_type: std.meta.u64_ty(mut b),
+            needs: [],
+            overflow: .Default,
+            body: generic_call(s, mut b, "durable.count", [], [path, call_name])?,
+        })
+        checked.push(std.meta.ImplFn { name, overflow: .Default, body: checked_call(s, mut b, op, call_name)? })
+    }
+    let step_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.Step")?)
+    let explorer_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.Explorer")?)
+    let worlds_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "durable.Worlds")?)
+    items.push(.Layer { name: "${info.name}.Checked", params: [], needs: [step_ty, explorer_ty, worlds_ty], ops: checked })
+    std.meta.items(b, items)
+}
+
+/// Asks the checker for the number of an outcome, and returns or raises it. The samples of
+/// the result come first, and then those of each failure.
+priv fn checked_call(s: std.meta.Schema, mut b: std.meta.Builder, op: std.meta.OpSig, name: std.meta.Expr) -> std.meta.Expr fails { std.meta.Refused } {
+    let ret = op.sig.return_type
+    let is_unit = std.meta.ty_node(s, ret) is .Unit
+    let call = name
+    for i in 0..op.sig.params.len() {
+        let value = std.meta.param(mut b, i.to_u32())
+        call = generic_call(s, mut b, "durable.with_arg", [op.sig.params[i].ty], [call, value])?
+    }
+    if effect_types(s, ret, "durable.Performed") is .Some(types) {
+        let idempotent = std.meta.bool_lit(mut b, op_has(op, "idempotent")?)
+        let results = results_of(s, mut b, types[0])?
+        let outcomes = generic_call(s, mut b, "durable.performed_outcomes", [types[1]], [results])?
+        let index = generic_call(s, mut b, "durable.ask_perform", [], [call, idempotent, outcomes])?
+        return generic_call(s, mut b, "durable.performed_sample", types, [index])?
+    }
+    if effect_types(s, ret, "durable.Found") is .Some(types) {
+        let strict = std.meta.bool_lit(mut b, op_has(op, "strict")?)
+        let results = results_of(s, mut b, types[0])?
+        let outcomes = generic_call(s, mut b, "durable.found_outcomes", [types[1]], [results])?
+        let index = generic_call(s, mut b, "durable.ask_lookup", [], [call, strict, outcomes])?
+        return generic_call(s, mut b, "durable.found_sample", types, [index])?
+    }
+    let chosen = std.meta.local(mut b, "chosen")
+    let one = std.meta.u64_lit(mut b, 1)
+    let outcomes = results_of(s, mut b, ret)?
+    let result = if is_unit { std.meta.unit(mut b) } else { generic_call(s, mut b, "durable.sample_at", [ret], [chosen, one])? }
+    let start = if is_unit { one } else { generic_call(s, mut b, "durable.sample_count", [ret], [])? }
+    for f in own_failures(s, op.sig.fails) {
+        let ty = std.meta.named_ty(mut b, f)
+        outcomes = generic_call(s, mut b, "durable.failed_outcomes", [ty], [outcomes])?
+        let index = std.meta.bin(mut b, .Sub, chosen, start)
+        let value = generic_call(s, mut b, "durable.sample_at", [ty], [index, one])?
+        let raise = std.meta.push_expr(mut b, .Fail { value })
+        // The numbers from `start` on belong to this failure or a later one.
+        let is_before = std.meta.bin(mut b, .Lt, chosen, start)
+        result = std.meta.if_expr(mut b, is_before, result, raise)
+        let count = generic_call(s, mut b, "durable.sample_count", [ty], [])?
+        start = std.meta.bin(mut b, .Add, start, count)
+    }
+    let idempotent = std.meta.bool_lit(mut b, op_has(op, "idempotent")?)
+    let asked = generic_call(s, mut b, "durable.ask_call", [], [call, idempotent, outcomes])?
+    std.meta.let_expr(mut b, "chosen", std.meta.u64_ty(mut b), asked, result)
+}
+
+/// The outcomes in which a call returns a `ty`.
+priv fn results_of(s: std.meta.Schema, mut b: std.meta.Builder, ty: std.meta.Ty) -> std.meta.Expr fails { std.meta.Refused } {
+    if std.meta.ty_node(s, ty) is .Unit {
+        generic_call(s, mut b, "durable.unit_outcomes", [], [])?
+    } else {
+        generic_call(s, mut b, "durable.ok_outcomes", [ty], [])?
+    }
+}
+
+priv fn op_has(op: std.meta.OpSig, name: str) -> bool fails { std.meta.Refused } {
+    for a in op.attrs {
+        if std.meta.has_attr(a.args, name)? { return true }
+    }
+    false
+}
+
+/// The type arguments of `ty`, if it is the generic type `path`.
+priv fn effect_types(s: std.meta.Schema, ty: std.meta.Ty, path: str) -> Option<Vec<std.meta.Ty>> {
+    let .Named { def, args } = std.meta.ty_node(s, ty) else { return .None }
+    let info = std.meta.def_info(s, def)
+    if info.path == path || info.generic_path == path { .Some(args.clone()) } else { .None }
+}

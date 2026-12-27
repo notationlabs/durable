@@ -1,0 +1,73 @@
+namespace durable_http
+
+/// Asks the program to stop after it was asked `polls` times.
+priv layer StopsSoon(polls: u64): durable.Shutdown {
+    let asked: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+
+    fn is_requested() -> bool { asked.fetch_add(1, std.sync.Ordering.SeqCst) >= polls }
+    fn give_up() {}
+}
+
+test "the server stops with the program" {
+    provide { std.sys.Host, std.Log.Null, durable_sqlite.Memory, durable.Client, Trigger.Admit, Observation.Open, StopsSoon(3) } {
+        serve(.{}, http.ServerConfig { port: 0 })?
+    }
+}
+
+test "the server says which option is wrong" {
+    provide { std.sys.Host, std.Log.Null, durable_sqlite.Memory, durable.Client, Trigger.Admit, Observation.Open, StopsSoon(3) } {
+        assert (try serve(.{ max_wait: 0 }, http.ServerConfig { port: 0 })) is .Err(e) && e.message.contains("max_wait")
+        assert (try serve(.{ base_path: "/{" }, http.ServerConfig { port: 0 })) is .Err(e) && e.message.starts_with("base_path can't be used")
+    }
+}
+
+/// Asks the program to stop.
+priv shareable service Stop {
+    fn request()
+}
+
+priv layer Stop.Manual: durable.Shutdown, Stop {
+    let requested: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn is_requested() -> bool { requested.load(std.sync.Ordering.SeqCst) }
+    fn give_up() {}
+    fn request() { requested.store(true, std.sync.Ordering.SeqCst) }
+}
+
+priv fn stop_later(ms: i64) needs { Stop, std.sys.Clock } {
+    sleep_ms(ms)
+    Stop.request()
+}
+
+test "a server that stops answers the waits that are open" {
+    provide { std.sys.Host, http.LiteralLookup, std.tasks.PoolTasks, std.Log.Null, Stop.Manual, http.ClientFetch(fetch_config()), Storage, Trigger.Admit, Observation.Open } {
+        let options = RouteOptions { max_wait: 60_000 }
+        let ready: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move ready)
+        scope {
+            let server = fork { run_server(options, ready) }
+            defer std.tasks.Task.cancel(move server)
+            let client = client_of(ready.recv()?, options)
+            admit("order-42")?
+            let stopper = fork { stop_later(300) }
+            defer std.tasks.Task.cancel(move stopper)
+            let start = std.sys.Clock.now()
+            // It asks once. `Client.wait` would ask the next server.
+            let found = wait_once(client, "order-42", .None)?
+            assert found is .Some(execution) && execution.status == .Admitted
+            assert std.sys.Clock.now() - start < 5_000_000_000
+        }
+    }
+}
+
+test "an address that is in use is named, with the reason" {
+    provide { std.sys.Host, std.Log.Null, durable_sqlite.Memory, durable.Client, Trigger.Admit, Observation.Open, StopsSoon(3) } {
+        let message = ""
+        serve_with_port(.{}, http.ServerConfig {}) { port =>
+            if (try serve(.{}, http.ServerConfig { port })) is .Err(e) {
+                message = e.message.replace("$port", "PORT")
+            }
+        }?
+        assert message == "the HTTP server can't listen on 127.0.0.1:PORT: Address already in use"
+    }
+}

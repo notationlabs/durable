@@ -1,0 +1,269 @@
+namespace durable
+
+// A router that follows a script, so that these tests need no workflow. The
+// example in examples/worker runs a real one.
+
+priv struct Script {
+    /// How many deliveries end with an error of the storage.
+    errors: u64 = 0
+    /// How long the execution "slow" takes.
+    slow_ms: i64 = 0
+    delivered: Vec<str> = []
+}
+
+priv layer Router.Scripted(script: view std.sync.Shared<std.sync.Mutex<Script>>): Router needs { Heap, std.sys.Clock } {
+    fn deliver(delivery: Delivery) -> RunOutcome fails { LeaseLost, Infrastructure } {
+        let id = delivery.lease.execution_id.clone()
+        let (fails, slow_ms) = std.sync.Shared.with_mutex(script) { mut s =>
+            s.delivered.push(id.clone())
+            if s.errors > 0 {
+                s.errors -= 1
+                (true, 0i64)
+            } else {
+                (false, if id == "slow" { s.slow_ms } else { 0 })
+            }
+        }
+        if fails {
+            fail Infrastructure { message: "scripted" }
+        }
+        if delivery.workflow_id == "unknown" {
+            return unknown_workflow(delivery)
+        }
+        std.sys.Clock.sleep(std.time.millis(slow_ms))
+        let _ = Heap.write_step(delivery.lease, StepRecord { key: "1", kind: .Some("run"), attempt: 0, done: true, response: result_response("1") }, 1)?
+        .Completed("\"$id\"")
+    }
+}
+
+priv fn trigger_all(ids: [str]) needs { Executions } fails { TriggerError, Infrastructure } {
+    for i in 0..ids.len() {
+        let _ = Executions.trigger(Trigger { workflow_id: "w", execution_id: .Some(ids[i].clone()) })?
+    }
+}
+
+priv fn delivered(script: std.sync.Shared<std.sync.Mutex<Script>>) -> Vec<str> {
+    std.sync.Shared.with_mutex(script) { mut s => s.delivered.clone() }
+}
+
+test "what is due is delivered once, in order" {
+    let script = std.sync.Shared.new_mutex<Script>(Script {})
+    defer std.sync.Shared.release_mutex(move script)
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, std.Log.Null, durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored, Router.Scripted(script) } {
+        trigger_all(["a", "b"])?
+        assert dispatch_due(.{})? == 2
+        assert dispatch_due(.{})? == 0
+        assert delivered(script) == ["a", "b"]
+        assert (Executions.poll("b")? ?? fail Infrastructure { message: "gone" }).outcome == .Some(.Completed("\"b\""))
+    }
+}
+
+test "a delivery that ends with an error is made again after the delay" {
+    let script = std.sync.Shared.new_mutex<Script>(Script { errors: 1 })
+    defer std.sync.Shared.release_mutex(move script)
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, std.Log.Null, durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored, Router.Scripted(script) } {
+        trigger_all(["a"])?
+        assert dispatch_due(.{})? == 1
+        assert (Executions.poll("a")? ?? fail Infrastructure { message: "gone" }).status == .Admitted
+        Clock.Control.advance(999)
+        assert dispatch_due(.{})? == 0
+        Clock.Control.advance(1)
+        assert dispatch_due(.{})? == 1
+        assert (Executions.poll("a")? ?? fail Infrastructure { message: "gone" }).status == .Completed
+    }
+}
+
+test "an execution of a workflow that the worker doesn't have fails" {
+    let script = std.sync.Shared.new_mutex<Script>(Script {})
+    defer std.sync.Shared.release_mutex(move script)
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, std.Log.Null, durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored, Router.Scripted(script) } {
+        let _ = Executions.trigger(Trigger { workflow_id: "unknown", execution_id: .Some("a") })?
+        assert dispatch_due(.{})? == 1
+        assert (Executions.poll("a")? ?? fail Infrastructure { message: "gone" }).status == .Failed
+    }
+}
+
+test "options without a pause between polls are refused" {
+    assert (DispatcherOptions {}).is_valid()
+    assert !(DispatcherOptions { poll_ms: 0 }).is_valid()
+}
+
+/// Triggers `ids` and runs a dispatcher until all of them have ended. Returns what
+/// was delivered.
+priv fn dispatch_all(
+    ids: [str],
+    options: DispatcherOptions,
+    move start: Script,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log, Shutdown } fails { std.sys.IoError, Infrastructure } {
+    let script = std.sync.Shared.new_mutex<Script>(move start)
+    defer std.sync.Shared.release_mutex(move script)
+    let dir = std.r#test.TempDir.new()?
+    let path = dir.join("test.db") catch { e => { std.r#test.TempDir.close(move dir)?; fail e } }
+    let all_ended = race { trigger_and_follow(path, ids), work_on_script(path, script, options) }
+    std.r#test.TempDir.close(move dir)?
+    if !all_ended {
+        fail Infrastructure { message: "the dispatcher stopped" }
+    }
+    delivered(script)
+}
+
+/// Works until it is cancelled, so it never says that everything has ended.
+priv fn work_on_script(
+    path: str,
+    script: std.sync.Shared<std.sync.Mutex<Script>>,
+    options: DispatcherOptions,
+) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log, Shutdown } {
+    let _ = (try work(options) { worker => try serve_script(worker, path, script) }).is_ok()
+    false
+}
+
+priv fn serve_script(
+    worker: Dispatcher,
+    path: str,
+    script: std.sync.Shared<std.sync.Mutex<Script>>,
+) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log, Shutdown } fails { Infrastructure } {
+    provide { durable_sqlite.File(path, .{}), Clock.System, Stored, Router.Scripted(script) } { worker.run()? }
+}
+
+priv fn trigger_and_follow(path: str, ids: [str]) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        provide { durable_sqlite.File(path, .{}), Clock.System, Stored } {
+            trigger_all(ids)?
+            for i in 0..ids.len() {
+                let ended = wait(ids[i], .Some(20_000))? ?? return false
+                if ended.status != .Completed {
+                    return false
+                }
+            }
+            true
+        }
+    } catch {
+        // `all_ended` is false then, which fails the test.
+        TriggerError { .. } | ExecutionPruned { .. } | Infrastructure { .. } | std.tasks.Cancelled {} => false,
+    }
+}
+
+test "a dispatcher runs its deliveries at the same time" {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, Shutdown.Never } {
+        let ids: Vec<str> = ["slow"]
+        for i in 0..30 {
+            ids.push("e$i")
+        }
+        let got = dispatch_all(ids, .{ concurrency: 3 }, Script { slow_ms: 500 })?
+        assert got.len() == 31
+        for id in ids {
+            assert got.contains(id)
+        }
+    }
+}
+
+test "a delivery that takes longer than its lease keeps it" {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, Shutdown.Never } {
+        assert dispatch_all(["slow"], .{ concurrency: 2, lease_ms: 2_000, renew_ms: .Some(300) }, Script { slow_ms: 5_000 })? == ["slow"]
+    }
+}
+
+/// Runs for three leases. Its result is how many executions another worker could claim then.
+priv layer Router.Slow: Router needs { Leases, std.sys.Clock } {
+    fn deliver(_delivery: Delivery) -> RunOutcome fails { LeaseLost, Infrastructure } {
+        std.sys.Clock.sleep(std.time.millis(1_800))
+        let claimed = Leases.claim_due(ClaimRequest { limit: 5 })?
+        .Completed("${claimed.deliveries.len()}")
+    }
+}
+
+test "dispatch_due keeps the lease of a delivery that takes longer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, durable_sqlite.Memory, Clock.System, Stored, Router.Slow } {
+        trigger_all(["a"])?
+        assert dispatch_due(.{ lease_ms: 600 })? == 1
+        assert (Executions.poll("a")? ?? fail Infrastructure { message: "gone" }).outcome == .Some(.Completed("0"))
+    }
+}
+
+test "the largest options don't end the process" {
+    let most = std.u64.MAX
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, Shutdown.Never } {
+        let options = DispatcherOptions { concurrency: 2, poll_ms: 5, lease_ms: most, renew_ms: .Some(most - 1), stop_ms: most, prune_ms: most, retain: .Some(Retention {}) }
+        assert dispatch_all(["a", "b"], options, Script {})?.len() == 2
+        assert nanos_of(most) == std.i64.MAX.to_u64()
+    }
+}
+
+priv fn run_script(d: Dispatcher, script: std.sync.Shared<std.sync.Mutex<Script>>) needs { std.tasks.Tasks, Leases, Heap, Pruning, Shutdown, std.Log, std.sys.Clock } fails { Infrastructure } {
+    provide { Router.Scripted(script) } { d.run()? }
+}
+
+test "a manual dispatcher claims free slots and wakes a local wait after acknowledgement" {
+    let d = Dispatcher.manual(.{ concurrency: 1 })
+    defer Dispatcher.close(move d)
+    let script = std.sync.Shared.new_mutex<Script>(Script { slow_ms: 50 })
+    defer std.sync.Shared.release_mutex(move script)
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Shutdown.Never, durable_sqlite.Memory, Client, Executions.Notified(d.notifications()) } {
+        trigger_all(["slow", "z"])?
+        d.settled()?
+        assert d.tick()? == 1
+        assert d.active_deliveries() == 1 && d.tick()? == 0
+        scope {
+            let worker = fork { try d.serve { slot => try run_script(slot, script) } }
+            defer {
+                d.stop()
+                assert (std.tasks.Task.join_ok(move worker)).is_ok()
+            }
+            let before = std.sys.Clock.now()
+            let got = wait("slow", .Some(4_000), 3_000)? ?? fail Infrastructure { message: "missing execution" }
+            assert got.status == .Completed
+            assert std.sys.Clock.now() - before < 2_000_000_000
+            d.settled()?
+            assert d.active_deliveries() == 0 && delivered(script) == ["slow"]
+            assert d.tick()? == 1
+            d.stop()
+            d.drain()?
+            assert d.tick()? == 0 && d.active_deliveries() == 0
+        }
+        assert delivered(script) == ["slow", "z"]
+        assert Executions.generation() == .Some(2)
+    }
+}
+
+priv fn close_signal(move signal: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.release_with(move signal, std.sync.WaitFlag.close)
+}
+
+priv layer Leases.Signalled(move checked: std.sync.Shared<std.sync.WaitFlag>, move change: std.sync.Shared<std.sync.Atomic<u64>>): Leases needs { Leases } {
+    let ready: std.sync.Shared<std.sync.WaitFlag> = move checked
+    defer close_signal(move ready)
+
+    fn wake_count() -> Option<u64> { .Some(change.with { n => n.load(std.sync.Ordering.SeqCst) }) }
+    fn claim_due(request: ClaimRequest) -> Claimed fails { Infrastructure } {
+        let result = Leases.claim_due(request)?
+        ready.with { flag => flag.notify_all() }
+        result
+    }
+    ..
+}
+
+test "a wake and a stop both interrupt a long dispatcher poll" {
+    let d = Dispatcher.new(.{ concurrency: 1, poll_ms: 10_000 })
+    defer Dispatcher.close(move d)
+    let script = std.sync.Shared.new_mutex<Script>(Script {})
+    defer std.sync.Shared.release_mutex(move script)
+    let checked = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer close_signal(move checked)
+    let change = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move change)
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Shutdown.Never, durable_sqlite.Memory, Client, Leases.Signalled(checked.share(), change.share()) } {
+        let start = std.sys.Clock.now()
+        scope {
+            let worker = fork { try d.serve { slot => try run_script(slot, script) } }
+            defer {
+                d.stop()
+                assert (std.tasks.Task.join_ok(move worker)).is_ok()
+            }
+            assert checked.with({ flag => flag.wait_timeout(2_000_000_000) })
+            trigger_all(["wake"])?
+            change.with { n => n.store(1, std.sync.Ordering.SeqCst) }
+            let done = wait("wake", .Some(2_000))? ?? fail Infrastructure { message: "missing execution" }
+            assert done.status == .Completed
+        }
+        assert std.sys.Clock.now() - start < 5_000_000_000
+    }
+}

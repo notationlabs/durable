@@ -1,0 +1,70 @@
+namespace waiting_on_state
+
+priv layer Manager: durable.Outside needs { durable.Stores } {
+    fn events() -> Vec<str> { ["the manager approves"] }
+    fn happen(_event: str) fails { durable.Infrastructure } {
+        durable.Stores.store<Approval>("7").update { mut state => state.approved = true }?
+    }
+}
+
+test "the employee gets an email after the approval" {
+    provide { durable.Checker, durable.CheckedStores, Manager, Email.Checked } {
+        durable.check(.{ crashes: 0 }, { => expense.run("7", "ada@example.com") }, { path, end =>
+            if end is .Done(_) && Email.send_count(path) != 1 { .Some("sent no email") } else { .None }
+        })
+        durable.check(.{ crashes: 0 }, { => expense_within_two_days.run("7", "ada@example.com") }, { path, end =>
+            if end is .Done(.Expired) && path.now < 2 * DAY {
+                .Some("gave up early")
+            } else if end is .Done(.Expired) && Email.send_count(path) > 0 {
+                .Some("sent an email about an expense that expired")
+            } else {
+                .None
+            }
+        })
+    }
+}
+
+/// Another execution takes the first job.
+priv layer Colleague: durable.Outside needs { durable.Stores } {
+    fn events() -> Vec<str> { ["two jobs arrive", "a colleague takes a job"] }
+    fn happen(event: str) fails { durable.Infrastructure } {
+        durable.Stores.store<Queue>("main").update { mut state =>
+            if event == "two jobs arrive" {
+                state.jobs.push(Job { id: "a" })
+                state.jobs.push(Job { id: "b" })
+            } else if !state.jobs.is_empty() && state.jobs[0].claimed_by.is_none() {
+                state.jobs[0].claimed_by = .Some("colleague")
+            }
+        }?
+    }
+}
+
+test "a job goes to one execution" {
+    provide { durable.Checker, durable.CheckedStores, Colleague } {
+        durable.check(.{}, { => claim_job.run("main") }, { path, end =>
+            let queue = path.store<Queue>("main") ?? return .None
+            let taken = [job.id.clone() for job in queue.jobs if job.claimed_by == .Some("colleague")]
+            if end is .Done(id) && taken.contains(id) { .Some("took a job of the colleague") } else { .None }
+        })
+    }
+}
+
+priv layer Customer: durable.Outside needs { durable.Stores } {
+    fn events() -> Vec<str> { ["the customer writes"] }
+    fn happen(_event: str) fails { durable.Infrastructure } {
+        durable.Stores.store<stores.Conversation>("7").update { mut state =>
+            if state.status == .Open {
+                state.inbox.push(stores.Message { id: "m1", role: .User, text: "hello" })
+            }
+        }?
+    }
+}
+
+test "a closed conversation has no unread message" {
+    provide { durable.Checker, durable.CheckedStores, Customer, Replies.Checked } {
+        durable.check(.{}, { => answer_messages.run("7") }, { path, end =>
+            let conversation = path.store<stores.Conversation>("7") ?? return .None
+            if end is .Done(_) && !conversation.inbox.is_empty() { .Some("closed with an unread message") } else { .None }
+        })
+    }
+}

@@ -1,0 +1,35 @@
+namespace deploy
+
+// The Blood version of `deploySite` in docs/core/steps.md.
+
+@derive(durable.Activity)
+pub service Builds {
+    @durable.Activity(idempotent)
+    fn start(site: str) -> str
+    fn is_finished(build: str) -> bool
+}
+
+@derive(durable.Activity)
+pub service Hosting {
+    @durable.Activity(idempotent)
+    fn publish(site: str, build: str)
+}
+
+@derive(durable.Activity)
+pub service Cdn {
+    @durable.Activity(idempotent)
+    fn purge(site: str)
+}
+
+const MINUTE: u64 = 60_000
+
+@derive(durable.Workflow)
+pub fn deploy_site(
+    @durable.Workflow(name: "siteId") site: str,
+) needs { Builds, Hosting, Cdn, durable.Step } fails { durable.RetryableError, durable.WorkflowCancelled, durable.Stopped } {
+    let build = durable.Step.run("start-build") { Builds.start(site) }?
+    durable.Step.poll("wait-for-build", .{ max_attempts: 30, interval_ms: 10_000 }) { Builds.is_finished(build) }?
+    durable.Step.run_unit("publish") { Hosting.publish(site, build) }?
+    durable.Step.delay("settle", 5 * MINUTE)?
+    durable.Step.run_unit("purge-cache") { Cdn.purge(site) }?
+}

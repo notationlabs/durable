@@ -1,0 +1,486 @@
+namespace speed
+
+// Measures the runtime on a new SQLite file, with calls that do nothing, so the
+// time is that of Durable and its storage.
+//
+//     blood build speed.main -o /tmp/speed
+//     /tmp/speed [--old=EXECUTIONS] [--long=STEPS] [--nodes=NODES] [SCENARIO]...
+//
+// It takes about half a minute. The time of a commit changes with whatever else uses the
+// disk, so compare two versions by running them in turns, a few times each.
+//
+// `compare.ts` makes the same measurements for the TypeScript version.
+
+@derive(durable.Activity)
+priv shareable service Work {
+    @durable.Activity(idempotent)
+    fn call(n: u64) -> u64
+}
+
+priv layer Work.Idle: Work {
+    fn call(n: u64) -> u64 { n }
+}
+
+@derive(durable.Activity)
+priv shareable service Bank {
+    @durable.Activity(idempotent)
+    fn pay(effect_id: str, n: u64) -> durable.Performed<u64, durable.NoFailure>
+
+    @durable.Activity(strict)
+    fn find(effect_id: str) -> durable.Found<u64, durable.NoFailure>
+}
+
+priv layer Bank.Idle: Bank {
+    fn pay(_effect_id: str, n: u64) -> durable.Performed<u64, durable.NoFailure> { .Settled(n) }
+    fn find(_effect_id: str) -> durable.Found<u64, durable.NoFailure> { .NotFound }
+}
+
+@derive(durable.Workflow)
+priv fn chain(steps: u64) -> u64 needs { Work, durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
+    let sum: u64 = 0
+    for i in 0..steps {
+        sum += durable.Step.run("call-$i") { Work.call(i) }?
+    }
+    sum
+}
+
+/// Waits after its steps, so that it is delivered a second time.
+@derive(durable.Workflow)
+priv fn waits(steps: u64) -> u64 needs { Work, durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
+    let sum: u64 = 0
+    for i in 0..steps {
+        sum += durable.Step.run("call-$i") { Work.call(i) }?
+    }
+    durable.Step.delay("wait", 50)?
+    sum
+}
+
+@derive(durable.Store, std.Json)
+@durable.Store(name: "counter")
+priv struct Counter {
+    priv count: u64 = 0
+}
+
+/// Changes a store of its own.
+@derive(durable.Workflow)
+priv fn stores(changes: u64) needs { durable.Step, durable.StoreSteps } fails { durable.WorkflowCancelled, durable.Stopped } {
+    let counter = durable.Step.own_store<Counter>()
+    for i in 0..changes {
+        counter.update("update-$i") { mut c => c.count += 1 }?
+    }
+}
+
+@derive(std.Json)
+priv struct Payment {
+    n: u64
+}
+
+/// Makes effects, which have a record of their own.
+@derive(durable.Workflow)
+priv fn effects(run: str, count: u64) needs { Bank, durable.Step, durable.EffectSteps } fails { durable.EffectError, durable.WorkflowCancelled, durable.Stopped } {
+    let id = durable.Step.event().execution_id
+    for n in 0..count {
+        let request = durable.EffectRequest { effect_id: "pay:$run:$id:$n", operation: "pay", input: Payment { n }, retry_in_ms: 60_000 }
+        let _ = durable.Step.effect("pay-$n", request, { id => Bank.find(id) }, { id => Bank.pay(id, n) })?
+    }
+}
+
+/// Has `width` chains of nodes that depend on each other, `nodes` in total.
+@derive(durable.Workflow)
+priv fn graph(nodes: u64, width: u64) needs { Work, durable.Step, durable.Branches } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.graph("graph") { g =>
+        let last: Vec<durable.Node<u64>> = []
+        for i in 0..nodes {
+            let node = if i < width {
+                g.node("n$i") { => durable.Step.run("call-$i") { Work.call(i) }? }?
+            } else {
+                g.after("n$i", last[i - width]) { n => durable.Step.run("call-$i") { Work.call(n) }? }?
+            }
+            last.push(move node)
+        }
+    }?
+}
+
+/// The deliveries of a scenario.
+priv struct Tally {
+    /// Only an acknowledged completion counts towards throughput.
+    priv ended: u64 = 0
+    priv failed: bool = false
+    priv deliveries: u64 = 0
+    priv first_ns: u64 = 0
+    priv first_at: u64 = 0
+    priv last_at: u64 = 0
+    /// How long the last delivery took.
+    priv last_ns: u64 = 0
+}
+
+priv layer Workflows(tally: std.sync.Mutex<Tally>): durable.Router needs { Work, Bank, durable.Step, durable.Branches, durable.StoreSteps, durable.EffectSteps, std.tasks.Tasks, std.sys.Clock } {
+    fn deliver(delivery: durable.Delivery) -> durable.RunOutcome fails { durable.LeaseLost, durable.Infrastructure } {
+        let began = std.sys.Clock.now()
+        tally.with { mut t =>
+            if t.first_at == 0 {
+                t.first_at = began
+            }
+        }
+        let outcome = match delivery.workflow_id {
+            "chain" => chain.deliver(delivery)?,
+            "waits" => waits.deliver(delivery)?,
+            "stores" => stores.deliver(delivery)?,
+            "effects" => effects.deliver(delivery)?,
+            "graph" => graph.deliver(delivery)?,
+            _ => durable.unknown_workflow(delivery),
+        }
+        let now = std.sys.Clock.now()
+        tally.with { mut t =>
+            t.last_ns = now - began
+            if t.deliveries == 0 { t.first_ns = t.last_ns }
+            t.deliveries += 1
+        }
+        outcome
+    }
+}
+
+priv layer CountCommits(tally: std.sync.Mutex<Tally>): durable.Leases needs { durable.Leases, std.sys.Clock } {
+    fn acknowledge(lease: durable.Lease, outcome: durable.RunOutcome) fails { durable.LeaseLost, durable.Infrastructure } {
+        durable.Leases.acknowledge(lease, outcome)?
+        tally.with { mut t =>
+            if outcome is .Completed(_) {
+                t.ended += 1
+                t.last_at = std.sys.Clock.now()
+            } else if !(outcome is .Suspended(_)) {
+                t.failed = true
+            }
+        }
+    }
+    ..
+}
+
+/// Runs one thread of the dispatcher on the connection that all of them share.
+priv fn serve(
+    dispatcher: durable.Dispatcher,
+    tally: std.sync.Mutex<Tally>,
+) needs { durable_db.Connection, std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.Log } fails { durable.Infrastructure } {
+    provide {
+        durable.Shutdown.Never,
+        durable.Clock.System,
+        durable.Stored,
+        durable.Step.Live,
+        durable.Branches.Live,
+        Work.Idle,
+        durable.StoreSteps.Stored,
+        durable.EffectSteps.Stored,
+        Bank.Idle,
+        Workflows(tally),
+        CountCommits(tally),
+    } {
+        dispatcher.run()?
+    }
+}
+
+/// Runs one thread on a connection of its own, as each process has one.
+priv fn serve_alone(
+    file: str,
+    dispatcher: durable.Dispatcher,
+    tally: std.sync.Mutex<Tally>,
+) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { durable.Infrastructure } {
+    provide { durable_sqlite.File(file, .{}) } { serve(dispatcher, tally)? }
+}
+
+priv fn serve_all(
+    file: str,
+    shares: bool,
+    dispatcher: durable.Dispatcher,
+    tally: std.sync.Mutex<Tally>,
+) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    try {
+        if shares {
+            provide { durable_sqlite.File(file, .{}) } {
+                let _ = std.tasks.all_n(dispatcher.tasks(), dispatcher.tasks()) { _ => try serve(dispatcher, tally) }?
+            }
+        } else {
+            let _ = std.tasks.all_n(dispatcher.tasks(), dispatcher.tasks()) { _ => try serve_alone(file, dispatcher, tally) }?
+        }
+        "the dispatcher stopped"
+    } catch {
+        durable.Infrastructure { message } => message.clone(),
+    }
+}
+
+/// Returns an empty text when `count` executions have ended.
+priv fn wait_for(tally: std.sync.Mutex<Tally>, count: u64) -> str needs { std.tasks.Tasks } {
+    loop {
+        let (ended, failed) = tally.with { mut t => (t.ended, t.failed) }
+        if failed { return "a measured execution did not complete successfully" }
+        if ended == count { return "" }
+        if ended > count { return "unexpected extra completion" }
+        if (try std.tasks.sleep(std.time.millis(1))).is_err() {
+            return "stopped"
+        }
+    }
+}
+
+priv fn trigger_all(
+    file: str,
+    workflow: str,
+    params: str,
+    count: u64,
+    writers: u64,
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { durable.Infrastructure, durable.TriggerError } {
+    provide { durable_sqlite.File(file, .{}), durable.Clock.System, durable.Stored } {
+        let began = std.sys.Clock.now()
+        if writers == 1 {
+            for _ in 0..count {
+                let _ = durable.Executions.trigger(.{ workflow_id: workflow.clone(), params: params.clone() })?
+            }
+        } else {
+            let _ = std.tasks.all_n(writers, writers) { i =>
+                try {
+                    let index = i
+                    while index < count {
+                        let _ = durable.Executions.trigger(.{ workflow_id: workflow.clone(), params: params.clone() }) catch {
+                            durable.TriggerError { message, .. } => fail durable.Infrastructure { message },
+                            _ => ?,
+                        }
+                        index += writers
+                    }
+                }
+            }?
+        }
+        std.sys.Clock.now() - began
+    }
+}
+
+priv struct Measured {
+    priv trigger_ms: f64
+    priv run_ms: f64
+    priv first_ms: f64
+    /// How long the last delivery took.
+    priv last_ms: f64
+}
+
+priv fn ms_of(ns: u64) -> f64 { ns.to_f64() / 1_000_000.0 }
+
+/// Triggers `count` executions, and then runs them with `workers` at the same time.
+priv fn run(
+    file: str,
+    workflow: str,
+    params: str,
+    count: u64,
+    workers: u64,
+    shares: bool = true,
+    writers: u64 = 1,
+) -> Measured needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { durable.Infrastructure, durable.TriggerError, sql.Error } {
+    let trigger_ns = trigger_all(file, workflow, params, count, writers)?
+    let tally: std.sync.Mutex<Tally> = std.sync.Mutex.new(Tally {})
+    let dispatcher = durable.Dispatcher.new(.{ concurrency: workers })
+    let said = race { wait_for(tally, count), serve_all(file, shares, dispatcher, tally) }
+    durable.Dispatcher.close(move dispatcher)
+    let t = std.sync.Mutex.into_inner(move tally)
+    if !said.is_empty() {
+        fail durable.Infrastructure { message: said }
+    }
+    let expected = if workflow == "waits" { 2u64 } else { count }
+    if t.ended != count || t.deliveries != expected {
+        fail durable.Infrastructure { message: "$workflow: expected $expected deliveries, got ${t.deliveries}" }
+    }
+    Measured {
+        trigger_ms: ms_of(trigger_ns),
+        run_ms: ms_of(t.last_at - t.first_at),
+        first_ms: ms_of(t.first_ns),
+        last_ms: ms_of(t.last_ns),
+    }
+}
+
+/// What a program leaves in its file after `count` finished executions of three steps.
+/// There are as many stores and effects, and a tenth as many executions that wait.
+priv fn fill(file: str, count: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { durable.Infrastructure, sql.Error } {
+    let rows: Vec<u64> = [i for i in 0..count]
+    let steps: Vec<u64> = [i for i in 0..count * 3]
+    let waiting: Vec<u64> = [i for i in 0..((count + 9) / 10)]
+    provide { durable_sqlite.File(file, .{}), durable.Clock.System, durable.Stored, durable_db.Over } {
+        let _ = sql.insert_many("executions", ["execution_id", "workflow_id", "params", "context", "status", "outcome", "admitted_at", "updated_at"], rows.view_of()) { i, mut v =>
+            for x in [sql.Val.Text("old-$i"), .Text("chain"), .Text("{\"steps\":3}"), .Text("[]"), .Text("completed"), .Text("3"), .Int(1), .Int(2)] {
+                v.push(x.clone())
+            }
+        }?
+        let _ = sql.insert_many("step_responses", ["execution_id", "step_key", "step_attempt", "step_done", "step_response"], steps.view_of()) { i, mut v =>
+            for x in [sql.Val.Text("old-${i / 3}"), .Text("call-${i % 3}"), .Int(0), .Int(1), .Text("1")] {
+                v.push(x.clone())
+            }
+        }?
+        let _ = sql.insert_many("stores", ["instance_id", "store_name", "store_id", "version", "state"], rows.view_of()) { i, mut v =>
+            for x in [sql.Val.Text("instance-$i"), .Text("counter"), .Text("old-$i"), .Int(1), .Text("{\"count\":1}")] {
+                v.push(x.clone())
+            }
+        }?
+        let _ = sql.insert_many("effects", ["effect_id", "operation", "input", "status", "result"], rows.view_of()) { i, mut v =>
+            for x in [sql.Val.Text("pay:old-$i"), .Text("pay"), .Text("{\"n\":0}"), .Text("settled"), .Text("0")] {
+                v.push(x.clone())
+            }
+        }?
+        let _ = sql.insert_many("store_waiters", ["workflow_id", "execution_id", "step_key", "store_name", "store_id", "since_version", "read_paths"], waiting.view_of()) { i, mut v =>
+            for x in [sql.Val.Text("chain"), .Text("waiting-$i"), .Text("wait"), .Text("counter"), .Text("old-$i"), .Int(1), .Text("[]")] {
+                v.push(x.clone())
+            }
+        }?
+    }
+}
+
+/// Writes one row in each transaction. This is as fast as the storage lets anything be
+/// that commits each step.
+priv fn commit_ms(file: str, count: u64) -> f64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, durable.Infrastructure } {
+    provide { durable_sqlite.File(file, .{}), durable_db.Over } {
+        sql.exec_script("CREATE TABLE commits (n INTEGER PRIMARY KEY, text TEXT)")?
+        let began = std.sys.Clock.now()
+        for i in 0..count {
+            sql.tx_write { tx =>
+                let _ = tx.exec(sql"INSERT INTO commits (n, text) VALUES ($i, 'a step with a short result')")?
+            }?
+        }
+        ms_of(std.sys.Clock.now() - began)
+    }
+}
+
+priv fn open_ms(file: str) -> f64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, durable.Infrastructure } {
+    let began = std.sys.Clock.now()
+    provide { durable_sqlite.File(file, .{}), durable_db.Over } {
+        let _ = sql"SELECT 1".scalar<i64>()?
+        ms_of(std.sys.Clock.now() - began)
+    }
+}
+
+/// The value with one digit after the point.
+priv fn tenths(x: f64) -> str {
+    let t = (x * 10.0 + 0.5).to_u64()
+    "${t / 10}.${t % 10}"
+}
+
+priv fn say(name: str, value: f64, unit: str) needs { std.sys.Stdio } {
+    let line = name.clone()
+    while line.len() < 52 {
+        line.push(" ")
+    }
+    let number = tenths(value)
+    while line.len() + number.len() < 62 {
+        line.push(" ")
+    }
+    let _ = try std.sys.Stdio.write_out("$line$number $unit\n")
+}
+
+priv fn per_s(count: u64, ms: f64) -> f64 { count.to_f64() * 1000.0 / ms }
+
+/// The options of the command line.
+priv struct Args {
+    /// All of the scenarios if it is empty.
+    priv only: Vec<str> = []
+    priv old: u64 = 5_000
+    priv long: u64 = 2_000
+    priv nodes: u64 = 800
+}
+
+priv fn Args.wants(a: Args, scenario: str) -> bool { a.only.is_empty() || a.only.contains(scenario) }
+
+/// Measures the scenarios that depend on what is in the file already.
+priv fn measure(
+    file: str,
+    a: Args,
+    label: str,
+) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.Log } fails { durable.Infrastructure, durable.TriggerError, sql.Error } {
+    if a.wants("open") {
+        say("open: open the file, $label", open_ms(file)?, "ms")
+    }
+    if a.wants("commit") {
+        say("commit: write one row in a transaction, $label", commit_ms(file, 200)? * 1000.0 / 200.0, "µs")
+    }
+    if a.wants("chain") {
+        let m = run(file, "chain", chain.params(100), 2, 1)?
+        say("chain: 100 steps one after another, $label", per_s(200, m.run_ms), "steps/s")
+    }
+    if a.wants("burst") {
+        let m = run(file, "chain", chain.params(1), 200, 10)?
+        say("burst: trigger one at a time, $label", per_s(200, m.trigger_ms), "triggers/s")
+        say("burst: 1 step, 10 at a time, $label", per_s(200, m.run_ms), "executions/s")
+        let shared = run(file, "chain", chain.params(1), 100, 4)?
+        say("burst: 1 step, 4 at a time, $label", per_s(100, shared.run_ms), "executions/s")
+        let three = run(file, "chain", chain.params(3), 200, 10, true, 10)?
+        say("burst: trigger 10 at a time, $label", per_s(200, three.trigger_ms), "triggers/s")
+        say("burst: 3 steps, 10 at a time, $label", per_s(200, three.run_ms), "executions/s")
+    }
+    if a.wants("stores") {
+        let m = run(file, "stores", stores.params(20), 2, 1)?
+        say("stores: updates of a store, $label", per_s(40, m.run_ms), "updates/s")
+        let many = run(file, "stores", stores.params(20), 20, 10)?
+        say("stores: 10 executions at a time, $label", per_s(400, many.run_ms), "updates/s")
+    }
+    if a.wants("effects") {
+        let m = run(file, "effects", effects.params(label, 20), 1, 1)?
+        say("effects: effects one after another, $label", per_s(20, m.run_ms), "effects/s")
+        let many = run(file, "effects", effects.params(label, 20), 20, 10)?
+        say("effects: 10 executions at a time, $label", per_s(400, many.run_ms), "effects/s")
+    }
+    if a.wants("burst") {
+        let alone = run(file, "chain", chain.params(1), 100, 4, false)?
+        say("burst: 1 step, 4 connections, $label", per_s(100, alone.run_ms), "executions/s")
+    }
+}
+
+priv fn measure_all(dir: str, a: Args) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.Log } fails { durable.Infrastructure, durable.TriggerError, sql.Error } {
+    measure("$dir/new.db", a, "new file")?
+    if a.old > 0 {
+        fill("$dir/old.db", a.old)?
+        measure("$dir/old.db", a, "${a.old} old")?
+    }
+    if a.wants("long") {
+        let m = run("$dir/long.db", "waits", waits.params(a.long), 1, 1)?
+        say("long: ${a.long} steps", per_s(a.long, m.first_ms), "steps/s")
+        say("long: replay them in the second delivery", m.last_ms, "ms")
+    }
+    if a.wants("graph") {
+        for nodes in [a.nodes, a.nodes * 4] {
+            let m = run("$dir/graph-$nodes.db", "graph", graph.params(nodes, 40), 1, 1)?
+            say("graph: $nodes nodes in 40 chains", per_s(nodes, m.run_ms), "nodes/s")
+            let wide = run("$dir/wide-$nodes.db", "graph", graph.params(nodes, nodes / 5), 1, 1)?
+            say("graph: $nodes nodes in chains of 5", per_s(nodes, wide.run_ms), "nodes/s")
+        }
+    }
+}
+
+priv fn read_args(args: Vec<str>) -> Args {
+    let a = Args {}
+    for arg in args {
+        if arg.split("=").get_cloned(1) is .Some(text) {
+            let n = std.num.parse_u64(text) ?? 0
+            if arg.starts_with("--old=") {
+                a.old = n
+            } else if arg.starts_with("--long=") {
+                a.long = n
+            } else if arg.starts_with("--nodes=") {
+                a.nodes = n
+            }
+        } else {
+            a.only.push(arg.clone())
+        }
+    }
+    a
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, log.Stderr(.{}) } {
+        try {
+            let dir = std.r#test.TempDir.with_prefix("durable-speed")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            measure_all(dir.path(), read_args(std.os.args()))?
+            0
+        } catch {
+            durable.Infrastructure { message } | durable.TriggerError { message, .. } => {
+                std.sys.Stdio.eprintln(message)
+                1
+            },
+            std.sys.IoError { .. } => 1,
+            e => {
+                std.sys.Stdio.eprintln(durable.storage_failed(e).message)
+                1
+            },
+        }
+    }
+}
