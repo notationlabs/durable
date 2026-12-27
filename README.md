@@ -2,7 +2,11 @@
 
 Durable workflows and shared state for TypeScript and [Blood](blood/README.md).
 
-Executions, timers and stores live in a local SQLite file or a Cloudflare Durable Object, with no orchestration server or message queue. Your app reads and updates the same transactional stores that workflows wait on. In tests, multi-day workflows run in memory with a fake clock.
+- Run on a local SQLite file or a Cloudflare Durable Object — no separate server or queue
+- Share transactional stores between workflows and HTTP handlers
+- Test multi-day workflows in memory with a fake clock
+- Use lookup-before-retry effects for once-only calls, and run typed step DAGs
+- Start a workflow in TypeScript and finish it in Blood on the same database
 
 ## TypeScript
 
@@ -45,7 +49,7 @@ pub fn onboarding(email: str) needs { Email, durable.Step } fails {
 }
 ```
 
-A workflow can [start in TypeScript and finish in Blood](https://notation.dev/durable/core/moving-to-blood) without a data migration. Keep the same workflow ID, version and step keys, and make sure both workers can read the saved values.
+See [Moving to Blood](https://notation.dev/durable/core/moving-to-blood) for what has to match across both workers (workflow ID, version, step keys and value shapes).
 
 [TypeScript quickstart](https://notation.dev/durable/core/quickstart) · [Blood quickstart](https://notation.dev/durable/blood/core/quickstart) · [Documentation](https://notation.dev/durable)
 
