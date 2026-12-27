@@ -31,7 +31,7 @@ fn fans(count: u64, ms: u64) -> u64 needs { durable.Step, durable.Branches, inte
 fn traps(in_branch: bool) -> u64 needs { durable.Step, durable.Branches, interop.World } fails { durable.WorkflowCancelled, durable.Stopped } {
     durable.Step.run_unit("before") { let _ = interop.World.call("before") }?
     if in_branch {
-        let (n, _) = durable.Step.all2("both", { => trap()? }, { => durable.Step.delay("other", 10)? })?
+        let (n, _) = durable.Step.all("both", { => trap()? }, { => durable.Step.delay("other", 10)? })?
         return n
     }
     trap()?

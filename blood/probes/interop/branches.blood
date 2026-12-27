@@ -69,7 +69,7 @@ fn rejects(@durable.Workflow(id: "rejects") _p: ()) -> str needs { durable.Step,
                 refused("truck-ship", "No truck", "truck")?
             },
             { =>
-                let _ = durable.Step.race2("slow", { => durable.Step.delay("slow-1", 9_000)? }, { => durable.Step.delay("slow-2", 8_000)? })?
+                let _ = durable.Step.race("slow", { => durable.Step.delay("slow-1", 9_000)? }, { => durable.Step.delay("slow-2", 8_000)? })?
             },
         )?
     } catch {
@@ -119,23 +119,23 @@ fn races(@durable.Workflow(id: "races") _p: ()) -> str needs { durable.Step, dur
         .Second(text) => "1 $text",
         .Third(_) => "2",
     }
-    let second = durable.Step.race2("second", { => durable.Step.delay("long", 700)? }, { => durable.Step.run("quick") { World.call("quick") }? })?
+    let second = durable.Step.race("second", { => durable.Step.delay("long", 700)? }, { => durable.Step.run("quick") { World.call("quick") }? })?
     "$answer ${if second is .First(_) { "0" } else { "1" }}"
 }
 
 @derive(durable.Workflow)
 fn all_fail(@durable.Workflow(id: "allFail") _p: ()) needs { durable.Step, durable.Branches, World } fails { ShopFailure, durable.AllBranchesFailed, durable.WorkflowCancelled, durable.Stopped } {
     try {
-        let _ = durable.Step.race2("first", { => refused("a", "No a", "a")? }, { => refused("b", "No b", "b")? })?
+        let _ = durable.Step.race("first", { => refused("a", "No a", "a")? }, { => refused("b", "No b", "b")? })?
     } catch {
         durable.AllBranchesFailed { message, errors } => {
             let _ = durable.Step.run("note") { "WorkflowRaceError $message ${errors.len()}" }?
         },
         _ => ?,
     }
-    let _ = durable.Step.race2(
+    let _ = durable.Step.race(
         "last",
-        { => let _ = durable.Step.all2("pair", { => refused("c", "No c", "c")? }, { => durable.Step.delay("wait", 60)? })? },
+        { => let _ = durable.Step.all("pair", { => refused("c", "No c", "c")? }, { => durable.Step.delay("wait", 60)? })? },
         { => refused("d", "No d", "d")? },
     )?
 }
@@ -206,7 +206,7 @@ fn cancels_branches(@durable.Workflow(id: "cancelsBranches") _p: ()) needs { dur
         let _ = durable.Step.all3(
             "trip",
             { => cleans("hotel", 2_000)? },
-            { => let _ = durable.Step.race2("travel", { => cleans("train", 3_000)? }, { => cleans("plane", 1_500)? })? },
+            { => let _ = durable.Step.race("travel", { => cleans("train", 3_000)? }, { => cleans("plane", 1_500)? })? },
             { => call("letter")? },
         )?
         call("pay")?
@@ -295,7 +295,7 @@ fn patches_branch(@durable.Workflow(id: "patchesBranch") _p: ()) needs { durable
 
 @derive(durable.Workflow)
 fn repeats_key(@durable.Workflow(id: "repeatsKey") _p: ()) needs { durable.Step, durable.Branches, World } fails { durable.WorkflowCancelled, durable.Stopped } {
-    let _ = durable.Step.all2("both", { => call("a")? }, { => call("a")? })?
+    let _ = durable.Step.all("both", { => call("a")? }, { => call("a")? })?
 }
 
 /// Workers of both languages run it at the same time. Each step says who ran it.
@@ -304,7 +304,7 @@ fn shares_branches(@durable.Workflow(id: "sharesBranches") _p: ()) -> str needs 
     let numbers: Vec<u64> = [0, 1, 2]
     let parts = durable.Step.all_of("both", numbers) { n =>
         let who = durable.Step.run<str>("before-$n") { "b" }?
-        let _ = durable.Step.race2("race-$n", { => durable.Step.delay("pause-$n", 10 + 5 * n)? }, { => durable.Step.delay("never-$n", 1_000_000)? })?
+        let _ = durable.Step.race("race-$n", { => durable.Step.delay("pause-$n", 10 + 5 * n)? }, { => durable.Step.delay("never-$n", 1_000_000)? })?
         who.push(durable.Step.run<str>("after-$n") { "b" }?)
         who
     }?

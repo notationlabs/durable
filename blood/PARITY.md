@@ -46,12 +46,12 @@ Start with [Moving from TypeScript](docs/core/moving-from-typescript.md). A runn
 
 | TypeScript | Blood | Status |
 |---|---|---|
-| `step.all(key, [..])` | `durable.Step.all2(key, ..)?`, `all3` and `all4` return a tuple | Works for up to four types. More branches need a list with one type. The calls of branches are made at the same time, on threads |
+| `step.all(key, [..])` | `durable.Step.all(key, ..)?`, `all3` and `all4` return a tuple | Works for up to four types. More branches need a list with one type. The calls of branches are made at the same time, on threads |
 | Steps that run at once without `concurrency` | At most 64 in a delivery | Different. `durable.Branches.Limited(n)` changes it, and TypeScript has no limit |
 | `step.all` over a list | `durable.Step.all_of(key, items) { item => .. }?` | Works |
-| `{ concurrency: 5 }` | `.{ at_once: 5 }` before the closure, also for graphs, and as the last argument of `all2` to `all4` | Works. A limit of 0 counts as 1, and TypeScript throws a `TypeError` |
+| `{ concurrency: 5 }` | `.{ at_once: 5 }` before the closure, also for graphs, and as the last argument of `all`, `all3` and `all4` | Works. A limit of 0 counts as 1, and TypeScript throws a `TypeError` |
 | `{ mode: "settle" }` | `.{ settles: true }`, with branches that return a `Result` or another value for a failure | Works. See `quote_all` in `examples/checkout` |
-| `step.race(key, [..])` | `durable.Step.race2(key, ..)?` and `race3` return an enum with a variant for each branch | Works for up to three types |
+| `step.race(key, [..])` | `durable.Step.race(key, ..)?` and `race3` return an enum with a variant for each branch | Works for up to three types |
 | `step.race` over a list | `durable.Step.race_of(key, items) { item => .. }?` returns the index and the value | Works |
 | `WorkflowRaceError`, `ALL_BRANCHES_FAILED` | `durable.AllBranchesFailed`, with `errors` | Works. An error that no step recorded has no details |
 | `step.dag` with `node(id, deps, run)` | `durable.Step.graph(key) { g => .. }?` with `g.node(id)`, `g.after(id, dep)`, `g.after2`, `g.after3` and `g.after_all`, or `graph_of` for nodes that are data | Works. A node can depend on up to three types |

@@ -4,7 +4,7 @@ These definitions differ from the ones in `docs/glossary.md`, which the Blood pa
 
 ## Combinator
 
-A function for [running branches of steps concurrently](./core/concurrent-steps.md). Use `durable.Step.all2` to `all4` or `all_of` for all results, `race2` for the first result, or [`durable.Step.graph`](./core/step-graphs.md) for branches with dependencies.
+A function for [running branches of steps concurrently](./core/concurrent-steps.md). Use `durable.Step.all`, `all3`, `all4` or `all_of` for all results, `race` for the first result, or [`durable.Step.graph`](./core/step-graphs.md) for branches with dependencies.
 
 ## Detached child
 

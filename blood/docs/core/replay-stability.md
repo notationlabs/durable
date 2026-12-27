@@ -137,10 +137,10 @@ The next delivery replays the execution on the code deployed by then. If that co
 
 The steps in the branches of a [combinator](./concurrent-steps.md) finish in a different order on each delivery, so the check before each step does not apply inside a branch. These checks still cover combinators:
 
-- A settled combinator whose branches no longer reach its recorded decision diverges. For example, an `all2` recorded that every branch returned, and a branch now fails.
+- A settled combinator whose branches no longer reach its recorded decision diverges. For example, an `all` recorded that every branch returned, and a branch now fails.
 - Before the delivery ends, every recorded step must be consumed. An unsettled combinator whose branch step was renamed diverges at that point.
 
-**Detection inside an unsettled combinator happens late.** The check runs only at the end of the delivery, so a new branch step may already have run and been recorded. If `place_order` renames a step inside an `all2` that has not settled, the renamed step runs before the delivery diverges. Gate changes to branches on a [workflow version](#workflow-versions).
+**Detection inside an unsettled combinator happens late.** The check runs only at the end of the delivery, so a new branch step may already have run and been recorded. If `place_order` renames a step inside an `all` that has not settled, the renamed step runs before the delivery diverges. Gate changes to branches on a [workflow version](#workflow-versions).
 
 ## Workflow versions
 

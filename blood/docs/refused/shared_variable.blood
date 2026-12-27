@@ -16,7 +16,7 @@ fn reads_too_early(
     order_id: str,
 ) needs { Warehouse, Courier, durable.Step, durable.Branches } fails { durable.WorkflowCancelled, durable.Stopped } {
     let reserved = false
-    let _ = durable.Step.all2(
+    let _ = durable.Step.all(
         "reserve-and-ship",
         { =>
             durable.Step.run_unit("reserve") { Warehouse.reserve(order_id) }?

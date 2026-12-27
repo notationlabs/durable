@@ -36,7 +36,7 @@ pub fn checkout(
 
     let payment = durable.Step.store<Payment>(order.id)
 
-    let first = durable.Step.race2(
+    let first = durable.Step.race(
         "payment-or-timeout",
         { => payment.when_some("paid") { state => state.paid_at }? },
         { => durable.Step.delay("payment-timeout", 30 * MINUTE)? },

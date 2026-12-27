@@ -93,7 +93,7 @@ One order ships and the other releases its stock. The test checks that each rese
 
 A rewrite follows the same rules as [any other deploy](./replay-stability.md). If a recorded step is missing in the new code, or its record does not fit the type, the execution is parked with a [divergence](./replay-stability.md#divergence). It continues when you have corrected the code and [cleared the divergence](./replay-stability.md#divergence-clearing-a-divergence).
 
-**Keep the winner at the same index.** Suppose the TypeScript workflow races a payment against a delay and records a win for branch 0. Put the payment first in `durable.Step.race2`, even if both steps have explicit keys. On replay, handle the saved win as `.First`.
+**Keep the winner at the same index.** Suppose the TypeScript workflow races a payment against a delay and records a win for branch 0. Put the payment first in `durable.Step.race`, even if both steps have explicit keys. On replay, handle the saved win as `.First`.
 
 Before a worker saves the decision, either branch can still win. A different concurrency limit can change which calls start before a crash. Check [how a wait competes with an elapsed delay](./concurrent-steps.md#delay-and-wait-race-priority) and make external calls safe to retry.
 
@@ -144,10 +144,10 @@ pub struct NoCourier {
 | `step.run(key, fn)` | [`durable.Step.run`](./steps.md#durablesteprun), or `try_run` if the block can fail |
 | `throw new RetryableError(..)` | A [failure with a `durable.Retry`](./errors-and-retries.md) |
 | `step.delay`, `step.poll` | `durable.Step.delay`, `durable.Step.poll` |
-| `step.all(key, [a, b])` | [`durable.Step.all2`](./concurrent-steps.md#all) to `all4` |
+| `step.all(key, [a, b])` | [`durable.Step.all`](./concurrent-steps.md#all), `all3` or `all4` |
 | `step.all(key, items.map(..))` | `durable.Step.all_of` |
 | `{ mode: "settle", concurrency: 5 }` | `.{ settles: true, at_once: 5 }` |
-| `step.race(key, [a, b])` | [`durable.Step.race2`](./concurrent-steps.md#race), `race3` or `race_of` |
+| `step.race(key, [a, b])` | [`durable.Step.race`](./concurrent-steps.md#race), `race3` or `race_of` |
 | `step.dag(key, ..)` | [`durable.Step.graph`](./step-graphs.md) or `graph_of` |
 | `step.call`, `step.start`, `step.join` | [`ship_order.call`, `ship_order.start`, `ship_order.join`](./child-workflows.md) |
 | `step.effect(key, { failsOn, .. })` | [`durable.Step.try_effect`](./external-effects.md). `Performed.Failed` replaces `failsOn` |

@@ -77,7 +77,7 @@ test "the checker reaches the paths where the parts meet" {
 priv fn forgets_the_policy(
     order: str,
 ) -> Option<str> needs { Insurer, durable.Step, durable.Branches, durable.EffectSteps, durable.Children } fails { durable.EffectError, durable.ChildError, durable.WorkflowCancelled, durable.Stopped } {
-    let (tracking, _) = durable.Step.all2("send", { => deliver_parcel.call("deliver", deliver_parcel.child(order))? }, { => insure(order)? })?
+    let (tracking, _) = durable.Step.all("send", { => deliver_parcel.call("deliver", deliver_parcel.child(order))? }, { => insure(order)? })?
     .Some(tracking)
 }
 

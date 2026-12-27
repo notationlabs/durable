@@ -2,7 +2,7 @@
 
 # Concurrent Steps
 
-A workflow runs its steps sequentially by default. `durable.Step.all3` and `durable.Step.race2` run several closures – called branches – concurrently within a single [delivery]{term}. A [step graph](./step-graphs.md) runs branches in which each branch starts once the branches it depends on have returned.
+A workflow runs its steps sequentially by default. `durable.Step.all3` and `durable.Step.race` run several closures – called branches – concurrently within a single [delivery]{term}. A [step graph](./step-graphs.md) runs branches in which each branch starts once the branches it depends on have returned.
 
 ::code-group
 
@@ -30,7 +30,7 @@ pub fn checkout(
 
     let payment = durable.Step.store<Payment>(order.id)
 
-    let first = durable.Step.race2(
+    let first = durable.Step.race(
         "payment-or-timeout",
         { => payment.when_some("paid") { state => state.paid_at }? },
         { => durable.Step.delay("payment-timeout", 30 * MINUTE)? },
@@ -88,7 +88,7 @@ A branch is a closure that runs steps:
 
 - **Single steps** – Calls such as `durable.Step.run`, `durable.Step.delay`, `store.when`, or `call` on a child workflow.
 - **Several steps** – A block that sequences several steps and local control flow.
-- **Nested combinators** – Another `all2`, `race2` or `graph`.
+- **Nested combinators** – Another `all`, `race` or `graph`.
 
 Code inside a branch outside steps re-executes on every delivery, just like code outside steps in the workflow body. It also runs again within a delivery, because Durable runs the workflow from the top when a step in another branch finishes.
 
@@ -102,7 +102,7 @@ pub fn reserve_and_ship(
 ) needs { Warehouse, Courier, durable.Step, durable.Branches } fails { durable.WorkflowCancelled, durable.Stopped } {
     let reserved = false
     try {
-        let _ = durable.Step.all2(
+        let _ = durable.Step.all(
             "reserve-and-ship",
             { =>
                 durable.Step.run_unit("reserve") { Warehouse.reserve(order) }?
@@ -129,17 +129,17 @@ The `reserved` example is safe for these reasons:
 
 - Only one branch writes `reserved`.
 - The write comes after a recorded step, so replay sets `reserved` again when it replays that step.
-- The `catch` block reads `reserved` only after `all2` has finished, so every branch has stopped by then.
+- The `catch` block reads `reserved` only after `all` has finished, so every branch has stopped by then.
 
-The example does not cover every failure. If `ship` fails while `reserve` is still running, `all2` stops that branch after its step, so `reserved` stays false and the stock is not released. With [`settles: true`](#all-modes-and-concurrency), the combinator waits for every branch, so you can check what happened in each of them.
+The example does not cover every failure. If `ship` fails while `reserve` is still running, `all` stops that branch after its step, so `reserved` stays false and the stock is not released. With [`settles: true`](#all-modes-and-concurrency), the combinator waits for every branch, so you can check what happened in each of them.
 
-Durable does not record a variable that branches share, and does not control the order in which branches reach it. If a branch reads the variable while another branch that writes it is still running, replay can take a different path from the first delivery. The compiler refuses such a pair of branches in `all2` and `race2`:
+Durable does not record a variable that branches share, and does not control the order in which branches reach it. If a branch reads the variable while another branch that writes it is still running, replay can take a different path from the first delivery. The compiler refuses such a pair of branches in `all` and `race`:
 
 ::dont[Don't read a variable that another branch can still change]
 
 ```blood [refused/shared_variable.blood]
 let reserved = false
-let _ = durable.Step.all2(
+let _ = durable.Step.all(
     "reserve-and-ship",
     { =>
         durable.Step.run_unit("reserve") { Warehouse.reserve(order_id) }?
@@ -176,14 +176,14 @@ Each of these combinators runs every branch concurrently and returns the results
 
 | Function | Branches | Result |
 | :--- | :--- | :--- |
-| `all2`, `all3`, `all4` | Closures, which can return different types | A tuple |
+| `all`, `all3`, `all4` | Closures, which can return different types | A tuple |
 | `all_of(key, items) { item => .. }` | One for each item of a list | A `Vec` |
 
 The combinator records its own outcome under `key` alongside each branch step's individual record. On replay, recorded branch steps return their values without running their blocks again.
 
 ### Modes and concurrency
 
-`all2`, `all3`, `all4` and `all_of` take options:
+`all`, `all3`, `all4` and `all_of` take options:
 
 | Option | Behavior |
 | :--- | :--- |
@@ -230,7 +230,7 @@ Without `at_once`, a delivery runs at most 64 steps at the same time. The layer 
 
 ## Race
 
-`race2` and `race3` run every branch concurrently and return the value of the first branch that returns. An enum says which branch it was:
+`race` and `race3` run every branch concurrently and return the value of the first branch that returns. An enum says which branch it was:
 
 ```blood [checkout/checkout.blood]
 /// Takes the quote that arrives first.
@@ -239,7 +239,7 @@ pub fn quote_with_fallback(
     order: str,
 ) -> Option<Quote> needs { Courier, durable.Step, durable.Branches } fails { Refused, durable.WorkflowCancelled, durable.Stopped } {
     try {
-        match durable.Step.race2(
+        match durable.Step.race(
             "courier-quote",
             { => durable.Step.try_run("quote-dhl", Refused.raise) { try Courier.quote("dhl", order) }? },
             { => durable.Step.try_run("quote-ups", Refused.raise) { try Courier.quote("ups", order) }? },
@@ -308,7 +308,7 @@ When an execution is cancelled while branches are waiting inside a combinator, D
 pub fn parallel_fulfilment(
     order_id: str,
 ) needs { Warehouse, Courier, durable.Step, durable.Branches } fails { durable.WorkflowCancelled, durable.Stopped } {
-    let _ = durable.Step.all2(
+    let _ = durable.Step.all(
         "fulfill",
         { =>
             durable.Step.delay("wait-warehouse", 10 * MINUTE) catch {

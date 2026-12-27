@@ -71,7 +71,7 @@ pub fn reserve_and_ship(
 ) needs { Warehouse, Courier, durable.Step, durable.Branches } fails { durable.WorkflowCancelled, durable.Stopped } {
     let reserved = false
     try {
-        let _ = durable.Step.all2(
+        let _ = durable.Step.all(
             "reserve-and-ship",
             { =>
                 durable.Step.run_unit("reserve") { Warehouse.reserve(order) }?
@@ -101,7 +101,7 @@ pub fn quote_with_fallback(
     order: str,
 ) -> Option<Quote> needs { Courier, durable.Step, durable.Branches } fails { Refused, durable.WorkflowCancelled, durable.Stopped } {
     try {
-        match durable.Step.race2(
+        match durable.Step.race(
             "courier-quote",
             { => durable.Step.try_run("quote-dhl", Refused.raise) { try Courier.quote("dhl", order) }? },
             { => durable.Step.try_run("quote-ups", Refused.raise) { try Courier.quote("ups", order) }? },
@@ -120,7 +120,7 @@ pub fn quote_with_fallback(
 pub fn await_pickup(
     order: str,
 ) -> bool needs { Courier, Warehouse, durable.Step, durable.Branches } fails { durable.RetryableError, durable.AllBranchesFailed, durable.WorkflowCancelled, durable.Stopped } {
-    let first = durable.Step.race2(
+    let first = durable.Step.race(
         "pickup",
         { => durable.Step.poll("picked-up", .{ max_attempts: 100, interval_ms: MINUTE }) { Courier.is_picked_up(order) }? },
         { => durable.Step.delay("too-late", 30 * MINUTE)? },

@@ -79,7 +79,7 @@ fn stress(round: u64) -> str needs { durable.Step, durable.Branches, Slow } fail
                 let a = g.node("a") { => slow(round, "a")? }?
                 let b = g.node("b") { => slow(round, "b")? }?
                 let c = g.after2("c", a, b) { x, y =>
-                    let made = durable.Step.all2("c-all", { => slow(round, "c1")? }, { => slow(round, "c2")? })?
+                    let made = durable.Step.all("c-all", { => slow(round, "c1")? }, { => slow(round, "c2")? })?
                     "$x$y${made.0}${made.1}"
                 }?
                 let d = g.after("d", a) { x => "$x${slow(round, "d")?}${slow(round, "d2")?}" }?
@@ -91,7 +91,7 @@ fn stress(round: u64) -> str needs { durable.Step, durable.Branches, Slow } fail
             let all = durable.Step.all_of("list", names, .{ at_once: 1 + round % 5 }) { name => slow(round, name)? }?
             std.text.join(all, "")
         },
-        { => let _ = durable.Step.race2("race", { => slow(round, "r1")? }, { => slow(round, "r2")? })? },
+        { => let _ = durable.Step.race("race", { => slow(round, "r1")? }, { => slow(round, "r2")? })? },
     )?
     "$built $listed ${slow(round, "end")?}"
 }

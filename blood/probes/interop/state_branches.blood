@@ -47,7 +47,7 @@ fn first_of(@durable.Workflow(id: "firstOf") _p: ()) -> str needs { durable.Step
 @derive(durable.Workflow)
 fn last_waits(@durable.Workflow(id: "lastWaits") kind: str, script: str) -> str needs { durable.Step, durable.StoreSteps, durable.EffectSteps, durable.Children, durable.Branches, interop.World } fails { durable.AllBranchesFailed, durable.WorkflowCancelled, durable.Stopped } {
     let desk = durable.Step.store<Desk>("7")
-    let first = durable.Step.race2(
+    let first = durable.Step.race(
         "first",
         { => durable.Step.delay("give-up", 500)? },
         { =>
@@ -118,7 +118,7 @@ fn undo(name: str) needs { durable.Step, interop.World } fails { durable.Workflo
 /// The cleanup of `nested`. Blood 0.0.22 refuses to build these branches inside its `catch`.
 fn undo_nested() needs { durable.Step, durable.StoreSteps, durable.Children, durable.Branches } fails { durable.ChildError, durable.WorkflowCancelled, durable.Stopped } {
     let desk = durable.Step.store<Desk>("7")
-    let _ = durable.Step.all2(
+    let _ = durable.Step.all(
         "undo",
         { => desk.update("undo-desk") { mut d => d.inbox.push("undone") }? },
         { => let _ = work.start("undo-child", work.child("ok").as_detached())? },
@@ -129,10 +129,10 @@ fn undo_nested() needs { durable.Step, durable.StoreSteps, durable.Children, dur
 fn nested(deadline: u64, script: str) -> str needs { durable.Step, durable.StoreSteps, durable.EffectSteps, durable.Children, durable.Branches, interop.World } fails { durable.AllBranchesFailed, durable.ChildError, durable.WorkflowCancelled, durable.Stopped } {
     let desk = durable.Step.store<Desk>("7")
     try {
-        let (won, paid) = durable.Step.all2(
+        let (won, paid) = durable.Step.all(
             "both",
             { =>
-                durable.Step.race2(
+                durable.Step.race(
                     "inner",
                     { =>
                         try { desk.when_some_by("by", .At(deadline)) { d => d.by.clone() }? } catch {
@@ -144,7 +144,7 @@ fn nested(deadline: u64, script: str) -> str needs { durable.Step, durable.Store
                         }
                     },
                     { =>
-                        durable.Step.all2(
+                        durable.Step.all(
                             "deep",
                             { =>
                                 try { calls_work("work", "waits")? } catch {
@@ -250,7 +250,7 @@ fn shares_state(@durable.Workflow(id: "sharesState") _p: ()) -> str needs { dura
         },
         { => desk.take("take") { mut d => shift(mut d) }? },
         { => calls_work("work", "ok")? },
-        { => durable.Step.race2("race", { => durable.Step.delay("short", 10)? }, { => desk.when("never") { d => d.approved }? })? },
+        { => durable.Step.race("race", { => durable.Step.delay("short", 10)? }, { => desk.when("never") { d => d.approved }? })? },
     )?
     let last = desk.get("last")?
     let end = durable.Step.run("who-3") { "b" }?
