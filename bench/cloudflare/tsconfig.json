@@ -1,7 +1,11 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
-    "types": ["node"]
+    "types": ["node"],
+    "lib": ["esnext", "webworker", "webworker.iterable"],
+    "paths": {
+      "@notation/durable/runtime": ["../../packages/durable/dist/runtime.d.ts"]
+    }
   },
   "include": ["**/*.ts", "../../packages/cloudflare/src/cloudflare-workers.d.ts"]
 }
