@@ -80,42 +80,46 @@ Review of the speed changes exposed several failure cases.
 
 ## Speed
 
-The largest gains came from sharing a commit across writers, running dependency graphs and replaying a history. A step that writes alone still pays for a disk flush.
+Each program shared one SQLite connection among its workers. Blood ran faster in all five paired runs for every concurrent workload, graph and replay in the tables. With 5,000 earlier executions, TypeScript committed a single row faster in all five pairs. Writers can share a disk flush only when several are ready at once.
 
-These are medians of five paired runs on a four-CPU x86-64 Linux container with a Btrfs volume. The [benchmark](docs/internals/benchmarks.md) alternated Blood 0.0.23 in release mode with Bun 1.3.14 and SQLite 3.53.0. Both adapters requested `synchronous = FULL`. The activities do almost no work. A ratio above 1 means Blood ran faster.
+The tables show medians of five paired runs on a four-CPU x86-64 Linux container with a Btrfs volume. The [benchmark](docs/internals/benchmarks.md) alternated Blood 0.0.23 in release mode with Bun 1.3.14 and SQLite 3.53.0. Both adapters requested `synchronous = FULL`. The activities do almost no work. The relative speed compares the medians. A ratio above 1 means Blood ran faster.
 
 ### Throughput with 5,000 earlier executions
 
 | Workload | Unit | Blood | TypeScript | Relative speed |
 |---|---|---:|---:|---:|
-| One row per commit | µs | 430.0 | 351.4 | 0.82× |
-| 100 steps in sequence | steps/s | 2,031.1 | 1,980.6 | 1.03× |
-| One trigger at a time | triggers/s | 1,772.1 | 1,984.5 | 0.89× |
-| One step, 10 executions at a time | executions/s | 1,463.3 | 581.1 | 2.52× |
-| One step, 4 executions at a time | executions/s | 841.9 | 484.4 | 1.74× |
-| 10 triggers at a time | triggers/s | 8,988.5 | 1,963.8 | 4.58× |
-| Three steps, 10 executions at a time | executions/s | 1,144.0 | 390.8 | 2.93× |
-| One store update at a time | updates/s | 1,585.7 | 910.7 | 1.74× |
-| Store updates, 10 executions at a time | updates/s | 4,429.8 | 817.2 | 5.42× |
-| One effect at a time | effects/s | 904.7 | 652.1 | 1.39× |
-| Effects, 10 executions at a time | effects/s | 3,374.9 | 680.0 | 4.96× |
+| One row per commit | µs | 434.7 | 349.5 | 0.80× |
+| 100 steps in sequence | steps/s | 2,257.7 | 2,170.3 | 1.04× |
+| One trigger at a time | triggers/s | 1,874.8 | 2,057.7 | 0.91× |
+| One step, 10 executions at a time | executions/s | 1,539.4 | 585.3 | 2.63× |
+| One step, 4 executions at a time | executions/s | 816.7 | 499.2 | 1.64× |
+| 10 triggers at a time | triggers/s | 8,636.1 | 1,932.2 | 4.47× |
+| Three steps, 10 executions at a time | executions/s | 1,130.2 | 386.4 | 2.92× |
+| One store update at a time | updates/s | 1,744.7 | 937.9 | 1.86× |
+| Store updates, 10 executions at a time | updates/s | 4,679.8 | 864.6 | 5.41× |
+| One effect at a time | effects/s | 1,020.9 | 793.0 | 1.29× |
+| Effects, 10 executions at a time | effects/s | 3,591.3 | 688.0 | 5.22× |
 
-Starting with a new file, the relative rates at 10 executions at a time were 2.64× for one step, 3.03× for three steps, 5.19× for store updates and 5.32× for effects.
+With a new file and ten concurrent executions, Blood ran 2.64× as fast as TypeScript for one step, 3.16× for three steps, 5.89× for store updates and 5.07× for effects.
 
 ### Long histories and graphs
 
 | Workload | Unit | Blood | TypeScript | Relative speed |
 |---|---|---:|---:|---:|
-| Write 2,000 steps | steps/s | 1,942.6 | 2,043.1 | 0.95× |
-| Replay 2,000 steps | ms | 6.1 | 30.9 | 5.07× |
-| Write 10,000 steps | steps/s | 1,951.7 | 1,890.7 | 1.03× |
-| Replay 10,000 steps | ms | 29.0 | 126.0 | 4.34× |
-| 800 nodes in 40 chains | nodes/s | 18,634.4 | 2,198.8 | 8.47× |
-| 800 nodes in chains of five | nodes/s | 16,848.3 | 2,019.1 | 8.34× |
-| 3,200 nodes in 40 chains | nodes/s | 21,984.1 | 2,171.1 | 10.13× |
-| 3,200 nodes in chains of five | nodes/s | 15,583.1 | 2,168.8 | 7.19× |
-| 8,000 nodes in 40 chains | nodes/s | 20,463.3 | 1,955.2 | 10.47× |
-| 8,000 nodes in chains of five | nodes/s | 10,404.4 | 2,067.7 | 5.03× |
+| Write 2,000 steps | steps/s | 2,109.2 | 2,174.7 | 0.97× |
+| Replay 2,000 steps | ms | 5.8 | 30.0 | 5.17× |
+| Write 10,000 steps | steps/s | 2,150.5 | 2,123.4 | 1.01× |
+| Replay 10,000 steps | ms | 25.4 | 102.9 | 4.05× |
+| 800 nodes in 40 chains | nodes/s | 20,111.6 | 2,179.0 | 9.23× |
+| 800 nodes in chains of five | nodes/s | 19,449.8 | 2,062.4 | 9.43× |
+| 2,000 nodes in 40 chains | nodes/s | 24,864.1 | 2,271.1 | 10.95× |
+| 2,000 nodes in chains of five | nodes/s | 19,100.6 | 2,310.4 | 8.27× |
+| 3,200 nodes in 40 chains | nodes/s | 24,312.0 | 2,169.4 | 11.21× |
+| 3,200 nodes in chains of five | nodes/s | 16,560.8 | 2,219.0 | 7.46× |
+| 8,000 nodes in 40 chains | nodes/s | 24,363.0 | 2,297.8 | 10.60× |
+| 8,000 nodes in chains of five | nodes/s | 11,445.7 | 2,263.5 | 5.06× |
+
+Writing 10,000 steps took about the same time in both languages. Replaying them took 25.4 ms in Blood and 102.9 ms in TypeScript.
 
 Use the default sizes for the first run. For the second, append `--long=10000 --nodes=2000 long graph` to the command in the benchmark guide.
 
