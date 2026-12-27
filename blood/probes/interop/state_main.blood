@@ -46,7 +46,7 @@ pub fn main() -> u8 {
 fn run(args: Vec<str>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { durable.Infrastructure, durable.TriggerError, durable.ExecutionPruned } {
     let is_delivery = args[0] == "deliver" || args[0] == "claim" || args[0] == "start" || args[0] == "late" || args[0] == "look"
     let now = std.num.parse_u64(args[if is_delivery { 3 } else { 2 }]) ?? fail durable.Infrastructure { message: "NOW has to be a number" }
-    provide { durable_sqlite.File(args[1], .{}), interop.At(now), durable.Stored, durable.Stores.Stored, durable.EffectSteps.Stored, durable.Children.Stored } {
+    provide { durable.sqlite.File(args[1], .{}), interop.At(now), durable.Stored, durable.Stores.Stored, durable.EffectSteps.Stored, durable.Children.Stored } {
         match args[0] {
             "trigger" => {
                 let _ = durable.Executions.trigger(durable.Trigger { workflow_id: args[3].clone(), execution_id: .Some(args[4].clone()), params: args[5].clone() })?
@@ -84,7 +84,7 @@ fn run(args: Vec<str>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.s
 
 fn work_for(path: str, ms: u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { durable.Infrastructure } {
     provide {
-        durable_sqlite.File(path, .{}),
+        durable.sqlite.File(path, .{}),
         durable.Clock.System,
         durable.Stored,
         durable.StoreSteps.Stored,
@@ -133,7 +133,7 @@ priv enum DeliveryMode {
     Revoked
 }
 
-priv fn deliver(calls: str, claimed: durable.Claimed, mode: DeliveryMode) needs { std.tasks.Tasks, durable_db.Connection, durable.Clock, durable.Leases, durable.Heap, durable.EffectSteps, durable.Children, std.sys.Fs, std.sys.Random } fails { durable.Infrastructure } {
+priv fn deliver(calls: str, claimed: durable.Claimed, mode: DeliveryMode) needs { std.tasks.Tasks, durable.db.Connection, durable.Clock, durable.Leases, durable.Heap, durable.EffectSteps, durable.Children, std.sys.Fs, std.sys.Random } fails { durable.Infrastructure } {
     provide {
         interop.World.File(calls),
         StopsIf(!(mode is .Whole)),

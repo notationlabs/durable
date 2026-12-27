@@ -7,7 +7,7 @@ Use `durable.TestWorker` to exercise the real runtime with test data. Use `durab
 ## TestWorker
 
 ```blood [runtime_tests.blood]
-provide { durable_sqlite.Memory, durable.TestWorker, Email.Outbox(sent.share()), trial_ending.Route } {
+provide { durable.sqlite.Memory, durable.TestWorker, Email.Outbox(sent.share()), trial_ending.Route } {
     let ack = durable.Executions.trigger(trial_ending.trigger("acct-1", "ada@example.com"))?
     let _ = durable.dispatch_due(.{})?
     assert durable.Executions.poll(ack.execution_id)? is .Some(e) && e.status == .Suspended
@@ -19,7 +19,7 @@ provide { durable_sqlite.Memory, durable.TestWorker, Email.Outbox(sent.share()),
 
 | Layer or function | Purpose |
 | --- | --- |
-| `durable_sqlite.Memory` | A fresh database for the lifetime of the layer |
+| `durable.sqlite.Memory` | A fresh database for the lifetime of the layer |
 | `durable.TestWorker` | Execution, step and store layers with a manual clock and repeatable random sequence |
 | `durable.Clock.Control.set(ms)` | Set the clock, which starts at zero |
 | `durable.Clock.Control.advance(ms)` | Move the clock forward |

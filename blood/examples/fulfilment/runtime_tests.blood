@@ -54,8 +54,8 @@ priv struct Ran {
     priv waits: Vec<u64>
 }
 
-priv fn count_waits() -> u64 needs { durable_db.Connection } fails { sql.Error } {
-    provide { durable_db.Over } {
+priv fn count_waits() -> u64 needs { durable.db.Connection } fails { sql.Error } {
+    provide { durable.db.Over } {
         sql.scalar<i64>("SELECT (SELECT count(*) FROM store_waiters) + (SELECT count(*) FROM join_waiters) + (SELECT count(*) FROM effect_waiters)", [])?.to_u64()
      }
 }
@@ -68,7 +68,7 @@ priv fn play(plan: Plan) -> Ran needs { std.tasks.Tasks, std.sys.Random, std.Log
     let waits: Vec<u64> = []
     let executions: Vec<str> = try {
         provide {
-            durable_sqlite.Memory,
+            durable.sqlite.Memory,
             durable.Clock.Manual,
             durable.Stored,
             durable.Stores.Stored,

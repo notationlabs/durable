@@ -22,12 +22,12 @@ The example in `blood/examples/coordinated` reads the deployment URL and token f
 
 ```blood [main.blood]
 pub fn main() fails { durable.Infrastructure } {
-    provide { std.sys.SystemEnv, durable_host.Serving, http.DnsLookup } {
+    provide { std.sys.SystemEnv, durable.host.Serving, http.DnsLookup } {
         let url = std.os.env("STATE_URL") ?? fail durable.Infrastructure { message: "set STATE_URL to the deployment URL" }
         let token = std.os.env("STATE_TOKEN") ?? fail durable.Infrastructure { message: "set STATE_TOKEN to the bearer token" }
         provide { durable_remote.Connect(.{ url, token }) } {
-            let result = durable_host.with_signals() { move stop =>
-                provide { durable_host.Signals(move stop) } { try run() }
+            let result = durable.host.with_signals() { move stop =>
+                provide { durable.host.Signals(move stop) } { try run() }
             }?
             result?
         }
@@ -54,17 +54,12 @@ Package {
         Dep {
             name: "durable"
             source: .Git { url: "https://github.com/notationlabs/durable.git", branch: "main", path: "blood/packages/durable" }
-            caps: [.Clock, .Random, .Scheduler]
-        }
-        Dep {
-            name: "durable_host"
-            source: .Git { url: "https://github.com/notationlabs/durable.git", branch: "main", path: "blood/packages/host" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
         Dep {
             name: "durable_remote"
             source: .Git { url: "https://github.com/notationlabs/durable.git", branch: "main", path: "blood/packages/remote" }
-            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
         Dep {
             name: "http"
@@ -73,7 +68,7 @@ Package {
         }
     ]
     grants: [
-        Grant { via: ["durable", "durable_db"], caps: [.Clock] }
+        Grant { via: ["durable", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
         Grant { via: ["durable", "sql"], caps: [.Clock] }
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }
@@ -82,7 +77,7 @@ Package {
 }
 ```
 
-Save the manifest as `package.blood` beside `main.blood`. Use the same [Git revision](../core/quickstart.md#use-durable-in-a-separate-project) for all three Durable packages. Run `blood pkg lock` and commit the lock file. Build the program with `blood build coordinated.main -o coordinated`.
+Save the manifest as `package.blood` beside `main.blood`. Use the same [Git revision](../core/quickstart.md#install) for both Durable packages. Run `blood pkg lock` and commit the lock file. Build the program with `blood build coordinated.main -o coordinated`.
 
 ## Run workflows
 
@@ -91,7 +86,7 @@ Each dispatcher task gets its own step history and router. They share the connec
 ```blood [main.blood (worker)]
 const LEASE_MS: u64 = 30_000
 // ...
-pub fn serve(worker: durable.Dispatcher) needs { durable_remote.Connection, durable_host.Live, durable.Shutdown } fails { durable.Infrastructure } {
+pub fn serve(worker: durable.Dispatcher) needs { durable_remote.Connection, durable.host.Live, durable.Shutdown } fails { durable.Infrastructure } {
     provide {
         durable_remote.Client, durable.Step.Live, durable.Step.HandsOver,
         durable_remote.Steps(LEASE_MS), durable.Log.Live, durable.Router.Empty, pack.Route,
@@ -100,7 +95,7 @@ pub fn serve(worker: durable.Dispatcher) needs { durable_remote.Connection, dura
     }
 }
 
-pub fn run() needs { durable_remote.Connection, durable_host.Live, durable.Shutdown } fails { durable.Infrastructure } {
+pub fn run() needs { durable_remote.Connection, durable.host.Live, durable.Shutdown } fails { durable.Infrastructure } {
     race {
         durable_remote.watch() catch {
             std.tasks.Cancelled {} => fail durable.Infrastructure { message: "worker interrupted" },

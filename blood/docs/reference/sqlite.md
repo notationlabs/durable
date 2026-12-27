@@ -1,17 +1,17 @@
-# durable_sqlite
+# durable.sqlite
 
-`durable_sqlite` supplies the `durable_db.Connection` service for the [local SQLite runtime](../environments/local-sqlite.md).
+`durable.sqlite` supplies the `durable.db.Connection` service for the [local SQLite runtime](../environments/local-sqlite.md).
 
 | Layer | Use |
 | :--- | :--- |
-| `durable_sqlite.File(path, options)` | Opens a file or creates it and its parent directory. Needs `std.sys.Fs` and `std.sys.Clock`. |
-| `durable_sqlite.Memory` | Creates a private in-memory database. Tasks that use the same layer share the database. Closing the layer discards it. |
+| `durable.sqlite.File(path, options)` | Opens a file or creates it and its parent directory. Needs `std.sys.Fs` and `std.sys.Clock`. |
+| `durable.sqlite.Memory` | Creates a private in-memory database. Tasks that use the same layer share the database. Closing the layer discards it. |
 
 The file layer raises `durable.Infrastructure` if opening or preparing the database fails. Provide `durable.Client` for admission and observation, or `durable.Worker` and routes for a worker. For tests, `durable.TestWorker` includes a manual clock.
 
 ## Options
 
-`durable_sqlite.Options.busy_ms` defaults to `5_000`. It limits how long an operation waits for the connection or a lock. It does not bound the total duration of a delivery. Storage code can receive `sql.Error.Busy`. Durable surfaces storage failures as `durable.Infrastructure`.
+`durable.sqlite.Options.busy_ms` defaults to `5_000`. It limits how long an operation waits for the connection or a lock. It does not bound the total duration of a delivery. Storage code can receive `sql.Error.Busy`. Durable surfaces storage failures as `durable.Infrastructure`.
 
 ## Transactions and group commit
 

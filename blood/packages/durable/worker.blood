@@ -19,7 +19,7 @@ pub bundle Worker = {
 pub bundle Client = { Clock.System, Stored, Stores.Stored, Effects.Stored }
 
 /// `Worker` for tests. It has a clock that `Clock.Control` moves, and works together with
-/// `durable_sqlite.Memory` and `dispatch_due`. A workflow that logs also needs a layer for
+/// `durable.sqlite.Memory` and `dispatch_due`. A workflow that logs also needs a layer for
 /// `Log`, such as `Log.Silent`.
 pub bundle TestWorker = {
     std.sys.Clock.Fixed,
@@ -45,15 +45,15 @@ pub bundle TestWorker = {
 /// closure. The threads share a database connection, which is faster than one each:
 ///
 /// ```blood
-/// fn serve(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Live, durable.Shutdown } fails { durable.Infrastructure } {
+/// fn serve(worker: durable.Dispatcher) needs { durable.db.Connection, durable.host.Live, durable.Shutdown } fails { durable.Infrastructure } {
 ///     provide { durable.Worker, Email.Smtp, onboarding.Route } {
 ///         worker.run()?
 ///     }
 /// }
 ///
-/// provide { durable_host.Serving, durable_sqlite.File("app.db", .{}) } {
-///     let result = durable_host.with_signals() { move stop =>
-///         provide { durable_host.Signals(move stop) } {
+/// provide { durable.host.Serving, durable.sqlite.File("app.db", .{}) } {
+///     let result = durable.host.with_signals() { move stop =>
+///         provide { durable.host.Signals(move stop) } {
 ///             try durable.work(.{ concurrency: 4 }) { worker => try serve(worker) }
 ///         }
 ///     }?

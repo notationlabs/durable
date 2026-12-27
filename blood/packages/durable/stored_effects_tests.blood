@@ -23,7 +23,7 @@ priv fn due_ids() -> Vec<str> needs { Leases } fails { Infrastructure } {
 }
 
 test "an effect is pending until it is settled, and then keeps its outcome" {
-    provide { durable_sqlite.Memory, TestWorker } {
+    provide { durable.sqlite.Memory, TestWorker } {
         assert EffectSteps.begin(REQUEST)? is .New
         assert EffectSteps.begin(REQUEST)? is .Pending
         assert effect_now("e")? == EffectRecord { request: REQUEST, outcome: .None, conflicts: [] }
@@ -36,7 +36,7 @@ test "an effect is pending until it is settled, and then keeps its outcome" {
 }
 
 test "another operation or input is a mismatch, and changes nothing" {
-    provide { durable_sqlite.Memory, TestWorker } {
+    provide { durable.sqlite.Memory, TestWorker } {
         let _ = EffectSteps.begin(REQUEST)?
         assert EffectSteps.begin(StoredRequest { operation: "refund", ..REQUEST })? is .Mismatch
         assert EffectSteps.begin(StoredRequest { input: "{\"n\":2}", ..REQUEST })? is .Mismatch
@@ -48,7 +48,7 @@ test "another operation or input is a mismatch, and changes nothing" {
 }
 
 test "the first outcome stays, and each other one is reported once" {
-    provide { durable_sqlite.Memory, TestWorker } {
+    provide { durable.sqlite.Memory, TestWorker } {
         let _ = EffectSteps.begin(REQUEST)?
         let first: EffectOutcome = .Settled("1")
         let _ = EffectSteps.settle(REQUEST, first)?
@@ -68,7 +68,7 @@ test "the first outcome stays, and each other one is reported once" {
 }
 
 test "a second failure doesn't conflict with the first one" {
-    provide { durable_sqlite.Memory, TestWorker } {
+    provide { durable.sqlite.Memory, TestWorker } {
         let _ = EffectSteps.begin(REQUEST)?
         let first: EffectOutcome = .Failed("{\"code\":1}")
         let _ = EffectSteps.settle(REQUEST, first)?
@@ -80,7 +80,7 @@ test "a second failure doesn't conflict with the first one" {
 }
 
 test "a settlement wakes the executions that watch the effect, and a late watch wakes at once" {
-    provide { durable_sqlite.Memory, TestWorker } {
+    provide { durable.sqlite.Memory, TestWorker } {
         let other = StoredRequest { effect_id: "other", ..REQUEST }
         let _ = EffectSteps.begin(REQUEST)?
         let _ = EffectSteps.begin(other)?
@@ -96,7 +96,7 @@ test "a settlement wakes the executions that watch the effect, and a late watch 
 }
 
 test "an effect that was never begun can't be settled or watched" {
-    provide { durable_sqlite.Memory, TestWorker } {
+    provide { durable.sqlite.Memory, TestWorker } {
         let settled = try EffectSteps.settle(REQUEST, .Settled("1"))
         let watched = try EffectSteps.watch("e", "a", "pay")
         assert settled.is_err() && watched.is_err()
@@ -104,7 +104,7 @@ test "an effect that was never begun can't be settled or watched" {
 }
 
 test "a worker that lost its lease makes no call" {
-    provide { durable_sqlite.Memory, TestWorker } {
+    provide { durable.sqlite.Memory, TestWorker } {
         let _ = Executions.trigger(Trigger { workflow_id: "pay", execution_id: .Some("x") })?
         let lease = Leases.claim_due(ClaimRequest { lease_ms: 1_000 })?.deliveries[0].lease.clone()
         EffectSteps.before_call(lease, "e", false)?
@@ -117,7 +117,7 @@ test "a worker that lost its lease makes no call" {
 }
 
 test "an ignored settlement leaves the effect pending" {
-    provide { durable_sqlite.Memory, durable_db.Over, TestWorker } {
+    provide { durable.sqlite.Memory, durable.db.Over, TestWorker } {
         assert EffectSteps.begin(REQUEST)? is .New
         sql.exec_script("CREATE TRIGGER skip BEFORE UPDATE ON effects BEGIN SELECT RAISE(IGNORE); END;")?
         assert (try EffectSteps.settle(REQUEST, .Settled("1"))).is_err()

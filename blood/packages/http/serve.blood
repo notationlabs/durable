@@ -4,7 +4,7 @@ namespace durable_http
 /// that calls it is cancelled. Requests that have begun are answered first.
 ///
 /// ```blood
-/// provide { durable_sqlite.File("app.db", .{}), durable.Client, durable_http.Trigger.Admit, RequireOwner } {
+/// provide { durable.sqlite.File("app.db", .{}), durable.Client, durable_http.Trigger.Admit, RequireOwner } {
 ///     durable_http.serve(.{ base_path: "/durable" }, http.ServerConfig { port: 8080 })?
 /// }
 /// ```

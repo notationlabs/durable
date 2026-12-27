@@ -48,7 +48,7 @@ priv fn statuses() -> Vec<str> needs { durable.Executions } fails { durable.List
 test "a cancellation reaches the workflow and its child" {
     let seen = std.sync.Shared.new_mutex<Seen>(Seen {})
     defer std.sync.Shared.release_mutex(move seen)
-    provide { durable_sqlite.Memory, durable.TestWorker, Venue.Fake(seen.share()), Mailer.Fake(seen.share()), Workflows } {
+    provide { durable.sqlite.Memory, durable.TestWorker, Venue.Fake(seen.share()), Mailer.Fake(seen.share()), Workflows } {
         let _ = durable.Executions.trigger(hold_seats.trigger("42", ["A1", "A2"]).with_id("booking-42"))?
         let _ = durable.dispatch_due(.{})?
         assert cancel_booking("booking-42")? == "requested"
@@ -67,7 +67,7 @@ test "a cancellation reaches the workflow and its child" {
 test "a forced cancellation runs no cleanup, and a detached child goes on" {
     let seen = std.sync.Shared.new_mutex<Seen>(Seen {})
     defer std.sync.Shared.release_mutex(move seen)
-    provide { durable_sqlite.Memory, durable.TestWorker, Venue.Fake(seen.share()), Mailer.Fake(seen.share()), Workflows } {
+    provide { durable.sqlite.Memory, durable.TestWorker, Venue.Fake(seen.share()), Mailer.Fake(seen.share()), Workflows } {
         let _ = durable.Executions.trigger(hold_seats.trigger("1", ["A1"]).with_id("a"))?
         let _ = durable.Executions.trigger(hold_seats_with_receipt.trigger("2").with_id("b"))?
         let _ = durable.dispatch_due(.{})?

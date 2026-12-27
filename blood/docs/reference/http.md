@@ -4,9 +4,9 @@ The server exposes the execution API over HTTP. Use [`durable_http.Client`](./cl
 
 ## Install the package
 
-A standalone server with local storage needs the [SQLite quickstart dependencies](../core/quickstart.md#use-durable-in-a-separate-project) and two more packages.
+A standalone server with local storage needs the [quickstart manifest](../core/quickstart.md#install) and two more packages.
 
-- Add `durable_http` from `blood/packages/http` at the same Git revision. Give it `.Clock`, `.Fs`, `.Net`, `.Process`, `.Random` and `.Scheduler`.
+- Add `durable_http` from `blood/packages/http` at the same Git revision. Give it the same `caps` as `durable`.
 - Add Blood’s `http` package and the three grants for `schedule`, `tls` and `tls.io` in the [coordination manifest](../environments/cloudflare-coordination.md#use-a-separate-project).
 
 Run `blood pkg lock` after updating the manifest.

@@ -21,7 +21,7 @@ test "a trigger gets a typed result, and the workflow gets the context" {
     let lines = std.sync.Shared.new_mutex<Vec<str>>([])
     defer std.sync.Shared.release_mutex(move lines)
     provide {
-        durable_sqlite.Memory,
+        durable.sqlite.Memory,
         durable.TestWorker,
         Lines(lines.share()),
         Invoices.Fake,
@@ -47,7 +47,7 @@ test "a trigger gets a typed result, and the workflow gets the context" {
 
 test "an execution that was stored under an old ID still runs" {
     provide {
-        durable_sqlite.Memory,
+        durable.sqlite.Memory,
         durable.TestWorker,
         Mailer.Fake,
         send_reminder.Route,

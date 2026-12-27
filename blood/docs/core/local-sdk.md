@@ -33,10 +33,10 @@ pub fn start_export(
 
 | Layer | What it provides |
 | :--- | :--- |
-| `durable_sqlite.File(path, .{})` | The connection to the database. `main` of the [Quickstart](./quickstart.md) provides it around the whole program |
+| `durable.sqlite.File(path, .{})` | The connection to the database. `main` of the [Quickstart](./quickstart.md) provides it around the whole program |
 | `durable.Client` | `durable.Executions`, [`durable.Stores`](./external-store-access.md) and [`durable.Pruning`](./retention.md#running-the-pruner) over this connection |
 
-In a test, provide `durable_sqlite.Memory` and `durable.TestWorker` instead. See [Testing](./testing.md).
+In a test, provide `durable.sqlite.Memory` and `durable.TestWorker` instead. See [Testing](./testing.md).
 
 The workflow's functions carry the types:
 

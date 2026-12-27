@@ -1,6 +1,0 @@
-/// The database connection that the layers of `durable` share between threads.
-Package {
-    name: "durable_db"
-    version: "0.1.0"
-    deps: [Dep { name: "sql", source: .Blood, caps: [.Clock] }]
-}
