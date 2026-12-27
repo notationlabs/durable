@@ -1,6 +1,6 @@
 # Release findings
 
-A TypeScript worker and a Blood worker can take turns on a running execution. Keep the SQLite file or runtime object and the execution ID. The workflow ID and version, explicit step keys, value shapes, failure names, store identities, effect IDs and child requests must agree.
+A TypeScript worker and a Blood worker can take turns on a running execution. Keep the SQLite file or runtime object and the execution ID. The workflow ID and version, explicit step keys, branch order, value shapes, failure names, store identities, effect IDs and child requests must agree.
 
 **Check the keys before a cutover.** A step with a new key cannot reuse the old result. Let executions that depend on generated TypeScript keys finish on their original code. See [Moving from TypeScript](docs/core/moving-from-typescript.md) and the [API comparison](PARITY.md).
 
@@ -12,19 +12,22 @@ We ran the [Blood release checks](README.md#check-a-release-locally) in a tempor
 
 | Check | Result |
 |---|---|
-| Compiler, lint and Blood tests | All 469 tests passed, with no skips or refusals. The compiler check passed. Lint returned 98 suggestions and no warnings or errors. |
+| Compiler, lint and Blood tests | All 470 tests passed in normal and release builds with no skips or refusals. The compiler check passed. Lint returned 99 suggestions and no warnings or errors. |
 | Documentation | 60 pages and 200 code blocks passed, including compiler errors and quickstart output. |
 | Git consumer | All eight Blood packages resolved outside the workspace. The quickstart ran and the native worker with remote storage built without the SQLite adapter. |
 | Cutover from v0.12.0 and back | Each direction completed two orders with the original reservations intact. |
-| Native workflows, retries, branches, upgrades, cancellation | 1,981 runs compared, no differences. |
-| Native stores, effects, children and retention | 1,885 runs compared, no differences. A separate pair of workers ran 100 parents and 100 children, leaving no waiters. |
+| Native workflows, retries, branches, upgrades, cancellation | 1,981 runs compared, no differences. These included two cases with 40 executions each and workers of both languages writing to the same file. |
+| Native stores, effects, children and retention | 2,396 runs compared, no differences. Workers of both languages ran 100 parents and 100 children, leaving no waiters. |
 | HTTP | 17 checks with the TypeScript client and 22 with the Blood client passed, including 100 simultaneous waits. Both servers agreed on 139 request cases and a cancellation during an open `/events` request. |
-| WebAssembly workflows on Durable Objects | 3,863 delivery combinations in 285 scenarios, no differences. Seven checks passed for each of the four dispatch destinations. |
+| WebAssembly workflows on Durable Objects | 4,374 delivery combinations in 324 scenarios, no differences. Seven checks passed for each of the four dispatch destinations. |
+| Interrupted graph with a race | 324 runs on each target. Both runtimes preserved every saved step and race decision. See [the scheduling differences](#when-the-join-and-the-timer-start-in-different-orders). |
 | Native worker and runtime object | Blood completed a TypeScript execution and TypeScript completed a Blood execution on the same object. Each kept the original step result. A connection dropped after the object committed admission and before it replied. The retry returned the original admission. |
 | Signup Worker | Type check, Wasm build, admission, wait, repeated admission and poll passed. Wrangler’s dry run built a bundle of 867.62 KiB (280.44 KiB compressed), including 618 KiB of WebAssembly. |
-| SQLite process deaths | Across 11 rounds, 23 writers were killed. All 34,892 acknowledged writes survived, with no gaps in the surviving writers’ sequences. Every integrity check passed. |
-| Worker shutdown and process isolation | After six worker deaths all four orders completed. The test recorded 20 correct packing labels from 22 calls. Graceful shutdown, replay after a child crash, timeouts, large messages, parent disconnect and force cancellation passed. |
-| Docs framework | 324 tests and the production build passed. A separate site installed the framework from Git and type checked Durable. Chromium, Firefox and WebKit passed with a fixed header and with the dock. All 1,147 public links and 1,284 links with internals enabled resolved. |
+| SQLite process deaths | We killed 117 writer processes across 44 rounds. All 123,561 acknowledged writes survived. The uninterrupted writers completed their sequences and every integrity check passed. |
+| Worker shutdown and process isolation | Across four runs we killed 32 workers. All 16 orders completed, with 80 correct packing labels from 89 calls. The nine extra calls show why external services need idempotency keys. Graceful shutdown, replay after a child crash, timeouts, large messages, parent disconnect and force cancellation passed. |
+| Docs framework | 324 tests and the production build passed. A separate site installed the framework from Git and type checked Durable. Chromium, Firefox and WebKit passed with a fixed header and with the dock. All 1,149 public links and 1,286 links with internals enabled resolved. |
+
+The probes and the signup example passed a type check against the declarations generated by Wrangler.
 
 We checked all 58 pairs of pages, including 13 internal pages in each language. The [browser tests](README.md#check-the-language-switch) covered switching after a scroll, keyboard navigation, reloading, going back, remembering a choice and following guides with different filenames. We tested each layout at 320, 390, 800 and 1,280 pixels.
 
@@ -48,9 +51,19 @@ We applied the pending changeset to the runtime and conformance package in a dis
 
 ### What the comparisons check
 
-The workflow probes compare all-TypeScript runs with all-Blood runs and with changes of language between deliveries. They check activity calls, outcomes and saved records. They include interrupted races, a deadline on every delivery, cancellation, interrupted store updates, effects, child workflows and pruning. The [race cases](docs/core/concurrent-steps.md#delay-and-wait-race-priority) distinguish a wait recorded before a crash from a call that starts while the worker records that a delay elapsed. The native checks also run SQLite’s integrity check.
+The probes compare activity calls, outcomes and saved records. They run the same workflows in TypeScript, in Blood and with a change of language between deliveries. The native suites made 4,374 comparisons and ran three more checks with both workers writing to the same SQLite file, for a total of 4,377.
+
+The scenarios include interrupted races, a deadline on every delivery, cancellation, interrupted store updates, effects, child workflows and pruning. The [race cases](docs/core/concurrent-steps.md#delay-and-wait-race-priority) distinguish a wait recorded before a crash from a call that starts while the worker records that a delay elapsed. The native checks also run SQLite’s integrity check.
 
 The native workflow comparison allows different error stacks and diagnostic text following `is not a durable value`. It rounds fractional times up to whole milliseconds. The state probe renames generated IDs by order of appearance, allows parallel calls to arrive in either order and omits `read_paths`. Blood subscribes to the whole store. A separate handoff test checks that a Blood update wakes a TypeScript waiter only when its selected paths change.
+
+### When the join and the timer start in different orders
+
+Before a worker saves a race decision, **the order of calls can affect the winner**. In the [news graph](probes/interop/state_branches.ts), the TypeScript worker goes through an extra async generator to reach the child join. The timer can start first. With a single branch slot, the Blood worker can register the join first. If the worker dies between those calls, the next delivery starts with a different set of waits.
+
+We ran this graph separately 324 times on each target, varying when the worker died, whether approval arrived and which worker resumed the execution. Compared with running entirely in TypeScript, 144 runs had different rows, 29 had different activity calls and 11 had a different winner. These counts overlap.
+
+The [history check](probes/interop/graph_history.ts) verifies every saved step on each delivery, the winner against the waits present at the crash, and the final result against the decision. It checks that no payment call starts after the decision and that no waiters remain when the graph finishes. In all 11 cases with a different winner, the workers started different steps before the crash. Once a worker saved the decision, changing languages produced the same records and calls as staying in the original language.
 
 ## SQLite and group commit
 
@@ -63,7 +76,7 @@ Review of the speed changes exposed several failure cases.
 - SQLite triggers can ignore a change without reporting an error. Required writes check the affected row count. An insert that can legitimately conflict must find the stored row before treating it as a repeat. This protects claims, acknowledgements, step records, store receipts, child starts and effect outcomes.
 - Opening an older file checks column names and repairs missing indexes. A cached statement reads column metadata after SQLite can recompile it. A native claim replaces the previous dispatch slot and stores its duration within the integer range TypeScript can read exactly.
 
-**The recovery tests simulate process death.** With `GROUP_THREADS=4`, four processes share a database. Each starts four writers for the first eight rounds and one for the last three. The crash probes check acknowledged values, writer identities and sequence numbers after abrupt process exits. They do not simulate a power cut or a failed drive. The file uses WAL and `synchronous = FULL`. Open it only from trusted processes. Blood checks the file on open. Repeating a full check after every peer commit would make write costs grow with the database.
+**The recovery tests simulate process death.** Each run starts four processes sharing a database. For eight rounds each process starts two writers by default or four with `GROUP_THREADS=4`. The last three rounds use a single writer per process. We ran the default configuration three times and repeated the test with four writers per process. The crash probes check acknowledged values, writer identities and sequence numbers after abrupt process exits. They do not simulate a power cut or a failed drive. The file uses WAL and `synchronous = FULL`. Open it only from trusted processes. Blood checks the file on open. Repeating a full check after every peer commit would make write costs grow with the database.
 
 ## Speed
 
