@@ -97,7 +97,7 @@ priv fn run_for(
     let world = std.sync.Shared.new_mutex<World>(World { loses })
     let executions: Vec<str> = try {
         provide {
-            durable_sqlite.Memory,
+            durable.sqlite.Memory,
             durable.Clock.Manual,
             durable.Stored,
             durable.Children.Stored,

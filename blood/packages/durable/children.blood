@@ -400,14 +400,14 @@ priv fn joined_from(key: str, result: str, has_deadline: bool) -> Joined needs {
 // Storage. The tables are those of packages/sqlite-runtime/src/sqlite-execution.ts and
 // sqlite-join.ts.
 
-pub layer Children.Stored: Children needs { durable_db.Connection, Clock, std.sys.Random } fails { Infrastructure } {
+pub layer Children.Stored: Children needs { durable.db.Connection, Clock, std.sys.Random } fails { Infrastructure } {
     let _ready: bool = prepare_tables()?
 
     fn start(lease: Lease, step_key: str, child: ChildRequest) -> Started fails { LeaseLost, Infrastructure } {
-        provide { durable_db.Over } { store_child(lease, step_key, child)? }
+        provide { durable.db.Over } { store_child(lease, step_key, child)? }
     }
     fn look(join: JoinRequest) -> JoinTarget fails { Infrastructure } {
-        provide { durable_db.Over } { look_at_target(join)? }
+        provide { durable.db.Over } { look_at_target(join)? }
     }
 }
 

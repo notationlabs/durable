@@ -7,7 +7,7 @@ pub fn main() needs { std.sys.Env } {
     let port = std.num.parse_u64(std.os.args().get_cloned(0) ?? "0") ?? 0
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, durable.Shutdown.Never } {
         try {
-            provide { durable_sqlite.Memory, FrozenClock, durable.Stored, durable_http.Trigger.Admit, OwnersOnly } {
+            provide { durable.sqlite.Memory, FrozenClock, durable.Stored, durable_http.Trigger.Admit, OwnersOnly } {
                 run(port.to_u16())?
             }
         } catch {

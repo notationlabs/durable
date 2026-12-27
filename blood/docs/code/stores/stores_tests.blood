@@ -15,7 +15,7 @@ priv fn open_again() needs { durable.Stores } fails { durable.Infrastructure } {
 }
 
 priv bundle Runtime = {
-    durable_sqlite.Memory,
+    durable.sqlite.Memory,
     durable.TestWorker,
     Assistant.Fake,
     append_message.Route,

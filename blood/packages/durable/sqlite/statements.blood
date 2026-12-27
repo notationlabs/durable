@@ -1,4 +1,4 @@
-namespace durable_sqlite
+namespace durable.sqlite
 
 // The prepared statements of a connection. Without them `bsqlite` reads the text of a
 // statement again each time that it runs, and that takes longer than running it.

@@ -1,4 +1,4 @@
-namespace durable_host
+namespace durable.host
 
 /// What a program with Durable needs from the computer: threads, files, the network, the
 /// clock, and lines on stderr for problems. Provide it once in `main`, and name it in the

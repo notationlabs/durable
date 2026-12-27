@@ -1,10 +1,10 @@
-<!-- code: ../packages/db -->
+<!-- code: ../packages/durable/db -->
 
 # Custom Runtimes
 
 A [runtime]{term} persists workflow executions, step records, stores, external effects, and [waiters]{term} across processes. In Blood, a runtime is a set of layers, and a program chooses them in `provide`.
 
-Use `durable_sqlite.File` for processes that share a file on the same machine, and `durable_sqlite.Memory` for tests. For a native process backed by a Cloudflare Durable Object, provide [`durable_remote.Client` and `durable_remote.Steps`](../reference/remote.md). The table below shows the local SQLite layers.
+Use `durable.sqlite.File` for processes that share a file on the same machine, and `durable.sqlite.Memory` for tests. For a native process backed by a Cloudflare Durable Object, provide [`durable_remote.Client` and `durable_remote.Steps`](../reference/remote.md). The table below shows the local SQLite layers.
 
 ## The services of a runtime
 
@@ -25,7 +25,7 @@ The bundles `durable.Worker` and `durable.Client` contain these layers. The doc 
 
 ## Opening SQLite in another way
 
-All layers with the name `Stored` use the service `durable_db.Connection`, a connection to a SQLite database. To keep the data in SQLite but open it in another way, write a layer for this service:
+All layers with the name `Stored` use the service `durable.db.Connection`, a connection to a SQLite database. To keep the data in SQLite but open it in another way, write a layer for this service:
 
 ```blood [db.blood]
 pub shareable service Connection {
@@ -37,7 +37,7 @@ pub shareable service Connection {
 }
 ```
 
-`durable_sqlite.File` is such a layer. A new one has to give these guarantees:
+`durable.sqlite.File` is such a layer. A new one has to give these guarantees:
 
 - **One transaction uses the connection at a time.** A [group commit](../reference/sqlite.md#transactions-and-group-commit) can pass the connection to another writer before acknowledging the first. Ordinary reads outside the group must wait for the outcome.
 - **A write transaction takes the lock at the start.** Two processes cannot both read the same lease and claim it.

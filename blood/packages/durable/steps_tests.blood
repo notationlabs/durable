@@ -304,7 +304,7 @@ test "a worker that dies at any write leaves an execution that goes on" {
 }
 
 test "a workflow runs over the tables, and its caller gets the result" {
-    provide { TestWorker, durable_sqlite.Memory, Mail.Fake(1), greet.Route } {
+    provide { TestWorker, durable.sqlite.Memory, Mail.Fake(1), greet.Route } {
         let id = Executions.trigger(greet.trigger("ann"))?.execution_id
         for ms in [0u64, 1_000, 5_000] {
             Clock.Control.advance(ms)

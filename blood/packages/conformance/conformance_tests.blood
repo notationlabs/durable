@@ -1,9 +1,9 @@
 namespace durable_conformance
 
-priv layer SqlWakes: Wakes needs { durable_db.Connection, durable.Clock } {
+priv layer SqlWakes: Wakes needs { durable.db.Connection, durable.Clock } {
     fn request_wake(execution_id: str, at: u64) -> bool fails { durable.Infrastructure } {
         let now = durable.Clock.now()
-        provide { durable_db.Over } {
+        provide { durable.db.Over } {
             try { sql.tx_write { tx => durable.wake_execution(tx, execution_id, at, now)? }? } catch { e => fail durable.storage_failed(e) }
         }
     }
@@ -11,7 +11,7 @@ priv layer SqlWakes: Wakes needs { durable_db.Connection, durable.Clock } {
 
 /// Plants a fault as a trigger of the database, which stops a statement after it has
 /// changed the table.
-priv layer SqlFaults: Faults needs { durable_db.Connection } {
+priv layer SqlFaults: Faults needs { durable.db.Connection } {
     fn inject(fault: Fault) fails { durable.Infrastructure } {
         let places: Vec<str> = match fault {
             .Execution(id) => ["UPDATE ON executions WHEN NEW.execution_id = '$id'"],
@@ -27,8 +27,8 @@ priv layer SqlFaults: Faults needs { durable_db.Connection } {
     }
 }
 
-priv fn run_script(script: str) needs { durable_db.Connection } fails { durable.Infrastructure } {
-    durable_db.Connection.exec_script(script) catch { e => fail durable.storage_failed(e) }
+priv fn run_script(script: str) needs { durable.db.Connection } fails { durable.Infrastructure } {
+    durable.db.Connection.exec_script(script) catch { e => fail durable.storage_failed(e) }
 }
 
 /// All that the runtime keeps in one database.
@@ -49,8 +49,8 @@ priv fn check_executions_on_file(part: u64) needs { std.sys.Host, std.r#test.Ass
     let suite = executions(.{ part, parts: 4 })
     while suite.next() is .Some(n) {
         let file = std.path.join(dir.path(), "$n.db")
-        provide { durable_sqlite.File(file, .{}), durable.Clock.Manual, std.Log.Null, Everything, Peer.Outer } {
-            provide { durable_sqlite.File(file, .{}), Everything } { suite.run_executions() }
+        provide { durable.sqlite.File(file, .{}), durable.Clock.Manual, std.Log.Null, Everything, Peer.Outer } {
+            provide { durable.sqlite.File(file, .{}), Everything } { suite.run_executions() }
         }
     }
     suite.check()
@@ -79,8 +79,8 @@ test "the runtime on a file keeps the guarantees for replay" {
         let suite = replay(.{})
         while suite.next() is .Some(n) {
             let file = std.path.join(dir.path(), "$n.db")
-            provide { durable_sqlite.File(file, .{}), durable.Clock.Manual, std.Log.Null, Everything, Peer.Outer } {
-                provide { durable_sqlite.File(file, .{}), Everything } { suite.run_replay() }
+            provide { durable.sqlite.File(file, .{}), durable.Clock.Manual, std.Log.Null, Everything, Peer.Outer } {
+                provide { durable.sqlite.File(file, .{}), Everything } { suite.run_replay() }
             }
         }
         suite.check()
@@ -94,8 +94,8 @@ test "the runtime on a file keeps the guarantees for retention" {
         let suite = retention(.{})
         while suite.next() is .Some(n) {
             let file = std.path.join(dir.path(), "$n.db")
-            provide { durable_sqlite.File(file, .{}), durable.Clock.Manual, std.Log.Null, Everything, Peer.Outer } {
-                provide { durable_sqlite.File(file, .{}), Everything } { suite.run_retention() }
+            provide { durable.sqlite.File(file, .{}), durable.Clock.Manual, std.Log.Null, Everything, Peer.Outer } {
+                provide { durable.sqlite.File(file, .{}), Everything } { suite.run_retention() }
             }
         }
         suite.check()
@@ -109,8 +109,8 @@ test "the runtime on a file keeps the guarantees for stores" {
         let suite = stores(.{})
         while suite.next() is .Some(n) {
             let file = std.path.join(dir.path(), "$n.db")
-            provide { durable_sqlite.File(file, .{}), durable.Clock.Manual, std.Log.Null, Everything, Peer.Outer } {
-                provide { durable_sqlite.File(file, .{}), Everything } { suite.run_stores() }
+            provide { durable.sqlite.File(file, .{}), durable.Clock.Manual, std.Log.Null, Everything, Peer.Outer } {
+                provide { durable.sqlite.File(file, .{}), Everything } { suite.run_stores() }
             }
         }
         suite.check()
@@ -124,8 +124,8 @@ test "the runtime on a file keeps the guarantees for effects" {
         let suite = effects(.{})
         while suite.next() is .Some(n) {
             let file = std.path.join(dir.path(), "$n.db")
-            provide { durable_sqlite.File(file, .{}), durable.Clock.Manual, std.Log.Null, Everything, Peer.Outer } {
-                provide { durable_sqlite.File(file, .{}), Everything } { suite.run_effects() }
+            provide { durable.sqlite.File(file, .{}), durable.Clock.Manual, std.Log.Null, Everything, Peer.Outer } {
+                provide { durable.sqlite.File(file, .{}), Everything } { suite.run_effects() }
             }
         }
         suite.check()
@@ -139,8 +139,8 @@ test "the runtime on a file keeps the guarantees for children" {
         let suite = children(.{})
         while suite.next() is .Some(n) {
             let file = std.path.join(dir.path(), "$n.db")
-            provide { durable_sqlite.File(file, .{}), durable.Clock.Manual, std.Log.Null, Everything, Peer.Outer } {
-                provide { durable_sqlite.File(file, .{}), Everything } { suite.run_children() }
+            provide { durable.sqlite.File(file, .{}), durable.Clock.Manual, std.Log.Null, Everything, Peer.Outer } {
+                provide { durable.sqlite.File(file, .{}), Everything } { suite.run_children() }
             }
         }
         suite.check()
@@ -154,8 +154,8 @@ test "the runtime on a file keeps the guarantees for cancellation" {
         let suite = cancellation(.{})
         while suite.next() is .Some(n) {
             let file = std.path.join(dir.path(), "$n.db")
-            provide { durable_sqlite.File(file, .{}), durable.Clock.Manual, std.Log.Null, Everything, Peer.Outer } {
-                provide { durable_sqlite.File(file, .{}), Everything } { suite.run_cancellation() }
+            provide { durable.sqlite.File(file, .{}), durable.Clock.Manual, std.Log.Null, Everything, Peer.Outer } {
+                provide { durable.sqlite.File(file, .{}), Everything } { suite.run_cancellation() }
             }
         }
         suite.check()
@@ -166,7 +166,7 @@ test "the runtime on a file keeps the guarantees for cancellation" {
 priv fn check_executions_in_memory(part: u64) -> u64 needs { std.sys.Host, std.r#test.Asserts } fails { durable.Infrastructure } {
     let suite = executions(.{ restarts: false, part, parts: 2 })
     while suite.next() is .Some(_) {
-        provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything } {
+        provide { durable.sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything } {
             provide { Peer.Outer } { suite.run_executions() }
         }
     }
@@ -186,7 +186,7 @@ test "the runtime in memory keeps the guarantees for replay" {
     provide { std.sys.Host } {
         let suite = replay(.{ restarts: false })
         while suite.next() is .Some(_) {
-            provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything } {
+            provide { durable.sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything } {
                 provide { Peer.Outer } { suite.run_replay() }
             }
         }
@@ -199,7 +199,7 @@ test "the runtime in memory keeps the guarantees for stores" {
     provide { std.sys.Host } {
         let suite = stores(.{ restarts: false })
         while suite.next() is .Some(_) {
-            provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything } {
+            provide { durable.sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything } {
                 provide { Peer.Outer } { suite.run_stores() }
             }
         }
@@ -212,7 +212,7 @@ test "the runtime in memory keeps the guarantees for effects" {
     provide { std.sys.Host } {
         let suite = effects(.{ restarts: false })
         while suite.next() is .Some(_) {
-            provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything } {
+            provide { durable.sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything } {
                 provide { Peer.Outer } { suite.run_effects() }
             }
         }
@@ -225,7 +225,7 @@ test "the runtime in memory keeps the guarantees for children" {
     provide { std.sys.Host } {
         let suite = children(.{ restarts: false })
         while suite.next() is .Some(_) {
-            provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything } {
+            provide { durable.sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything } {
                 provide { Peer.Outer } { suite.run_children() }
             }
         }
@@ -238,7 +238,7 @@ test "the runtime in memory keeps the guarantees for cancellation" {
     provide { std.sys.Host } {
         let suite = cancellation(.{ restarts: false })
         while suite.next() is .Some(_) {
-            provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything } {
+            provide { durable.sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything } {
                 provide { Peer.Outer } { suite.run_cancellation() }
             }
         }
@@ -251,7 +251,7 @@ test "the runtime in memory keeps the guarantees for retention" {
     provide { std.sys.Host } {
         let suite = retention(.{ restarts: false })
         while suite.next() is .Some(_) {
-            provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything } {
+            provide { durable.sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything } {
                 provide { Peer.Outer } { suite.run_retention() }
             }
         }
@@ -263,7 +263,7 @@ test "the runtime in memory keeps the guarantees for retention" {
 priv const TASKS: u64 = 4
 
 /// The tasks share a connection, as the threads of a worker do.
-priv fn enter_together(contest: Contest) needs { durable_db.Connection, std.sys.Clock, std.sys.Random } fails { durable.Infrastructure } {
+priv fn enter_together(contest: Contest) needs { durable.db.Connection, std.sys.Clock, std.sys.Random } fails { durable.Infrastructure } {
     provide { durable.Clock.System, durable.Stored, durable.Children.Stored } { contest.enter() }
 }
 
@@ -271,7 +271,7 @@ test "tasks that share a connection share out the work" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("durable-conformance")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        provide { durable_sqlite.File(std.path.join(dir.path(), "contest.db"), .{}) } {
+        provide { durable.sqlite.File(std.path.join(dir.path(), "contest.db"), .{}) } {
             let contest = Contest.new(TASKS)
             let _ = std.tasks.all_n(TASKS, TASKS) { _ => try enter_together(contest) }
             Contest.check(move contest)
@@ -280,7 +280,7 @@ test "tasks that share a connection share out the work" {
 }
 
 priv fn enter_on_file(path: str, contest: Contest) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { durable.Infrastructure } {
-    provide { durable_sqlite.File(path, .{}), durable.Clock.System, durable.Stored, durable.Children.Stored } { contest.enter() }
+    provide { durable.sqlite.File(path, .{}), durable.Clock.System, durable.Stored, durable.Children.Stored } { contest.enter() }
 }
 
 test "several connections to a file share out the work" {
@@ -294,7 +294,7 @@ test "several connections to a file share out the work" {
     }
 }
 
-priv fn enter_state_together(contest: StateContest) needs { durable_db.Connection, std.sys.Clock, std.sys.Random } fails { durable.Infrastructure } {
+priv fn enter_state_together(contest: StateContest) needs { durable.db.Connection, std.sys.Clock, std.sys.Random } fails { durable.Infrastructure } {
     provide { durable.Clock.System, std.Log.Null, durable.Stored, durable.Stores.Stored, durable.StoreSteps.Stored, durable.Effects.Stored, durable.EffectSteps.Stored, durable.Children.Stored } { contest.enter() }
 }
 
@@ -302,7 +302,7 @@ test "tasks that share a connection share stores, effects and children" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("durable-conformance")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        provide { durable_sqlite.File(std.path.join(dir.path(), "contest.db"), .{}) } {
+        provide { durable.sqlite.File(std.path.join(dir.path(), "contest.db"), .{}) } {
             let contest = StateContest.new(TASKS)
             let _ = std.tasks.all_n(TASKS, TASKS) { _ => try enter_state_together(contest) }
             StateContest.check(move contest)
@@ -311,7 +311,7 @@ test "tasks that share a connection share stores, effects and children" {
 }
 
 priv fn enter_state_on_file(path: str, contest: StateContest) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { durable.Infrastructure } {
-    provide { durable_sqlite.File(path, .{}), durable.Clock.System, std.Log.Null, durable.Stored, durable.Stores.Stored, durable.StoreSteps.Stored, durable.Effects.Stored, durable.EffectSteps.Stored, durable.Children.Stored } { contest.enter() }
+    provide { durable.sqlite.File(path, .{}), durable.Clock.System, std.Log.Null, durable.Stored, durable.Stores.Stored, durable.StoreSteps.Stored, durable.Effects.Stored, durable.EffectSteps.Stored, durable.Children.Stored } { contest.enter() }
 }
 
 test "several connections to a file share stores, effects and children" {

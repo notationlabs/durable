@@ -30,13 +30,13 @@ priv fn run_job(name: str) -> str needs { durable.Step, Job } fails { durable.Wo
     text
 }
 
-priv fn serve(worker: durable.Dispatcher, options: durable_host.ProcessOptions) needs { durable_db.Connection, durable_host.Live, durable.Shutdown } fails { durable.Infrastructure } {
-    provide { durable.Client, durable_host.Processes(worker, options) } {
+priv fn serve(worker: durable.Dispatcher, options: durable.host.ProcessOptions) needs { durable.db.Connection, durable.host.Live, durable.Shutdown } fails { durable.Infrastructure } {
+    provide { durable.Client, durable.host.Processes(worker, options) } {
         worker.run()?
     }
 }
 
-priv fn follow(name: str) needs { durable_db.Connection, durable_host.Live } fails { durable.Infrastructure } {
+priv fn follow(name: str) needs { durable.db.Connection, durable.host.Live } fails { durable.Infrastructure } {
     provide { durable.Client } {
         let input = if name == "large" { std.text.repeat("line\n", 50_000) } else { name.clone() }
         let outcome = durable.completed_outcome(run_job.trigger(input).once(name)) catch {
@@ -48,14 +48,14 @@ priv fn follow(name: str) needs { durable_db.Connection, durable_host.Live } fai
     }
 }
 
-priv fn run(args: Vec<str>) needs { durable_db.Connection, durable_host.Live, durable.Shutdown } fails { durable.Infrastructure } {
+priv fn run(args: Vec<str>) needs { durable.db.Connection, durable.host.Live, durable.Shutdown } fails { durable.Infrastructure } {
     if args[1] == "--listen" {
         provide { durable.Worker, Job.Live, run_job.Route } {
-            durable_host.listen()?
+            durable.host.listen()?
         }
         return
     }
-    let options = durable_host.ProcessOptions {
+    let options = durable.host.ProcessOptions {
         program: std.sys.Process.self_path() ?? fail durable.Infrastructure { message: "cannot locate the worker" },
         args: [args[0].clone(), "--listen"],
         abort_grace_ms: 300,
@@ -74,18 +74,18 @@ priv fn run(args: Vec<str>) needs { durable_db.Connection, durable_host.Live, du
 }
 
 pub fn main() fails { durable.Infrastructure, durable.ExecutionPruned } {
-    provide { std.sys.SystemEnv, durable_host.Serving } {
+    provide { std.sys.SystemEnv, durable.host.Serving } {
         let args = std.os.args()
         if args.len() != 2 { fail durable.Infrastructure { message: "usage: isolated FILE JOB" } }
-        provide { durable_sqlite.File(args[0], .{}) } {
+        provide { durable.sqlite.File(args[0], .{}) } {
             if args[1].starts_with("--cancel=") {
                 provide { durable.Client } {
                     let _ = durable.Executions.cancel(args[1][9..].clone(), .{ force: true })?
                 }
                 return
             }
-            let result = durable_host.with_signals() { move stop =>
-                provide { durable_host.Signals(move stop) } { try run(args) }
+            let result = durable.host.with_signals() { move stop =>
+                provide { durable.host.Signals(move stop) } { try run(args) }
             }?
             result?
         }

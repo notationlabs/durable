@@ -1,4 +1,4 @@
-namespace durable_sqlite
+namespace durable.sqlite
 
 priv fn count() -> i64 needs { sql.Db } fails { sql.Error } {
     sql.scalar<i64>("SELECT count(*) FROM t", [])?
@@ -10,7 +10,7 @@ priv struct Refused {}
 priv fn refuse() fails { Refused } { fail Refused {} }
 
 test "a transaction commits, or leaves nothing" {
-    provide { Memory, durable_db.Over } {
+    provide { Memory, durable.db.Over } {
         sql.exec_script("CREATE TABLE t(a INTEGER PRIMARY KEY)")?
         sql.tx_write { tx => tx.exec(sql"INSERT INTO t VALUES (1)")? }?
         assert count()? == 1
@@ -35,7 +35,7 @@ test "a transaction commits, or leaves nothing" {
 }
 
 test "errors have the kind that sql gives them" {
-    provide { Memory, durable_db.Over } {
+    provide { Memory, durable.db.Over } {
         sql.exec_script("CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT NOT NULL)")?
         let _ = sql.exec("INSERT INTO t VALUES (1, 'x')", [])?
         assert (try sql.exec("INSERT INTO t VALUES (1, 'y')", [])) == .Err(.UniqueViolation)
@@ -50,24 +50,24 @@ test "a file keeps what was committed, and two connections share it" {
         let dir = std.r#test.TempDir.with_prefix("durable-sqlite")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let file = std.path.join(dir.path(), "test.db")
-        provide { File(file, .{}), durable_db.Over } {
+        provide { File(file, .{}), durable.db.Over } {
             sql.exec_script("CREATE TABLE t(a INTEGER PRIMARY KEY)")?
             let _ = sql.exec("INSERT INTO t VALUES (1)", [])?
-            provide { File(file, .{}), durable_db.Over } {
+            provide { File(file, .{}), durable.db.Over } {
                 assert count()? == 1
                 let _ = sql.exec("INSERT INTO t VALUES (2)", [])?
             }
             assert count()? == 2
         }
-        provide { File(file, .{}), durable_db.Over } {
+        provide { File(file, .{}), durable.db.Over } {
             assert count()? == 2
         }
     }
 }
 
 /// Adds one to the only row `times` times, by reading it and writing it back.
-priv fn count_up(times: u64) needs { durable_db.Connection } fails { sql.Error } {
-    provide { durable_db.Over } {
+priv fn count_up(times: u64) needs { durable.db.Connection } fails { sql.Error } {
+    provide { durable.db.Over } {
         for _ in 0..times {
             sql.tx_write { tx =>
                 let n = tx.query_one<Number>(sql"SELECT n FROM t")?.n
@@ -87,9 +87,9 @@ test "threads that share a connection don't mix their transactions" {
         let dir = std.r#test.TempDir.with_prefix("durable-sqlite")?
         defer std.r#test.TempDir.close_quiet(move dir)
         provide { File(std.path.join(dir.path(), "test.db"), .{}) } {
-            provide { durable_db.Over } { sql.exec_script("CREATE TABLE t(n INTEGER); INSERT INTO t VALUES (0)")? }
+            provide { durable.db.Over } { sql.exec_script("CREATE TABLE t(n INTEGER); INSERT INTO t VALUES (0)")? }
             assert std.tasks.all_n(4, 4) { _ => try count_up(25) }?.len() == 4
-            provide { durable_db.Over } { assert sql.scalar<i64>("SELECT n FROM t", [])? == 100 }
+            provide { durable.db.Over } { assert sql.scalar<i64>("SELECT n FROM t", [])? == 100 }
         }
     }
 }
@@ -97,12 +97,12 @@ test "threads that share a connection don't mix their transactions" {
 test "a cached query follows new column names and counts after a schema change" {
     provide { Memory } {
         let all = "SELECT * FROM t"
-        durable_db.Connection.exec_script("CREATE TABLE t(a INTEGER); INSERT INTO t VALUES (1)")?
-        assert durable_db.Connection.run(.Auto, .Query, all, [])? is .Rows(r) && r.columns == ["a"]
-        durable_db.Connection.exec_script("ALTER TABLE t RENAME COLUMN a TO b")?
-        assert durable_db.Connection.run(.Auto, .Query, all, [])? is .Rows(r) && r.columns == ["b"]
-        durable_db.Connection.exec_script("ALTER TABLE t ADD COLUMN c INTEGER DEFAULT 7")?
-        assert durable_db.Connection.run(.Auto, .Query, all, [])? is .Rows(r) && r.columns == ["b", "c"] && r.items[0].vals == [.Int(1), .Int(7)]
+        durable.db.Connection.exec_script("CREATE TABLE t(a INTEGER); INSERT INTO t VALUES (1)")?
+        assert durable.db.Connection.run(.Auto, .Query, all, [])? is .Rows(r) && r.columns == ["a"]
+        durable.db.Connection.exec_script("ALTER TABLE t RENAME COLUMN a TO b")?
+        assert durable.db.Connection.run(.Auto, .Query, all, [])? is .Rows(r) && r.columns == ["b"]
+        durable.db.Connection.exec_script("ALTER TABLE t ADD COLUMN c INTEGER DEFAULT 7")?
+        assert durable.db.Connection.run(.Auto, .Query, all, [])? is .Rows(r) && r.columns == ["b", "c"] && r.items[0].vals == [.Int(1), .Int(7)]
     }
 }
 
@@ -111,7 +111,7 @@ test "a statement runs again after a failure and after a change of the tables" {
         let dir = std.r#test.TempDir.with_prefix("durable-sqlite")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let file = std.path.join(dir.path(), "test.db")
-        provide { File(file, .{}), durable_db.Over } {
+        provide { File(file, .{}), durable.db.Over } {
             sql.exec_script("CREATE TABLE t(n INTEGER PRIMARY KEY)")?
             let add = "INSERT INTO t (n) VALUES (?)"
             assert sql.exec(add, [.Int(1)])? == 1
@@ -120,7 +120,7 @@ test "a statement runs again after a failure and after a change of the tables" {
             sql.exec_script("ALTER TABLE t ADD COLUMN m INTEGER DEFAULT 7")?
             assert sql.exec(add, [.Int(3)])? == 1
             // Another connection changes the tables.
-            provide { File(file, .{}), durable_db.Over } {
+            provide { File(file, .{}), durable.db.Over } {
                 sql.exec_script("CREATE TABLE other(n INTEGER); CREATE INDEX t_m ON t(m)")?
             }
             assert sql.exec(add, [.Int(4)])? == 1
@@ -130,7 +130,7 @@ test "a statement runs again after a failure and after a change of the tables" {
 }
 
 test "a connection runs more different statements than it keeps" {
-    provide { Memory, durable_db.Over } {
+    provide { Memory, durable.db.Over } {
         sql.exec_script("CREATE TABLE t(a INTEGER PRIMARY KEY)")?
         for _ in 0..2 {
             for i in 0..MOST_STATEMENTS + 10 {
@@ -164,13 +164,13 @@ test "a file that can't be opened has a reason" {
 }
 
 /// Uses the connection again and again until the calm task has done all of its transactions.
-priv fn hurry(is_done: std.sync.WaitFlag) needs { durable_db.Connection } fails { sql.Error } {
+priv fn hurry(is_done: std.sync.WaitFlag) needs { durable.db.Connection } fails { sql.Error } {
     while !is_done.is_set() {
-        provide { durable_db.Over } { let _ = sql.scalar<i64>("SELECT n FROM t", [])? }
+        provide { durable.db.Over } { let _ = sql.scalar<i64>("SELECT n FROM t", [])? }
     }
 }
 
-priv fn take_part(is_calm: bool, is_done: std.sync.WaitFlag) needs { durable_db.Connection } fails { sql.Error } {
+priv fn take_part(is_calm: bool, is_done: std.sync.WaitFlag) needs { durable.db.Connection } fails { sql.Error } {
     if !is_calm {
         return hurry(is_done)?
     }
@@ -184,7 +184,7 @@ test "a task gets the connection in its turn, also if others ask for it all the 
         defer std.r#test.TempDir.close_quiet(move dir)
         // Without an order, a wait of this length is reached within a few transactions.
         provide { File(std.path.join(dir.path(), "test.db"), .{ busy_ms: 250 }) } {
-            provide { durable_db.Over } { sql.exec_script("CREATE TABLE t(n INTEGER); INSERT INTO t VALUES (0)")? }
+            provide { durable.db.Over } { sql.exec_script("CREATE TABLE t(n INTEGER); INSERT INTO t VALUES (0)")? }
             let is_done = std.sync.WaitFlag.new()
             let ended = std.tasks.all_n(4, 4) { me => try take_part(me == 0, is_done) }
             std.sync.WaitFlag.close(move is_done)
@@ -195,8 +195,8 @@ test "a task gets the connection in its turn, also if others ask for it all the 
 
 /// Writes `times` rows, rolling back every even attempt, to verify group commit keeps
 /// rolled-back transactions isolated from sibling commits.
-priv fn mixed_writes(worker: u64, times: u64) needs { durable_db.Connection } fails { sql.Error } {
-    provide { durable_db.Over } {
+priv fn mixed_writes(worker: u64, times: u64) needs { durable.db.Connection } fails { sql.Error } {
+    provide { durable.db.Over } {
         for i in 0..times {
             let id = worker * 1_000 + i
             if i % 2 == 0 {
@@ -226,11 +226,11 @@ test "group commit keeps rolled-back transactions isolated from sibling commits"
         defer std.r#test.TempDir.close_quiet(move dir)
         let file = std.path.join(dir.path(), "test.db")
         provide { File(file, .{}) } {
-            provide { durable_db.Over } { sql.exec_script("CREATE TABLE items(id INTEGER PRIMARY KEY)")? }
+            provide { durable.db.Over } { sql.exec_script("CREATE TABLE items(id INTEGER PRIMARY KEY)")? }
             assert std.tasks.all_n(8, 8) { w => try mixed_writes(w, 40) }?.len() == 8
-            provide { durable_db.Over } { assert sql.scalar<i64>("SELECT count(*) FROM items", [])? == 160 }
+            provide { durable.db.Over } { assert sql.scalar<i64>("SELECT count(*) FROM items", [])? == 160 }
         }
-        provide { File(file, .{}), durable_db.Over } {
+        provide { File(file, .{}), durable.db.Over } {
             assert sql.scalar<i64>("SELECT count(*) FROM items", [])? == 160
         }
     }

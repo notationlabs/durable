@@ -74,7 +74,7 @@ priv bundle StoreWorker = {
     std.sys.Random.Live,
     std.tasks.PoolTasks,
     std.Log.Null,
-    durable_sqlite.Memory,
+    durable.sqlite.Memory,
     Clock.Manual,
     Stored,
     Stores.Stored,
@@ -347,14 +347,14 @@ priv fn work_on_queue(path: str) -> Vec<str> needs { std.tasks.Tasks, std.sys.Fs
 }
 
 priv fn serve_queue(worker: Dispatcher, path: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log, Shutdown } fails { Infrastructure } {
-    provide { durable_sqlite.File(path, .{}), Clock.System, Stored, StoreSteps.Stored, Step.Live, QueueWorkflows } { worker.run()? }
+    provide { durable.sqlite.File(path, .{}), Clock.System, Stored, StoreSteps.Stored, Step.Live, QueueWorkflows } { worker.run()? }
 }
 
 /// Starts `count` workflows that each take an item, puts in as many items at the same
 /// time, and returns what the workflows took.
 priv fn feed_takers(path: str, count: u64) -> Vec<str> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     try {
-        provide { durable_sqlite.File(path, .{}), Clock.System, Stored, Stores.Stored } {
+        provide { durable.sqlite.File(path, .{}), Clock.System, Stored, Stores.Stored } {
             for i in 0..count {
                 start_workflow("x$i", "takes", takes_item.params("q"))?
                 put_item("q", "item $i")?
@@ -394,7 +394,7 @@ priv fn waits_very_long(ms: u64, for_item: bool) needs { Step, StoreSteps } fail
 }
 
 test "a wait can be longer than the time that a database can store" {
-    provide { durable_sqlite.Memory, TestWorker, waits_very_long.Route } {
+    provide { durable.sqlite.Memory, TestWorker, waits_very_long.Route } {
         Clock.Control.advance(1_000)
         for ms in [std.i64.MAX.to_u64(), std.u64.MAX] {
             for for_item in [true, false] {
@@ -429,7 +429,7 @@ test "a typed application key and a numeric property wake only the paths that ch
 }
 
 test "an ignored store write leaves no receipt or step" {
-    provide { StoreWorker, durable_db.Over } {
+    provide { StoreWorker, durable.db.Over } {
         start_workflow("x", "takes", takes_item.params("q"))?
         put_item("q", "a")?
         let key = store_key<Queue>("q")

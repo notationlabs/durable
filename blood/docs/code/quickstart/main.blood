@@ -3,21 +3,21 @@ namespace quickstart
 const FILE: str = "durable.sqlite"
 
 /// Runs workflows on one thread. The worker calls it once for each of its threads.
-fn serve(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Live, durable.Shutdown } fails { durable.Infrastructure } {
+fn serve(worker: durable.Dispatcher) needs { durable.db.Connection, durable.host.Live, durable.Shutdown } fails { durable.Infrastructure } {
     provide { durable.Worker, Email.Printed, onboarding.Route } {
         worker.run()?
     }
 }
 
 /// Starts the workflow and waits for its result.
-fn onboard(email: str) needs { durable_db.Connection, durable_host.Live } fails { durable.Infrastructure, durable.NotCompleted } {
+fn onboard(email: str) needs { durable.db.Connection, durable.host.Live } fails { durable.Infrastructure, durable.NotCompleted } {
     provide { durable.Client } {
         onboarding.trigger_and_wait(email)?
     }
     std.sys.Stdio.eprintln("Onboarding finished")
 }
 
-fn run() needs { durable_db.Connection, durable_host.Live, durable.Shutdown } fails { durable.Infrastructure } {
+fn run() needs { durable.db.Connection, durable.host.Live, durable.Shutdown } fails { durable.Infrastructure } {
     race {
         onboard("ada@example.com") catch { durable.NotCompleted { message } => fail durable.Infrastructure { message }, _ => ? },
         durable.work(.{ concurrency: 2 }) { worker => try serve(worker) }?,
@@ -25,9 +25,9 @@ fn run() needs { durable_db.Connection, durable_host.Live, durable.Shutdown } fa
 }
 
 pub fn main() fails { durable.Infrastructure } {
-    provide { durable_host.Serving, durable_sqlite.File(FILE, .{}) } {
-        let result = durable_host.with_signals() { move stop =>
-            provide { durable_host.Signals(move stop) } { try run() }
+    provide { durable.host.Serving, durable.sqlite.File(FILE, .{}) } {
+        let result = durable.host.with_signals() { move stop =>
+            provide { durable.host.Signals(move stop) } { try run() }
         }?
         result?
     }

@@ -1,12 +1,12 @@
 # Local SQLite Coordination
 
-The package `durable_sqlite` coordinates Notation Durable executions, step records, [stores]{term}, [effects]{term="external effect"}, and joins in a single local SQLite database file. Changes that belong together commit atomically inside a transaction, with no external database server to operate.
+The namespace `durable.sqlite` coordinates Notation Durable executions, step records, [stores]{term}, [effects]{term="external effect"}, and joins in a single local SQLite database file. Changes that belong together commit atomically inside a transaction, with no external database server to operate.
 
 Use local SQLite when your [programs](./running-a-program.md) run on a single host. For workers on different machines, see [Cloudflare Coordination](./cloudflare-coordination.md).
 
 ## Setup
 
-`durable_sqlite.File` opens the file. This function saves an order for any process that uses the same file:
+`durable.sqlite.File` opens the file. This function saves an order for any process that uses the same file:
 
 ```blood [start_order.blood]
 /// Saves an order in the database, for any process that shares the file.
@@ -14,7 +14,7 @@ pub fn start_order(
     file: str,
     order: str,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { durable.TriggerError, durable.Infrastructure } {
-    provide { durable_sqlite.File(file, .{}), durable.Client } {
+    provide { durable.sqlite.File(file, .{}), durable.Client } {
         let _ = durable.Executions.trigger(ship.trigger(order).with_id(order))?
     }
 }
@@ -22,16 +22,16 @@ pub fn start_order(
 
 | Layer | What it does |
 | :--- | :--- |
-| `durable_sqlite.File(path, .{})` | Opens the file, and creates it and its folder if they do not exist |
-| `durable_sqlite.Memory` | Keeps the database in memory, for [tests](../core/testing.md) |
+| `durable.sqlite.File(path, .{})` | Opens the file, and creates it and its folder if they do not exist |
+| `durable.sqlite.Memory` | Keeps the database in memory, for [tests](../core/testing.md) |
 | `durable.Client` | Starts and reads executions, and reads and changes stores |
 | `durable.Worker` | Runs workflows. See [Running a Program](./running-a-program.md) |
 
-`durable_sqlite.File` sets WAL mode and a busy timeout of 5 seconds. It uses `synchronous = FULL` and waits for the filesystem to confirm each commit. If the file cannot be opened, it raises `durable.Infrastructure` with a message.
+`durable.sqlite.File` sets WAL mode and a busy timeout of 5 seconds. It uses `synchronous = FULL` and waits for the filesystem to confirm each commit. If the file cannot be opened, it raises `durable.Infrastructure` with a message.
 
 ### One connection for the program
 
-A `durable_sqlite.File` layer has one connection. Provide it once, around everything in the program that uses the database, as in the [Quickstart](../core/quickstart.md). The threads then take turns.
+A `durable.sqlite.File` layer has one connection. Provide it once, around everything in the program that uses the database, as in the [Quickstart](../core/quickstart.md). The threads then take turns.
 
 Threads with a `File` layer each would wait for each other's locks on the file, which is slower.
 
@@ -39,7 +39,7 @@ Threads with a `File` layer each would wait for each other's locks on the file, 
 
 When several tasks are ready to write, the connection can save up to 64 immediate transactions in the same commit. Each task finishes its statements before the next starts. All successful writers wait for SQLite to commit. The connection does not wait for a group to form, so a sequence of steps in a single workflow still pays for each commit.
 
-Group commit works across tasks sharing this layer. Separate processes and connections commit independently. See [`durable_sqlite`](../reference/sqlite.md#transactions-and-group-commit) for rollback behavior.
+Group commit works across tasks sharing this layer. Separate processes and connections commit independently. See [`durable.sqlite`](../reference/sqlite.md#transactions-and-group-commit) for rollback behavior.
 
 ## WAL mode and backups
 
@@ -54,7 +54,7 @@ Multiple processes on the same machine can share a single SQLite file. Each proc
 
 Some of these processes can run TypeScript, because both languages use the same tables. A workflow then needs to have the same ID and the same steps in both languages, or its executions need a [filter](#sharing-one-sqlite-file-across-processes-scoping-work-with-filter). See [Moving from TypeScript](../core/moving-from-typescript.md).
 
-Concurrent writes across processes wait up to 5 seconds for the SQLite write lock before they fail. The option `.{ busy_ms: 10_000 }` of `durable_sqlite.File` changes this limit. While a write waits, the other reads and writes of its program wait too, because they share the connection.
+Concurrent writes across processes wait up to 5 seconds for the SQLite write lock before they fail. The option `.{ busy_ms: 10_000 }` of `durable.sqlite.File` changes this limit. While a write waits, the other reads and writes of its program wait too, because they share the connection.
 
 ### Scoping work with `filter`
 
@@ -74,4 +74,4 @@ The filter leaves unrelated executions unclaimed without accumulating redelivery
 
 ## Cross-process schema upgrades
 
-`durable_sqlite` adds missing columns when it opens a database file that an earlier version has created. When multiple processes share one SQLite file, upgrade all of them together before using features that add new metadata, such as [retention](../core/retention.md).
+`durable.sqlite` adds missing columns when it opens a database file that an earlier version has created. When multiple processes share one SQLite file, upgrade all of them together before using features that add new metadata, such as [retention](../core/retention.md).

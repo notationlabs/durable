@@ -1,6 +1,6 @@
 namespace retention
 
-priv bundle Shop = { durable_sqlite.Memory, durable.TestWorker, ship_order.Route, charge_order.Route, track_order.Route }
+priv bundle Shop = { durable.sqlite.Memory, durable.TestWorker, ship_order.Route, charge_order.Route, track_order.Route }
 
 /// Triggers an order, and lets it end after a day.
 priv fn ship(order_id: str) needs {

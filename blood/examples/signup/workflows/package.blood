@@ -2,7 +2,7 @@
 Package {
     name: "signup"
     deps: [
-        Dep { name: "durable", caps: [.Clock, .Random, .Scheduler] }
-        Dep { name: "durable_cloudflare", caps: [.Clock, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "durable", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "durable_cloudflare", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
     ]
 }

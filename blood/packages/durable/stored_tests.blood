@@ -41,7 +41,7 @@ priv fn refusal_code(t: Trigger) -> str needs { Executions } fails { Infrastruct
 }
 
 test "a trigger stores an execution that is due" {
-    provide { durable_sqlite.Memory, durable_db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
+    provide { durable.sqlite.Memory, durable.db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
         Clock.Control.advance(5_000)
         let ack = Executions.trigger(Trigger { workflow_id: "order", params: "{ \"b\": 1, \"a\": [2, {\"d\":1,\"c\":2}] }", context: "[[\"user\",\"u1\"]]", execution_id: .Some("x") })?
         assert ack == TriggerAck { execution_id: "x", existing: false }
@@ -62,7 +62,7 @@ test "a trigger stores an execution that is due" {
 }
 
 test "an execution without an ID gets a UUID" {
-    provide { durable_sqlite.Memory, durable_db.Over, std.sys.Clock.Fixed, Clock.System, std.sys.Random.Fixed, Stored } {
+    provide { durable.sqlite.Memory, durable.db.Over, std.sys.Clock.Fixed, Clock.System, std.sys.Random.Fixed, Stored } {
         let id = Executions.trigger(Trigger { workflow_id: "order" })?.execution_id
         assert id.len() == 36
         assert status_of(id)? == "admitted"
@@ -70,7 +70,7 @@ test "an execution without an ID gets a UUID" {
 }
 
 test "a trigger that is refused stores nothing" {
-    provide { durable_sqlite.Memory, durable_db.Over, std.sys.Clock.Fixed, Clock.System, std.sys.Random.Fixed, Stored } {
+    provide { durable.sqlite.Memory, durable.db.Over, std.sys.Clock.Fixed, Clock.System, std.sys.Random.Fixed, Stored } {
         assert refusal_code(Trigger { workflow_id: "" })? == "INVALID_EXECUTION_EVENT"
         assert refusal_code(Trigger { execution_id: .Some(""), ..order("x") })? == "INVALID_EXECUTION_EVENT"
         assert refusal_code(Trigger { params: "[1", ..order("x") })? == "INVALID_EXECUTION_EVENT"
@@ -81,7 +81,7 @@ test "a trigger that is refused stores nothing" {
 }
 
 test "params can be any value, as in TypeScript" {
-    provide { durable_sqlite.Memory, durable_db.Over, std.sys.Clock.Fixed, Clock.System, std.sys.Random.Fixed, Stored } {
+    provide { durable.sqlite.Memory, durable.db.Over, std.sys.Clock.Fixed, Clock.System, std.sys.Random.Fixed, Stored } {
         for params in ["[1,\"two\"]", "5", "null", UNDEFINED] {
             assert refusal_code(Trigger { params: params.clone(), ..order(params) })? == "accepted"
         }
@@ -90,7 +90,7 @@ test "params can be any value, as in TypeScript" {
 }
 
 test "an ID is used once, and an idempotent trigger finds its execution" {
-    provide { durable_sqlite.Memory, durable_db.Over, std.sys.Clock.Fixed, Clock.System, std.sys.Random.Fixed, Stored } {
+    provide { durable.sqlite.Memory, durable.db.Over, std.sys.Clock.Fixed, Clock.System, std.sys.Random.Fixed, Stored } {
         assert refusal_code(order("x"))? == "accepted"
         assert refusal_code(order("x"))? == "EXECUTION_ID_CONFLICT"
 
@@ -108,7 +108,7 @@ test "an ID is used once, and an idempotent trigger finds its execution" {
 }
 
 test "outcomes are stored once" {
-    provide { durable_sqlite.Memory, durable_db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
+    provide { durable.sqlite.Memory, durable.db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
         for id in ["done", "failed"] {
             let _ = Executions.trigger(order(id))?
         }
@@ -133,7 +133,7 @@ test "outcomes are stored once" {
 }
 
 test "a suspended delivery runs again at its wake time" {
-    provide { durable_sqlite.Memory, durable_db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
+    provide { durable.sqlite.Memory, durable.db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
         let _ = Executions.trigger(order("x"))?
         Leases.acknowledge(claim_only()?, .Suspended(.Some(500)))?
         assert status_of("x")? == "suspended"
@@ -147,7 +147,7 @@ test "a suspended delivery runs again at its wake time" {
 }
 
 test "a wake during a delivery is kept, and the earliest wake counts" {
-    provide { durable_sqlite.Memory, durable_db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
+    provide { durable.sqlite.Memory, durable.db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
         let _ = Executions.trigger(order("x"))?
         let lease = claim_only()?
         let woken = sql.tx_write { tx => wake_execution(tx, "x", 100, 0)? }?
@@ -165,7 +165,7 @@ test "a wake during a delivery is kept, and the earliest wake counts" {
 }
 
 test "an expired lease can be taken over, and its holder can't write any more" {
-    provide { durable_sqlite.Memory, durable_db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
+    provide { durable.sqlite.Memory, durable.db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
         let _ = Executions.trigger(order("x"))?
         let first = claim_only()?
         let _ = write(first, step("1", 1, true, "a"))?
@@ -198,7 +198,7 @@ test "an expired lease can be taken over, and its holder can't write any more" {
 }
 
 test "a native claim replaces the duration and clears a previous dispatcher's slot" {
-    provide { durable_sqlite.Memory, durable_db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
+    provide { durable.sqlite.Memory, durable.db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
         let _ = Executions.trigger(order("x"))?
         let _ = sql"UPDATE executions SET lease_slot = 7, lease_duration = 2500".exec()?
         let lease = claim_only()?
@@ -209,7 +209,7 @@ test "a native claim replaces the duration and clears a previous dispatcher's sl
 }
 
 test "the largest lease duration fits a TypeScript record" {
-    provide { durable_sqlite.Memory, durable_db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
+    provide { durable.sqlite.Memory, durable.db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
         Clock.Control.set(123)
         let _ = Executions.trigger(order("x"))?
         let batch = Leases.claim_due(ClaimRequest { lease_ms: std.u64.MAX })?
@@ -223,7 +223,7 @@ test "the largest lease duration fits a TypeScript record" {
 }
 
 test "a renewed lease lasts longer" {
-    provide { durable_sqlite.Memory, durable_db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
+    provide { durable.sqlite.Memory, durable.db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
         let _ = Executions.trigger(order("x"))?
         let lease = claim_only()?
         Clock.Control.advance(900)
@@ -236,7 +236,7 @@ test "a renewed lease lasts longer" {
 }
 
 test "each failed delivery doubles the delay, and progress resets it" {
-    provide { durable_sqlite.Memory, durable_db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
+    provide { durable.sqlite.Memory, durable.db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
         let _ = Executions.trigger(order("x"))?
         for delay in [1_000u64, 2_000, 4_000] {
             Leases.release(claim_only()?)?
@@ -263,7 +263,7 @@ test "the redelivery delay has a maximum" {
 }
 
 test "an execution fails when its deliveries reach the limit" {
-    provide { durable_sqlite.Memory, durable_db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
+    provide { durable.sqlite.Memory, durable.db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
         let _ = Executions.trigger(order("x"))?
         let _ = Executions.trigger(order("waits"))?
         let request = ClaimRequest { lease_ms: 1_000, max_expired_deliveries: .Some(2), filter: ClaimFilter { execution_ids: .Some(["x"]) } }
@@ -287,7 +287,7 @@ test "an execution fails when its deliveries reach the limit" {
 }
 
 test "a claim takes what was due first, up to its limit, and only what matches" {
-    provide { durable_sqlite.Memory, durable_db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
+    provide { durable.sqlite.Memory, durable.db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
         for id in ["c", "a", "b"] {
             let _ = Executions.trigger(order(id))?
             Clock.Control.advance(1)
@@ -301,7 +301,7 @@ test "a claim takes what was due first, up to its limit, and only what matches" 
 }
 
 test "a step record is never replaced, and the latest attempt is read" {
-    provide { durable_sqlite.Memory, durable_db.Over, std.sys.Clock.Fixed, Clock.System, std.sys.Random.Fixed, Stored } {
+    provide { durable.sqlite.Memory, durable.db.Over, std.sys.Clock.Fixed, Clock.System, std.sys.Random.Fixed, Stored } {
         let _ = Executions.trigger(order("x"))?
         let lease = claim_only()?
         assert write(lease, step("b", 0, false, "wait"))? == step("b", 0, false, "wait")
@@ -326,7 +326,7 @@ priv fn waiters() -> str needs { sql.Db } fails { sql.Error } {
 }
 
 test "a step that is done, and an execution that has ended, leave no waiters" {
-    provide { durable_sqlite.Memory, durable_db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
+    provide { durable.sqlite.Memory, durable.db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
         let _ = Executions.trigger(order("x"))?
         let lease = claim_only()?
         for key in ["a", "b"] {
@@ -346,8 +346,8 @@ test "a step that is done, and an execution that has ended, leave no waiters" {
 }
 
 test "a file from the first version of the TypeScript runtime gets the missing columns" {
-    provide { durable_sqlite.Memory, durable_db.Over, Clock.Manual, std.sys.Random.Fixed } {
-        durable_db.Connection.exec_script(TABLES)?
+    provide { durable.sqlite.Memory, durable.db.Over, Clock.Manual, std.sys.Random.Fixed } {
+        durable.db.Connection.exec_script(TABLES)?
         let _ = sql"INSERT INTO executions (execution_id, workflow_id, params, context, status, admitted_at, updated_at, due_at, next_claim_at) VALUES ('old', 'order', '{}', '[]', 'suspended', 1, 1, 0, 0)".exec()?
         let _ = sql"INSERT INTO step_responses (execution_id, step_key, step_attempt, step_done, step_response) VALUES ('old', 'a', 0, 1, 'one')".exec()?
         provide { Stored } {
@@ -361,7 +361,7 @@ test "a file from the first version of the TypeScript runtime gets the missing c
 }
 
 test "a cancellation is stored with the step that received it" {
-    provide { durable_sqlite.Memory, durable_db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
+    provide { durable.sqlite.Memory, durable.db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
         let _ = Executions.trigger(order("x"))?
         let _ = Executions.cancel("x", .{ reason: .Some("changed my mind") })?
         let lease = claim_only()?
@@ -377,7 +377,7 @@ test "a cancellation is stored with the step that received it" {
 }
 
 test "a forced cancellation ends an execution and the children that aren't detached" {
-    provide { durable_sqlite.Memory, durable_db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
+    provide { durable.sqlite.Memory, durable.db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
         let _ = Executions.trigger(order("x"))?
         for (id, detached) in [("child", false), ("detached", true)] {
             let e = ExecutionState.admitted(id, "order", UNDEFINED, "[]", 0)
@@ -397,7 +397,7 @@ test "a forced cancellation ends an execution and the children that aren't detac
 }
 
 test "a diverged execution is parked until its divergence is cleared" {
-    provide { durable_sqlite.Memory, durable_db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
+    provide { durable.sqlite.Memory, durable.db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
         Clock.Control.advance(7)
         let _ = Executions.trigger(order("x"))?
         assert Executions.clear_divergence("x")? == .Some(false)
@@ -420,7 +420,7 @@ priv fn listed(request: ListRequest) -> str needs { Executions } fails { ListReq
 }
 
 test "a list has the newest execution first, in pages that don't move" {
-    provide { durable_sqlite.Memory, durable_db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
+    provide { durable.sqlite.Memory, durable.db.Over, Clock.Manual, std.sys.Random.Fixed, Stored } {
         for id in ["a", "b", "c", "d"] {
             let _ = Executions.trigger(order(id))?
         }
@@ -455,7 +455,7 @@ test "a value in the context replaces the earlier one with its name" {
 }
 
 test "an ignored insert without an existing row cannot acknowledge a trigger or step" {
-    provide { durable_sqlite.Memory, durable_db.Over, TestWorker } {
+    provide { durable.sqlite.Memory, durable.db.Over, TestWorker } {
         sql.exec_script("CREATE TRIGGER skip BEFORE INSERT ON executions BEGIN SELECT RAISE(IGNORE); END;")?
         assert (try refusal_code(order("x"))).is_err()
         assert status_of("x")? == "missing"
@@ -476,7 +476,7 @@ test "an ignored insert without an existing row cannot acknowledge a trigger or 
 }
 
 test "opening an existing schema restores missing waiter indexes" {
-    provide { durable_sqlite.Memory, durable_db.Over } {
+    provide { durable.sqlite.Memory, durable.db.Over } {
         let _ = prepare_tables()?
         sql.exec_script("DROP INDEX idx_store_waiters_step")?
         let _ = prepare_tables()?
@@ -485,7 +485,7 @@ test "opening an existing schema restores missing waiter indexes" {
 }
 
 test "a similarly named column cannot hide a missing migration" {
-    provide { durable_sqlite.Memory, durable_db.Over } {
+    provide { durable.sqlite.Memory, durable.db.Over } {
         sql.exec_script(TABLES)?
         sql.exec_script("ALTER TABLE step_responses ADD COLUMN previous_step_kind TEXT; ALTER TABLE executions ADD COLUMN WORKFLOW_VERSION INTEGER")?
         let _ = prepare_tables()?
@@ -504,7 +504,7 @@ test "adding to a context preserves tagged values from earlier entries" {
     assert event.value<Optional<str>>("missing") is .Some(.Undefined)
     assert event.value<bool>("active") == .Some(true)
     assert event.value<bool>("missing").is_none()
-    provide { durable_sqlite.Memory, TestWorker } {
+    provide { durable.sqlite.Memory, TestWorker } {
         let _ = Executions.trigger(request)?
         let view = Executions.poll("tags")? ?? fail Infrastructure { message: "no execution" }
         assert view.details is .Some(d) && d.context_keys() == event.context_keys()
@@ -512,7 +512,7 @@ test "adding to a context preserves tagged values from earlier entries" {
 }
 
 test "an ignored claim or acknowledgement cannot complete a delivery" {
-    provide { durable_sqlite.Memory, durable_db.Over, TestWorker } {
+    provide { durable.sqlite.Memory, durable.db.Over, TestWorker } {
         let _ = Executions.trigger(order("x"))?
         let ignore = "CREATE TRIGGER skip BEFORE UPDATE ON executions BEGIN SELECT RAISE(IGNORE); END;"
         sql.exec_script(ignore)?

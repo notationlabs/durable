@@ -52,13 +52,13 @@ pub service Email {
 
 ## Running a workflow in memory
 
-The bundle `durable.TestWorker` runs workflows inside your test, with no database file and no worker in the background. Together with `durable_sqlite.Memory`, every test has its own executions, step records, and stores.
+The bundle `durable.TestWorker` runs workflows inside your test, with no database file and no worker in the background. Together with `durable.sqlite.Memory`, every test has its own executions, step records, and stores.
 
 A test provides these layers:
 
 | Layer | Purpose |
 | :--- | :--- |
-| `durable_sqlite.Memory` | A database in memory |
+| `durable.sqlite.Memory` | A database in memory |
 | `durable.TestWorker` | The [runtime]{term}, with a clock that stands still until the test moves it |
 | `trial_ending.Route` | The workflow. Add a `Route` for each workflow of the test |
 | `Email.Outbox(..)` | Your own layer for a service of the app |
@@ -84,7 +84,7 @@ layer Email.Outbox(move sent: std.sync.Shared<std.sync.Mutex<Vec<str>>>): Email 
 test "the reminder is sent on day 11" {
     let sent = std.sync.Shared.new_mutex<Vec<str>>([])
     defer std.sync.Shared.release_mutex(move sent)
-    provide { durable_sqlite.Memory, durable.TestWorker, Email.Outbox(sent.share()), trial_ending.Route } {
+    provide { durable.sqlite.Memory, durable.TestWorker, Email.Outbox(sent.share()), trial_ending.Route } {
         let ack = durable.Executions.trigger(trial_ending.trigger("acct-1", "ada@example.com"))?
 
         let _ = durable.dispatch_due(.{})?
@@ -115,7 +115,7 @@ Use `durable.Stores.store<T>(id)` to seed store state before triggering a workfl
 test "a customer who has paid gets no reminder" {
     let sent = std.sync.Shared.new_mutex<Vec<str>>([])
     defer std.sync.Shared.release_mutex(move sent)
-    provide { durable_sqlite.Memory, durable.TestWorker, Email.Outbox(sent.share()), trial_ending.Route } {
+    provide { durable.sqlite.Memory, durable.TestWorker, Email.Outbox(sent.share()), trial_ending.Route } {
         durable.Stores.store<Account>("acct-2").update { mut state => state.plan = .Paid }?
 
         let ack = durable.Executions.trigger(trial_ending.trigger("acct-2", "ada@example.com"))?

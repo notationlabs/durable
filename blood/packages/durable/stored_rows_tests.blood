@@ -23,7 +23,7 @@ priv fn problem_of(id: str) -> str needs { Executions } fails { ExecutionPruned 
 }
 
 test "a time with a fraction is rounded up" {
-    provide { durable_sqlite.Memory, durable_db.Over, TestWorker } {
+    provide { durable.sqlite.Memory, durable.db.Over, TestWorker } {
         add(["a"])?
         change(sql"UPDATE executions SET admitted_at = 0.5, updated_at = 0.5, due_at = 337.5, next_claim_at = 337.5")?
         Clock.Control.set(337)
@@ -48,7 +48,7 @@ test "a time with a fraction is rounded up" {
 }
 
 test "the end of an execution and a conflict can have a time with a fraction" {
-    provide { durable_sqlite.Memory, durable_db.Over, TestWorker } {
+    provide { durable.sqlite.Memory, durable.db.Over, TestWorker } {
         add(["a"])?
         change(sql"UPDATE executions SET status = 'completed', outcome = '{\"result\":1,\"status\":\"completed\"}', updated_at = 9.5, due_at = NULL, next_claim_at = NULL")?
         Clock.Control.set(1_000)
@@ -68,7 +68,7 @@ test "the end of an execution and a conflict can have a time with a fraction" {
 }
 
 test "executions behind one that can't be read are claimed" {
-    provide { durable_sqlite.Memory, durable_db.Over, TestWorker } {
+    provide { durable.sqlite.Memory, durable.db.Over, TestWorker } {
         add(["bad1", "bad2", "bad3", "c", "d", "e"])?
         change(sql"UPDATE executions SET status = 'paused' WHERE execution_id = 'bad1'")?
         change(sql"UPDATE executions SET due_at = 'soon' WHERE execution_id = 'bad2'")?
@@ -83,7 +83,7 @@ test "executions behind one that can't be read are claimed" {
 }
 
 test "a page has the executions that can be read, and names the others" {
-    provide { durable_sqlite.Memory, durable_db.Over, TestWorker } {
+    provide { durable.sqlite.Memory, durable.db.Over, TestWorker } {
         add(["a", "b", "c", "d"])?
         change(sql"UPDATE executions SET due_at = 'soon' WHERE execution_id = 'c'")?
         change(sql"UPDATE executions SET status = 'paused' WHERE execution_id = 'b'")?
@@ -104,7 +104,7 @@ test "a page has the executions that can be read, and names the others" {
 }
 
 test "an execution that can't be read is woken and cancelled like the others" {
-    provide { durable_sqlite.Memory, durable_db.Over, TestWorker } {
+    provide { durable.sqlite.Memory, durable.db.Over, TestWorker } {
         add(["parent", "child", "grandchild"])?
         change(sql"UPDATE executions SET parent_execution_id = 'parent', parent_step_key = 'k', lease_token = -5 WHERE execution_id = 'child'")?
         change(sql"UPDATE executions SET parent_execution_id = 'child', parent_step_key = 'k' WHERE execution_id = 'grandchild'")?
@@ -127,7 +127,7 @@ test "an execution that can't be read is woken and cancelled like the others" {
 }
 
 test "executions that can't be pruned don't keep others from it" {
-    provide { durable_sqlite.Memory, durable_db.Over, TestWorker } {
+    provide { durable.sqlite.Memory, durable.db.Over, TestWorker } {
         add(["bad1", "bad2", "c"])?
         change(sql"UPDATE executions SET status = 'completed', outcome = '{\"result\":1,\"status\":\"completed\"}'")?
         change(sql"UPDATE executions SET lease_token = -1 WHERE execution_id <> 'c'")?

@@ -181,7 +181,7 @@ priv fn outcome_now(id: str) -> str needs { Executions } fails { ExecutionPruned
 }
 
 test "an invalid state leaves the store as it was" {
-    provide { durable_sqlite.Memory, TestWorker, sets_gauge.Route } {
+    provide { durable.sqlite.Memory, TestWorker, sets_gauge.Route } {
         let _ = Executions.trigger(sets_gauge.trigger(()).with_id("x"))?
         let _ = dispatch_due(.{})?
         assert outcome_now("x")? == "completed \"Store state for \\\"gauge\\\" is not a durable value: the value at \\\"level\\\" is not a finite number, level 1.0\""
@@ -193,7 +193,7 @@ test "an invalid state leaves the store as it was" {
 }
 
 test "an effect whose result is invalid stays pending, and is looked up again" {
-    provide { durable_sqlite.Memory, TestWorker, charges.Route, asks_with_nan.Route } {
+    provide { durable.sqlite.Memory, TestWorker, charges.Route, asks_with_nan.Route } {
         let _ = Executions.trigger(charges.trigger(()).with_id("x"))?
         let _ = dispatch_due(.{})?
         assert outcome_now("x")? == "admitted"
@@ -218,7 +218,7 @@ priv fn trigger_refusal(trigger: Trigger) -> str needs { Executions } fails { In
 }
 
 test "a trigger and a child with an invalid value are refused" {
-    provide { durable_sqlite.Memory, TestWorker, takes_rate.Route, starts_with_nan.Route } {
+    provide { durable.sqlite.Memory, TestWorker, takes_rate.Route, starts_with_nan.Route } {
         assert trigger_refusal(takes_rate.trigger(nan()).with_id("x"))? == "params: the value at \"rate\" is not a finite number"
         assert trigger_refusal(takes_rate.trigger(1.0).with_context("k", nan()).with_context("z", 1u64).with_id("x"))? == "context \"k\": it is not a finite number"
         assert outcome_now("x")? == "missing"
@@ -246,7 +246,7 @@ priv fn cancels_itself(_p: ()) needs { Step } fails { WorkflowCancelled, Stopped
 }
 
 test "a workflow that raises the cancellation itself is cancelled only if somebody asked for it" {
-    provide { durable_sqlite.Memory, TestWorker, cancels_itself.Route } {
+    provide { durable.sqlite.Memory, TestWorker, cancels_itself.Route } {
         for id in ["asked", "not"] { let _ = Executions.trigger(cancels_itself.trigger(()).with_id(id))? }
         let _ = Executions.cancel("asked", .{ reason: .Some("abandoned") })?
         let _ = dispatch_due(.{})?

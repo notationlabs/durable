@@ -6,7 +6,7 @@ priv bundle Server = {
     std.tasks.PoolTasks,
     std.Log.Null,
     durable.Shutdown.Never,
-    durable_sqlite.Memory,
+    durable.sqlite.Memory,
     durable.Clock.Manual,
     durable.Stored,
     durable_http.Trigger.Admit,

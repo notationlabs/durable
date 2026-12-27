@@ -1,4 +1,4 @@
 Package {
     name: "waiting_on_state"
-    deps: [Dep { name: "durable", caps: [.Clock, .Random, .Scheduler] }, Dep { name: "stores", caps: [.Clock, .Random, .Scheduler] }]
+    deps: [Dep { name: "durable", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }, Dep { name: "stores", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }]
 }

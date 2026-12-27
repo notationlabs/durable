@@ -140,7 +140,7 @@ test "a payment is looked up before it is made again" {
         let books = std.sync.Shared.new_mutex<Books>(Books { script: c.script.clone() })
         defer std.sync.Shared.release_mutex(move books)
         let ends = provide {
-            durable_sqlite.Memory,
+            durable.sqlite.Memory,
             durable.TestWorker,
             Payments.Scripted(books),
             charge_order.Route,

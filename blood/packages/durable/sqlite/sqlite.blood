@@ -1,4 +1,4 @@
-namespace durable_sqlite
+namespace durable.sqlite
 
 // `sql.sqlite` has a layer like this one, with two properties that don't suit
 // Durable. It fails at once when another process is opening the file, and it
@@ -77,7 +77,7 @@ priv struct Pool {
 
 /// A database file that several processes can use at once. The file and its folder are
 /// created if they don't exist. Each `File` layer has its own connection.
-pub layer File(path: str, options: Options): durable_db.Connection needs { std.sys.Fs, std.sys.Clock } fails { durable.Infrastructure } {
+pub layer File(path: str, options: Options): durable.db.Connection needs { std.sys.Fs, std.sys.Clock } fails { durable.Infrastructure } {
     let pool: Pool = open_file_pool(path, options)?
     defer close_pool(move pool)
 
@@ -89,7 +89,7 @@ pub layer File(path: str, options: Options): durable_db.Connection needs { std.s
 }
 
 /// A database of its own in memory, for tests.
-pub layer Memory: durable_db.Connection fails { durable.Infrastructure } {
+pub layer Memory: durable.db.Connection fails { durable.Infrastructure } {
     let pool: Pool = open_memory()?
     defer close_memory(move pool)
 

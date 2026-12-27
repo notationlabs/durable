@@ -1,12 +1,12 @@
-namespace durable_db
+namespace durable.db
 
 /// A database connection that several threads can use. `sql.Db` isn't shareable, so
 /// provide `Over` where it is needed:
 ///
 /// ```blood
-/// provide { durable_sqlite.File(path, .{}) } {
+/// provide { durable.sqlite.File(path, .{}) } {
 ///     // In any thread:
-///     provide { durable_db.Over } { .. }
+///     provide { durable.db.Over } { .. }
 /// }
 /// ```
 ///

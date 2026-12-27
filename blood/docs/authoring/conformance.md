@@ -2,7 +2,7 @@
 
 The package `durable_conformance` has test suites that verify a [runtime]{term} written in Blood. Use them if you write [layers of your own](./runtimes.md) for the services of Durable.
 
-Durable runs the suites on its own runtime, on a SQLite file and in memory. The examples on this page do the same, so replace `durable_sqlite.File` and the `Stored` layers with yours.
+Durable runs the suites on its own runtime, on a SQLite file and in memory. The examples on this page do the same, so replace `durable.sqlite.File` and the `Stored` layers with yours.
 
 To verify a runtime written in TypeScript, use the [TypeScript suites](../../../docs/authoring/conformance.md). Both packages test the same guarantees.
 
@@ -27,8 +27,8 @@ The suites are test dependencies of your package:
 ```blood [package.blood]
 test_caps: [.Clock, .Env, .Fs, .Random, .Scheduler]
 test_deps: [
-    Dep { name: "durable", caps: [.Clock, .Random, .Scheduler] }
-    Dep { name: "durable_conformance", caps: [.Clock, .Random, .Scheduler, .Stdio] }
+    Dep { name: "durable", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+    Dep { name: "durable_conformance", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
 ```
 
 ## Running a suite
@@ -44,8 +44,8 @@ test "my runtime keeps the guarantees for stores" {
         let suite = durable_conformance.stores(.{})
         while suite.next() is .Some(n) {
             let file = std.path.join(dir.path(), "$n.db")
-            provide { durable_sqlite.File(file, .{}), durable.Clock.Manual, std.Log.Null, MyRuntime, durable_conformance.Peer.Outer } {
-                provide { durable_sqlite.File(file, .{}), MyRuntime } { suite.run_stores() }
+            provide { durable.sqlite.File(file, .{}), durable.Clock.Manual, std.Log.Null, MyRuntime, durable_conformance.Peer.Outer } {
+                provide { durable.sqlite.File(file, .{}), MyRuntime } { suite.run_stores() }
             }
         }
         suite.check()
@@ -83,7 +83,7 @@ A storage in memory has only one connection, and loses its data when it is close
 ```blood [conformance_tests.blood]
 let suite = durable_conformance.effects(.{ restarts: false })
 while suite.next() is .Some(_) {
-    provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, MyRuntime } {
+    provide { durable.sqlite.Memory, durable.Clock.Manual, std.Log.Null, MyRuntime } {
         provide { durable_conformance.Peer.Outer } { suite.run_effects() }
     }
 }
@@ -108,10 +108,10 @@ The suites need two things that Durable has no public call for. You write a laye
 `Wakes` makes an execution due, as your storage does when a store changes or a child ends:
 
 ```blood [conformance_tests.blood]
-layer MyWakes: durable_conformance.Wakes needs { durable_db.Connection, durable.Clock } {
+layer MyWakes: durable_conformance.Wakes needs { durable.db.Connection, durable.Clock } {
     fn request_wake(execution_id: str, at: u64) -> bool fails { durable.Infrastructure } {
         let now = durable.Clock.now()
-        provide { durable_db.Over } {
+        provide { durable.db.Over } {
             try { sql.tx_write { tx => durable.wake_execution(tx, execution_id, at, now)? }? } catch { e => fail durable.storage_failed(e) }
         }
     }
@@ -123,7 +123,7 @@ layer MyWakes: durable_conformance.Wakes needs { durable_db.Connection, durable.
 Some operations have to change several records together or not at all. `Faults` makes a write fail in the middle, so that a case can check that the rest is undone. For SQLite, this is a trigger in the database:
 
 ```blood [conformance_tests.blood]
-layer MyFaults: durable_conformance.Faults needs { durable_db.Connection } {
+layer MyFaults: durable_conformance.Faults needs { durable.db.Connection } {
     fn inject(fault: durable_conformance.Fault) fails { durable.Infrastructure } {
         let places: Vec<str> = match fault {
             .Execution(id) => ["UPDATE ON executions WHEN NEW.execution_id = '$id'"],
@@ -154,7 +154,7 @@ The cases of a suite make their calls one after another, also when they use two 
 
 ```blood [conformance_tests.blood]
 fn enter(file: str, contest: durable_conformance.Contest) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { durable.Infrastructure } {
-    provide { durable_sqlite.File(file, .{}), durable.Clock.System, durable.Stored, durable.Children.Stored } { contest.enter() }
+    provide { durable.sqlite.File(file, .{}), durable.Clock.System, durable.Stored, durable.Children.Stored } { contest.enter() }
 }
 
 test "my runtime shares out the work between connections" {

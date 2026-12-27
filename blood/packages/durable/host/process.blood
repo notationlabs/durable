@@ -1,4 +1,4 @@
-namespace durable_host
+namespace durable.host
 
 /// The worker must open the same storage as its parent before calling listen.
 pub struct ProcessOptions {

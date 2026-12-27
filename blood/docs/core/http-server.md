@@ -83,12 +83,12 @@ pub layer OwnExecutionsOnly: durable_http.Observation needs { durable.Executions
 
 ## Serving the routes
 
-`durable_http.serve(options, config)` runs the server until the program [has to stop](../environments/running-a-program.md). It then answers the requests that have begun, and returns. The server checks `durable.Shutdown`. The layer `durable_host.Signals` shares the stop request that `with_signals` receives on `SIGTERM` or Ctrl-C.
+`durable_http.serve(options, config)` runs the server until the program [has to stop](../environments/running-a-program.md). It then answers the requests that have begun, and returns. The server checks `durable.Shutdown`. The layer `durable.host.Signals` shares the stop request that `with_signals` receives on `SIGTERM` or Ctrl-C.
 
 This is how the example server runs the routes and a worker in the same process:
 
 ```blood [server/main.blood]
-priv fn run(port: u16, options: durable.DispatcherOptions) needs { durable_db.Connection, durable_host.Live, durable.Shutdown } fails { durable.Infrastructure } {
+priv fn run(port: u16, options: durable.DispatcherOptions) needs { durable.db.Connection, durable.host.Live, durable.Shutdown } fails { durable.Infrastructure } {
     // Both stop on shutdown. A failure in one stops the other.
     let _ = all {
         listen(port)?,
@@ -96,9 +96,9 @@ priv fn run(port: u16, options: durable.DispatcherOptions) needs { durable_db.Co
     }
 }
 // ...
-provide { std.sys.Signals.Live, durable_sqlite.File(args[0], .{}) } {
-    let result = durable_host.with_signals() { move stop =>
-        provide { durable_host.Signals(move stop) } { try run(port, options) }
+provide { std.sys.Signals.Live, durable.sqlite.File(args[0], .{}) } {
+    let result = durable.host.with_signals() { move stop =>
+        provide { durable.host.Signals(move stop) } { try run(port, options) }
     }?
     result?
 }

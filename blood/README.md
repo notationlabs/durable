@@ -18,7 +18,7 @@ nice -n 19 blood build quickstart.main -o "$out/quickstart"
 (cd "$out" && ./quickstart)
 ```
 
-The [quickstart](docs/core/quickstart.md) prints two emails three seconds apart and leaves its SQLite file in the temporary directory. For a separate project, use the [standalone Git manifest](docs/core/quickstart.md#use-durable-in-a-separate-project). See the [workflow](docs/code/quickstart/onboarding.blood) and [program](docs/code/quickstart/main.blood).
+The [quickstart](docs/core/quickstart.md) prints two emails three seconds apart and leaves its SQLite file in the temporary directory. To use Durable in your own project, copy the [manifest with one Git dependency](docs/core/quickstart.md#install). See the [workflow](docs/code/quickstart/onboarding.blood) and [program](docs/code/quickstart/main.blood).
 
 | For | Start with |
 | --- | --- |
@@ -55,7 +55,7 @@ The recovery suite needs concurrent writers. It uses four processes with two wri
 | Suite | What it checks |
 | --- | --- |
 | `core` | Compiler, lint, tests, documentation excerpts, rejected programs and quickstart output |
-| `package` | Install the **committed** revision from local Git outside the workspace, run the quickstart, build the remote worker and check all eight packages |
+| `package` | Install the **committed** revision from local Git outside the workspace, run the quickstart, build the remote worker and check all five packages |
 | `interop` | Native workflows and state on the same SQLite file as TypeScript, then both HTTP clients against the other server |
 | `cloudflare` | Type checks for the probes and signup Worker, WebAssembly, all four dispatch destinations, native handoff through the runtime object and signup build |
 | `recovery` | Concurrent SQLite writes, process death, graceful shutdown and child process isolation. The scripts signal only their own test processes |

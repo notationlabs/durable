@@ -17,7 +17,7 @@ Use `durable.work` to run workflows until the program stops. Use `durable.dispat
 
 A running worker renews [leases](../authoring/delivery-guarantees.md) during each delivery. `dispatch_due` can do this when the task pool has at least two carriers. On a single carrier, choose a `lease_ms` longer than the longest delivery or a second worker can take over before the first finishes.
 
-For a native SQLite worker, provide `durable_host.Serving` and `durable_sqlite.File` in `main`. Run `work` inside `durable_host.with_signals` with `durable_host.Signals(move stop)`. Inside the callback provide `durable.Worker`, your activity layers and each workflow's `.Route`. See [Running a Program](../environments/running-a-program.md).
+For a native SQLite worker, provide `durable.host.Serving` and `durable.sqlite.File` in `main`. Run `work` inside `durable.host.with_signals` with `durable.host.Signals(move stop)`. Inside the callback provide `durable.Worker`, your activity layers and each workflow's `.Route`. See [Running a Program](../environments/running-a-program.md).
 
 ## DispatcherOptions
 
@@ -51,19 +51,19 @@ To stop claiming and then wait for outstanding work, call `stop` followed by `dr
 
 ## Separate worker processes
 
-`durable_host.Processes(dispatcher, options)` implements `durable.Router`. The parent claims, renews and acknowledges. The child runs the workflow with its own connection to the same storage. Each delivery starts a fresh child.
+`durable.host.Processes(dispatcher, options)` implements `durable.Router`. The parent claims, renews and acknowledges. The child runs the workflow with its own connection to the same storage. Each delivery starts a fresh child.
 
 ```blood [main.blood]
-priv fn serve(worker: durable.Dispatcher, options: durable_host.ProcessOptions) needs { durable_db.Connection, durable_host.Live, durable.Shutdown } fails { durable.Infrastructure } {
-    provide { durable.Client, durable_host.Processes(worker, options) } {
+priv fn serve(worker: durable.Dispatcher, options: durable.host.ProcessOptions) needs { durable.db.Connection, durable.host.Live, durable.Shutdown } fails { durable.Infrastructure } {
+    provide { durable.Client, durable.host.Processes(worker, options) } {
         worker.run()?
     }
 }
 ```
 
-In the child, provide the workflow layers, call `durable_host.listen()?` once, and let the program exit. Reserve stdin and stdout for the protocol. Use stderr for logs.
+In the child, provide the workflow layers, call `durable.host.listen()?` once, and let the program exit. Reserve stdin and stdout for the protocol. Use stderr for logs.
 
-| `durable_host.ProcessOptions` | Default | Meaning |
+| `durable.host.ProcessOptions` | Default | Meaning |
 | :--- | :--- | :--- |
 | `program` | Required | Path to the worker executable |
 | `args` | `[]` | Arguments passed directly to the child |

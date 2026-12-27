@@ -61,7 +61,7 @@ priv fn fill_two(_p: ()) -> u64 needs { Step, Pump } fails { WorkflowCancelled, 
 priv bundle Machine = { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, Shutdown.Never, Meter.Live }
 
 priv fn serve_slowly(worker: Dispatcher, path: str, slow_ms: i64) needs { Machine, Shutdown.Control } fails { Infrastructure } {
-    provide { durable_sqlite.File(path, .{}), Worker, Pump.Stops(slow_ms), fill_two.Route } { worker.run()? }
+    provide { durable.sqlite.File(path, .{}), Worker, Pump.Stops(slow_ms), fill_two.Route } { worker.run()? }
 }
 
 test "a worker that has to stop finishes its call and hands the execution over" {
@@ -69,12 +69,12 @@ test "a worker that has to stop finishes its call and hands the execution over" 
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = std.path.join(dir.path(), "test.db")
-        provide { durable_sqlite.File(path, .{}), Client } { let _ = Executions.trigger(fill_two.trigger(()).with_id("x"))? }
+        provide { durable.sqlite.File(path, .{}), Client } { let _ = Executions.trigger(fill_two.trigger(()).with_id("x"))? }
         work(.{ concurrency: 2 }) { worker => try serve_slowly(worker, path, 50) }?
         assert Meter.calls() == 1
         assert !Shutdown.Control.has_given_up()
         // Another worker goes on at once. It has another layer, and no `Shutdown`.
-        provide { durable_sqlite.File(path, .{}), Clock.System, Stored, Step.Live, Router.Empty, Pump.Quick, fill_two.Route } {
+        provide { durable.sqlite.File(path, .{}), Clock.System, Stored, Step.Live, Router.Empty, Pump.Quick, fill_two.Route } {
             let stopped = Executions.poll("x")? ?? fail Infrastructure { message: "gone" }
             assert stopped.status == .Suspended && stopped.details is .Some(d) && d.unacknowledged_deliveries == 0
             assert dispatch_due(.{})? == 1
@@ -90,10 +90,10 @@ test "a worker gives up a call that goes on for too long" {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = std.path.join(dir.path(), "test.db")
-        provide { durable_sqlite.File(path, .{}), Client } { let _ = Executions.trigger(fill_two.trigger(()).with_id("x"))? }
+        provide { durable.sqlite.File(path, .{}), Client } { let _ = Executions.trigger(fill_two.trigger(()).with_id("x"))? }
         work(.{ concurrency: 2, stop_ms: 100 }) { worker => try serve_slowly(worker, path, 1_000) }?
         assert Shutdown.Control.has_given_up()
-        provide { durable_sqlite.File(path, .{}), Client } {
+        provide { durable.sqlite.File(path, .{}), Client } {
             // The lease is free again, and the late record of the call was refused.
             let left = Executions.poll("x")? ?? fail Infrastructure { message: "gone" }
             assert left.status == .Admitted && left.details is .Some(d) && d.unacknowledged_deliveries == 1
@@ -103,7 +103,7 @@ test "a worker gives up a call that goes on for too long" {
 }
 
 test "a worker refuses two workflows with the same ID, and knows an old one" {
-    provide { Meter.Live, durable_sqlite.Memory, TestWorker, Pump.Quick } {
+    provide { Meter.Live, durable.sqlite.Memory, TestWorker, Pump.Quick } {
         provide { Router.Empty, fill_two.Route, Router.Renamed("fill-two", "other") } {
             assert (try dispatch_due(.{})) is .Err(e) && e.message.contains("fill-two")
         }
@@ -127,7 +127,7 @@ priv layer Router.StopsAll: Router needs { Shutdown.Control, Meter, std.sys.Cloc
 }
 
 priv fn serve_until_stopped(worker: Dispatcher, path: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log, Shutdown, Shutdown.Control, Meter } fails { Infrastructure } {
-    provide { durable_sqlite.File(path, .{}), Clock.System, Stored, Router.StopsAll } { worker.run()? }
+    provide { durable.sqlite.File(path, .{}), Clock.System, Stored, Router.StopsAll } { worker.run()? }
 }
 
 test "a dispatcher that stops delivers all that it has claimed" {
@@ -136,10 +136,10 @@ test "a dispatcher that stops delivers all that it has claimed" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("test.db")?
         let ids: Vec<str> = ["e$i" for i in 0..20]
-        provide { durable_sqlite.File(path, .{}), Clock.System, Stored } { trigger_all(ids)? }
+        provide { durable.sqlite.File(path, .{}), Clock.System, Stored } { trigger_all(ids)? }
         work(.{ concurrency: 6 }) { worker => try serve_until_stopped(worker, path) }?
         assert !Shutdown.Control.has_given_up()
-        provide { durable_sqlite.File(path, .{}), Clock.System, Stored } {
+        provide { durable.sqlite.File(path, .{}), Clock.System, Stored } {
             let ended: u64 = 0
             for id in ids {
                 let e = Executions.poll(id)? ?? fail Infrastructure { message: "gone" }
@@ -153,7 +153,7 @@ test "a dispatcher that stops delivers all that it has claimed" {
 }
 
 test "a stale delivery cannot make its first call after another claim" {
-    provide { durable_sqlite.Memory, TestWorker, Meter.Live, Pump.Quick } {
+    provide { durable.sqlite.Memory, TestWorker, Meter.Live, Pump.Quick } {
         let _ = Executions.trigger(fill_two.trigger(()).with_id("tank"))?
         let stale = Leases.claim_due(.{ lease_ms: 1_000 })?.deliveries[0].clone()
         Clock.Control.advance(2_000)

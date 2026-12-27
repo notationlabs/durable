@@ -23,7 +23,7 @@ The [native probes](probes/interop) create real executions, switch runtimes at d
 - **Workflow code.** An ordinary Blood function declares its services in `needs` and its failures in `fails`. The host supplies activity services. Only the block of a step may make a call that changes the outside world. A call in the body of the workflow can happen on every replay. Use `durable.check` to find it.
 - **Failure handling.** A block that can fail uses `try_run`, a `Result` and the failure's `raise` function. That function gives the compiler the failure type. The retry policy belongs to the failure. The record contains the result of the whole block.
 - **Cancellation.** A workflow may catch `WorkflowCancelled`, perform cleanup and propagate the cancellation. Propagate `Stopped` immediately. It unwinds a suspended workflow and also ends a replay that cannot safely continue.
-- **Storage.** `durable_db` supplies a connection, `durable_sqlite` implements it and `durable.Stored` implements the local storage services. `durable_remote` uses the runtime protocol. The contracts common to both live in [contract.blood](packages/durable/contract.blood) and the other service definitions in `packages/durable`.
+- **Storage.** `durable.db` supplies a connection, `durable.sqlite` implements it and `durable.Stored` implements the local storage services. `durable_remote` uses the runtime protocol. The contracts common to both live in [contract.blood](packages/durable/contract.blood) and the other service definitions in `packages/durable`.
 - **Time.** Calls to the runtime clock use whole milliseconds. The test clock moves under program control. Round fractional timestamps up on input so a timer cannot fire early.
 - **Verification.** A new operation needs a replay case, a crash boundary and a model for the checker. A workflow using that operation must also be able to switch language after a delivery.
 
@@ -59,7 +59,7 @@ Independent branches may finish in either order. Do not use an unrecorded write 
 
 The local runtime uses SQLite both for private in-memory tests and for files shared with other processes. The file layer enables WAL and `synchronous = FULL`. A single connection belongs to one task at a time. Statements inside a logical transaction must supply its transaction ID. The connection checks the ID under the lock that protects access to SQLite.
 
-When several tasks need `BEGIN IMMEDIATE`, [sqlite.blood](packages/sqlite/sqlite.blood) can save up to 64 logical transactions in one outer SQLite transaction. A single writer never waits for an artificial batching window.
+When several tasks need `BEGIN IMMEDIATE`, [sqlite.blood](packages/durable/sqlite/sqlite.blood) can save up to 64 logical transactions in one outer SQLite transaction. A single writer never waits for an artificial batching window.
 
 1. The first task runs its transaction. If another eligible writer is already waiting when it asks to commit, the first task passes the connection to that writer. The first task waits for the result of the outer commit.
 2. The next task runs inside a savepoint. It sees earlier staged writes, in the same order as separate transactions. Success releases the savepoint. It still has no acknowledgement.
@@ -67,7 +67,7 @@ When several tasks need `BEGIN IMMEDIATE`, [sqlite.blood](packages/sqlite/sqlite
 
 A writer requesting rollback must undo its own changes before earlier changes can commit. Failure to roll back or release a savepoint fails the group. If SQLite automatically rolls back the transaction, retire the logical handle immediately. Otherwise a caller that caught the error could continue writing in autocommit mode. A stale rollback cannot undo a later owner's work. A connection that cannot return to a known state is closed.
 
-[SQLite storage](docs/internals/sqlite-storage.md) describes ownership and statement reuse. Test failure paths in `packages/sqlite` as well as killing writers in [stress.sh](probes/sqlite/stress.sh). Checking a count alone can miss a lost row. The crash probe checks every received acknowledgement by writer and sequence, then checks database integrity. A commit that reached disk before its caller died can exist without an acknowledgement.
+[SQLite storage](docs/internals/sqlite-storage.md) describes ownership and statement reuse. Test failure paths in `packages/durable/sqlite` as well as killing writers in [stress.sh](probes/sqlite/stress.sh). Checking a count alone can miss a lost row. The crash probe checks every received acknowledgement by writer and sequence, then checks database integrity. A commit that reached disk before its caller died can exist without an acknowledgement.
 
 Schema setup checks columns by name and restores missing indexes. Prepared statements take their column metadata after the first step in case SQLite recompiled the query. When Durable expects a write to find or create a row, verify that a stored row exists before reporting success. For example, a trigger that ignores an insert can leave no record at all.
 
@@ -92,9 +92,9 @@ An external call and its record cannot commit together. After a crash the call c
 
 A polling dispatcher responds to wakeups and a manual dispatcher responds to `tick`. `settled` waits for a completion, `drain` waits for all outstanding work and `stop` ends new claims. A shared `Executions.Notified` layer lets local and HTTP observers re-read an execution when a delivery ends. Polling still covers changes made by other programs.
 
-The application installs the system signal service. `durable_host.with_signals` watches it on the opening thread and shares a stop request with workers and HTTP handlers through `durable_host.Signals`. A stop request interrupts idle polling. After an activity returns, the worker saves its result and checks for shutdown before beginning more work. This check also applies between graph nodes that share a thread. An uncooperative activity can keep a thread busy.
+The application installs the system signal service. `durable.host.with_signals` watches it on the opening thread and shares a stop request with workers and HTTP handlers through `durable.host.Signals`. A stop request interrupts idle polling. After an activity returns, the worker saves its result and checks for shutdown before beginning more work. This check also applies between graph nodes that share a thread. An uncooperative activity can keep a thread busy.
 
-Use `durable_host.Processes` for fault isolation. The parent retains the lease and runs a new child for each delivery. A lost lease stops that child. A crash leaves the lease to expire so the delivery limit can count it. A parent that disappears closes the child's input. Keep protocol traffic on stdin and stdout and logs on stderr. See [worker IPC](docs/internals/worker-ipc.md).
+Use `durable.host.Processes` for fault isolation. The parent retains the lease and runs a new child for each delivery. A lost lease stops that child. A crash leaves the lease to expire so the delivery limit can count it. A parent that disappears closes the child's input. Keep protocol traffic on stdin and stdout and logs on stderr. See [worker IPC](docs/internals/worker-ipc.md).
 
 ### Stores
 

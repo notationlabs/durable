@@ -48,7 +48,7 @@ priv fn delivered(script: std.sync.Shared<std.sync.Mutex<Script>>) -> Vec<str> {
 test "what is due is delivered once, in order" {
     let script = std.sync.Shared.new_mutex<Script>(Script {})
     defer std.sync.Shared.release_mutex(move script)
-    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, std.Log.Null, durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored, Router.Scripted(script) } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, std.Log.Null, durable.sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored, Router.Scripted(script) } {
         trigger_all(["a", "b"])?
         assert dispatch_due(.{})? == 2
         assert dispatch_due(.{})? == 0
@@ -60,7 +60,7 @@ test "what is due is delivered once, in order" {
 test "a delivery that ends with an error is made again after the delay" {
     let script = std.sync.Shared.new_mutex<Script>(Script { errors: 1 })
     defer std.sync.Shared.release_mutex(move script)
-    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, std.Log.Null, durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored, Router.Scripted(script) } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, std.Log.Null, durable.sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored, Router.Scripted(script) } {
         trigger_all(["a"])?
         assert dispatch_due(.{})? == 1
         assert (Executions.poll("a")? ?? fail Infrastructure { message: "gone" }).status == .Admitted
@@ -75,7 +75,7 @@ test "a delivery that ends with an error is made again after the delay" {
 test "an execution of a workflow that the worker doesn't have fails" {
     let script = std.sync.Shared.new_mutex<Script>(Script {})
     defer std.sync.Shared.release_mutex(move script)
-    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, std.Log.Null, durable_sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored, Router.Scripted(script) } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, std.Log.Null, durable.sqlite.Memory, Clock.Manual, std.sys.Random.Fixed, Stored, Router.Scripted(script) } {
         let _ = Executions.trigger(Trigger { workflow_id: "unknown", execution_id: .Some("a") })?
         assert dispatch_due(.{})? == 1
         assert (Executions.poll("a")? ?? fail Infrastructure { message: "gone" }).status == .Failed
@@ -121,12 +121,12 @@ priv fn serve_script(
     path: str,
     script: std.sync.Shared<std.sync.Mutex<Script>>,
 ) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log, Shutdown } fails { Infrastructure } {
-    provide { durable_sqlite.File(path, .{}), Clock.System, Stored, Router.Scripted(script) } { worker.run()? }
+    provide { durable.sqlite.File(path, .{}), Clock.System, Stored, Router.Scripted(script) } { worker.run()? }
 }
 
 priv fn trigger_and_follow(path: str, ids: [str]) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     try {
-        provide { durable_sqlite.File(path, .{}), Clock.System, Stored } {
+        provide { durable.sqlite.File(path, .{}), Clock.System, Stored } {
             trigger_all(ids)?
             for i in 0..ids.len() {
                 let ended = wait(ids[i], .Some(20_000))? ?? return false
@@ -172,7 +172,7 @@ priv layer Router.Slow: Router needs { Leases, std.sys.Clock } {
 }
 
 test "dispatch_due keeps the lease of a delivery that takes longer" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, durable_sqlite.Memory, Clock.System, Stored, Router.Slow } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, durable.sqlite.Memory, Clock.System, Stored, Router.Slow } {
         trigger_all(["a"])?
         assert dispatch_due(.{ lease_ms: 600 })? == 1
         assert (Executions.poll("a")? ?? fail Infrastructure { message: "gone" }).outcome == .Some(.Completed("0"))
@@ -197,7 +197,7 @@ test "a manual dispatcher claims free slots and wakes a local wait after acknowl
     defer Dispatcher.close(move d)
     let script = std.sync.Shared.new_mutex<Script>(Script { slow_ms: 50 })
     defer std.sync.Shared.release_mutex(move script)
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Shutdown.Never, durable_sqlite.Memory, Client, Executions.Notified(d.notifications()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Shutdown.Never, durable.sqlite.Memory, Client, Executions.Notified(d.notifications()) } {
         trigger_all(["slow", "z"])?
         d.settled()?
         assert d.tick()? == 1
@@ -250,7 +250,7 @@ test "a wake and a stop both interrupt a long dispatcher poll" {
     defer close_signal(move checked)
     let change = std.sync.Shared.new_atomic(0u64)
     defer std.sync.Shared.release_atomic(move change)
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Shutdown.Never, durable_sqlite.Memory, Client, Leases.Signalled(checked.share(), change.share()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Shutdown.Never, durable.sqlite.Memory, Client, Leases.Signalled(checked.share(), change.share()) } {
         let start = std.sys.Clock.now()
         scope {
             let worker = fork { try d.serve { slot => try run_script(slot, script) } }

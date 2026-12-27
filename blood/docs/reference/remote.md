@@ -20,7 +20,7 @@ For a local `workerd` test on loopback, enable both `dial.allow_insecure` and `d
 
 | Layer or bundle | What it supplies |
 | :--- | :--- |
-| `durable_remote.Connect(options)` | A shareable `Connection`. Connects on entry and closes on exit. Needs network services and `http.HostLookup`, for example `durable_host.Live` and `http.DnsLookup`. |
+| `durable_remote.Connect(options)` | A shareable `Connection`. Connects on entry and closes on exit. Needs network services and `http.HostLookup`, for example `durable.host.Live` and `http.DnsLookup`. |
 | `durable_remote.Client` | `Runtime`, `Stores`, `Effects`, `Pruning` and `Heap` over that connection |
 | `durable_remote.Runtime` | `durable.Executions`, `durable.Leases` and `durable.Clock`. The clock estimates the time of the object from the most recent greeting. |
 | `durable_remote.Steps(lease_ms)` | `durable.StoreSteps`, `durable.EffectSteps` and `durable.Children`. Provide after `Client` and the step layers, with `std.Log` available. |

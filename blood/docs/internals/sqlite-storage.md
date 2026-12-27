@@ -1,10 +1,10 @@
 # SQLite storage
 
-Each `durable_sqlite.File` layer owns one connection. Threads that share that layer can share a commit. Another layer, even in the same process, opens a separate connection. SQLite arbitrates writers between connections.
+Each `durable.sqlite.File` layer owns one connection. Threads that share that layer can share a commit. Another layer, even in the same process, opens a separate connection. SQLite arbitrates writers between connections.
 
 ## Opening a file
 
-`packages/sqlite/sqlite.blood` opens and checks the file, closes that handle and reopens it in trusted mode. This avoids a repeated full check after a write from another connection. It configures a busy timeout, WAL and `synchronous = FULL`. Use a local file shared by trusted processes.
+`packages/durable/sqlite/sqlite.blood` opens and checks the file, closes that handle and reopens it in trusted mode. This avoids a repeated full check after a write from another connection. It configures a busy timeout, WAL and `synchronous = FULL`. Use a local file shared by trusted processes.
 
 `packages/durable/schema.blood` compares the tables, indexes and columns with the expected schema. An empty file gets the complete schema. An older file can acquire missing columns and indexes. A TypeScript worker reads the same executions, responses, requests and waiters.
 
