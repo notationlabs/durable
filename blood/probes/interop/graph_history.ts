@@ -15,8 +15,7 @@ type RecordRow = {
 export class GraphHistory {
   private records = new Map<string, string>();
   private expected?: number;
-  private calls?: string;
-  decidedAt?: number;
+  decision?: { delivery: number; index: number; calls: string };
 
   constructor(private crash: number, private approves: boolean) {}
 
@@ -47,9 +46,8 @@ export class GraphHistory {
       if (this.expected === undefined || index !== this.expected) {
         throw new Error(`Expected branch ${this.expected}, recorded ${index} in delivery ${delivery}`);
       }
-      this.decidedAt ??= delivery;
-      this.calls ??= calls;
-      if (calls !== this.calls) throw new Error("A payment ran again after the race ended");
+      this.decision ??= { delivery, index, calls };
+      if (calls !== this.decision.calls) throw new Error("A payment ran again after the race ended");
     }
     if (target) return;
     if (!decision || this.expected === undefined) throw new Error("Missing race decision");
