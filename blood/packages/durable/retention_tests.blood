@@ -1,0 +1,303 @@
+namespace durable
+
+// The policy, the dispatcher, the workflow that joins, and SQLite. probes/interop compares
+// the rows with those of TypeScript.
+
+priv const KEEP_NONE: RetentionPolicy = RetentionPolicy { completed: .Some(0), failed: .Some(0), cancelled: .Some(0) }
+
+priv fn keep_none() -> Retention { Retention { default: KEEP_NONE } }
+
+priv fn ended_at(workflow_id: str, status: Status, at: u64) -> ExecutionState {
+    let e = ExecutionState.admitted("x", workflow_id, "{\"n\":1}", "[]", at)
+    e.status = status
+    e
+}
+
+test "a workflow's policy replaces the whole default" {
+    let retain = Retention {
+        default: .{ completed: .Some(10), failed: .Some(20) },
+        workflows: [
+            .{ workflow_id: "audit", policy: .{ completed: .Some(1_000) } },
+            .{ workflow_id: "audit", policy: KEEP_NONE },
+        ],
+    }
+    assert !ended_at("order", .Completed, 100).is_expired(retain, 109)
+    assert ended_at("order", .Completed, 100).is_expired(retain, 110)
+    assert !ended_at("order", .Failed, 100).is_expired(retain, 119)
+    assert ended_at("order", .Failed, 100).is_expired(retain, 120)
+    assert !ended_at("order", .Cancelled, 100).is_expired(retain, std.u64.MAX)
+    assert !ended_at("audit", .Completed, 100).is_expired(retain, 1_099)
+    assert ended_at("audit", .Completed, 100).is_expired(retain, 1_100)
+    assert !ended_at("audit", .Failed, 100).is_expired(retain, std.u64.MAX)
+}
+
+test "an active execution or a tombstone never expires, and a long period is no error" {
+    for status in [Status.Admitted, .Suspended] {
+        assert !ended_at("order", status, 0).is_expired(keep_none(), std.u64.MAX)
+    }
+    let forever = Retention { default: .{ completed: .Some(std.u64.MAX) } }
+    assert !ended_at("order", .Completed, 5).is_expired(forever, 1_000)
+
+    let e = ended_at("order", .Completed, 5)
+    e.lease_token = 3
+    e.prune(7)
+    assert e.lease_token == 3 && e.params.is_empty() && e.pruned_at == .Some(7)
+    assert !e.is_expired(keep_none(), 1_000)
+    assert !e.wake(8, 8) && !e.cancel(CancelRequest { force: true }, 8)
+    assert e.next_claim_at().is_none()
+}
+
+@derive(Workflow, Child)
+priv fn packs() -> u64 needs { Step } fails { WorkflowCancelled, Stopped } {
+    Step.delay("begin", 0)?
+    7
+}
+
+/// Joins the execution `target`, and replays the join after a wait.
+@derive(Workflow)
+priv fn follows(target: str) -> str needs { Step, Children } fails { WorkflowCancelled, Stopped } {
+    let found = try { "${packs.join("packs", target)?}" } catch {
+        ChildError { code, execution_id, .. } => if code is .Pruned { "$execution_id was pruned" } else { code.as_str() },
+        WorkflowCancelled { reason, source } => fail WorkflowCancelled { reason, source },
+        Stopped {} => fail Stopped {},
+    }
+    Step.delay("rest", 100)?
+    found
+}
+
+/// A worker on a database in memory, with a clock that the test moves.
+priv bundle PackWorker = { durable_sqlite.Memory, durable_db.Over, TestWorker, packs.Route, follows.Route }
+
+priv fn trigger_as(id: str, workflow_id: str, params: str) needs { Executions } fails { TriggerError, Infrastructure } {
+    let _ = Executions.trigger(Trigger { workflow_id: workflow_id.clone(), params: params.clone(), execution_id: .Some(id.clone()) })?
+}
+
+priv fn result_of(id: str) -> str needs { Executions } fails { Infrastructure } {
+    let e = try { Executions.poll(id)? } catch {
+        ExecutionPruned { tombstone } => return "pruned at ${tombstone.pruned_at}",
+        Infrastructure { message } => fail Infrastructure { message },
+    }
+    let .Some(found) = e else { return "missing" }
+    if found.outcome is .Some(.Completed(result)) { result.clone() } else { found.status.as_str() }
+}
+
+test "a workflow gets a failure for a join of a pruned execution, also when it replays" {
+    provide { PackWorker } {
+        trigger_as("p", "packs", packs.params())?
+        assert dispatch_due(.{})? == 1
+        assert Pruning.prune(keep_none(), 10)?.pruned == 1
+        trigger_as("f", "follows", follows.params("p"))?
+        assert dispatch_due(.{})? == 1
+        assert result_of("f")? == "suspended"
+        Clock.Control.advance(100)
+        assert dispatch_due(.{})? == 1
+        assert result_of("f")? == "\"p was pruned\""
+    }
+}
+
+test "the target of a join stays until the join is recorded" {
+    provide { PackWorker } {
+        trigger_as("p", "packs", packs.params())?
+        let first = ClaimFilter { execution_ids: .Some(["f"]) }
+        trigger_as("f", "follows", follows.params("p"))?
+        assert dispatch_due(.{ filter: first.clone() })? == 1
+        assert dispatch_due(.{ filter: .{ execution_ids: .Some(["p"]) } })? == 1
+        assert Pruning.prune(keep_none(), 10)? == PruneResult { pruned: 0, cleaned: 0, failed: [] }
+        assert dispatch_due(.{ filter: first })? == 1
+        assert Pruning.prune(keep_none(), 10)?.pruned == 1
+        Clock.Control.advance(100)
+        assert dispatch_due(.{})? == 1
+        assert result_of("f")? == "\"7\""
+    }
+}
+
+test "the checker tries a target that was pruned, but not after a wait for it" {
+    provide { Checker, Children.Checked } {
+        let first = explore(.{ crashes: 0, cancels: false }, { => follows.run("p") }, { _path, end =>
+            if end is .Done(text) && text.contains("pruned") { .Some("found") } else { .None }
+        })
+        assert first.text() == "found\n  join p -> it was pruned\n  100 ms pass"
+        check(.{ crashes: 0, cancels: false }, { => follows.run("p") }, { path, _end =>
+            let story = std.text.join(path.story, "\n")
+            if story.contains("it still runs") && story.contains("it was pruned") { .Some("pruned while it was needed") } else { .None }
+        })
+    }
+}
+
+test "a late delivery of a pruned execution doesn't begin again" {
+    provide { durable_sqlite.Memory, Clock.Manual, Random.Sequence, Stored } {
+        trigger_as("x", "packs", packs.params())?
+        let lease = Leases.claim_due(.{})?.deliveries[0].lease.clone()
+        let record = StepRecord { key: "1", kind: .Some("run"), attempt: 0, done: true, response: result_response("1") }
+        let _ = Heap.write_step(lease, record, 1)?
+        let _ = Executions.cancel("x", .{ force: true })?
+        assert Pruning.prune(keep_none(), 10)?.pruned == 1
+        assert (try Heap.inspect("x")) is .Err(_)
+        let late: Option<StepRecord> = try Heap.write_step(lease, record, 1)
+        assert late.is_none()
+        // An execution without steps, or an ID that was never used, has none.
+        assert Heap.inspect("y")?.steps.is_empty()
+    }
+}
+
+priv fn rows_of(id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let steps = sql"SELECT count(*) FROM step_responses WHERE execution_id = $id".scalar<i64>()?
+    steps + sql"SELECT count(*) FROM join_waiters WHERE execution_id = $id OR target_execution_id = $id".scalar<i64>()?
+}
+
+test "an execution that can't be pruned stays as it was, and doesn't stop the others" {
+    provide { PackWorker } {
+        for id in ["a", "b", "c"] {
+            trigger_as(id, "packs", packs.params())?
+        }
+        assert dispatch_due(.{})? == 3
+        let steps = rows_of("b")?
+        assert steps > 0
+        // The trigger fails after the tombstone was written.
+        sql.exec_script("CREATE TRIGGER broken BEFORE DELETE ON step_responses WHEN OLD.execution_id = 'b' BEGIN SELECT RAISE(ABORT, 'broken'); END;")?
+        let result = Pruning.prune(keep_none(), 10)?
+        assert result.pruned == 2 && result.failed.len() == 1 && result.failed[0].execution_id == "b"
+        assert result_of("b")? == "7" && rows_of("b")? == steps
+        assert result_of("a")? == "pruned at 0" && rows_of("a")? == 0
+
+        sql.exec_script("DROP TRIGGER broken;")?
+        assert Pruning.prune(keep_none(), 10)? == PruneResult { pruned: 1, cleaned: 0, failed: [] }
+        assert rows_of("b")? == 0
+    }
+}
+
+test "a tombstone that another process left unfinished is cleaned, also without a policy" {
+    provide { PackWorker } {
+        for id in ["a", "b"] {
+            trigger_as(id, "packs", packs.params())?
+        }
+        assert dispatch_due(.{})? == 2
+        // What TypeScript has written when it stops between its two writes.
+        let _ = sql"UPDATE executions SET params = '', context = '', outcome = NULL, pruned_at = 5, prune_cleanup_pending = 1, prune_execution_stores = 1".exec()?
+        let _ = sql"INSERT INTO stores (instance_id, store_name, store_id, version, state) VALUES ('i', 'Desk', 'a', 1, '{}'), ('j', 'Desk', 'shared', 1, '{}')".exec()?
+        assert Pruning.prune(Retention {}, 1)? == PruneResult { pruned: 0, cleaned: 1, failed: [] }
+        assert Pruning.prune(Retention {}, 10)? == PruneResult { pruned: 0, cleaned: 1, failed: [] }
+        assert Pruning.prune(Retention {}, 10)? == PruneResult { pruned: 0, cleaned: 0, failed: [] }
+        assert rows_of("a")? == 0 && rows_of("b")? == 0
+        assert result_of("a")? == "pruned at 5"
+        assert sql"SELECT count(*) FROM stores".scalar<i64>()? == 1
+    }
+}
+
+test "own stores go only if the policy says so, and what waits for them wakes" {
+    for removes in [false, true] {
+        provide { PackWorker } {
+            trigger_as("a", "packs", packs.params())?
+            assert dispatch_due(.{})? == 1
+            trigger_as("w", "follows", follows.params("nobody"))?
+            let _ = sql"UPDATE executions SET status = 'suspended', due_at = NULL, next_claim_at = NULL WHERE execution_id = 'w'".exec()?
+            let _ = sql"INSERT INTO stores (instance_id, store_name, store_id, version, state) VALUES ('i', 'Desk', 'a', 1, '{}'), ('j', 'Lamp', 'a', 1, '{}')".exec()?
+            let _ = sql"INSERT INTO store_waiters (workflow_id, execution_id, step_key, store_name, store_id, since_version, read_paths) VALUES ('follows', 'w', 's', 'Desk', 'a', 1, '[[]]')".exec()?
+            let retain = Retention { default: RetentionPolicy { prune_own_stores: removes, ..KEEP_NONE } }
+            assert Pruning.prune(retain, 10)?.pruned == 1
+            let left = sql"SELECT (SELECT count(*) FROM stores) + (SELECT count(*) FROM store_waiters)".scalar<i64>()?
+            assert left == (if removes { 0 } else { 3 })
+            assert dispatch_due(.{})? == (if removes { 1 } else { 0 })
+        }
+    }
+}
+
+priv const CROWD: u64 = 60
+
+/// Triggers and ends `CROWD` executions with a step each.
+priv fn fill(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { TriggerError, LeaseLost, Infrastructure } {
+    provide { durable_sqlite.File(path, .{}), Clock.System, Stored } {
+        for i in 0..CROWD {
+            trigger_as("x$i", "packs", packs.params())?
+        }
+        for d in Leases.claim_due(.{ limit: CROWD })?.deliveries {
+            let _ = Heap.write_step(d.lease, StepRecord { key: "1", kind: .Some("run"), attempt: 0, done: true, response: result_response("1") }, 1)?
+            Leases.acknowledge(d.lease, .Completed("1"))?
+        }
+    }
+}
+
+/// Prunes until there is nothing left, and answers with the number of executions.
+priv fn prune_file(path: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Infrastructure } {
+    try {
+        provide { durable_sqlite.File(path, .{ busy_ms: 30_000 }), Clock.System, Stored } {
+            let count: u64 = 0
+            loop {
+                let result = Pruning.prune(keep_none(), 7)?
+                if !result.failed.is_empty() {
+                    fail Infrastructure { message: result.failed[0].message.clone() }
+                }
+                count += result.pruned
+                // Another connection can have pruned all that this one found.
+                if result.pruned == 0 && Executions.list(.{ limit: 1 })?.executions.is_empty() {
+                    break
+                }
+            }
+            count
+        }
+    } catch {
+        ListRequestError { message } => fail Infrastructure { message },
+        _ => ?,
+    }
+}
+
+test "several connections prune each execution once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "test.db")
+        fill(path)?
+        let counts = std.tasks.all_n(3, 3) { _ => try prune_file(path) }?
+        let total: u64 = 0
+        for n in counts {
+            total += n
+        }
+        assert total == CROWD
+        provide { durable_sqlite.File(path, .{}), Clock.System, Stored, durable_db.Over } {
+            assert Executions.list_pruned(.{ limit: 1_000 })?.executions.len() == CROWD
+            assert sql"SELECT count(*) FROM step_responses".scalar<i64>()? == 0
+        }
+    }
+}
+
+priv fn work_on_packs(path: str, options: DispatcherOptions) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log, Shutdown } {
+    let _ = (try work(options) { worker => try serve_packs(worker, path) }).is_ok()
+    false
+}
+
+priv fn serve_packs(worker: Dispatcher, path: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log, Shutdown } fails { Infrastructure } {
+    provide { durable_sqlite.File(path, .{}), Worker, packs.Route } { worker.run()? }
+}
+
+/// Whether the execution is pruned within a minute.
+priv fn see_it_pruned(path: str, id: str) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        provide { durable_sqlite.File(path, .{}), Clock.System, Stored } {
+            trigger_as(id, "packs", packs.params())?
+            for _ in 0..6_000 {
+                if result_of(id)?.starts_with("pruned") {
+                    return true
+                }
+                std.tasks.sleep(std.time.millis(10))?
+            }
+        }
+        false
+    } catch {
+        // The answer is false then, which fails the test.
+        TriggerError { .. } | Infrastructure { .. } | std.tasks.Cancelled {} => false,
+    }
+}
+
+test "a dispatcher prunes in the background, also what its filter leaves out" {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, Shutdown.Never } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "test.db")
+        fill(path)?
+        let options = DispatcherOptions { concurrency: 1, filter: .{ execution_ids: .Some(["late"]) }, retain: .Some(keep_none()), prune_ms: 20 }
+        assert race { see_it_pruned(path, "late"), work_on_packs(path, options) }
+        provide { durable_sqlite.File(path, .{}), Clock.System, Stored } {
+            assert Executions.list(.{})?.executions.is_empty()
+        }
+    }
+}

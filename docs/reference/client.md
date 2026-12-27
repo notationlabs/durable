@@ -295,6 +295,7 @@ SDK error classes and registration helpers exported by `@notation/durable/client
 ```ts [@notation/durable/client]
 export type ExecutionAdmissionErrorCode =
   | "EXECUTION_ID_CONFLICT"
+  | "EXECUTION_PRUNED"
   | "INVALID_EXECUTION_EVENT"
   | "EXECUTION_REQUEST_MISMATCH"
   | "IDEMPOTENT_TRIGGER_REQUIRES_ID";
@@ -308,6 +309,14 @@ export class HttpRouteError extends Error {
 export class ExecutionAdmissionError extends Error {
   readonly code: ExecutionAdmissionErrorCode;
   constructor(code: ExecutionAdmissionErrorCode, message: string);
+}
+
+export class ExecutionPrunedError extends Error {
+  readonly code = "EXECUTION_PRUNED";
+  readonly executionId: string;
+  readonly workflowId: string;
+  readonly terminalStatus: "completed" | "failed" | "cancelled";
+  readonly prunedAt: number;
 }
 
 export class ExecutionListRequestError extends Error {
@@ -332,6 +341,7 @@ export function registerErrorClass(name: string, errorClass: ErrorClass): void;
 | :--- | :--- |
 | `HttpRouteError` | Non-admission HTTP errors, middleware denials, and malformed responses |
 | `ExecutionAdmissionError` | Rejected `trigger` requests and client-side durable event encoding errors |
+| `ExecutionPrunedError` | Thrown by `waitForResult` when only the execution's tombstone remains |
 | `ExecutionListRequestError` | Invalid `list` filter, limit, or cursor |
 | `ExecutionCancelRequestError` | Invalid `executionId`, `reason`, or `force` passed to `cancel` |
 | `WorkflowCancelledError` | Thrown by `waitForResult` when an execution ends `cancelled` |

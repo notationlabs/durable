@@ -1,0 +1,712 @@
+namespace durable_conformance
+
+// The cases of packages/runtime-conformance/src/cancellation.ts, and those for diverged
+// executions in replay-stability.ts.
+
+@derive(Copy, std.Enum)
+priv enum CancelCase {
+    @std.Name(text: "requests: a cancellation makes a suspended execution due")
+    RequestMakesDue
+    @std.Name(text: "requests: an execution that never ran can be cancelled, without a reason")
+    RequestBeforeStart
+    @std.Name(text: "requests: a cancellation doesn't end a delivery that runs")
+    RequestDuringLease
+    @std.Name(text: "requests: a repeated cancellation keeps the first reason and time")
+    FirstReasonStays
+    @std.Name(text: "requests: an execution that has ended doesn't change")
+    EndedIsNotCancelled
+    @std.Name(text: "requests: a cancelled execution doesn't change")
+    CancelledStays
+    @std.Name(text: "requests: an unknown execution is reported")
+    UnknownIsNotCancelled
+    @std.Name(text: "requests: a cancellation waits for the redelivery delay")
+    RequestWaitsForDelay
+    @std.Name(text: "requests: a diverged execution keeps the cancellation until it is cleared")
+    DivergedIsRequested
+    @std.Name(text: "outcomes: an execution can end as cancelled only if someone cancelled it")
+    CancelledOutcome
+    @std.Name(text: "outcomes: a cancelled workflow can still return a result or fail")
+    OtherOutcomeStays
+    @std.Name(text: "force: a forced cancellation ends the execution, and its lease")
+    ForcedEndsAtOnce
+    @std.Name(text: "force: a forced cancellation clears the wakes")
+    ForcedClearsWakes
+    @std.Name(text: "force: a forced cancellation after a request keeps the first reason")
+    ForcedAfterRequest
+    @std.Name(text: "force: a forced cancellation ends a diverged execution")
+    ForcedEndsDivergence
+    @std.Name(text: "force: a forced cancellation wakes who waits for the end")
+    ForcedWakesJoiners
+    @std.Name(text: "force: a forced cancellation ends all waits of the execution")
+    ForcedEndsWaits
+    @std.Name(text: "force: the outcome is stored with the wakes of joiners, or not at all")
+    ForcedIsWhole
+    @std.Name(text: "children: a cancellation reaches all descendants, with the execution where it began")
+    ChildrenAreRequested
+    @std.Name(text: "children: a forced cancellation ends all descendants")
+    ChildrenAreForced
+    @std.Name(text: "children: descendants are forced when a request becomes forced")
+    RequestBecomesForced
+    @std.Name(text: "children: a detached child and its children go on")
+    DetachedGoesOn
+    @std.Name(text: "children: a descendant keeps its first reason and source, and can become forced")
+    ChildKeepsFirstReason
+    @std.Name(text: "children: a child that has ended doesn't change or pass the cancellation on")
+    EndedChildStops
+    @std.Name(text: "children: a child that starts before the cancellation is delivered gets it")
+    ChildOfCancelled
+    @std.Name(text: "children: a worker of a forced execution can't start a child")
+    ChildOfForced
+    @std.Name(text: "children: a child that starts after the cancellation is delivered doesn't get it")
+    ChildOfCleanup
+    @std.Name(text: "children: all descendants get the cancellation, or none")
+    RequestIsWhole
+    @std.Name(text: "delivery: the step that receives the cancellation is stored with the time")
+    DeliveryIsRecorded
+    @std.Name(text: "delivery: steps that receive it later do not change the time, and a repeated write is accepted")
+    DeliveredOnce
+    @std.Name(text: "delivery: if one of the steps has another record, none of them receives it")
+    OtherStepStays
+    @std.Name(text: "delivery: the step and the time are stored together, or not at all")
+    DeliveryIsWhole
+    @std.Name(text: "delivery: a stale lease can't receive the cancellation")
+    StaleDelivery
+    @std.Name(text: "delivery: after a forced cancellation nothing is delivered")
+    ForcedDelivery
+    @std.Name(text: "delivery: a step can't receive a cancellation that nobody requested")
+    NothingToDeliver
+    @std.Name(text: "delivery: the cancelled steps end their waits, and no others")
+    DeliveryEndsWaits
+    @std.Name(text: "delivery: a cleanup step can wait")
+    CleanupCanWait
+    @std.Name(text: "list: a list can be limited to cancelled executions")
+    ListCancelled
+    @std.Name(text: "durability: cancellations and parents stay after a restart")
+    CancellationAfterRestart
+}
+
+/// Requests to cancel executions, and how workflows and their children receive them.
+pub fn cancellation(options: Options) -> Suite {
+    new_suite(.Cancellation, [std.Name.name(c) for c in std.Variants.values<CancelCase>()], options)
+}
+
+/// Runs a case of `cancellation` on the storage that `next` asked for.
+pub fn Suite.run_cancellation(mut s: Suite) needs { Runtime, SharedState } {
+    let case = CancelCase.at(case_in(s, .Cancellation)) ?? return
+    let restart = begin_part(s)
+    let done = try run_cancellation_case(case, mut restart)
+    end_part(mut s, restart, if done is .Err(e) { .Some(e.detail.clone()) } else { .None })
+}
+
+priv fn run_cancellation_case(case: CancelCase, mut restart: Restart) needs { Runtime, SharedState } fails { Broken } {
+    match case {
+        .RequestMakesDue => request_makes_due()?,
+        .RequestBeforeStart => request_before_start()?,
+        .RequestDuringLease => request_during_lease()?,
+        .FirstReasonStays => first_reason_stays()?,
+        .EndedIsNotCancelled => ended_is_not_cancelled()?,
+        .CancelledStays => cancelled_stays()?,
+        .UnknownIsNotCancelled => unknown_is_not_cancelled()?,
+        .RequestWaitsForDelay => request_waits_for_delay()?,
+        .DivergedIsRequested => diverged_is_requested()?,
+        .CancelledOutcome => cancelled_outcome()?,
+        .OtherOutcomeStays => other_outcome_stays()?,
+        .ForcedEndsAtOnce => forced_ends_at_once()?,
+        .ForcedClearsWakes => forced_clears_wakes()?,
+        .ForcedAfterRequest => forced_after_request()?,
+        .ForcedEndsDivergence => forced_ends_divergence()?,
+        .ForcedWakesJoiners => forced_wakes_joiners()?,
+        .ForcedEndsWaits => forced_ends_waits()?,
+        .ForcedIsWhole => forced_is_whole()?,
+        .ChildrenAreRequested => children_are_requested()?,
+        .ChildrenAreForced => children_are_forced()?,
+        .RequestBecomesForced => request_becomes_forced()?,
+        .DetachedGoesOn => detached_goes_on()?,
+        .ChildKeepsFirstReason => child_keeps_first_reason()?,
+        .EndedChildStops => ended_child_stops()?,
+        .ChildOfCancelled => child_of_cancelled()?,
+        .ChildOfForced => child_of_forced()?,
+        .ChildOfCleanup => child_of_cleanup()?,
+        .RequestIsWhole => request_is_whole()?,
+        .DeliveryIsRecorded => delivery_is_recorded()?,
+        .DeliveredOnce => delivered_once()?,
+        .OtherStepStays => other_step_stays()?,
+        .DeliveryIsWhole => delivery_is_whole()?,
+        .StaleDelivery => stale_delivery()?,
+        .ForcedDelivery => forced_delivery()?,
+        .NothingToDeliver => nothing_to_deliver()?,
+        .DeliveryEndsWaits => delivery_ends_waits()?,
+        .CleanupCanWait => cleanup_can_wait()?,
+        .ListCancelled => list_cancelled()?,
+        .CancellationAfterRestart => cancellation_after_restart(mut restart)?,
+    }
+}
+
+priv fn because(reason: str) -> durable.CancelOptions { durable.CancelOptions { reason: .Some(reason.clone()) } }
+
+priv fn by_force(reason: str) -> durable.CancelOptions { durable.CancelOptions { reason: .Some(reason.clone()), force: true } }
+
+/// No case here prunes, so a pruned execution counts as a failure of the storage.
+priv fn ask_to_cancel(id: str, options: durable.CancelOptions) -> Option<durable.Execution> needs { durable.Executions } fails { durable.Infrastructure } {
+    durable.Executions.cancel(id, options) catch {
+        durable.ExecutionPruned { .. } => fail durable.Infrastructure { message: "`$id` is pruned" },
+        _ => ?,
+    }
+}
+
+/// Cancels an execution, which has to exist, and checks its status after that.
+priv fn cancel(id: str, options: durable.CancelOptions, status: str) needs { durable.Executions } fails { Broken } {
+    let e = ask_to_cancel(id, options) catch { e => fail failed(e) }
+    let after = e ?? fail Broken { detail: "`$id` wasn't found when it was cancelled" }
+    expect_text(after.status.as_str(), status, "the status in the answer to the cancellation of `$id`")?
+    expect_unchanged(after)?
+}
+
+priv fn cancel_on_peer(id: str, options: durable.CancelOptions) needs { Peer } fails { Broken } {
+    let e = Peer.cancel(id, options) catch {
+        durable.ExecutionPruned { .. } => fail Broken { detail: "`$id` is pruned for the peer" },
+        durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
+    }
+    expect(e.is_some(), "the peer didn't find `$id` when it cancelled it")?
+}
+
+/// The cancellation as text, or `none`.
+priv fn cancellation_text(c: Option<durable.Cancellation>) -> str {
+    let .Some(it) = c else { return "none" }
+    let delivered = if it.delivered_at is .Some(at) { "delivered $at" } else { "not delivered" }
+    "${if it.forced { "forced" } else { "requested" }} ${it.requested_at}, ${it.reason ?? "no reason"}, by ${it.source ?? "itself"}, $delivered"
+}
+
+priv fn expect_cancellation(id: str, want: str) needs { durable.Executions } fails { Broken } {
+    expect_text(cancellation_text(look(id)?.cancellation), want, "the cancellation of `$id`")?
+}
+
+/// Checks that a forced cancellation has ended the execution.
+priv fn expect_cancelled(id: str, reason: str, source: Option<str>) needs { durable.Executions } fails { Broken } {
+    let e = look(id)?
+    expect_text(e.status.as_str(), "cancelled", "the status of `$id`")?
+    let want = durable.RunOutcome.Cancelled { reason: .Some(reason.clone()), source: source.clone() }
+    expect(e.outcome == .Some(want), "the outcome of `$id` isn't the cancellation because of `$reason`")?
+    expect(e.cancellation is .Some(c) && c.forced, "the cancellation of `$id` isn't forced")?
+}
+
+/// Lets a parent start a child, and suspends both. Answers with the ID of the child.
+priv fn add_child(parent: str, key: str, detached: bool) -> str needs { Runtime, SharedState } fails { Broken } {
+    let lease = deliver_again(parent)?
+    let id = start_new(lease, key, durable.ChildRequest { detached, ..ship("{}") })?
+    suspend(lease)?
+    suspend(claim_one(id)?)?
+    id
+}
+
+/// The record of a step that receives the cancellation.
+priv fn cancelled_step(key: str) -> durable.StepRecord {
+    durable.StepRecord { response: durable.cancelled_response(durable.cancelled_error_of(.Some("abandoned"), .None).encode()), ..step(key, "") }
+}
+
+/// What is stored after the steps received the cancellation, or `.None` if the lease was
+/// lost.
+priv fn write_received(lease: durable.Lease, records: Vec<durable.StepRecord>) -> Option<Vec<durable.StepRecord>> needs { durable.Heap } fails { Broken } {
+    try { .Some(durable.Heap.write_cancellation(lease, records, VERSION)?) } catch {
+        durable.LeaseLost {} => .None,
+        durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
+    }
+}
+
+/// Lets the steps receive the cancellation.
+priv fn receive(lease: durable.Lease, keys: Vec<str>) needs { durable.Heap } fails { Broken } {
+    let records = [cancelled_step(key) for key in keys]
+    let stored = write_received(lease, records)? ?? fail Broken { detail: "the holder of a lease lost it when it received the cancellation" }
+    expect_text(records_text(stored), records_text(records), "the answer to the cancelled steps")?
+}
+
+/// Triggers an execution, suspends it, cancels it and claims it.
+priv fn claim_cancelled(id: str) -> durable.Lease needs { Runtime } fails { Broken } {
+    admit_suspended(id)?
+    cancel(id, because("abandoned"), "suspended")?
+    claim_one(id)?
+}
+
+priv fn request_makes_due() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("a")?
+    expect_nothing_due()?
+    advance(5)
+    cancel_on_peer("a", because("abandoned"))?
+    let e = look("a")?
+    expect_text(e.status.as_str(), "suspended", "the status")?
+    expect_number(e.updated_at, START + 5, "the time of the last change")?
+    expect_cancellation("a", "requested ${START + 5}, abandoned, by itself, not delivered")?
+    let claimed = claim_with(.{})?
+    expect_text(ids_of(leases_of(claimed)), "a", "what a claim returned")?
+    expect_text(cancellation_text(claimed.deliveries[0].cancellation), cancellation_text(e.cancellation), "the cancellation in the delivery")?
+}
+
+priv fn request_before_start() needs { Runtime, SharedState } fails { Broken } {
+    admit("a")?
+    cancel("a", .{}, "admitted")?
+    expect_cancellation("a", "requested $START, no reason, by itself, not delivered")?
+    expect_due("a")?
+}
+
+priv fn request_during_lease() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("a")?
+    let lease = deliver_again("a")?
+    cancel_on_peer("a", because("abandoned"))?
+    expect_status("a", "running")?
+    store(lease, step("1", "null"))?
+    expect_nothing_due()?
+    suspend(lease)?
+    expect_due("a")?
+}
+
+priv fn first_reason_stays() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("a")?
+    cancel("a", because("abandoned"), "suspended")?
+    let before = look("a")?
+    advance(1_000)
+    cancel("a", because("fraud"), "suspended")?
+    expect_unchanged(before)?
+}
+
+priv fn ended_is_not_cancelled() needs { Runtime, SharedState } fails { Broken } {
+    let _ = admit_ended("completed", .Completed("{\"shipped\":true}"))?
+    let _ = admit_ended("failed", boom())?
+    advance(1_000)
+    for id in ["completed", "failed"] {
+        let before = look(id)?
+        cancel(id, because("late"), id)?
+        cancel(id, by_force("late"), id)?
+        expect_unchanged(before)?
+    }
+    expect_nothing_due()?
+}
+
+priv fn cancelled_stays() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("a")?
+    cancel("a", by_force("abandoned"), "cancelled")?
+    let before = look("a")?
+    advance(1_000)
+    cancel("a", by_force("fraud"), "cancelled")?
+    cancel("a", because("fraud"), "cancelled")?
+    expect_unchanged(before)?
+}
+
+priv fn unknown_is_not_cancelled() needs { Runtime, SharedState } fails { Broken } {
+    for options in [because("late"), by_force("late")] {
+        for id in ["unknown", ""] {
+            let found = ask_to_cancel(id, options) catch { e => fail failed(e) }
+            expect(found.is_none(), "an unknown execution was cancelled")?
+            expect(find(id)?.is_none(), "a cancellation created an execution")?
+        }
+    }
+}
+
+priv fn request_waits_for_delay() needs { Runtime, SharedState } fails { Broken } {
+    admit("a")?
+    give_back(claim_one("a")?)?
+    cancel("a", because("abandoned"), "admitted")?
+    let _ = expect_due_in(durable.redelivery_delay(1), "a")?
+}
+
+priv fn diverged_is_requested() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("a")?
+    let _ = park("a")?
+    cancel("a", because("abandoned"), "suspended")?
+    expect_cancellation("a", "requested $START, abandoned, by itself, not delivered")?
+    expect(look("a")?.divergence.is_some(), "a cancellation cleared a divergence")?
+    advance(LONG_AFTER)
+    expect_nothing_due()?
+    expect(clear("a")?, "a divergence couldn't be cleared")?
+    expect_due("a")?
+}
+
+priv fn cancelled_outcome() needs { Runtime, SharedState } fails { Broken } {
+    settle(claim_cancelled("a")?, .Cancelled { reason: .Some("another"), source: .Some("b") })?
+    let e = look("a")?
+    // The request has the reason, whatever the delivery says.
+    expect(e.outcome == .Some(durable.RunOutcome.Cancelled { reason: .Some("abandoned"), source: .None }), "the outcome isn't the cancellation that was requested")?
+    let _ = admit_ended("b", .Cancelled { reason: .Some("made up"), source: .None })?
+    expect_status("b", "failed")?
+    expect_cancellation("b", "none")?
+}
+
+priv fn other_outcome_stays() needs { Runtime, SharedState } fails { Broken } {
+    settle(claim_cancelled("a")?, .Completed("7"))?
+    expect_status("a", "completed")?
+    expect_cancellation("a", "requested $START, abandoned, by itself, not delivered")?
+    settle(claim_cancelled("b")?, boom())?
+    expect_status("b", "failed")?
+}
+
+priv fn forced_ends_at_once() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("a")?
+    let lease = deliver_again("a")?
+    advance(5)
+    cancel_on_peer("a", by_force("stuck"))?
+    expect_cancelled("a", "stuck", .None)?
+    expect_cancellation("a", "forced ${START + 5}, stuck, by itself, not delivered")?
+    let before = look("a")?
+    expect_number(before.updated_at, START + 5, "the time of the last change")?
+    expect_lost(lease)?
+    expect(write_received(lease, [cancelled_step("1")])?.is_none(), "a step received the cancellation after the end")?
+    expect_steps("a", [])?
+    expect_unchanged(before)?
+}
+
+priv fn forced_clears_wakes() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("a")?
+    wake_at("a", START + 5_000)?
+    cancel("a", by_force("stuck"), "cancelled")?
+    expect(!wake("a", START)?, "a cancelled execution took a wake")?
+    advance(LONG_AFTER)
+    expect_nothing_due()?
+}
+
+priv fn forced_after_request() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("a")?
+    cancel("a", because("abandoned"), "suspended")?
+    advance(1_000)
+    cancel("a", by_force("stuck"), "cancelled")?
+    expect_cancelled("a", "abandoned", .None)?
+    expect_cancellation("a", "forced $START, abandoned, by itself, not delivered")?
+    expect_number(look("a")?.updated_at, START + 1_000, "the time of the last change")?
+    expect_nothing_due()?
+}
+
+priv fn forced_ends_divergence() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("a")?
+    let _ = park("a")?
+    cancel("a", by_force("stuck"), "cancelled")?
+    expect_cancelled("a", "stuck", .None)?
+    expect_no_divergence("a")?
+    expect(!clear("a")?, "a cancelled execution had a divergence")?
+}
+
+priv fn forced_wakes_joiners() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("target")?
+    admit_joiner("a", "1", "target")?
+    admit_joiner("b", "1", "target")?
+    cancel_on_peer("target", by_force("courier"))?
+    let leases = claim(100)?
+    expect_text(sorted_ids_of(leases), "a b", "what was woken")?
+    expect_join(leases[0], "target", "cancelled because of courier by itself")?
+}
+
+/// Triggers an execution that waits for a store, an effect and another execution, at
+/// steps 1, 2 and 3.
+priv fn admit_waits(id: str) needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("target")?
+    begin_new("pay:42")?
+    admit(id)?
+    let lease = claim_one(id)?
+    wait_for_box(lease, "b", "1")?
+    watch("pay:42", id, "2")?
+    expect_text(join(lease, "3", "target")?, "active", "the join of `target`")?
+    suspend(lease)?
+}
+
+/// Makes everything happen that `admit_waits` waits for.
+priv fn end_all_waits() needs { Runtime, SharedState } fails { Broken } {
+    put("b", "x")?
+    settle_first("pay:42", ok("1"))?
+    end_with("target", .Completed("null"))?
+}
+
+priv fn forced_ends_waits() needs { Runtime, SharedState } fails { Broken } {
+    admit_waits("a")?
+    cancel("a", by_force("stuck"), "cancelled")?
+    end_all_waits()?
+    expect_nothing_due()?
+    expect_ended("pay:42", ok("1"))?
+}
+
+priv fn forced_is_whole() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("target")?
+    admit_joiner("a", "1", "target")?
+    let before = look("target")?
+    inject(.Execution("a"))?
+    let cancelled = try ask_to_cancel("target", by_force("stuck"))
+    repair()?
+    expect_fault(cancelled, "a cancellation")?
+    expect_unchanged(before)?
+    expect_nothing_due()?
+}
+
+priv fn children_are_requested() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("a")?
+    let child = add_child("a", "1", false)?
+    let sibling = add_child("a", "2", false)?
+    let grandchild = add_child(child, "1", false)?
+    expect_nothing_due()?
+    cancel_on_peer("a", because("abandoned"))?
+    for id in [child, sibling, grandchild] {
+        expect_cancellation(id, "requested $START, abandoned, by a, not delivered")?
+    }
+    expect_cancellation("a", "requested $START, abandoned, by itself, not delivered")?
+    expect_number(claim(100)?.len(), 4, "the number of executions that are due")?
+}
+
+priv fn children_are_forced() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("a")?
+    let child = add_child("a", "1", false)?
+    let grandchild = add_child(child, "1", false)?
+    let lease = deliver_again(child)?
+    cancel("a", by_force("stuck"), "cancelled")?
+    for id in [child, grandchild] {
+        expect_cancelled(id, "stuck", .Some("a"))?
+        expect_cancellation(id, "forced $START, stuck, by a, not delivered")?
+    }
+    expect_lost(lease)?
+    expect_nothing_due()?
+}
+
+priv fn request_becomes_forced() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("a")?
+    let child = add_child("a", "1", false)?
+    let grandchild = add_child(child, "1", false)?
+    cancel("a", because("abandoned"), "suspended")?
+    cancel("a", by_force("stuck"), "cancelled")?
+    for id in [child, grandchild] {
+        expect_cancelled(id, "abandoned", .Some("a"))?
+    }
+}
+
+priv fn detached_goes_on() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("a")?
+    let receipt = add_child("a", "1", true)?
+    let attached = add_child("a", "2", false)?
+    let below = add_child(receipt, "1", false)?
+    let before = [look(receipt)?, look(below)?]
+    advance(5)
+    cancel("a", because("abandoned"), "suspended")?
+    cancel("a", by_force("stuck"), "cancelled")?
+    for e in before {
+        expect_unchanged(e)?
+    }
+    expect_status(attached, "cancelled")?
+    expect_nothing_due()?
+}
+
+priv fn child_keeps_first_reason() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("a")?
+    let child = add_child("a", "1", false)?
+    let grandchild = add_child(child, "1", false)?
+    cancel(child, because("courier"), "suspended")?
+    advance(1_000)
+    cancel("a", because("abandoned"), "suspended")?
+    expect_cancellation(child, "requested $START, courier, by itself, not delivered")?
+    expect_cancellation(grandchild, "requested $START, courier, by $child, not delivered")?
+    cancel("a", by_force("stuck"), "cancelled")?
+    expect_cancelled(child, "courier", .None)?
+    expect_cancelled(grandchild, "courier", .Some(child.clone()))?
+}
+
+priv fn ended_child_stops() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("a")?
+    let child = add_child("a", "1", false)?
+    let grandchild = add_child(child, "1", false)?
+    end_with(child, .Completed("null"))?
+    let before = [look(child)?, look(grandchild)?]
+    cancel("a", by_force("stuck"), "cancelled")?
+    for e in before {
+        expect_unchanged(e)?
+    }
+}
+
+priv fn child_of_cancelled() needs { Runtime, SharedState } fails { Broken } {
+    let lease = claim_cancelled("a")?
+    advance(5)
+    let child = start_new(lease, "1", ship("{}"))?
+    let detached = start_new(lease, "2", durable.ChildRequest { detached: true, ..ship("{}") })?
+    expect_status(child, "admitted")?
+    expect_cancellation(child, "requested ${START + 5}, abandoned, by a, not delivered")?
+    expect_cancellation(detached, "none")?
+    // The answer to a repeat is the same child, although a cancelled one differs.
+    expect_text(start(lease, "1", ship("{}")), child, "the child when it is started again")?
+}
+
+priv fn child_of_forced() needs { Runtime, SharedState } fails { Broken } {
+    admit("a")?
+    let lease = claim_one("a")?
+    cancel("a", by_force("stuck"), "cancelled")?
+    expect_text(start(lease, "1", ship("{}")), "lost", "a start after a forced cancellation")?
+    expect_nothing_due()?
+}
+
+priv fn child_of_cleanup() needs { Runtime, SharedState } fails { Broken } {
+    let lease = claim_cancelled("a")?
+    receive(lease, ["1"])?
+    let cleanup = start_new(lease, "2", ship("{}"))?
+    expect_cancellation(cleanup, "none")?
+    // A forced cancellation ends the cleanup too.
+    cancel("a", by_force("stuck"), "cancelled")?
+    expect_cancelled(cleanup, "abandoned", .Some("a"))?
+}
+
+priv fn request_is_whole() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("a")?
+    let child = add_child("a", "1", false)?
+    let grandchild = add_child(child, "1", false)?
+    let before = [look("a")?, look(child)?, look(grandchild)?]
+    inject(.Execution(grandchild.clone()))?
+    let cancelled = try ask_to_cancel("a", because("abandoned"))
+    repair()?
+    expect_fault(cancelled, "a cancellation")?
+    for e in before {
+        expect_unchanged(e)?
+    }
+    expect_nothing_due()?
+    cancel("a", because("abandoned"), "suspended")?
+    expect_cancellation(grandchild, "requested $START, abandoned, by a, not delivered")?
+}
+
+priv fn delivery_is_recorded() needs { Runtime, SharedState } fails { Broken } {
+    let lease = claim_cancelled("a")?
+    // A record that is the same already counts as written.
+    store(lease, cancelled_step("b"))?
+    advance(500)
+    let records: Vec<durable.StepRecord> = [cancelled_step("a"), cancelled_step("b")]
+    let stored = Peer.write_cancellation(lease, records, VERSION) catch { _ => fail Broken { detail: "the peer couldn't store the cancelled steps" } }
+    expect_text(records_text(stored), records_text(records), "the answer to the cancelled steps")?
+    expect_steps("a", records)?
+    expect_cancellation("a", "requested $START, abandoned, by itself, delivered ${START + 500}")?
+    expect_status("a", "running")?
+}
+
+priv fn delivered_once() needs { Runtime, SharedState } fails { Broken } {
+    let lease = claim_cancelled("a")?
+    receive(lease, ["a"])?
+    advance(500)
+    receive(lease, ["a"])?
+    receive(lease, ["b", "c"])?
+    expect_steps("a", [cancelled_step("a"), cancelled_step("b"), cancelled_step("c")])?
+    expect_cancellation("a", "requested $START, abandoned, by itself, delivered $START")?
+}
+
+priv fn other_step_stays() needs { Runtime, SharedState } fails { Broken } {
+    admit_waiting("a", "b")?
+    cancel("a", because("abandoned"), "suspended")?
+    let lease = claim_one("a")?
+    let open = durable.StepRecord { done: false, response: durable.store_wait_response(.None), ..step("2", "") }
+    store(lease, open)?
+    let stored = write_received(lease, [cancelled_step("1"), cancelled_step("2")])? ?? fail Broken { detail: "the holder of a lease lost it when it received the cancellation" }
+    expect_number(stored.len(), 2, "the number of records in the answer")?
+    expect(stored[1] == open, "the answer doesn't show the record that was stored before")?
+    expect_steps("a", [waiting_step("1"), open.clone()])?
+    expect_cancellation("a", "requested $START, abandoned, by itself, not delivered")?
+    suspend(lease)?
+    put("b", "x")?
+    expect_due("a")?
+}
+
+
+
+priv fn delivery_is_whole() needs { Runtime, SharedState } fails { Broken } {
+    admit_waiting("a", "b")?
+    cancel("a", because("abandoned"), "suspended")?
+    let lease = claim_one("a")?
+    inject(.Execution("a"))?
+    let written = try { durable.Heap.write_cancellation(lease, [cancelled_step("1")], VERSION)?; true } catch { durable.Infrastructure { .. } => false, durable.LeaseLost { .. } => fail Broken { detail: "the lease was lost" } }
+    repair()?
+    expect(!written, "a step received the cancellation, although a part of the write failed")?
+    expect_steps("a", [waiting_step("1")])?
+    expect_cancellation("a", "requested $START, abandoned, by itself, not delivered")?
+    suspend(lease)?
+    put("b", "x")?
+    expect_due("a")?
+}
+
+priv fn stale_delivery() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("a")?
+    cancel("a", because("abandoned"), "suspended")?
+    let (stale, current) = take_over("a")?
+    expect(write_received(stale, [cancelled_step("1")])?.is_none(), "a stale lease received the cancellation")?
+    expect_steps("a", [])?
+    expect_cancellation("a", "requested $START, abandoned, by itself, not delivered")?
+    receive(current, ["1"])?
+    expect_cancellation("a", "requested $START, abandoned, by itself, delivered ${durable.Clock.now()}")?
+}
+
+priv fn forced_delivery() needs { Runtime, SharedState } fails { Broken } {
+    let lease = claim_cancelled("a")?
+    cancel("a", by_force("stuck"), "cancelled")?
+    expect(write_received(lease, [cancelled_step("1")])?.is_none(), "a step received the cancellation after the end")?
+    expect_cancellation("a", "forced $START, abandoned, by itself, not delivered")?
+}
+
+priv fn nothing_to_deliver() needs { Runtime, SharedState } fails { Broken } {
+    admit("a")?
+    let lease = claim_one("a")?
+    let written = try { durable.Heap.write_cancellation(lease, [cancelled_step("1")], VERSION)?; true } catch {
+        durable.LeaseLost {} => fail Broken { detail: "the holder of a lease lost it" },
+        durable.Infrastructure { .. } => false,
+    }
+    expect(!written, "a step received a cancellation that nobody requested")?
+    expect_steps("a", [])?
+    expect_cancellation("a", "none")?
+    expect_version(look("a")?, "none")?
+}
+
+priv fn delivery_ends_waits() needs { Runtime, SharedState } fails { Broken } {
+    admit_waits("a")?
+    cancel("a", because("abandoned"), "suspended")?
+    let lease = claim_one("a")?
+    receive(lease, ["1", "2", "3"])?
+    wait_for_box(lease, "c", "4")?
+    suspend(lease)?
+    end_all_waits()?
+    expect_nothing_due()?
+    put("c", "x")?
+    expect_due("a")?
+}
+
+priv fn cleanup_can_wait() needs { Runtime, SharedState } fails { Broken } {
+    admit_suspended("target")?
+    admit_waiting("a", "b")?
+    cancel("a", because("abandoned"), "suspended")?
+    let lease = claim_one("a")?
+    receive(lease, ["1"])?
+    wait_for_box(lease, "b", "2")?
+    expect_text(join(lease, "3", "target")?, "active", "the join of a cleanup")?
+    suspend(lease)?
+    expect_nothing_due()?
+    put("b", "x")?
+    expect_woken("a")?
+    end_with("target", .Completed("null"))?
+    expect_due("a")?
+}
+
+priv fn list_cancelled() needs { Runtime, SharedState } fails { Broken } {
+    for id in ["a", "b", "c"] {
+        admit_suspended(id)?
+    }
+    cancel("a", by_force("stuck"), "cancelled")?
+    cancel("c", by_force("stuck"), "cancelled")?
+    expect_listed(.{ status: .Some(.Cancelled) }, "c a")?
+    // A request alone is no status.
+    cancel("b", because("abandoned"), "suspended")?
+    expect_listed(.{ status: .Some(.Cancelled) }, "c a")?
+    expect_listed(.{ status: .Some(.Suspended) }, "b")?
+    settle(claim_one("b")?, .Cancelled { reason: .None, source: .None })?
+    expect_listed(.{ status: .Some(.Cancelled) }, "c b a")?
+}
+
+priv fn cancellation_after_restart(mut restart: Restart) needs { Runtime, SharedState } fails { Broken } {
+    let .Some(before) = restart.before else {
+        admit_suspended("a")?
+        let child = add_child("a", "1", false)?
+        let receipt = add_child("a", "2", true)?
+        cancel("a", because("abandoned"), "suspended")?
+        let lease = claim_only("a")?
+        receive(lease, ["3"])?
+        restart.wanted = .Some([child.clone(), receipt.clone(), shown(look("a")?), shown(look(child)?), shown(look(receipt)?), "${lease.token}"])
+        return
+    }
+    expect_text(shown(look("a")?), before[2], "the cancelled execution after a restart")?
+    expect_text(shown(look(before[0])?), before[3], "the child after a restart")?
+    expect_text(shown(look(before[1])?), before[4], "the detached child after a restart")?
+    let lease = durable.Lease { execution_id: "a", token: std.num.parse_u64(before[5]) ?? 0, expires_at: durable.Clock.now() + LEASE_MS }
+    expect_text(start(lease, "2", ship("{}")), "mismatch", "the start of a child that isn't detached any more")?
+    expect_steps("a", [cancelled_step("3")])?
+    expect_due(before[0])?
+}

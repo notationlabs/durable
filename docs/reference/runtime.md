@@ -160,6 +160,7 @@ export type WorkflowStartErrorCode =
   | "START_REQUEST_MISMATCH";
 
 export type ExecutionStartRequest = {
+  lease?: ExecutionLease;
   requestId: { executionId: string; stepKey: string };
   workflowId: string;
   params?: DurableObject;
@@ -263,6 +264,7 @@ export abstract class HeapClient {
 
   abstract readHistory(params: {
     executionId: string;
+    lease?: ExecutionLease;
   }): Promise<{ stepKeys: string[]; workflowVersion?: number }>;
 
   abstract deleteSteps(params: { executionId: string }): Promise<void>;
@@ -371,6 +373,7 @@ export type StoreTakeResult<R> =
     };
 
 export type StoreWaiter = {
+  lease?: ExecutionLease;
   workflowId: string;
   executionId: string;
   stepKey: string;
@@ -394,6 +397,7 @@ export type StoreMutation = {
   nextState: unknown;
   changedPaths: StorePath[];
   stepId?: StoreStepId;
+  lease?: ExecutionLease;
   result: unknown;
 };
 
@@ -402,6 +406,7 @@ export type StoreDeletion = {
   id: string;
   expected: StoreSnapshot<unknown>;
   stepId?: StoreStepId;
+  lease?: ExecutionLease;
   result: StoreDeleteFromResult;
 };
 
@@ -438,6 +443,7 @@ export abstract class StoreClient {
   abstract getStore<Schema extends StandardSchemaV1>(params: {
     definition: StoreDefinition<Schema>;
     id: string;
+    lease?: ExecutionLease;
   }): Promise<StoreSnapshot<StoreState<Schema>>>;
 
   abstract updateStore<Schema extends StandardSchemaV1>(params: {
@@ -445,6 +451,7 @@ export abstract class StoreClient {
     id: string;
     updater: (draft: Draft<StoreState<Schema>>) => void | StoreState<Schema>;
     stepId?: StoreStepId;
+    lease?: ExecutionLease;
   }): Promise<StoreUpdateResult<StoreState<Schema>>>;
 
   abstract updateStoreFrom<Schema extends StandardSchemaV1>(params: {
@@ -453,6 +460,7 @@ export abstract class StoreClient {
     snapshot: StoreSnapshot<StoreState<Schema>>;
     updater: (draft: Draft<StoreState<Schema>>) => void | StoreState<Schema>;
     stepId?: StoreStepId;
+    lease?: ExecutionLease;
   }): Promise<StoreUpdateFromResult<StoreState<Schema>>>;
 
   abstract takeFromStore<Schema extends StandardSchemaV1, R>(params: {
@@ -461,6 +469,7 @@ export abstract class StoreClient {
     selector: StoreSelector<StoreState<Schema>, R>;
     claim: (draft: Draft<StoreState<Schema>>, selected: NonNullable<R>) => void;
     stepId?: StoreStepId;
+    lease?: ExecutionLease;
   }): Promise<StoreTakeResult<R>>;
 
   abstract registerWaiter(waiter: StoreWaiter): Promise<void>;
@@ -471,7 +480,13 @@ export abstract class StoreClient {
     id: string;
     snapshot: StoreSnapshot<unknown>;
     stepId?: StoreStepId;
+    lease?: ExecutionLease;
   }): Promise<StoreDeleteFromResult>;
+
+  abstract deleteExecutionData(params: {
+    executionId: string;
+    deleteExecutionStore: boolean;
+  }): Promise<void>;
 }
 
 export abstract class CasStoreClient extends StoreClient {
@@ -484,6 +499,7 @@ export abstract class CasStoreClient extends StoreClient {
     definition: StoreDefinition;
     id: string;
     snapshot: StoreSnapshot<unknown>;
+    lease?: ExecutionLease;
   }): Promise<StoreSnapshot<unknown>>;
 
   protected abstract getAppliedStoreStep(params: {
@@ -503,6 +519,8 @@ export abstract class CasStoreClient extends StoreClient {
   protected createInstanceId(): string;
 }
 ```
+
+Workflow deliveries pass their lease when an operation could write to storage. Even `getStore` can create a missing store. Check the lease inside the same transaction as the write or waiter registration. Calls from a `RuntimeStore` outside a delivery have no lease.
 
 `StandardSchemaV1` is re-exported from `@standard-schema/spec`. See [Store Client](../authoring/store-client.md) for CAS loop semantics and waiter wake rules.
 
@@ -579,6 +597,7 @@ export interface EffectClient {
   settle(request: EffectSettleRequest): Promise<EffectSettleResult>;
   watch(request: EffectWatchRequest): Promise<void>;
   getEffect(effectId: string): Promise<EffectRecord | undefined>;
+  deleteWaitersForExecution(executionId: string): Promise<void>;
 }
 ```
 

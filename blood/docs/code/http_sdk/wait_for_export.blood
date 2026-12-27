@@ -1,0 +1,20 @@
+namespace http_sdk
+
+/// Returns the URL of the file, or a message for the user.
+pub fn wait_for_export(
+    client: durable_http.Client,
+    execution_id: str,
+) -> str needs { http.Client, std.sys.Clock } {
+    try {
+        let execution = client.wait(execution_id, .Some(60_000))? ?? return "There is no such export"
+        let outcome = execution.outcome ?? return "The export needs more time"
+        executions.export_report.result(outcome)?
+    } catch {
+        executions.QuotaExceeded { limit } => "You can export $limit reports a month",
+        durable.NoResult.Failed(error) => "The export failed: ${error.message}",
+        durable.NoResult.Cancelled { .. } => "The export was cancelled",
+        durable.NoResult.Unfinished => "The export needs more time",
+        durable.ExecutionPruned { .. } => "The export is too old",
+        durable_http.RequestError { status, message, .. } => if status == .Some(401u16) { "Your session has expired" } else { message.clone() },
+    }
+}

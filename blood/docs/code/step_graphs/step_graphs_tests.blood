@@ -1,0 +1,41 @@
+namespace step_graphs
+
+test "an order that is reserved is shipped" {
+    provide { durable.Checker, durable.Branches.Live, Warehouse.Checked, Courier.Checked } {
+        durable.check(.{}, { => reserve_and_ship.run("42") }, { path, end =>
+            if end is .Done(_) && Courier.ship_count(path) != 1 { .Some("didn't ship") } else { .None }
+        })
+    }
+}
+
+/// What the second node does depends on whether `reserve` has returned.
+@derive(durable.Workflow)
+priv fn without_an_edge(
+    order_id: str,
+) needs { Warehouse, Courier, durable.Step, durable.Branches } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.graph("reserve-and-ship") { g =>
+        let reserved = false
+
+        let _ = g.node("reserve") { =>
+            durable.Step.run_unit("reserve") { Warehouse.reserve(order_id) }?
+            reserved = true
+        }?
+        let _ = g.node("ship") { =>
+            durable.Step.run_unit("label") { Courier.create_label(order_id) }?
+            if reserved {
+                durable.Step.run_unit("ship") { Courier.ship(order_id) }?
+            }
+        }?
+    }?
+}
+
+test "the checker finds a missing edge" {
+    let report = provide { durable.Checker, durable.Branches.Live, Warehouse.Checked, Courier.Checked } {
+        durable.explore(.{ cancels: false }, { => without_an_edge.run("42") }, { _path, _end => .None })
+    }
+    assert report.text() == """
+        the workflow took another path when it was replayed: Step "ship" would run, but another run of the workflow did not reach it
+          Warehouse.reserve "42" -> ok
+          Courier.create_label "42" -> ok
+        """
+}

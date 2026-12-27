@@ -1,0 +1,147 @@
+namespace durable_http
+
+@derive(durable.Workflow)
+priv fn greet(name: str) -> str needs { durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.delay("begin", 0)?
+    let user = durable.Step.event().value<str>("user") ?? "nobody"
+    "$user greets $name"
+}
+
+@derive(durable.Workflow)
+priv fn waits() needs { durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.delay("wait", 1_000_000)?
+}
+
+@derive(durable.Workflow)
+priv fn finds_none() -> Option<str> {
+    .None
+}
+
+@derive(durable.Workflow)
+priv fn returns_nothing() {}
+
+/// The status and the body of a response.
+priv fn answer(route: str, body: str) -> str needs { http.Exchange } {
+    let server = http.TestServer.new() catch { e => return "$e" }
+    let got = server.call(http.TestReq.post("/$route").body_json(body))
+    "${got.status} ${std.bytes.to_str(got.body) ?? "not UTF-8"}"
+}
+
+/// Delivers what is due, over another connection to the file.
+priv fn work(file: str) -> u64 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { durable.Infrastructure } {
+    provide { durable_sqlite.File(file, .{}), durable.Clock.System, durable.Stored, durable.Step.Live, durable.Router.Empty, greet.Route, waits.Route, finds_none.Route, returns_nothing.Route } {
+        durable.dispatch_due(.{})?
+    }
+}
+
+test "the routes serve the executions that a worker runs from the same file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, durable.Shutdown.Never } {
+        let dir = std.r#test.TempDir.with_prefix("durable-http")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = std.path.join(dir.path(), "test.db")
+        provide {
+            durable_sqlite.File(file, .{}),
+            durable.Clock.System,
+            durable.Stored,
+            Trigger.Admit,
+            Observation.Open,
+            Routes(.{}),
+        } {
+            let trigger = "{\"executionId\":\"g\",\"workflowId\":\"greet\",\"params\":{\"name\":\"Bo\"},\"context\":{\"user\":\"Ada\"},\"idempotent\":true}"
+            assert answer("trigger", trigger).starts_with("202 ")
+            assert answer("trigger", trigger).starts_with("200 ")
+            assert answer("trigger", trigger.replace("Bo", "Cy")).starts_with("409 ")
+            assert answer("poll", "{\"executionId\":\"g\"}").contains("\"admitted\"")
+            assert answer("poll", "{\"executionId\":\"nobody\"}").starts_with("404 ")
+
+            assert work(file)? == 1
+            let ended = answer("poll", "{\"executionId\":\"g\"}")
+            assert ended.contains("\"completed\"") && ended.contains("Ada greets Bo")
+
+            for id in ["finds-none", "returns-nothing"] {
+                let _ = answer("trigger", "{\"executionId\":\"$id\",\"workflowId\":\"$id\"}")
+            }
+            assert work(file)? == 2
+            assert answer("poll", "{\"executionId\":\"finds-none\"}").contains("\"result\":null")
+            assert answer("poll", "{\"executionId\":\"returns-nothing\"}").contains("\"result\":{\"$$type\":\"undefined\"}")
+
+            assert answer("trigger", "{\"executionId\":\"w\",\"workflowId\":\"waits\",\"params\":{}}").starts_with("202 ")
+            assert work(file)? == 1
+            assert answer("wait", "{\"executionId\":\"w\",\"timeout\":0}").contains("timed-out")
+            assert answer("clear-divergence", "{\"executionId\":\"w\"}").contains("not-diverged")
+
+            let first = answer("list", "{\"limit\":1}")
+            assert first.contains("\"w\"") && !first.contains("\"g\"") && first.contains("cursor")
+            assert answer("list", "{\"status\":\"completed\"}").contains("\"g\"")
+            assert answer("list", "{\"status\":\"pruned\"}") == "200 {\"executions\":[]}"
+
+            let asked = answer("cancel", "{\"executionId\":\"w\",\"reason\":\"sold out\"}")
+            assert asked.starts_with("202 ") && asked.contains("\"requested\"") && asked.contains("sold out")
+            // The workflow receives it, and has nothing to clean up.
+            assert work(file)? == 1
+            let cancelled = answer("poll", "{\"executionId\":\"w\"}")
+            assert cancelled.contains("\"status\":\"cancelled\"") && cancelled.contains("sold out")
+            assert answer("trigger", "{\"executionId\":\"f\",\"workflowId\":\"waits\",\"params\":{}}").starts_with("202 ")
+            assert answer("cancel", "{\"executionId\":\"f\",\"force\":true}").contains("\"status\":\"cancelled\"")
+            assert work(file)? == 0
+
+            // An execution that has ended doesn't change.
+            assert answer("cancel", "{\"executionId\":\"g\"}").contains("\"completed\"")
+            assert answer("cancel", "{\"executionId\":\"nobody\"}").starts_with("404 ")
+        }
+    }
+}
+
+/// Prunes everything that has ended, over another connection to the file.
+priv fn prune(file: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { durable.Infrastructure } {
+    let retain = durable.Retention { default: .{ completed: .Some(0), cancelled: .Some(0) } }
+    provide { durable_sqlite.File(file, .{}), durable.Clock.System, durable.Stored } { durable.Pruning.prune(retain, 100)?.pruned }
+}
+
+test "the routes show the tombstone of a pruned execution" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, durable.Shutdown.Never } {
+        let dir = std.r#test.TempDir.with_prefix("durable-http")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = std.path.join(dir.path(), "test.db")
+        provide {
+            durable_sqlite.File(file, .{}),
+            durable.Clock.System,
+            durable.Stored,
+            Trigger.Admit,
+            Observation.Open,
+            Routes(.{}),
+        } {
+            for id in ["g", "h"] {
+                assert answer("trigger", "{\"executionId\":\"$id\",\"workflowId\":\"greet\",\"params\":{\"name\":\"Bo\"}}").starts_with("202 ")
+            }
+            assert answer("trigger", "{\"executionId\":\"w\",\"workflowId\":\"waits\",\"params\":{}}").starts_with("202 ")
+            assert work(file)? == 3
+            assert prune(file)? == 2
+
+            let seen = answer("poll", "{\"executionId\":\"g\"}")
+            assert seen.starts_with("200 {\"executionId\":\"g\",\"prunedAt\":")
+            assert seen.ends_with(",\"status\":\"pruned\",\"terminalStatus\":\"completed\",\"workflowId\":\"greet\"}")
+            // At once, although the wait could take longer.
+            assert answer("wait", "{\"executionId\":\"g\"}") == seen
+            assert answer("cancel", "{\"executionId\":\"g\",\"force\":true}") == seen
+            assert answer("clear-divergence", "{\"executionId\":\"g\"}") == "200 {\"status\":\"not-diverged\"}"
+            let events = answer("events", "{\"executionId\":\"g\"}")
+            assert events.starts_with("410 ") && events.contains("EXECUTION_PRUNED")
+
+            let again = "{\"executionId\":\"g\",\"workflowId\":\"greet\",\"params\":{\"name\":\"Bo\"}"
+            let refused = answer("trigger", "$again}")
+            assert refused.starts_with("409 ") && refused.contains("EXECUTION_ID_CONFLICT")
+            let repeated = answer("trigger", "$again,\"idempotent\":true}")
+            assert repeated.starts_with("409 ") && repeated.contains("EXECUTION_PRUNED")
+
+            let live = answer("list", "{}")
+            assert live.contains("\"w\"") && !live.contains("\"g\"") && !live.contains("\"h\"")
+            assert answer("list", "{\"status\":\"completed\"}") == "200 {\"executions\":[]}"
+            assert answer("list", "{\"status\":\"pruned\",\"diverged\":true}") == "200 {\"executions\":[]}"
+            let first = answer("list", "{\"status\":\"pruned\",\"limit\":1}")
+            assert first.contains("\"h\"") && !first.contains("\"g\"") && first.contains("\"cursor\":\"2\"")
+            let second = answer("list", "{\"status\":\"pruned\",\"limit\":1,\"cursor\":\"2\"}")
+            assert second.contains("\"g\"") && !second.contains("cursor")
+        }
+    }
+}

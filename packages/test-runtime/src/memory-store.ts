@@ -1,6 +1,9 @@
 import { v7 as uuidv7 } from "uuid";
 import {
   CasStoreClient,
+  isLeaseCurrent,
+  LeaseLostError,
+  type ExecutionLease,
   cloneStoreState,
   decodeStoreValue,
   encodeStoreValue,
@@ -70,8 +73,10 @@ export class MemoryStoreClient extends CasStoreClient {
     definition: StoreDefinition;
     id: string;
     snapshot: StoreSnapshot<unknown>;
+    lease?: ExecutionLease;
   }): Promise<StoreSnapshot<unknown>> {
     return this.enqueueWrite(async () => {
+      this.checkLease(params.lease);
       const key = this.storeKey(params.definition.name, params.id);
       const record = this.stores.get(key);
       if (record) return this.toSnapshot(record);
@@ -100,6 +105,7 @@ export class MemoryStoreClient extends CasStoreClient {
     mutation: StoreMutation
   ): Promise<StoreMutationCommitResult> {
     return this.enqueueWrite(async () => {
+      this.checkLease(mutation.lease, mutation.stepId?.executionId);
       if (mutation.stepId) {
         this.rejectPrunedStep(mutation.stepId);
         const applied = this.appliedSteps.get(
@@ -188,6 +194,7 @@ export class MemoryStoreClient extends CasStoreClient {
     deletion: StoreDeletion
   ): Promise<StoreMutationCommitResult> {
     return this.enqueueWrite(async () => {
+      this.checkLease(deletion.lease, deletion.stepId?.executionId);
       const ledgerKey = deletion.stepId
         ? this.appliedStepKey(
             deletion.definition.name,
@@ -244,6 +251,7 @@ export class MemoryStoreClient extends CasStoreClient {
 
   async registerWaiter(waiter: StoreWaiter): Promise<void> {
     return this.enqueueWrite(async () => {
+      this.checkLease(waiter.lease, waiter.executionId);
       const key = this.waiterKey(
         waiter.storeName,
         waiter.storeId,
@@ -292,6 +300,15 @@ export class MemoryStoreClient extends CasStoreClient {
   deleteWaitersForExecution(executionId: string) {
     for (const [key, waiter] of [...this.waiters.entries()]) {
       if (waiter.executionId === executionId) this.waiters.delete(key);
+    }
+  }
+
+  private checkLease(lease?: ExecutionLease, stepExecutionId?: string) {
+    if (!lease) return;
+    const executionId = stepExecutionId ?? lease.executionId;
+    const state = this.executions.getState(executionId);
+    if (!state || !isLeaseCurrent(state, lease)) {
+      throw new LeaseLostError(executionId);
     }
   }
 

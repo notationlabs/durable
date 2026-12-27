@@ -1,0 +1,21 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "types": ["node", "bun"],
+    "paths": {
+      "@notation/durable": ["../../packages/sdk/src/index.ts"],
+      "@notation/durable/client": ["../../packages/sdk/src/client.ts"],
+      "@notation/durable/cloudflare": ["../../packages/cloudflare/src/index.ts"],
+      "@notation/durable/runtime": ["../../packages/core/src/index.ts"],
+      "@notation/durable-blood-cloudflare": ["../packages/cloudflare/worker/index.ts"]
+    }
+  },
+  "include": [
+    "../docs/check.ts",
+    "cloudflare/*.ts",
+    "http/*.ts",
+    "interop/*.ts",
+    "speed/*.ts",
+    "../examples/signup/worker-configuration.d.ts"
+  ]
+}

@@ -1,0 +1,18 @@
+namespace stores
+
+/// Returns how many messages the conversation has after it.
+@derive(durable.Workflow)
+pub fn append_message(
+    @durable.Workflow(name: "conversationId") conversation_id: str,
+    text: str,
+) -> u64 needs { durable.Step, durable.StoreSteps } fails { durable.WorkflowCancelled, durable.Stopped } {
+    let conversation = durable.Step.store<Conversation>(conversation_id)
+    let id = durable.Step.event().execution_id
+
+    conversation.update("append") { mut state =>
+        state.messages.push(Message { id: id.clone(), role: .User, text: text.clone() })
+    }?
+
+    let snapshot = conversation.get("read-after")?
+    snapshot.state.messages.len()
+}

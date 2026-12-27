@@ -1,0 +1,8 @@
+namespace moving_from_typescript
+
+/// The options of a worker that leaves the other workflows to TypeScript.
+pub fn only_moved() -> durable.DispatcherOptions {
+    durable.DispatcherOptions {
+        filter: durable.ClaimFilter { workflow_ids: .Some([place_order.id()]) },
+    }
+}

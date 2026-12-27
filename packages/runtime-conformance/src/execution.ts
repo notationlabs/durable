@@ -143,9 +143,10 @@ export function registerExecutionClientConformance({
 
   function it(
     title: string,
-    fn: (ctx: TestContext, testContext: { skip(): void }) => Promise<void>
+    fn: (ctx: TestContext, testContext: { skip(): void }) => Promise<void>,
+    options: { timeout?: number } = {}
   ) {
-    test(title, async (testContext) => {
+    test(title, options, async (testContext) => {
       const ctx = await setup();
       try {
         await fn(ctx, testContext);
@@ -2059,7 +2060,52 @@ export function registerExecutionClientConformance({
         expect(await claimedIds(runtime)).toEqual(["stale-waiter"]);
       });
 
-      it("applies a stale holder's idempotent store update once and returns the recorded result to the current holder", async (ctx) => {
+      it("fences store creation, mutation, deletion and waiter registration at the write", async (ctx) => {
+        const { runtime } = ctx;
+        const id = "stale-store";
+        await admit(runtime, id);
+        const { stale, current } = await reclaim(ctx, id);
+        const store = { definition: Store, id };
+        const lost = { name: "LeaseLostError" };
+        const stepId = { executionId: id, stepKey: "append" };
+        await expect(runtime.stores.getStore({ ...store, lease: stale })).rejects.toMatchObject(lost);
+        expect(await runtime.stores.listStores(Store)).not.toContain(id);
+
+        const snapshot = await runtime.stores.getStore({ ...store, lease: current });
+        const update = {
+          ...store,
+          stepId,
+          lease: stale,
+          updater(draft: MessagesState) {
+            draft.messages.push({ id: "stale" });
+          },
+        };
+        await expect(runtime.stores.updateStore(update)).rejects.toMatchObject(lost);
+        await expect(runtime.stores.updateStoreFrom({ ...update, snapshot })).rejects.toMatchObject(lost);
+        await expect(runtime.stores.deleteStoreFrom({
+          ...store,
+          stepId: { executionId: id, stepKey: "delete" },
+          snapshot,
+          lease: stale,
+        })).rejects.toMatchObject(lost);
+        await expect(runtime.stores.registerWaiter({
+          ...waiter(id, snapshot.instanceId, snapshot.version),
+          lease: stale,
+        })).rejects.toMatchObject(lost);
+        expect(await runtime.stores.getStore(store)).toEqual(snapshot);
+
+        const result = await runtime.stores.updateStore({
+          ...store,
+          stepId,
+          lease: current,
+          updater(draft) {
+            draft.messages.push({ id: "current" });
+          },
+        });
+        expect(result).toMatchObject({ state: { messages: [{ id: "current" }] }, version: 1 });
+      });
+
+      it("returns the receipt for an idempotent store update made without a lease", async (ctx) => {
         const { runtime } = ctx;
         await admit(runtime, "store-receipt");
         await runtime.stores.getStore({
@@ -2068,7 +2114,7 @@ export function registerExecutionClientConformance({
         });
         const { stale, current } = await reclaim(ctx, "store-receipt");
         const stepId = { executionId: "store-receipt", stepKey: "append" };
-        // Store updates are not fenced: the stale holder's commit applies.
+        // An independent store client can supply a receipt key without a lease.
         const staleResult = await runtime.stores.updateStore({
           definition: Store,
           id: "store-receipt",
@@ -2080,6 +2126,7 @@ export function registerExecutionClientConformance({
         const currentResult = await runtime.stores.updateStore({
           definition: Store,
           id: "store-receipt",
+          lease: current,
           stepId,
           updater(draft) {
             draft.messages.push({ id: "current" });
@@ -2131,6 +2178,23 @@ export function registerExecutionClientConformance({
     });
 
     describe("start", () => {
+      it("rejects a stale caller lease before starting a detached child", async ({ runtime, harness }) => {
+        const caller = await admit(runtime, "caller");
+        const lease = await claimOne(runtime, caller);
+        const peer = (await harness.createPeer?.()) ?? runtime;
+        await peer.executions.cancel({ executionId: caller, force: true });
+        await expect(
+          runtime.executions.start({
+            requestId: { executionId: caller, stepKey: "ship" },
+            lease,
+            workflowId: "ship-order",
+            params: undefined,
+            detached: true,
+          })
+        ).rejects.toMatchObject({ name: "LeaseLostError" });
+        expect(await claimedIds(peer)).toEqual([]);
+      });
+
       it("leaves no trace when a new start fails before it commits", async ({
         runtime,
         harness,
@@ -2803,6 +2867,7 @@ export function registerExecutionClientConformance({
         expect(await listIds(runtime, { limit: 4 })).toEqual({ ids: ["d", "c", "b", "a"] });
       });
 
+      // A remote adapter commits 1,001 admissions over the socket before the first page.
       it("returns at most 1000 executions per page", async ({ runtime }) => {
         for (let i = 0; i < 1001; i++) {
           await runtime.executions.admit({
@@ -2817,7 +2882,7 @@ export function registerExecutionClientConformance({
         expect(second.ids).toHaveLength(1);
         expect(second.cursor).toBeUndefined();
         expect(new Set([...first.ids, ...second.ids]).size).toBe(1001);
-      });
+      }, { timeout: 20_000 });
 
       it("never repeats an execution, and lists every earlier one, while new executions are admitted", async ({
         runtime,

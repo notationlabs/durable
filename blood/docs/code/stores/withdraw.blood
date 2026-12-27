@@ -1,0 +1,31 @@
+namespace stores
+
+@derive(durable.Store, std.Json)
+@durable.Store(name: "account")
+pub struct Account {
+    pub cents: u64 = 0
+}
+
+@derive(Eq, durable.Failure)
+@durable.Failure(name: "OverdrawnError")
+pub struct Overdrawn {
+    pub message: str
+}
+
+/// Returns what is left in the account.
+@derive(durable.Workflow)
+pub fn withdraw(
+    @durable.Workflow(name: "accountId") account_id: str,
+    cents: u64,
+) -> u64 needs { durable.Step, durable.StoreSteps } fails { Overdrawn, durable.WorkflowCancelled, durable.Stopped } {
+    let account = durable.Step.store<Account>(account_id)
+
+    let after = account.try_update("withdraw", Overdrawn.raise) { mut state =>
+        if state.cents < cents {
+            return .Err(Overdrawn { message: "Only ${state.cents} cents are left" })
+        }
+        state.cents -= cents
+        .Ok(())
+    }?
+    after.state.cents
+}

@@ -1,0 +1,164 @@
+namespace durable_sqlite
+
+// The prepared statements of a connection. Without them `bsqlite` reads the text of a
+// statement again each time that it runs, and that takes longer than running it.
+//
+// A change of the tables doesn't make them wrong, because `bsqlite` then prepares a
+// statement again by itself.
+
+/// More than the number of different statements in `durable`. Only a query whose text
+/// depends on the length of a list adds others.
+priv const MOST_STATEMENTS: u64 = 64
+
+priv linear struct Prepared {
+    text: str
+    statement: bsqlite.Statement
+    last_used: u64
+}
+
+/// Runs one statement and returns its rows, or the number of rows that it changed.
+/// Statements stay in place inside `ready`, indexed by `by_text`, so a cache hit never
+/// moves a `bsqlite.Statement`.
+priv fn run_prepared(
+    mut db: bsqlite.Database,
+    mut ready: Vec<Prepared>,
+    mut by_text: Map<str, u64>,
+    mut tick: u64,
+    text: str,
+    params: [sql.Val],
+    kind: sql.BatchKind,
+) -> sql.BatchOut needs { std.sys.Fs } fails { sql.Error } {
+    tick += 1
+    let idx = find_or_prepare(mut db, mut ready, mut by_text, tick, text)?
+    ready.items[idx].last_used = tick
+    let out = try step_all(mut ready.items[idx].statement, mut db, params, kind)
+    let constraint = db.last_constraint_kind()
+    // A statement that failed raises its failure again when it is reset.
+    let reset = try ready.items[idx].statement.reset(mut db)
+    if out.is_err() || reset.is_err() {
+        evict_at(mut db, mut ready, mut by_text, idx)
+    }
+    let rows = match move out {
+        .Ok(rows) => move rows,
+        .Err(e) => fail sql_error(e, constraint),
+    }
+    if reset is .Err(e) {
+        fail sql_error(e, constraint)
+    }
+    rows
+}
+
+priv fn find_or_prepare(
+    mut db: bsqlite.Database,
+    mut ready: Vec<Prepared>,
+    mut by_text: Map<str, u64>,
+    tick: u64,
+    text: str,
+) -> u64 needs { std.sys.Fs } fails { sql.Error } {
+    if by_text.lookup(text) is .Some(idx) {
+        return idx
+    }
+    if ready.len_linear() >= MOST_STATEMENTS {
+        let oldest: u64 = 0
+        for i in 1..ready.len_linear() {
+            if ready.view_linear()[i].last_used < ready.view_linear()[oldest].last_used {
+                oldest = i
+            }
+        }
+        evict_at(mut db, mut ready, mut by_text, oldest)
+    }
+    let st = db.prepare(text) catch { e => fail sql_error(e, .None) }
+    let idx = ready.len_linear()
+    ready.push_linear(Prepared { text: text.clone(), statement: move st, last_used: tick })
+    by_text.insert(text.clone(), idx)
+    idx
+}
+
+priv fn evict_at(mut db: bsqlite.Database, mut ready: Vec<Prepared>, mut by_text: Map<str, u64>, idx: u64) needs { std.sys.Fs } {
+    let last = ready.len_linear() - 1
+    let removed_text = ready.view_linear()[idx].text.clone()
+    let _ = by_text.remove(removed_text)
+    if idx != last {
+        let moved_text = ready.view_linear()[last].text.clone()
+        by_text.insert(moved_text, idx)
+    }
+    match move (try ready.swap_remove(idx)) {
+        .Ok(p) => finish(move p, mut db),
+        .Err(_) => (),
+    }
+}
+
+priv fn step_all(
+    mut st: bsqlite.Statement,
+    mut db: bsqlite.Database,
+    params: [sql.Val],
+    kind: sql.BatchKind,
+) -> sql.BatchOut needs { std.sys.Fs } fails { bsqlite.Error } {
+    if params.len() != st.parameter_count().to_u64() {
+        fail bsqlite.Error.Usage
+    }
+    for i in 0..params.len() {
+        st.bind((i + 1).to_u32(), to_sqlite(params[i])?)?
+    }
+    if kind is .Exec {
+        while st.step(mut db)? is .Row {}
+        return .Exec { changes: db.changes() }
+    }
+    // The first step can recompile a cached query with different result columns.
+    let next = st.step(mut db)?
+    let ncol = st.column_count()
+    let columns: Vec<str> = Vec.with_capacity(ncol.to_u64())
+    for c in 0..ncol {
+        columns.push(text_of(st.column_name(c)?)?)
+    }
+    let items: Vec<sql.Record> = []
+    while next is .Row {
+        let vals: Vec<sql.Val> = Vec.with_capacity(ncol.to_u64())
+        for c in 0..ncol {
+            vals.push(from_sqlite(st.column(c)?)?)
+        }
+        items.push(sql.Record { vals: move vals })
+        next = st.step(mut db)?
+    }
+    .Rows { rows: sql.Rows { columns: move columns, items: move items } }
+}
+
+priv fn finish(move p: Prepared, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    let Prepared { statement, .. } = move p
+    match move bsqlite.Statement.finish(move statement, mut db) {
+        .Closed | .Failed(_) => (),
+        // The statements of a connection never leave its `Conn`.
+        .WrongOwner(statement) => bsqlite.internal.release_statement(move statement),
+    }
+}
+
+priv fn finish_all(move ready: Vec<Prepared>, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    for p in move ready { finish(move p, mut db) }
+}
+
+priv fn to_sqlite(v: sql.Val) -> bsqlite.OwnedVal fails { bsqlite.Error } {
+    match v {
+        .Null => .Null,
+        .Bool(b) => bsqlite.OwnedVal.bool(b),
+        .Int(i) => .Int(i),
+        .Real(f) => .Real(f),
+        .Text(s) => bsqlite.OwnedVal.text(s),
+        .Bytes(b) => bsqlite.OwnedVal.blob(b.view_of()),
+        .Ext { .. } => fail bsqlite.Error.Usage,
+    }
+}
+
+priv fn from_sqlite(v: bsqlite.OwnedVal) -> sql.Val fails { bsqlite.Error } {
+    match v {
+        .Null => .Null,
+        .Int(i) => .Int(i),
+        .Real(f) => .Real(f),
+        .Text(b) => .Text(text_of(b.view_of())?),
+        .Blob(b) => .Bytes(b.clone()),
+    }
+}
+
+/// `Mismatch` becomes `sql.Error.Decode`.
+priv fn text_of(bytes: [u8]) -> str fails { bsqlite.Error } {
+    std.bytes.to_str(bytes) catch { std.Malformed { .. } => fail bsqlite.Error.Mismatch }
+}

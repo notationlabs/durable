@@ -1,0 +1,242 @@
+namespace durable
+
+// What happens to a value that a record can't have. In Blood these are numbers that aren't
+// finite, and values that are nested too deep.
+//
+// `std.json.encode` can't fail, and the functions that take the params of a workflow can't
+// either. So such a value gets a text of its own, with the tag `invalid`, which says what is
+// wrong and where. No record has it, because everything that stores a value looks for the tag
+// first.
+
+/// A step or a workflow returned a value that a record can't have, such as a number that isn't
+/// finite. It is the `WorkflowValueError` of TypeScript, with the code `INVALID_STEP_VALUE`.
+///
+/// It fails the execution. A workflow that has something else to do uses an operation whose
+/// block can fail, with this failure:
+///
+/// ```blood
+/// let mean = durable.Step.try_run("mean", durable.InvalidValue.raise) { .Ok(total / count) } catch {
+///     durable.InvalidValue { .. } => 0.0,
+///     _ => ?,
+/// }
+/// ```
+///
+/// An enum with other failures can have a variant for it, with
+/// `@durable.Failure(name: "WorkflowValueError")`.
+///
+/// In `Option<f64>` and `Option<f32>`, `std.Json` writes a non-finite number as
+/// `null` and reads it back as `.None`. Use [[durable.Optional]] to reject it.
+@derive(Eq, Failure, Sample)
+@Failure(name: "WorkflowValueError")
+pub struct InvalidValue {
+    pub code: str
+    pub message: str
+    @Failure(name: "stepKey")
+    pub step_key: str
+}
+
+priv const INVALID_STEP_VALUE: str = "INVALID_STEP_VALUE"
+
+/// `what` is what has the value, and `why` comes from `problem_in`.
+priv fn invalid_value(step_key: str, what: str, why: str) -> Thrown {
+    InvalidValue { code: INVALID_STEP_VALUE, message: "$what is not a durable value: $why", step_key: step_key.clone() }.to_thrown()
+}
+
+priv fn is_invalid_value(error: Thrown) -> bool {
+    error.name == "WorkflowValueError" && error.code == .Some(INVALID_STEP_VALUE)
+}
+
+/// How many levels a value can have. `std.json` reads 128, and a record adds some of its own
+/// around the value.
+priv const MAX_LEVELS: u64 = 120
+
+priv const NOT_FINITE: str = "is not a finite number"
+priv const TOO_DEEP: str = "has more than 120 levels"
+
+/// The JSON of the value, before it gets the form of a record.
+priv fn json_of<T: std.Json>(value: T) -> str {
+    let text = std.json.encode(value)
+    // `std.json` writes a number that isn't finite as `null`. Such a text can't be read as a `T`
+    // again, except in an `Option`.
+    if !text.contains("null") {
+        return text
+    }
+    try { let _ = std.json.decode<T>(text)? } catch {
+        std.json.Bad { at, found, .. } => {
+            if found is .Null {
+                // The types in values.blood read their parts on their own, with other offsets.
+                let is_there = at + 4 <= text.len() && text.is_char_boundary(at) && text[at..].starts_with("null")
+                return std.json.encode(invalid(if is_there { path_at(text, at) } else { "" }, NOT_FINITE))
+            }
+        },
+    }
+    text
+}
+
+/// Whether `s` is a plain JSON integer within JavaScript's safe range (<= 15 digits, not `-0`).
+priv fn is_safe_plain_int(s: str) -> bool {
+    s.len() <= 15 && is_decimal_integer(s)
+}
+
+priv fn is_decimal_integer(s: str) -> bool {
+    let b: [u8] = s
+    if b.len == 0 { return false }
+    let start: u64 = 0
+    if b[0] == '-' {
+        if b.len == 1 || b[1] == '0' { return false }
+        start = 1
+    } else if b[0] == '0' {
+        return b.len == 1
+    }
+    for i in start..b.len {
+        if b[i] < '0' || b[i] > '9' { return false }
+    }
+    true
+}
+
+/// The text in a record for the JSON that `json_of` makes.
+priv fn stored_text(json: str) -> str {
+    if json == "true" || json == "false" || json == "null" || json == "[]" || json == "{}" || is_safe_plain_int(json) || json.starts_with("\"") {
+        return json.clone()
+    }
+    let text = canonical_with(json, .Typed) ?? return invalid_text(TOO_DEEP)
+    if !text.starts_with("{") && !text.starts_with("[") {
+        return text
+    }
+    try { std.json.check_depth_at(std.bytes.of_str(text), 0, std.json.MAX_DEPTH - MAX_LEVELS)? } catch {
+        std.json.Bad { .. } => return invalid_text(TOO_DEEP),
+    }
+    text
+}
+
+priv fn invalid(path: str, problem: str) -> std.json.Value {
+    marked("invalid", "value", list_of([.Str(path.clone()), .Str(problem.clone())]))
+}
+
+priv fn invalid_text(problem: str) -> str { canonical_with(std.json.encode(invalid("", problem)), .Typed) ?? UNDEFINED }
+
+/// Why no record can have the value that [[durable.encode_value]] wrote, such as `the value at
+/// "rates[2]" is not a finite number`. `.None` if there is nothing wrong.
+pub fn problem_in(text: str) -> Option<str> {
+    if !text.contains("\"$$type\":\"invalid\"") {
+        return .None
+    }
+    find_problem(std.json.Value.parse(text) ?? return .None, "")
+}
+
+/// Says which value of the event can't be recorded, if any. A trigger with such a value is
+/// refused.
+pub fn Trigger.problem(t: Trigger) -> Option<str> {
+    if problem_in(t.params) is .Some(why) { return .Some("params: $why") }
+    if problem_in_context(t.context) is .Some(why) { return .Some("context $why") }
+    .None
+}
+
+/// Like `problem_in`, for a list of `[name, value]` pairs.
+priv fn problem_in_context(text: str) -> Option<str> {
+    let why = problem_in(text) ?? return .None
+    let .List { items } = std.json.Value.parse(text) ?? return .Some(why) else { return .Some(why) }
+    for i in 0..items.len() {
+        let pair = items.get(i)
+        if find_problem(pair.at(1) ?? .Null, "") is .Some(problem) {
+            return .Some("${(pair.at(0) ?? .Null).encode()}: $problem")
+        }
+    }
+    .Some(why)
+}
+
+priv fn find_problem(value: std.json.Value, path: str) -> Option<str> {
+    match value {
+        .List { items } => {
+            for i in 0..items.len() {
+                if find_problem(items.get(i), "$path[$i]") is .Some(why) { return .Some(why) }
+            }
+            .None
+        },
+        .Object { .. } => match value.get_view("$$type") {
+            .None => find_in_fields(value, path),
+            .Some(tag) => match tag.as_str() ?? "" {
+                "invalid" => {
+                    let parts = value.get("value") ?? .Null
+                    let inner = (parts.at(0) ?? .Null).as_str() ?? ""
+                    .Some(described(joined_path(path, inner), (parts.at(1) ?? .Null).as_str() ?? ""))
+                },
+                // This object has a `$type` of its own, which isn't a tag.
+                "object" => find_in_fields(value.get("value") ?? .Null, path),
+                _ => find_in_fields(value, path),
+            },
+        },
+        _ => .None,
+    }
+}
+
+priv fn find_in_fields(object: std.json.Value, path: str) -> Option<str> {
+    let .Object { keys, values } = object else { return .None }
+    for i in 0..keys.len() {
+        if find_problem(values.get(i), joined_path(path, path_part(keys.get(i)))) is .Some(why) { return .Some(why) }
+    }
+    .None
+}
+
+priv fn described(path: str, problem: str) -> str {
+    if path.is_empty() { "it $problem" } else { "the value at \"$path\" $problem" }
+}
+
+priv fn joined_path(outer: str, inner: str) -> str {
+    if outer.is_empty() || inner.is_empty() || inner.starts_with("[") { "$outer$inner" } else { "$outer.$inner" }
+}
+
+/// A key as TypeScript shows it in a path.
+priv fn path_part(key: str) -> str {
+    let is_plain = !key.is_empty()
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        let is_letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'
+        is_plain = is_plain && (is_letter || (i > 0 && c >= '0' && c <= '9'))
+    }
+    if is_plain { key.clone() } else { "[${std.json.encode(key)}]" }
+}
+
+priv struct Level {
+    is_list: bool
+    /// The key or the index of the value that is being read.
+    key: str
+    index: u64
+    has_key: bool
+}
+
+/// The path of what begins at the byte `at` of a JSON text.
+priv fn path_at(text: str, at: u64) -> str {
+    let levels: Vec<Level> = []
+    let i: u64 = 0
+    while i < at {
+        let c = text.byte(i)
+        let start = i
+        i += 1
+        if c == '"' {
+            while i < at && text.byte(i) != '"' { i += if text.byte(i) == '\\' { 2 } else { 1 } }
+            i += 1
+        }
+        if c == '{' || c == '[' {
+            levels.push(Level { is_list: c == '[', key: "", index: 0, has_key: false })
+            continue
+        }
+        if levels.is_empty() { continue }
+        let top = levels.len() - 1
+        match c {
+            '}' | ']' => { let _ = levels.pop() ?? continue },
+            ',' => {
+                levels[top].index += 1
+                levels[top].has_key = false
+            },
+            '"' if !levels[top].is_list && !levels[top].has_key => {
+                levels[top].key = std.json.decode<str>(text[start..std.num.min(i, at)]) ?? ""
+                levels[top].has_key = true
+            },
+            _ => (),
+        }
+    }
+    let path = ""
+    for level in levels { path = joined_path(path, if level.is_list { "[${level.index}]" } else { path_part(level.key) }) }
+    path
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "branches_probe"
+    entry: "branches_probe.main"
+    deps: [Dep { name: "durable", caps: [.Clock, .Random, .Scheduler] }]
+}

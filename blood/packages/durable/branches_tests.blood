@@ -1,0 +1,483 @@
+namespace durable
+
+// Steps with branches, over several deliveries and with the calls on threads. The records
+// are in memory. The probe `interop` compares the same behaviour with the TypeScript runtime.
+
+@derive(Eq, Failure, Sample)
+enum LabFailure {
+    Broke { message: str }
+    Busy { message: str, retry: Retry }
+}
+
+/// Something outside that branches call. A name says how the call turns out: `bad..` fails,
+/// `busy..` fails with a retry, and `slow..` takes a while.
+shareable service Lab {
+    fn call(name: str) -> str fails { LabFailure }
+    /// The calls so far, in alphabetical order.
+    fn calls() -> str
+    /// The most calls at the same time.
+    fn most() -> u64
+}
+
+struct Bench {
+    log: Vec<str> = []
+    running: u64 = 0
+    most: u64 = 0
+}
+
+/// Each call waits until `together` of them are running, but not forever.
+layer Lab.Fake(together: u64): Lab needs { std.sys.Clock } {
+    let bench: std.sync.Shared<std.sync.Mutex<Bench>> = std.sync.Shared.new_mutex<Bench>(Bench {})
+
+    fn call(name: str) -> str fails { LabFailure } {
+        std.sync.Shared.with_mutex(bench) { mut b =>
+            b.log.push(name.clone())
+            b.running += 1
+            b.most = std.num.max(b.most, b.running)
+        }
+        for _ in 0..400 {
+            let all_here = std.sync.Shared.with_mutex(bench) { mut b => b.most >= together }
+            if all_here { break }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        if name.starts_with("slow") { std.sys.Clock.sleep(std.time.millis(30)) }
+        std.sync.Shared.with_mutex(bench) { mut b => b.running -= 1 }
+        if name.starts_with("bad") { fail LabFailure.Broke { message: name.clone() } }
+        if name.starts_with("busy") { fail LabFailure.Busy { message: name.clone(), retry: .{ max_attempts: 9, interval_ms: 100 } } }
+        name.upper()
+    }
+    fn calls() -> str {
+        std.sync.Shared.with_mutex(bench) { mut b =>
+            let log = b.log.clone()
+            log.sort()
+            std.text.join(log, " ")
+        }
+    }
+    fn most() -> u64 { std.sync.Shared.with_mutex(bench) { mut b => b.most } }
+}
+
+/// Each call takes another time in each round.
+layer Lab.Jitters(round: u64): Lab needs { std.sys.Clock } {
+    fn call(name: str) -> str fails { LabFailure } {
+        let mix = round * 7
+        for i in 0..name.len() { mix += name.byte(i).to_u64() * (i + round + 1) }
+        if mix % 3 > 0 { std.sys.Clock.sleep(std.time.nanos(mix % 13 * 90_000)) }
+        if name.starts_with("bad") { fail LabFailure.Broke { message: name.clone() } }
+        name.upper()
+    }
+    fn calls() -> str { "" }
+    fn most() -> u64 { 0 }
+}
+
+/// A step whose key is also what it calls.
+fn task(name: str) -> str needs { Step, Lab } fails { LabFailure, WorkflowCancelled, Stopped } {
+    Step.try_run(name, LabFailure.raise) { try Lab.call(name) }?
+}
+
+/// The record of a step with branches.
+fn decided(h: std.sync.Shared<std.sync.Mutex<History>>, key: str) -> str {
+    std.sync.Shared.with_mutex(h) { mut history =>
+        for r in history.records {
+            if r.key == key { return r.response.clone() }
+        }
+        "none"
+    }
+}
+
+fn sorted_keys(h: std.sync.Shared<std.sync.Mutex<History>>) -> str {
+    let all: Vec<str> = keys(h).split(" ")
+    all.sort()
+    std.text.join([key.clone() for key in all if key != RESULT_KEY], " ")
+}
+
+@derive(Workflow)
+fn two_of(a: str, b: str) -> str needs { Step, Lab, Branches } fails { LabFailure, WorkflowCancelled, Stopped } {
+    let (x, y) = Step.all2("both", { => task(a)? }, { => task(b)? })?
+    "$x $y"
+}
+
+test "all2 makes both calls at the same time and returns both values" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, History.Store(h.share()), Step.Live, Branches.Live, Lab.Fake(2) } {
+        let params = two_of.params("a", "b")
+        assert text(two_of.deliver(next(h, 0, params))?) == "completed \"A B\""
+        assert Lab.most() == 2 && Lab.calls() == "a b"
+        assert decided(h, "both") == "{\"decision\":\"fulfilled\",\"type\":\"branches-decision\"}"
+        assert text(two_of.deliver(next(h, 0, params))?) == "completed \"A B\""
+        assert Lab.calls() == "a b"
+    }
+}
+
+test "the first failure stops the other branches and is raised again by a replay" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, History.Store(h.share()), Step.Live, Branches.Live, Lab.Fake(2) } {
+        let params = two_of.params("slow", "bad")
+        assert text(two_of.deliver(next(h, 0, params))?).starts_with("failed Broke: bad")
+        // The slow call was running, so it is recorded, and a replay stops there.
+        assert decided(h, "both") == "{\"decision\":\"rejected\",\"index\":1,\"held\":[\"slow\"],\"keys\":[\"slow\"],\"type\":\"branches-decision\"}"
+        assert sorted_keys(h) == "bad both slow"
+        assert text(two_of.deliver(next(h, 0, params))?).starts_with("failed Broke: bad")
+        assert Lab.calls() == "bad slow"
+    }
+}
+
+@derive(Workflow)
+fn many(count: u64, at_once: u64) -> u64 needs { Step, Lab, Branches } fails { LabFailure, WorkflowCancelled, Stopped } {
+    let names: Vec<str> = ["n$i" for i in 0..count]
+    Step.all_of("many", names, .{ at_once }) { name => task(name)? }?.len()
+}
+
+test "the step and the delivery limit how many calls run at the same time" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, History.Store(h.share()), Step.Live, Branches.Live, Lab.Fake(3) } {
+        assert text(many.deliver(next(h, 0, many.params(12, 3)))?) == "completed 12"
+        assert Lab.most() == 3
+    }
+    let other = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move other)
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, History.Store(other.share()), Step.Live, Branches.Limited(4), Lab.Fake(4) } {
+        assert text(many.deliver(next(other, 0, many.params(12, 100)))?) == "completed 12"
+        assert Lab.most() == 4
+    }
+}
+
+@derive(Workflow)
+fn retries(_p: ()) -> str needs { Step, Lab, Branches } fails { LabFailure, AllBranchesFailed, WorkflowCancelled, Stopped } {
+    let won = Step.race2("race", { => task("busy")? }, { => Step.delay("limit", 250)? })?
+    if won is .First(_) { "answered" } else { "too late" }
+}
+
+test "a branch waits for its retry while the others go on" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, History.Store(h.share()), Step.Live, Branches.Live, Lab.Fake(1) } {
+        assert text(retries.deliver(next(h, 0, "null"))?) == "until 100"
+        assert text(retries.deliver(next(h, 100, "null"))?) == "until 200"
+        // It is woken early, and the retry isn't due.
+        assert text(retries.deliver(next(h, 150, "null"))?) == "until 200"
+        assert text(retries.deliver(next(h, 200, "null"))?) == "until 250"
+        assert text(retries.deliver(next(h, 250, "null"))?) == "completed \"too late\""
+        assert Lab.calls() == "busy busy busy"
+        assert decided(h, "race") == "{\"decision\":\"won\",\"index\":1,\"held\":[\"busy\"],\"keys\":[\"busy\"],\"type\":\"branches-decision\"}"
+    }
+}
+
+/// A graph in a branch next to a race, with a failure that the workflow handles.
+@derive(Workflow)
+fn mixes(_p: ()) -> str needs { Step, Lab, Branches } fails { LabFailure, AllBranchesFailed, WorkflowCancelled, Stopped } {
+    let (built, first, checked) = Step.all3(
+        "mix",
+        { =>
+            Step.graph("graph", .{ at_once: 2 }) { g =>
+                let a = g.node("a") { => task("a")? }?
+                let b = g.node("b") { => task("slow-b")? }?
+                let c = g.after2("c", a, b) { x, y =>
+                    let made = task("c")?
+                    "$x$y$made"
+                }?
+                let d = g.after("d", a) { x => "$x${task("d")?}" }?
+                "${g.get(c)?} ${g.get(d)?}"
+            }?
+        },
+        { =>
+            let names: Vec<str> = ["bad-1", "slow-r", "q"]
+            Step.race_of("race", names) { name => task(name)? }?.index
+        },
+        { =>
+            try { Step.all2("pair", { => task("bad-2")? }, { => task("slow-p")? })?.0 } catch {
+                LabFailure.Broke { message } => "caught ${message}",
+                _ => ?,
+            }
+        },
+    )?
+    Step.delay("pause", 10)?
+    let done = task("end")?
+    "$built $first $checked $done"
+}
+
+fn deliver_to_the_end(
+    h: std.sync.Shared<std.sync.Mutex<History>>,
+) -> str needs { Heap, Clock, Step, Branches, std.tasks.Tasks, Lab } {
+    let now: u64 = 0
+    for _ in 0..60 {
+        let outcome = try { mixes.deliver(next(h, now, "null"))? } catch {
+            LeaseLost {} | Infrastructure { .. } => continue,
+        }
+        match outcome {
+            .Suspended(.Some(at)) => now = std.num.max(now, at),
+            _ => return text(outcome),
+        }
+    }
+    "it didn't end"
+}
+
+const MIXED: str = "completed \"ASLOW-BC AD 2 caught bad-2 END\""
+
+test "the same result comes out whichever call returns first" {
+    // A result that depends on the order is rare, and only shows when many threads are busy.
+    for round in 0..150 {
+        let h = std.sync.Shared.new_mutex<History>(History.new())
+        defer std.sync.Shared.release_mutex(move h)
+        provide { std.sys.Clock.Live, std.tasks.PoolTasks, History.Store(h.share()), Step.Live, Branches.Limited(1 + round % 9), Lab.Jitters(round) } {
+            let ended = deliver_to_the_end(h)
+            // Either of two branches can win the race.
+                assert ended.replace(" 1 caught", " 2 caught") == MIXED
+            // Another worker finds the same.
+            assert deliver_to_the_end(h) == ended
+        }
+    }
+}
+
+test "a worker can die at each record" {
+    for write in 0..40 {
+        for at_once in [1u64, 3, 64] {
+            let h = std.sync.Shared.new_mutex<History>(History.dies_at(write))
+            defer std.sync.Shared.release_mutex(move h)
+            provide { std.sys.Clock.Live, std.tasks.PoolTasks, History.Store(h.share()), Step.Live, Branches.Limited(at_once), Lab.Jitters(write) } {
+                let ended = deliver_to_the_end(h)
+                // Either of two branches can win the race.
+                assert ended.replace(" 1 caught", " 2 caught") == MIXED
+            }
+        }
+    }
+}
+
+test "none of no branches fail, and a race of none has no winner" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, History.Store(h.share()), Step.Live, Branches.Live, Lab.Fake(1) } {
+        assert text(of_none.deliver(next(h, 0, "null"))?) == "completed \"0 Race \\\"race\\\" has no branches\""
+        assert text(of_none.deliver(next(h, 0, "null"))?) == "completed \"0 Race \\\"race\\\" has no branches\""
+    }
+}
+
+@derive(Workflow)
+fn of_none(_p: ()) -> str needs { Step, Branches } fails { WorkflowCancelled, Stopped } {
+    let none: Vec<u64> = []
+    let all = Step.all_of("all", none) { n => n }?
+    let _ = Step.graph("graph") { _ => () }?
+    try {
+        let _ = Step.race_of("race", none) { n => n }?
+        "won"
+    } catch {
+        AllBranchesFailed { message, .. } => "${all.len()} $message",
+        _ => ?,
+    }
+}
+
+@derive(Workflow)
+fn declares_twice(_p: ()) needs { Step, Branches, Lab } fails { LabFailure, WorkflowCancelled, Stopped } {
+    Step.graph("graph") { g =>
+        let _ = g.node("a") { => task("a")? }?
+        let _ = g.node("a") { => task("b")? }?
+    }?
+}
+
+test "a graph can't declare a node twice" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, History.Store(h.share()), Step.Live, Branches.Live, Lab.Fake(1) } {
+        let ended = text(declares_twice.deliver(next(h, 0, "null"))?)
+        assert ended.contains("step.dag node IDs must be unique: \"a\" is declared twice")
+    }
+}
+
+@derive(Workflow)
+fn plans(size: u64) -> u64 needs { Step, Branches, Lab } fails { LabFailure, WorkflowCancelled, Stopped } {
+    // Each job needs the two before it.
+    let jobs: Vec<Job> = [Job { id: "j$i", after: ["j$d" for d in (if i < 2 { 0 } else { i - 2 })..i] } for i in 0..size]
+    let made: Vec<u64> = Step.graph_of("plan", jobs) { job, inputs =>
+        let _ = task(job.id)?
+        let sum: u64 = 1
+        for n in inputs { sum += n }
+        sum
+    }?
+    made[size - 1]
+}
+
+test "a graph can be made of data" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, History.Store(h.share()), Step.Live, Branches.Live, Lab.Fake(1) } {
+        // 1, 2, 4, 7, 12, 20
+        assert text(plans.deliver(next(h, 0, plans.params(6)))?) == "completed 20"
+        assert text(plans.deliver(next(h, 0, plans.params(6)))?) == "completed 20"
+        assert Lab.calls() == "j0 j1 j2 j3 j4 j5"
+    }
+}
+
+test "a worker that has to stop hands over between the calls of branches" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, History.Store(h.share()), Shutdown.Manual, Lab.Fake(1) } {
+        provide { Step.Live, Step.HandsOver, Branches.Live } {
+            Shutdown.Control.request()
+            // Each delivery makes one call.
+            for count in 1..=3 {
+                assert text(many.deliver(next(h, 7, many.params(3, 9)))?) == if count < 3 { "until 7" } else { "completed 3" }
+                assert Lab.calls().split(" ").len() == count
+            }
+        }
+    }
+}
+
+// A kind of step that waits for something outside, as stores, joins and effects do.
+
+/// Whether the message is there yet.
+shareable service Mailbox {
+    fn has_message() -> bool
+}
+
+layer Mailbox.At(slow_ms: i64): Mailbox needs { Clock, std.sys.Clock } {
+    /// The message arrives at 50.
+    fn has_message() -> bool {
+        let is_there = Clock.now() >= 50
+        std.sys.Clock.sleep(std.time.millis(slow_ms))
+        is_there
+    }
+}
+
+fn message(kind: str, key: str) -> str needs { Step, Mailbox } fails { WorkflowCancelled, Stopped } {
+    match Step.begin(kind, key)? {
+        .Recorded(_) => "message",
+        .Open(step) => {
+            if Mailbox.has_message() {
+                Step.settle(step, result_response("\"message\""))?
+                return "message"
+            }
+            if step.unfinished.is_none() { Step.hold(step, "{\"type\":\"$kind-wait\"}", .None)? }
+            Step.suspend(.None)?
+            ""
+        },
+    }
+}
+
+@derive(Workflow)
+fn waits_for(kind: str) -> str needs { Step, Mailbox, Branches } fails { AllBranchesFailed, WorkflowCancelled, Stopped } {
+    match Step.race2("race", { => Step.delay("deadline", 100)? }, { => message(kind, "message")? })? {
+        .First(_) => "too late",
+        .Second(text) => text,
+    }
+}
+
+/// Delivers at these times, and returns the last outcome.
+fn waits_at(kind: str, times: Vec<u64>, slow_ms: i64) -> str needs { std.sys.Clock, std.tasks.Tasks } {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { History.Store(h.share()), Step.Live, Branches.Live, Mailbox.At(slow_ms) } {
+        let last = ""
+        for at in times {
+            last = try { text(waits_for.deliver(next(h, at, waits_for.params(kind)))?) } catch { LeaseLost {} | Infrastructure { .. } => "failed" }
+        }
+        last
+    }
+}
+
+test "something that is there when the deadline passes still wins, but not an effect" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for slow_ms in [0i64, 20] {
+            assert waits_at("store", [0], slow_ms) == "until 100"
+            assert waits_at("store", [0, 60], slow_ms) == "completed \"message\""
+            assert waits_at("store", [0, 100], slow_ms) == "completed \"message\""
+            assert waits_at("effect", [0, 60], slow_ms) == "completed \"message\""
+            assert waits_at("effect", [0, 100], slow_ms) == "completed \"too late\""
+        }
+    }
+}
+
+@derive(Workflow)
+priv fn stop_in_graph(_p: ()) needs { Step, Branches, Shutdown.Control } fails { WorkflowCancelled, Stopped } {
+    Step.graph("pipeline") { g =>
+        let a = g.node("a") { => Step.run("load") { Shutdown.Control.request(); 1u64 }? }?
+        let _ = g.after("b", a) { x => Step.run("save") { x + 1 }? }?
+    }?
+}
+
+test "shutdown during a graph call hands over before the dependent node" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, History.Store(h.share()), Shutdown.Manual, Step.Live, Step.HandsOver, Branches.Live } {
+        assert text(stop_in_graph.deliver(next(h, 7, stop_in_graph.params(())))?) == "until 7"
+        assert sorted_keys(h) == "load"
+        let _ = stop_in_graph.deliver(next(h, 7, stop_in_graph.params(())))?
+        assert sorted_keys(h) == "load pipeline save"
+    }
+}
+
+@derive(Workflow)
+priv fn both_messages(_p: ()) needs { Step, Mailbox, Branches } fails { WorkflowCancelled, Stopped } {
+    let _ = Step.all2("messages", { => message("store", "first")? }, { => message("join", "second")? })?
+}
+
+test "a handover at the start of every delivery still reaches both waits" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, History.Store(h.share()), Shutdown.Manual, Step.Live, Step.HandsOver, Branches.Limited(1), Mailbox.At(0) } {
+        Shutdown.Control.request()
+        let params = both_messages.params(())
+        assert text(both_messages.deliver(next(h, 7, params))?) == "until 7"
+        assert sorted_keys(h) == "first#0"
+        assert text(both_messages.deliver(next(h, 7, params))?) == "suspended"
+        assert sorted_keys(h) == "first#0 second#0"
+        assert both_messages.deliver(next(h, 60, params))? is .Completed(_)
+    }
+}
+
+@derive(Workflow)
+priv fn replay_loser(_p: ()) -> str needs { Step, Lab, Branches } fails { LabFailure, AllBranchesFailed, WorkflowCancelled, Stopped } {
+    let seen = "unset"
+    let result = Step.race3(
+        "race",
+        { => Step.delay("soon", 10)? },
+        { =>
+            seen = task("read")?
+            Step.delay("later", 100)?
+            let _ = task("never")?
+        },
+        { => task("bad-branch")? },
+    )?
+    if result is .First(_) { seen } else { "wrong winner" }
+}
+
+test "a recorded race restores the losing branch up to its held step" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, History.Store(h.share()), Step.Live, Branches.Live, Lab.Fake(1) } {
+        let input = replay_loser.params(())
+        assert text(replay_loser.deliver(next(h, 0, input))?) == "until 10"
+        for now in [10u64, 110] {
+            assert text(replay_loser.deliver(next(h, now, input))?) == "completed \"READ\""
+            assert Lab.calls() == "bad-branch read"
+        }
+    }
+}
+
+@derive(Workflow)
+priv fn over_deadline(_p: ()) -> str needs { Step, Lab, Branches } fails { LabFailure, AllBranchesFailed, WorkflowCancelled, Stopped } {
+    match Step.race2("race", { => Step.delay("timer", 10)? }, { =>
+        let _ = task("begin")?
+        task("never")?
+    })? {
+        .First(_) => "timeout",
+        .Second(value) => value,
+    }
+}
+
+test "a redelivery after the timer records the ready call but holds its branch there" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, History.Store(h.share()), Shutdown.Manual, Step.Live, Step.HandsOver, Branches.Limited(1), Lab.Fake(1) } {
+        Shutdown.Control.request()
+        let input = over_deadline.params(())
+        assert text(over_deadline.deliver(next(h, 0, input))?) == "until 0"
+        assert Lab.calls() == ""
+        assert text(over_deadline.deliver(next(h, 100, input))?) == "completed \"timeout\""
+        assert decided(h, "race") == "{\"decision\":\"won\",\"index\":0,\"held\":[\"begin\"],\"keys\":[\"begin\"],\"type\":\"branches-decision\"}"
+        assert Lab.calls() == "begin"
+        assert text(over_deadline.deliver(next(h, 200, input))?) == "completed \"timeout\""
+        assert Lab.calls() == "begin"
+    }
+}

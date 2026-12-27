@@ -119,6 +119,7 @@ test("an accepted start is recorded and returned; replay makes no client call", 
   });
   expect(start).toHaveBeenCalledTimes(1);
   expect(start).toHaveBeenCalledWith({
+    lease: expect.objectContaining({ executionId: "order-42", token: 1 }),
     requestId: { executionId: "order-42", stepKey: "ship" },
     workflowId: "ship-order",
     params: { orderId: 42 },

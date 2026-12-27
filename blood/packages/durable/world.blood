@@ -1,0 +1,64 @@
+namespace durable
+
+// What the checker keeps of the parts of the runtime that aren't step records.
+
+/// The state outside the steps on a path of the checker.
+@derive(Eq, std.Json)
+pub struct World {
+    pub stores: Vec<KeptStore> = []
+    /// How many stores were ever made.
+    pub made: u64 = 0
+    /// The numbers of the events of `Outside` that have happened.
+    pub happened: Vec<u64> = []
+    pub effects: Vec<KeptEffect> = []
+    /// The effect whose `lookup` or `perform` is running.
+    pub calling: Option<str> = .None
+    pub children: Vec<KeptChild> = []
+    /// How the executions that steps have waited for ended.
+    pub ends: Vec<KeptEnd> = []
+    /// What the steps wait for, apart from time.
+    pub waits: Vec<KeptWait> = []
+}
+
+/// Something that wakes the execution when it changes, until the step is done.
+@derive(Eq, std.Json)
+pub enum WaitsFor {
+    /// The state that the step has seen.
+    Store { key: StoreKey, state: str, instance: str }
+    /// The end of another execution.
+    End(str)
+    /// The outcome of an effect that another step has begun too.
+    Outcome(str)
+}
+
+@derive(Eq, std.Json)
+pub struct KeptWait {
+    pub step_key: str
+    pub waits_for: WaitsFor
+}
+
+/// Notes what a step waits for. A layer of the checker calls it where the runtime stores a
+/// waiter.
+pub fn World.wait(mut w: World, step_key: str, move waits_for: WaitsFor) {
+    w.end_waits([step_key.clone()])
+    w.waits.push(KeptWait { step_key: step_key.clone(), waits_for })
+}
+
+fn World.end_waits(mut w: World, step_keys: Vec<str>) {
+    w.waits = w.waits.filter { each => !step_keys.contains(each.step_key) }
+}
+
+/// Whether something that a step waits for has happened since, in another branch.
+fn World.is_woken(w: World) -> bool {
+    w.waits.any { each =>
+        match each.waits_for {
+            .Store { key, state, instance } => !w.stores.any({ s => s.key == key && s.stored.state == state && s.stored.instance == instance }),
+            .End(id) => w.ends.any({ e => e.execution_id == id }),
+            .Outcome(id) => w.effects.any({ e => e.request.effect_id == id && e.outcome.is_some() }),
+        }
+    }
+}
+
+/// Whether a step waits for something that others do. An effect isn't like that, because an
+/// early wake only brings its next lookup forward.
+fn World.waits_outside(w: World) -> bool { w.waits.any { each => !(each.waits_for is .Outcome(_)) } }

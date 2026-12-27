@@ -268,6 +268,19 @@ export function registerReplayStabilityClientConformance({
         expect(await steps(runtime, "order-42")).toEqual(["reserve-stock"]);
       });
 
+      it("checks the delivery lease before returning a history for replay", async ({ runtime, peer }) => {
+        const executionId = await admit(runtime, "order-42");
+        const lease = await claimOne(runtime, executionId);
+        await writeStep(runtime, lease, "charge", { kind: "run" });
+        expect(await peer.heap.readHistory({ executionId, lease })).toMatchObject({ stepKeys: ["charge"] });
+
+        await runtime.executions.release({ lease });
+        await expect(peer.heap.readHistory({ executionId, lease })).rejects.toMatchObject({
+          name: "LeaseLostError",
+        });
+        expect(await steps(peer, executionId)).toEqual(["charge"]);
+      });
+
       it("lists nothing for a write a stale lease made", async ({ runtime }) => {
         await admit(runtime, "order-42");
         const holder = await claimOne(runtime, "order-42");

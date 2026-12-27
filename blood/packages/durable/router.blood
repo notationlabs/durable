@@ -1,0 +1,51 @@
+namespace durable
+
+// What the layers `<fn>.Route` have in common. Each one delivers its own workflow, and
+// passes other deliveries on to the layer below it.
+
+/// Fails each execution, because no `Route` above it has the workflow.
+pub layer Router.Empty: Router {
+    fn deliver(delivery: Delivery) -> RunOutcome { unknown_workflow(delivery) }
+}
+
+/// Also delivers the executions that were stored under an old ID. The workflow sees its new
+/// ID in `Step.event()`:
+///
+/// ```blood
+/// provide { .., welcome.Route, durable.Router.Renamed("onboarding", welcome.id()) } { .. }
+/// ```
+///
+/// It only helps with deliveries. Everything else compares the stored ID, so it treats
+/// the two IDs as different workflows. It is easier to rename the function and to keep the
+/// ID with `@durable.Workflow(id: "onboarding")`.
+pub layer Router.Renamed(old: str, new: str): Router needs { Router } {
+    fn deliver(delivery: Delivery) -> RunOutcome fails { LeaseLost, Infrastructure } {
+        if delivery.workflow_id != old {
+            return Router.deliver(delivery)?
+        }
+        let renamed = delivery.clone()
+        renamed.workflow_id = new.clone()
+        Router.deliver(renamed)?
+    }
+    fn workflow_ids() -> Vec<str> { and_workflow(Router.workflow_ids(), old) }
+}
+
+pub fn is_for(delivery: Delivery, workflow_id: str) -> bool {
+    delivery.workflow_id == workflow_id
+}
+
+pub fn and_workflow(ids: Vec<str>, id: str) -> Vec<str> {
+    let all = ids.clone()
+    all.push(id.clone())
+    all
+}
+
+/// Refuses workers that can't work, before they deliver anything.
+priv fn check_router() needs { Router } fails { Infrastructure } {
+    let seen: Set<str> = Set.new()
+    for id in Router.workflow_ids() {
+        if !seen.insert(id.clone()) {
+            fail Infrastructure { message: "Two workflows have the ID \"$id\". Give one of them another `id`" }
+        }
+    }
+}

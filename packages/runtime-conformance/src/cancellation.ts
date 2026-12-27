@@ -791,7 +791,7 @@ export function registerCancellationClientConformance({
         await admitSuspended(runtime, "order-42");
         await cancel(runtime, { executionId: "order-42", reason: "stuck", force: true });
 
-        // A start is not fenced, so a stale holder can still start a child.
+        // A direct client can start a child without a delivery lease.
         const child = await startChild(runtime, "order-42", "start:fulfil", { deliver: false });
         expect(await runtime.executions.get(child)).toMatchObject({
           status: "cancelled",

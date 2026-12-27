@@ -1,0 +1,68 @@
+namespace durable
+
+// These call the helpers of the derives with a schema that is made by hand, because code
+// that doesn't compile can't be a test.
+
+priv fn failure_info(path: str) -> std.meta.DefInfo {
+    let parts = path.split(".")
+    std.meta.DefInfo {
+        name: parts[parts.len() - 1].clone(),
+        has_origin: true,
+        shape: .Struct { linear: false, fields: [] },
+        path: path.clone(),
+        generic_path: "",
+        type_args: [],
+    }
+}
+
+/// A schema whose target is a function or a service that can raise `failures`.
+priv fn schema_of(failures: Vec<str>, is_service: bool) -> std.meta.Schema {
+    let fails: Vec<std.meta.Def> = []
+    let defs: Vec<std.meta.DefInfo> = []
+    for path in failures {
+        fails.push(std.meta.Def { id: defs.len() })
+        defs.push(failure_info(path))
+    }
+    let sig = std.meta.FnSig { name: "book", params: [], return_type: std.meta.Ty { id: 0 }, fails, needs: [] }
+    let shape: std.meta.DefShape = if is_service {
+        .Service { ops: [std.meta.OpSig { sig, suspends: false, attrs: [], doc: "" }], mounts: [], attrs: [], doc: "" }
+    } else {
+        .Fn { sig, doc: "" }
+    }
+    let target = std.meta.Def { id: defs.len() }
+    defs.push(std.meta.DefInfo { name: "book", has_origin: true, shape, path: "app.book", generic_path: "", type_args: [] })
+    // What the derives name before they look at the failures.
+    let uses: Vec<std.meta.Def> = []
+    for path in ["durable.Step", "durable.Begun", "durable.Explorer", "durable.Path"] {
+        uses.push(std.meta.Def { id: defs.len() })
+        defs.push(failure_info(path))
+    }
+    std.meta.Schema { target, trait_def: target, defs, types: [.Unit], implemented: [], uses }
+}
+
+priv fn refusal(plan: std.meta.DerivePlan) -> str {
+    if plan is .Refuse { reason, .. } { reason.clone() } else { "accepted" }
+}
+
+test "the failures of a workflow are sorted, without those that Durable raises" {
+    let failures: Vec<str> = ["shipping.Lost", "durable.Stopped", "app.Refused", "durable.WorkflowCancelled"]
+    let s = schema_of(failures, false)
+    let all: Vec<std.meta.Def> = [std.meta.Def { id: i } for i in 0..4]
+    let found = own_failures(s, all)
+    assert [std.meta.def_info(s, f).path.clone() for f in found] == ["app.Refused", "shipping.Lost"]
+}
+
+test "a service that a step calls can't end a delivery" {
+    assert refusal(derive_activity(schema_of(["durable.Stopped"], true))).starts_with("take `durable.Stopped` out of its `fails`")
+}
+
+test "a workflow can't use a service whose answer a replay would change" {
+    for (path, reason) in [("std.sys.Clock", "a replay would get a different answer"), ("durable.Heap", "its calls aren't recorded")] {
+        let s = schema_of([], false)
+        let need = std.meta.Def { id: s.defs.len() }
+        s.defs.push(failure_info(path))
+        let sig = std.meta.FnSig { name: "book", params: [], return_type: std.meta.Ty { id: 0 }, fails: [], needs: [need] }
+        s.defs[s.target.id] = std.meta.DefInfo { name: "book", has_origin: true, shape: .Fn { sig, doc: "" }, path: "app.book", generic_path: "", type_args: [] }
+        assert refusal(derive_workflow(s)).contains(reason)
+    }
+}

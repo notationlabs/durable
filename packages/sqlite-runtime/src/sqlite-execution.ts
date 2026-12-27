@@ -141,7 +141,7 @@ export class SqliteExecutionClient implements ExecutionClient {
     // new start commits all-or-nothing.
     return runTransaction(this.db, () => {
       const caller = this.executionsDao.getState(start.callerExecutionId);
-      assertStartCaller(caller, start.callerExecutionId);
+      assertStartCaller(caller, start.callerExecutionId, request.lease);
       const recorded = this.startRequestsDao.get(
         start.callerExecutionId,
         start.stepKey

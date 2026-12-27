@@ -1,0 +1,309 @@
+namespace durable
+
+// Cancellations inside branches. The cases follow the tests of TypeScript in
+// test/concurrent-steps.test.ts.
+
+@derive(Copy, Eq, Failure, Sample)
+struct Declined {}
+
+@derive(Activity)
+shareable service Deed {
+    @durable.Activity(idempotent)
+    fn act(name: str)
+}
+
+fn act(name: str) needs { Step, Deed } fails { WorkflowCancelled, Stopped } {
+    Step.run_unit(name) { Deed.act(name) }?
+}
+
+/// How many deeds have a name that begins like this.
+fn done(path: Path, prefix: str) -> u64 {
+    let n: u64 = 0
+    for e in path.effects {
+        if e.call.starts_with("Deed.act \"$prefix") { n += 1 }
+    }
+    n
+}
+
+/// Does something, and takes it back when it is cancelled. The cleanup waits, so it needs
+/// another delivery.
+fn guarded(name: str, ms: u64) needs { Step, Deed } fails { WorkflowCancelled, Stopped } {
+    act("do $name")?
+    Step.delay("keep $name", ms) catch {
+        WorkflowCancelled { reason, source } => {
+            Step.delay("breathe $name", 5)?
+            act("undo $name")?
+            fail WorkflowCancelled { reason, source }
+        },
+        _ => ?,
+    }
+}
+
+/// How many of the names were done and not undone.
+fn left_over(path: Path, names: Vec<str>) -> u64 {
+    let left: u64 = 0
+    for name in names {
+        left += done(path, "do $name") - done(path, "undo $name")
+    }
+    left
+}
+
+fn reaches<R>(
+    options: CheckOptions,
+    run: () -> End<R>,
+    is_it: (Path, End<R>) -> bool,
+) -> bool needs { Trials, Step } {
+    explore(options, run, { path, end => if is_it(path, end) { .Some("found") } else { .None } }) is .Broken { .. }
+}
+
+/// Whether the workflow knows that the step is done. A worker can die after a call that
+/// it didn't record.
+fn is_known(path: Path, key: str) -> bool {
+    path.records.any { r => r.key == key && r.done && !r.response.contains("step-cancelled") }
+}
+
+@derive(Workflow)
+fn both(_p: ()) needs { Step, Branches, Deed } fails { WorkflowCancelled, Stopped } {
+    let _ = Step.all2("both", { => guarded("a", 10)? }, { => guarded("b", 20)? })?
+    act("after")?
+}
+
+test "every branch cleans up after a cancellation, also when a worker dies" {
+    provide { Checker, Branches.Live, Deed.Checked } {
+        check(.{}, { => both.run(()) }, { path, end =>
+            if end is .Cancelled && is_known(path, "do a") && is_known(path, "do b") && path.now < 10 && left_over(path, ["a", "b"]) > 0 {
+                .Some("a branch didn't clean up")
+            } else if done(path, "undo a") > 1 || done(path, "undo b") > 1 {
+                .Some("cleaned up twice")
+            } else if end is .Done(_) && left_over(path, ["a", "b"]) != 2 {
+                .Some("undid what it kept")
+            } else {
+                .None
+            }
+        })
+        assert reaches(.{}, { => both.run(()) }, { path, end => end is .Cancelled && done(path, "undo") == 2 })
+    }
+}
+
+/// The first branch catches the cancellation, and the second one fails after it.
+@derive(Workflow)
+fn swallows_it(fails_later: bool) -> str needs { Step, Branches, Deed } fails { Declined, WorkflowCancelled, Stopped } {
+    let caught = false
+    let _ = Step.all2(
+        "both",
+        { =>
+            Step.delay("first", 10) catch {
+                WorkflowCancelled { .. } => { caught = true },
+                _ => ?,
+            }
+        },
+        { =>
+            Step.delay("second", 10) catch {
+                WorkflowCancelled { .. } => {
+                    act("undo")?
+                    if fails_later { fail Declined {} }
+                },
+                _ => ?,
+            }
+        },
+    )?
+    if caught { "went on" } else { "in time" }
+}
+
+test "a step with branches raises the cancellation, whatever its branches make of it" {
+    provide { Checker, Branches.Live, Deed.Checked } {
+        for fails_later in [false, true] {
+            check(.{}, { => swallows_it.run(fails_later) }, { _path, end =>
+                if end is .Failed(_) || end is .Done("went on") { .Some("the cancellation was lost") } else { .None }
+            })
+            assert reaches(.{}, { => swallows_it.run(fails_later) }, { path, end => end is .Cancelled && done(path, "undo") == 1 })
+        }
+    }
+}
+
+@derive(Workflow)
+fn first_of_two(_p: ()) -> str needs { Step, Branches, Deed } fails { AllBranchesFailed, WorkflowCancelled, Stopped } {
+    let won = Step.race2("race", { => guarded("a", 10)? }, { => guarded("b", 20)? })?
+    guarded("c", 10)?
+    if won is .First(_) { "a" } else { "b" }
+}
+
+test "a cancellation goes to the branches of a race until it is decided, and then to the next step" {
+    provide { Checker, Branches.Live, Deed.Checked } {
+        check(.{ crashes: 0 }, { => first_of_two.run(()) }, { path, end =>
+            if end is .Failed(_) {
+                .Some("a cancelled race isn't a race that failed")
+            } else if done(path, "undo b") > 0 && done(path, "do c") > 0 {
+                .Some("an abandoned branch received the cancellation")
+            } else if done(path, "undo c") > 0 && done(path, "do c") == 0 {
+                .Some("undid what wasn't done")
+            } else {
+                .None
+            }
+        })
+        assert reaches(.{ crashes: 0 }, { => first_of_two.run(()) }, { path, end => end is .Cancelled && done(path, "undo") == 2 })
+        assert reaches(.{ crashes: 0 }, { => first_of_two.run(()) }, { path, end => end is .Cancelled && done(path, "undo c") == 1 && done(path, "undo a") == 0 })
+    }
+}
+
+/// `b` depends on `a`, which returns normally after a cancellation. `c` depends on
+/// nothing.
+@derive(Workflow)
+fn graph_of_three(fails_first: bool) needs { Step, Branches, Deed } fails { Declined, WorkflowCancelled, Stopped } {
+    Step.graph("graph") { g =>
+        let a = g.node("a") { =>
+            Step.delay("wait a", 10) catch {
+                WorkflowCancelled { .. } => {
+                    act("undo a")?
+                    if fails_first { fail Declined {} }
+                },
+                _ => ?,
+            }
+        }?
+        let _ = g.after("b", a) { _ => guarded("b", 10)? }?
+        let _ = g.node("c") { => guarded("c", 30)? }?
+    }?
+}
+
+test "a cancelled graph starts no more nodes, and those that run clean up" {
+    provide { Checker, Branches.Live, Deed.Checked } {
+        for fails_first in [false, true] {
+            check(.{ crashes: 0 }, { => graph_of_three.run(fails_first) }, { path, end =>
+                if end is .Failed(_) {
+                    .Some("the cancellation was lost")
+                } else if done(path, "undo a") > 0 && done(path, "do b") > 0 {
+                    .Some("a node started in a cancelled graph")
+                } else if end is .Cancelled && path.now < 20 && left_over(path, ["b", "c"]) > 0 {
+                    .Some("a node didn't clean up")
+                } else {
+                    .None
+                }
+            })
+            assert reaches(.{ crashes: 0 }, { => graph_of_three.run(fails_first) }, { path, end =>
+                end is .Cancelled && done(path, "undo a") == 1 && done(path, "undo c") == 1
+            })
+            assert reaches(.{ crashes: 0 }, { => graph_of_three.run(fails_first) }, { path, end =>
+                end is .Cancelled && done(path, "undo b") == 1 && done(path, "undo c") == 1
+            })
+        }
+    }
+}
+
+@derive(Workflow)
+fn nested_cleanup(_p: ()) needs { Step, Branches, Deed } fails { AllBranchesFailed, WorkflowCancelled, Stopped } {
+    let _ = Step.all2(
+        "both",
+        { =>
+            try { let _ = Step.race2("pair", { => guarded("a", 10)? }, { => guarded("b", 20)? })? } catch {
+                WorkflowCancelled { reason, source } => {
+                    act("undo pair")?
+                    fail WorkflowCancelled { reason, source }
+                },
+                _ => ?,
+            }
+        },
+        { => guarded("c", 30)? },
+    )?
+}
+
+test "a cancellation reaches the branches of a step in a branch" {
+    provide { Checker, Branches.Live, Deed.Checked } {
+        check(.{ crashes: 0 }, { => nested_cleanup.run(()) }, { path, end =>
+            if end is .Failed(_) {
+                .Some("the cancellation was lost")
+            } else if end is .Cancelled && path.now < 30 && left_over(path, ["c"]) > 0 {
+                .Some("the other branch didn't clean up")
+            } else if done(path, "undo pair") > 1 {
+                .Some("cleaned up twice")
+            } else {
+                .None
+            }
+        })
+        assert reaches(.{ crashes: 0 }, { => nested_cleanup.run(()) }, { path, end => end is .Cancelled && done(path, "undo") == 4 })
+    }
+}
+
+/// Reads the reason in the cleanup of a branch, and after the step.
+@derive(Workflow)
+fn asks_why(_p: ()) -> str needs { Step, Branches } fails { Declined, WorkflowCancelled, Stopped } {
+    let inside = "nothing"
+    try {
+        let _ = Step.all2(
+            "both",
+            { =>
+                Step.delay("short", 10) catch {
+                    WorkflowCancelled { reason, source } => {
+                        inside = if Step.cancellation().is_some() { "known" } else { "unknown" }
+                        fail WorkflowCancelled { reason, source }
+                    },
+                    _ => ?,
+                }
+            },
+            { => Step.delay("long", 20)? },
+        )?
+        if Step.cancellation().is_some() { "early" } else { "never" }
+    } catch {
+        WorkflowCancelled { reason, source } => {
+            // The code after a cancellation can use what the branches set.
+            if Step.cancellation().is_none() || inside == "unknown" { fail Declined {} }
+            fail WorkflowCancelled { reason, source }
+        },
+        _ => ?,
+    }
+}
+
+test "the reason is known in the branch and after it, on every replay" {
+    provide { Checker, Branches.Live } {
+        check(.{}, { => asks_why.run(()) }, { _path, end =>
+            match end {
+                .Failed(why) => .Some("$why"),
+                .Done(text) if text == "early" => .Some("the cancellation was there before the step"),
+                _ => .None,
+            }
+        })
+    }
+}
+
+/// The cleanup of a branch and the cleanup after the step both have branches.
+@derive(Workflow)
+fn cleans_up_in_parallel(_p: ()) needs { Step, Branches, Deed } fails { AllBranchesFailed, WorkflowCancelled, Stopped } {
+    try {
+        let _ = Step.all2(
+            "both",
+            { =>
+                Step.delay("short", 10) catch {
+                    WorkflowCancelled { reason, source } => {
+                        let _ = Step.all2("inside", { => guarded("x", 5)? }, { => act("undo inside")? })?
+                        fail WorkflowCancelled { reason, source }
+                    },
+                    _ => ?,
+                }
+            },
+            { => Step.delay("long", 20)? },
+        )?
+    } catch {
+        WorkflowCancelled { reason, source } => {
+            let won = Step.race2("outside", { => Step.delay("soon", 1)? }, { => Step.delay("later", 50)? })?
+            if won is .First(_) { act("undo outside")? }
+            fail WorkflowCancelled { reason, source }
+        },
+        _ => ?,
+    }
+}
+
+test "a cleanup can have branches, which aren't cancelled again" {
+    provide { Checker, Branches.Live, Deed.Checked } {
+        check(.{}, { => cleans_up_in_parallel.run(()) }, { path, end =>
+            if done(path, "undo x") > 0 {
+                .Some("the cleanup was cancelled")
+            } else if end is .Cancelled && !path.records.any({ r => r.key == "later" && r.response.contains("passed") }) && done(path, "undo outside") != 1 && path.records.any({ r => r.key == "outside" }) {
+                .Some("the cleanup didn't finish")
+            } else if end is .Failed(_) {
+                .Some("the race of the cleanup was lost")
+            } else {
+                .None
+            }
+        })
+        assert reaches(.{}, { => cleans_up_in_parallel.run(()) }, { path, end => end is .Cancelled && done(path, "undo") == 2 && done(path, "do x") == 1 })
+    }
+}

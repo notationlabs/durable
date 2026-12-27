@@ -1,0 +1,244 @@
+namespace cloud
+
+test "a function is never created before its queue, and the CDN is ready at the end" {
+    provide { durable.Checker, durable.Branches.Live, Cloud.Checked } {
+        durable.check(.{ crashes: 0 }, { => deploy.run("shop") }, { path, end =>
+            if Cloud.create_function_count(path) > Cloud.create_queue_count(path) {
+                .Some("created the function too early")
+            } else if end is .Done(_) && Cloud.is_cdn_ready_count(path) == 0 {
+                .Some("ended before the CDN was ready")
+            } else {
+                .None
+            }
+        })
+    }
+}
+
+test "the function doesn't wait for the CDN" {
+    let text = provide { durable.Checker, durable.Branches.Live, Cloud.Checked } {
+        durable.explore(.{ crashes: 0 }, { => deploy.run("shop") }, { path, _end =>
+            if Cloud.create_function_count(path) == 1 && Cloud.create_cdn_count(path) == 0 { .Some("early") } else { .None }
+        })
+    }.text()
+    assert text == "early\n  Cloud.create_queue \"shop\" -> \"example\"\n  Cloud.create_function \"shop\" \"example\" -> \"example\""
+}
+
+priv struct World {
+    priv calls: Vec<str> = []
+    /// How many checks find that the CDN isn't ready.
+    priv building: u64 = 0
+}
+
+priv fn note(world: std.sync.Shared<std.sync.Mutex<World>>, call: str) {
+    std.sync.Shared.with_mutex(world) { mut w => w.calls.push(call.clone()) }
+}
+
+priv layer Cloud.Fake(move world: std.sync.Shared<std.sync.Mutex<World>>): Cloud {
+    fn create_queue(app: str) -> str {
+        note(world, "queue")
+        "queue of $app"
+    }
+    fn create_cdn(app: str) -> str {
+        note(world, "cdn")
+        "cdn of $app"
+    }
+    fn is_cdn_ready(_cdn: str) -> bool {
+        let is_ready = std.sync.Shared.with_mutex(world) { mut w =>
+            let waits = w.building > 0
+            if waits { w.building -= 1 }
+            !waits
+        }
+        if is_ready { note(world, "ready") }
+        is_ready
+    }
+    fn create_function(_app: str, queue: str) -> str {
+        note(world, "function")
+        "function on $queue"
+    }
+    fn create(resource: str) -> str {
+        note(world, resource)
+        resource.clone()
+    }
+}
+
+priv layer App: durable.Router needs { Cloud, durable.Step, durable.Branches, std.tasks.Tasks } {
+    fn deliver(delivery: durable.Delivery) -> durable.RunOutcome fails { durable.LeaseLost, durable.Infrastructure } {
+        match delivery.workflow_id {
+            "deploy" => deploy.deliver(delivery)?,
+            "one" => one_by_one.deliver(delivery)?,
+            "nested" => nested.deliver(delivery)?,
+            _ => deploy_all.deliver(delivery)?,
+        }
+    }
+}
+
+priv fn play(workflow: str, params: str, building: u64) -> (durable.Played, Vec<str>) needs { std.tasks.Tasks } {
+    let world = std.sync.Shared.new_mutex<World>(World { building })
+    let store = std.sync.Shared.new_mutex<durable.History>(durable.History.new())
+    let played = provide {
+        durable.History.Store(store.share()),
+        durable.Step.Live,
+        durable.Branches.Live,
+        Cloud.Fake(world.share()),
+        App,
+    } {
+        durable.History.play(store, workflow, params)
+    }
+    let calls = std.sync.Shared.with_mutex(world) { mut w => w.calls.clone() }
+    std.sync.Shared.release_mutex(move world)
+    std.sync.Shared.release_mutex(move store)
+    (move played, move calls)
+}
+
+test "a graph polls in one node while the others go on" {
+    provide { std.tasks.PoolTasks } {
+        let (played, calls) = play("deploy", deploy.params("shop"), 2)
+        assert deploy.result(played.outcome)? == Deployed { cdn: "cdn of shop", function: "function on queue of shop" }
+        assert played.ended_at == 2 * 60_000
+        assert calls.len() == 4 && calls[3] == "ready"
+    }
+}
+
+priv fn index_of(calls: Vec<str>, call: str) -> u64 {
+    for i in 0..calls.len() {
+        if calls[i] == call {
+            return i
+        }
+    }
+    calls.len()
+}
+
+test "a graph from a list creates each resource after its dependencies" {
+    provide { std.tasks.PoolTasks } {
+        let resources: Vec<Resource> = [
+            Resource { id: "network", depends_on: [] },
+            Resource { id: "database", depends_on: ["network"] },
+            Resource { id: "bucket", depends_on: [] },
+            Resource { id: "server", depends_on: ["database", "bucket"] },
+        ]
+        let (played, calls) = play("all", deploy_all.params(resources), 0)
+        deploy_all.result(played.outcome)?
+        assert calls.len() == 4 && calls[3] == "server"
+        assert index_of(calls, "network") < index_of(calls, "database")
+    }
+}
+
+/// Creates one resource at a time, although none depends on another.
+@derive(durable.Workflow)
+priv fn one_by_one(
+    names: Vec<str>,
+) needs { Cloud, durable.Step, durable.Branches } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.graph("deploy", .{ at_once: 1 }) { g =>
+        for name in names {
+            let _ = g.node(name) { => create(name)? }?
+        }
+    }?
+}
+
+test "a call that returns while the workflow is replayed doesn't disturb the others" {
+    provide { std.tasks.PoolTasks } {
+        let resources: Vec<Resource> = [
+            Resource { id: "network", depends_on: [] },
+            Resource { id: "database", depends_on: ["network"] },
+            Resource { id: "bucket", depends_on: [] },
+            Resource { id: "server", depends_on: ["database", "bucket"] },
+        ]
+        // The calls return at another moment each time.
+        for _ in 0..100 {
+            let (played, calls) = play("all", deploy_all.params(resources), 0)
+            deploy_all.result(played.outcome)?
+            assert calls.len() == 4 && played.deliveries == 1
+        }
+    }
+}
+
+test "a graph with a limit makes every call" {
+    provide { std.tasks.PoolTasks } {
+        for _ in 0..50 {
+            let (played, calls) = play("one", one_by_one.params(["a", "b", "c", "d"]), 0)
+            one_by_one.result(played.outcome)?
+            assert calls.len() == 4
+        }
+    }
+}
+
+priv fn create(name: str) -> str needs { Cloud, durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.run("create:$name") { Cloud.create(name) }?
+}
+
+/// Has a graph and an `all_of` in the nodes of a graph.
+@derive(durable.Workflow)
+priv fn nested(
+    app: str,
+) -> str needs { Cloud, durable.Step, durable.Branches } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.graph("outer") { g =>
+        let a = g.node("a") { => create("$app a")? }?
+        let _ = g.node("unused") { => create("unused")? }?
+        let b = g.after("b", a) { a =>
+            durable.Step.graph("inner") { h =>
+                let x = h.node("x") { => create("$a x")? }?
+                let _ = h.node("unused") { => create("unused too")? }?
+                let y = h.after("y", x) { x => create("$x y")? }?
+                h.get(y)?
+            }?
+        }?
+        let c = g.after2("c", a, b) { a, b =>
+            let names: Vec<str> = [a.clone(), b.clone()]
+            let made = durable.Step.all_of("all", names) { name => create("$name c")? }?
+            std.text.join(made, "+")
+        }?
+        g.get(c)?
+    }?
+}
+
+test "a call in a nested graph gets the values that it depends on" {
+    provide { std.tasks.PoolTasks } {
+        for _ in 0..50 {
+            let (played, calls) = play("nested", nested.params("s"), 0)
+            assert nested.result(played.outcome)? == "s a c+s a x y c"
+            assert calls.len() == 7
+        }
+    }
+}
+
+/// Three calls find that the worker has to stop, starting with call number `from`.
+priv layer Restarts(from: u64): durable.Shutdown {
+    let asked: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+
+    fn is_requested() -> bool {
+        let n = asked.fetch_add(1, std.sync.Ordering.SeqCst)
+        n >= from && n - from < 3
+    }
+    fn give_up() {}
+}
+
+/// Plays `nested` while something goes wrong. The execution has to end all the same.
+priv fn play_disturbed(history: durable.History, stops_from: u64) -> str needs { std.tasks.Tasks } fails { durable.WorkflowCancelled, durable.NoResult } {
+    let world = std.sync.Shared.new_mutex<World>(World {})
+    let store = std.sync.Shared.new_mutex<durable.History>(history.clone())
+    let played = provide {
+        durable.History.Store(store.share()),
+        durable.Step.Live,
+        Restarts(stops_from),
+        durable.Step.HandsOver,
+        durable.Branches.Live,
+        Cloud.Fake(world.share()),
+        App,
+    } {
+        durable.History.play(store, "nested", nested.params("s"))
+    }
+    std.sync.Shared.release_mutex(move world)
+    std.sync.Shared.release_mutex(move store)
+    nested.result(played.outcome)?
+}
+
+test "a failed write or a shutdown doesn't disturb a nested graph" {
+    provide { std.tasks.PoolTasks } {
+        for _ in 0..10 {
+            for at in 0..12 {
+                assert play_disturbed(durable.History.dies_at(at), std.u64.MAX)? == "s a c+s a x y c"
+                assert play_disturbed(durable.History.new(), at)? == "s a c+s a x y c"
+            }
+        }
+    }
+}

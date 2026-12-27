@@ -1,0 +1,1139 @@
+namespace durable
+
+// The part of a delivery that every kind of step shares: what is recorded for a key, and
+// why the delivery ended. It follows `workflowGenerator` in
+// packages/sdk/src/exports/workflow.ts, and the messages are the same.
+//
+// A kind of step is a function that calls `Step.begin` and then `Step.settle` or
+// `Step.hold`. steps.blood has the examples.
+
+/// The delivery ends here, and the execution goes on in a later one. Each function that
+/// uses a step lists it in `fails`. Only Durable raises it, and a workflow doesn't catch it.
+@derive(Copy, Eq)
+pub struct Stopped {}
+
+/// The execution was cancelled. The first step without a result raises it, so that the
+/// workflow can clean up. A workflow that lets it through ends as cancelled.
+@derive(Eq)
+pub struct WorkflowCancelled {
+    pub reason: Option<str>
+    /// The execution where the cancellation began, if that was another one.
+    pub source: Option<str>
+}
+
+/// Replay doesn't fit the recorded steps.
+pub const NONDETERMINISTIC_REPLAY: str = "NONDETERMINISTIC_REPLAY"
+
+/// A recorded result doesn't fit the type that the code has for it.
+pub const STEP_SCHEMA_CHANGED: str = "STEP_SCHEMA_CHANGED"
+
+/// Why a delivery ended.
+@derive(std.Json)
+pub enum Ending {
+    /// The workflow returned, or raised a failure of its own.
+    Ran
+    Waiting(Option<u64>)
+    /// The workflow used the steps in a wrong way, so the execution fails.
+    Broken(Thrown)
+    Diverged(Divergence)
+    /// Another worker has the execution.
+    Lost
+    /// The delivery has no outcome, and is repeated.
+    Aborted(str)
+}
+
+/// A step that has no result yet.
+pub struct OpenStep {
+    pub key: str
+    pub kind: str
+    /// The number of the attempt that comes now, counted from 0.
+    pub attempt: u64
+    /// The latest record of the step, if there is one. A wait finds its deadline there.
+    pub unfinished: Option<Response>
+    /// Whether the step runs on a thread, next to other branches.
+    pub is_call: bool = false
+}
+
+pub enum Begun {
+    Recorded(Response)
+    Open(OpenStep)
+}
+
+/// The record of a step, for a write that also changes other tables.
+pub struct StepWrite {
+    pub lease: Lease
+    pub record: StepRecord
+    pub workflow_version: u64
+}
+
+/// What a workflow can know about its execution.
+@derive(Eq)
+pub struct Event {
+    pub workflow_id: str
+    pub execution_id: str
+    /// What the trigger attached, as a list of `[name, value]` pairs. Use `value`.
+    pub context: str
+    /// The version that the execution began with.
+    pub workflow_version: u64
+}
+
+/// The value called `name` in the context, or `.None` if there isn't one of that type.
+pub fn Event.value<T: std.Json>(e: Event, name: str) -> Option<T> { context_value<T>(e.context, name) }
+
+/// The steps of a workflow. The functions `Step.run`, `Step.delay` and so on use its
+/// operations, which are for a new kind of step and for the code that the derives write.
+pub shareable service Step {
+    /// Starts a delivery. `version` is the one that the code declares.
+    fn start(delivery: Delivery, version: u64) fails { LeaseLost, Infrastructure }
+    /// Which execution this is.
+    fn event() -> Event
+    /// Requests the step `key`. It raises `WorkflowCancelled` if the execution received
+    /// its cancellation here, or receives it now.
+    fn begin(kind: str, key: str) -> Begun fails { WorkflowCancelled, Stopped }
+    /// The time of the runtime. A replay gets another time, so only a kind of step uses it,
+    /// for what it records.
+    fn now() -> u64
+    /// Records that the step is done.
+    fn settle(step: OpenStep, response: str) fails { Stopped }
+    /// Records an attempt that isn't done, and ends the delivery until `wake_at` or until
+    /// something else wakes the execution.
+    fn hold(step: OpenStep, response: str, wake_at: Option<u64>) fails { Stopped }
+    /// The lease for a write that can happen before a step has a record,
+    /// such as inserting the initial state of a missing store.
+    fn lease_for_write() -> Lease fails { Stopped }
+    /// The record of an attempt, for a kind of step that stores it in one transaction with
+    /// changes of its own. Tell the engine with `wrote` how that went.
+    fn prepare(step: OpenStep, done: bool, response: str) -> StepWrite fails { Stopped }
+    /// The record is stored, or `problem` ends the delivery.
+    fn wrote(problem: Option<Ending>) fails { Stopped }
+    /// Ends the delivery without a record.
+    fn suspend(wake_at: Option<u64>) fails { Stopped }
+    /// Parks the execution, because the code doesn't fit its records.
+    fn diverge(code: str, key: Option<str>, message: str) fails { Stopped }
+    /// Fails the execution with an error that the workflow doesn't declare.
+    fn break_off(error: Thrown) fails { Stopped }
+    /// Whether the execution reached this point after the patch `id` was deployed. The
+    /// first delivery that gets here without steps left to replay records it. Use it to
+    /// change a workflow that has running executions.
+    fn patched(id: str) -> bool fails { Stopped }
+    /// The cancellation, once the workflow has received it.
+    fn cancellation() -> Option<Cancellation>
+    /// The cancellation, also if the workflow hasn't received it yet.
+    fn requested_cancellation() -> Option<Cancellation>
+    /// The step whose block is running.
+    fn open_key() -> Option<str>
+    /// Whether steps of an earlier delivery are recorded.
+    fn has_records() -> bool
+    /// Ends the delivery. `raised` is the failure of the workflow.
+    fn finish(raised: Option<Thrown>) -> Ending
+    /// Records what the workflow returned, after `finish`. A value that a record can't have is
+    /// recorded as an error.
+    fn store_result(value: str) -> Ending
+
+    // For the functions in branches.blood. Each `open_branches` is followed by
+    // `close_branches`, also if a branch raises.
+
+    /// Begins a step with branches, and says which of them to run now.
+    fn open_branches(request: Request) -> Entry fails { Stopped }
+    /// Whether the run enters the branch. If it does, `leave_branch` has to follow.
+    fn enter_branch(branch: u64) -> bool
+    /// Declares the next node of a graph and what it depends on, and answers like
+    /// `enter_branch`.
+    fn add_node(node: u64, after: Vec<u64>) -> bool
+    fn leave_branch(has_raised: bool)
+    /// The graph needs a value that isn't there yet.
+    fn await_node()
+    /// Ends the step if its branches have done enough. Otherwise it raises `Stopped`, and the
+    /// workflow runs again when there is something new.
+    fn close_branches(has_raised: bool) fails { Stopped }
+
+    // For drive.blood and the checker.
+
+    /// Begins a run of the workflow. With the number of a call, the run makes that call and
+    /// stops.
+    fn begin_run(call: Option<u64>)
+    /// Whether the workflow has to run again, with `begin_run(.None)`, before the run makes
+    /// its call. Only a program that didn't make the runs before the call needs it.
+    fn is_rehearsing() -> bool
+    /// Ends a run that makes a call.
+    fn end_call()
+    /// What the delivery does next, after a run without a call. At most `at_once` calls run
+    /// at the same time.
+    fn next_move(at_once: u64) -> Move
+    /// Ends the delivery at `call` and the other calls that haven't begun. The execution is
+    /// due again at `wake_at`.
+    fn postpone(call: Call, wake_at: u64)
+    /// Why the delivery ended early, if it did. `finish` can only answer when no call is
+    /// being made.
+    fn problem() -> Option<Ending>
+    /// Whether the run raised the failure of a branch before the step with the branches was
+    /// over. What the run returned then means nothing.
+    fn is_early() -> bool
+    fn progress() -> Progress
+    /// Continues a delivery that had got to `progress`.
+    fn resume(progress: Progress)
+    /// What the call of `errand` did, after `end_call`.
+    fn landing(errand: Errand) -> Landing
+    /// Takes in what a call did in another copy of the program.
+    fn landed(landing: Landing)
+    /// Whether a branch call may continue down a dependent graph chain without asking
+    /// `next_move`. `Step.HandsOver` returns `false` when a shutdown is requested.
+    fn can_chain() -> bool { true }
+    /// Enables or disables chain continuation for this delivery.
+    fn allow_chaining(_allow: bool) {}
+}
+
+/// The state of a delivery.
+//
+// `run` is one run of the workflow. A workflow without branches has only one, and
+// branch.blood says why the others have more. The other fields belong to the delivery.
+struct Replay {
+    priv delivery: Delivery
+    priv version: u64 = 1
+    priv records: Map<str, StepRecord> = Map.new()
+    /// Cached parsed responses for `records`, keyed by step key.
+    priv parsed: Map<str, Response> = Map.new()
+    priv has_records: bool = false
+    /// Whether `make_call` threads may continue down single-parent graph chains.
+    priv allow_chain: bool = false
+    /// The steps recorded before this delivery that it hasn't requested.
+    priv unconsumed: Set<str> = Set.new()
+    /// Where each key was requested.
+    priv places: Map<str, str> = Map.new()
+    priv patches: Map<str, bool> = Map.new()
+    /// Whether the workflow still has to receive a cancellation.
+    priv is_requested: bool = false
+    priv has_received: bool = false
+    /// Ends the delivery, also for the other branches.
+    priv ended: Option<Ending> = .None
+
+    /// The numbers of the records that this delivery has written.
+    priv written: Map<str, u64> = Map.new()
+    priv count: u64 = 0
+    /// How many calls the delivery has made.
+    priv calls: u64 = 0
+    /// The steps that have waited in this delivery. They wait until the next one, so that it
+    /// doesn't matter how long the other branches take.
+    priv suspended: Map<str, Option<u64>> = Map.new()
+    /// The calls that are being made, and those that can be made next.
+    priv flying: Vec<Call> = []
+    priv wanted: Vec<Call> = []
+    priv parked: Vec<Parked> = []
+    priv groups: Vec<Group> = []
+    priv group_at: Map<str, u64> = Map.new()
+    /// The decisions that an earlier part of the delivery has made but not recorded.
+    priv chosen: Map<str, Verdict> = Map.new()
+    /// The nodes of graphs that an earlier part of the delivery has declared.
+    priv graphs: Map<str, Vec<Vec<u64>>> = Map.new()
+    /// Whether another run gets further than the last one.
+    priv has_news: bool = false
+    /// Whether the last run found nothing new to record.
+    priv is_settled: bool = false
+    /// The call that comes after the rehearsal. Until then, runs only replay.
+    priv rehearses: Option<u64> = .None
+
+    priv run: Run = Run {}
+    /// The task that `run` belongs to, and the runs of the other tasks.
+    priv job: u64 = 0
+    priv others: Map<u64, Run> = Map.new()
+}
+
+fn Replay.new(delivery: Delivery, recorded: Recorded, version: u64) -> Replay {
+    let r = Replay { delivery: delivery.clone(), has_records: !recorded.steps.is_empty(), job: std.tasks.job_id() }
+    // An execution with records but no version is older than the versions.
+    r.version = recorded.workflow_version ?? (if r.has_records { 1 } else { version })
+    r.is_requested = if delivery.cancellation is .Some(c) { c.delivered_at.is_none() } else { false }
+    for record in recorded.steps {
+        let _ = r.unconsumed.insert(record.key.clone())
+        r.records.insert(record.key.clone(), record.clone())
+    }
+    r
+}
+
+/// Brings the run of the calling thread to the front.
+fn Replay.focus(mut r: Replay) {
+    let job = std.tasks.job_id()
+    if job != r.job {
+        let next = r.others.remove(job) ?? Run {}
+        let last = std.mem.replace(mut r.run, move next)
+        r.others.insert(r.job, move last)
+        r.job = job
+    }
+}
+
+/// Ends the delivery.
+fn Replay.end(mut r: Replay, why: Ending) fails { Stopped } {
+    if r.ended.is_none() {
+        r.ended = .Some(why.clone())
+    }
+    fail Stopped {}
+}
+
+/// Raises `Stopped` again if the workflow caught it.
+fn Replay.assert_running(r: Replay) fails { Stopped } {
+    let top = r.run.top()
+    if r.ended.is_some() || r.run.frames[top].waits.is_some() || r.run.frames[top].is_broken {
+        fail Stopped {}
+    }
+}
+
+fn Replay.diverge(mut r: Replay, now: u64, code: str, key: Option<str>, message: str) fails { Stopped } {
+    r.end(.Diverged(Divergence { code: code.clone(), step_key: key.clone(), message: message.clone(), detected_at: now }))?
+}
+
+priv fn plain_error(message: str) -> Ending { .Broken(Thrown.new("Error", message)) }
+
+/// What the layer has to do for a step.
+enum Next {
+    Replays(Response)
+    Runs(OpenStep)
+    /// The cancellation has to be recorded here first.
+    Cancels(OpenStep)
+    /// The delay is over, and that has to be recorded.
+    Passes(OpenStep, u64)
+}
+
+/// The first recorded step that this delivery hasn't requested.
+fn Replay.missed(r: Replay) -> Option<str> {
+    let first: Option<str> = .None
+    for key in r.unconsumed.items() {
+        let is_first = if first is .Some(other) { key.cmp(other) is .Less } else { true }
+        if is_first { first = .Some(key.clone()) }
+    }
+    first
+}
+
+/// The checks for a new key, which steps and patches share. Answers with its record.
+fn Replay.request(mut r: Replay, now: u64, kind: str, key: str) -> Option<StepRecord> fails { Stopped } {
+    r.assert_running()?
+    if r.run.open is .Some(open) {
+        r.end(plain_error("Step \"$key\" was requested in the block of step \"$open\". Move it out of the block."))?
+    }
+    if r.run.opened.len() == r.run.frames.len() {
+        r.end(plain_error("Step \"$key\" was requested between the nodes of a graph. Move it into a node."))?
+    }
+    let limit = r.limit(key)
+    if limit is .Before {
+        r.wait(.Stopped)?
+    }
+    let top = r.run.top()
+    if r.run.call.is_none() {
+        let is_new = r.run.requested.insert(key.clone())
+        let place = r.places.lookup(key)
+        if !is_new || (place is .Some(other) && other != r.run.frames[top].name) {
+            r.end(plain_error("Step key \"$key\" is already used in this execution. Give each step its own key."))?
+        }
+        if place.is_none() { r.places.insert(key.clone(), r.run.frames[top].name.clone()) }
+        let _ = r.unconsumed.remove(key)
+        r.run.frames[top].at = .Some(key.clone())
+        if top > 0 {
+            r.run.frames[top].trail.reached.push(Reached { depth: r.run.frames[top].trail.depth, key: key.clone() })
+        }
+        r.run.frames[top].trail.depth += 1
+    }
+    let is_group = kind == "all" || kind == "race"
+    if limit is .At && !is_group {
+        r.wait(.Stopped)?
+    }
+    let record = r.records.lookup(key)
+    if record is .Some(found) && found.kind is .Some(recorded_kind) && recorded_kind != kind {
+        r.diverge(now, NONDETERMINISTIC_REPLAY, .Some(key.clone()), "Step \"$key\" is recorded as a $recorded_kind step, but replay requested it as a $kind step")?
+    }
+    if limit is .Passes && !is_group && !r.is_passed(record)? {
+        r.unreachable(now, key)?
+    }
+    record
+}
+
+/// Whether the workflow has gone on after the step.
+fn Replay.is_passed(mut r: Replay, record: Option<StepRecord>) -> bool fails { Stopped } {
+    let found = record ?? return false
+    found.done && !(r.response_of(found)? is .Delay { passed: false, .. })
+}
+
+fn Replay.response_of(mut r: Replay, record: StepRecord) -> Response fails { Stopped } {
+    if r.parsed.lookup(record.key) is .Some(cached) {
+        return cached
+    }
+    let parsed = try { Response.parse(record.response)? } catch {
+        std.json.Bad { .. } => {
+            r.end(.Aborted("the record of step \"${record.key}\" can't be read"))?
+            fail Stopped {}
+        },
+    }
+    r.parsed.insert(record.key.clone(), parsed.clone())
+    parsed
+}
+
+/// New work outside of branches must find all recorded steps replayed.
+fn Replay.assert_consumed(mut r: Replay, now: u64, key: str) fails { Stopped } {
+    if r.missed() is .Some(missed) {
+        r.diverge(now, NONDETERMINISTIC_REPLAY, .Some(key.clone()), "Step \"$key\" would run, but replay did not reach recorded step \"$missed\"")?
+    }
+}
+
+fn Replay.begin(mut r: Replay, time: u64, kind: str, key: str) -> Next fails { Stopped } {
+    // A delay that ends during a rehearsal hadn't ended when the call was wanted.
+    let now = if r.rehearses.is_some() { 0 } else { time }
+    if key.is_empty() {
+        r.assert_running()?
+        r.end(plain_error("A step requires a non-empty key"))?
+    }
+    let step = OpenStep { key: key.clone(), kind: kind.clone(), attempt: 0, unfinished: .None }
+    if r.request(now, kind, key)? is .Some(record) {
+        let response = r.response_of(record)?
+        step.attempt = record.attempt + 1
+        if record.done {
+            match response {
+                .Delay { wake_at, passed } if !passed => {
+                    if r.suspended.lookup(key) is .Some(at) {
+                        r.wait(.Until(at))?
+                    }
+                    if wake_at <= now && r.run.call.is_none() {
+                        return .Passes(step, wake_at)
+                    }
+                },
+                .Cancelled { .. } => {
+                    r.is_requested = false
+                    r.mark_cancelled()
+                    r.passed(key, response)
+                    return .Replays(response)
+                },
+                _ => {
+                    r.passed(key, response)
+                    return .Replays(response)
+                },
+            }
+        }
+        step.unfinished = .Some(response)
+    }
+    if r.run.call is .Some(call) {
+        let current = call.clone()
+        return r.begin_call(now, current, step)?
+    }
+    if r.run.top() == 0 {
+        r.assert_consumed(now, key)?
+    } else if r.is_closed() {
+        r.wait(.Stopped)?
+    }
+    if r.rehearses.is_some() && r.run.top() == 0 {
+        r.wait(.Stopped)?
+    }
+    if r.is_requested {
+        return .Cancels(step)
+    }
+    if step.unfinished is .Some(.Delay { wake_at, .. }) {
+        r.wait(.Until(.Some(wake_at)))?
+    }
+    if r.run.top() > 0 {
+        r.want(now, step)?
+    }
+    r.run.open = .Some(key.clone())
+    .Runs(step)
+}
+
+/// Has a step in a branch run on a thread, unless it waits.
+fn Replay.want(mut r: Replay, now: u64, step: OpenStep) fails { Stopped } {
+    if r.suspended.lookup(step.key) is .Some(at) {
+        r.wait(.Until(at))?
+    }
+    // Something in another branch can wake the execution before the retry is due.
+    if step.unfinished is .Some(.Error { wake_at: .Some(at), .. }) && at > now {
+        r.wait(.Until(.Some(at)))?
+    }
+    let is_known = r.flying.any({ c => c.key == step.key }) || r.wanted.any({ c => c.key == step.key })
+    let top = r.run.top()
+    // An effect that is watched doesn't win against a delay, as in TypeScript.
+    let looks = step.unfinished is .Some(.Wait { .. }) && step.kind != "effect"
+    if !is_known {
+        let early_effect = step.kind == "effect" && step.unfinished is .Some(.Wait { wake_at: .Some(due) }) && due > now
+        r.add_wanted(Call {
+            number: 0,
+            key: step.key.clone(),
+            kind: step.kind.clone(),
+            path: r.path(),
+            passed: r.run.frames[top].trail.passed,
+            checks_wait: looks || early_effect,
+            replayed_delay: r.run.frames[top].trail.replayed_delay,
+        })
+    }
+    r.run.frames[top].looks = looks
+    r.wait(.Call)?
+}
+
+/// For a run that makes a call.
+fn Replay.begin_call(mut r: Replay, now: u64, call: Call, step: OpenStep) -> Next fails { Stopped } {
+    if r.run.in_chain {
+        if !r.allow_chain || r.run.ran_step || r.ended.is_some() || r.is_requested || r.is_abandoned(call) {
+            r.land()?
+        }
+        if r.suspended.contains(step.key) || r.places.contains(step.key) || r.flying.any({ c => c.key == step.key }) || r.wanted.any({ c => c.key == step.key }) {
+            r.land()?
+        }
+        if step.unfinished is .Some(.Error { wake_at: .Some(at), .. }) && at > now {
+            r.land()?
+        }
+        if step.unfinished is .Some(.Delay { .. }) {
+            r.land()?
+        }
+        let updated = Call { key: step.key.clone(), kind: step.kind.clone(), ..call.clone() }
+        if r.flying.find_index({ c => c.number == call.number }) is .Some(idx) {
+            r.flying[idx].key = step.key.clone()
+            r.flying[idx].kind = step.kind.clone()
+        }
+        r.run.call = .Some(updated)
+        r.run.open = .Some(step.key.clone())
+        r.run.ran_step = true
+        return .Runs(OpenStep { is_call: true, ..step.clone() })
+    }
+    if r.run.ran_step {
+        r.land()?
+    }
+    if step.key != call.key {
+        // The main run got past this step, so it has another path than this one.
+        r.wait(.Stopped)?
+    }
+    r.run.has_found = true
+    if !call.has_begun && r.is_abandoned(call) {
+        r.wait(.Stopped)?
+    }
+    r.run.open = .Some(step.key.clone())
+    r.run.ran_step = true
+    .Runs(OpenStep { is_call: true, ..step.clone() })
+}
+
+/// Takes in that a step has a record.
+fn Replay.wrote(mut r: Replay, record: StepRecord) {
+    let _ = r.parsed.remove(record.key)
+    r.records.insert(record.key.clone(), record.clone())
+    r.number(record.key)
+}
+
+/// Ends the run of a call, whose branch can go on now.
+fn Replay.land(mut r: Replay) fails { Stopped } {
+    if r.run.call is .Some(call) {
+        let before = r.flying.len()
+        r.flying = r.flying.filter { c => c.number != call.number }
+        if r.flying.len() < before { r.mark_news(call.path) }
+        r.wait(.Stopped)?
+    }
+}
+
+/// Has the step wait until another delivery.
+fn Replay.suspend(mut r: Replay, wake_at: Option<u64>) fails { Stopped } {
+    if r.run.call is .Some(call) {
+        r.suspended.insert(call.key.clone(), wake_at)
+        r.land()?
+    }
+    r.assert_running()?
+    r.wait(.Until(wake_at))?
+}
+
+/// The answer, or `.None` if the patch has to be recorded first.
+fn Replay.patch(mut r: Replay, now: u64, id: str) -> Option<bool> fails { Stopped } {
+    r.assert_running()?
+    let key = "$PATCH_PREFIX$id"
+    let top = r.run.top()
+    if top > 0 {
+        // Whether a branch gets here before the others are done differs between deliveries.
+        if r.limit(key) is .Before {
+            r.wait(.Stopped)?
+        }
+        r.run.frames[top].trail.reached.push(Reached { depth: r.run.frames[top].trail.depth, key: key.clone() })
+        r.run.frames[top].trail.error = .Some(patch_in_branch(id, key).encode())
+        r.run.frames[top].is_broken = true
+        fail Stopped {}
+    }
+    if r.patches.lookup(key) is .Some(answer) {
+        return .Some(answer)
+    }
+    let is_recorded = r.request(now, "patched", key)?.is_some()
+    if !is_recorded && r.unconsumed.is_empty() {
+        return .None
+    }
+    r.patches.insert(key, is_recorded)
+    .Some(is_recorded)
+}
+
+priv fn patch_in_branch(id: str, key: str) -> Thrown {
+    let error = Thrown.new("WorkflowReplayError", "step.patched(\"$id\") cannot be called inside a step.all or step.race branch")
+    error.code = .Some("PATCH_IN_COMBINATOR")
+    error.fields = "{\"stepKey\":${std.json.encode(key)}}"
+    error
+}
+
+fn Replay.ending(r: Replay) -> Ending {
+    if r.ended is .Some(why) {
+        return why.clone()
+    }
+    match r.run.frames[0].waits {
+        .None => if r.run.frames[0].is_broken {
+            .Broken(Thrown.decode(r.run.frames[0].trail.error ?? "") ?? Thrown.new("Error", "a branch failed"))
+        } else {
+            .Ran
+        },
+        .Some(.Until(at)) => .Waiting(at),
+        .Some(_) => .Aborted("the delivery ended, but a branch can't go on"),
+    }
+}
+
+fn Replay.finish(mut r: Replay, now: u64, raised: Option<Thrown>) -> Ending {
+    let ending = r.ending()
+    if ending is .Ran && raised.is_none() { let _ = r.unconsumed.remove(RESULT_KEY) }
+    let missed = r.missed() ?? return ending
+    let thrown: Option<Thrown> = match ending {
+        .Ran => raised.clone(),
+        .Broken(error) => .Some(error.clone()),
+        .Waiting(_) => .None,
+        _ => return ending,
+    }
+    let message = "Replay did not reach recorded step \"$missed\""
+    if thrown is .Some(error) {
+        message.push(", because the workflow threw: ${error.name}: ${error.message}")
+    }
+    .Diverged(Divergence { code: NONDETERMINISTIC_REPLAY, step_key: .None, message, detected_at: now })
+}
+
+/// Replays the steps from the `Heap`, and records new ones there.
+pub layer Step.Live: Step needs { Heap, Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<Replay>> = std.sync.Shared.new_mutex<Replay>(Replay { delivery: no_delivery() })
+
+    fn start(delivery: Delivery, version: u64) fails { LeaseLost, Infrastructure } {
+        let recorded = Heap.read_steps(delivery.lease.execution_id, .Some(delivery.lease.clone()))?
+        let fresh = Replay.new(delivery, recorded, version)
+        std.sync.Shared.with_mutex(state) { mut r => std.mem.swap(mut r, mut fresh) }
+    }
+
+    fn event() -> Event {
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            Event {
+                workflow_id: r.delivery.workflow_id.clone(),
+                execution_id: r.delivery.lease.execution_id.clone(),
+                context: r.delivery.context.clone(),
+                workflow_version: r.version,
+            }
+        }
+    }
+
+    fn begin(kind: str, key: str) -> Begun fails { WorkflowCancelled, Stopped } {
+        let now = Clock.now()
+        let next = std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.begin(now, kind, key)?
+        }
+        match next {
+            .Replays(.Cancelled { error }) => fail cancelled_error(error),
+            .Replays(response) => .Recorded(response.clone()),
+            .Runs(step) => .Open(step.clone()),
+            .Passes(step, wake_at) => {
+                let response = passed_response(wake_at)
+                write_record(state, step_record(step, true, response), [])?
+                std.sync.Shared.with_mutex(state) { mut r =>
+                    r.focus()
+                    r.passed(key, .Delay { wake_at, passed: true })
+                }
+                .Recorded(.Delay { wake_at, passed: true })
+            },
+            .Cancels(step) => {
+                let is_in_branch = std.sync.Shared.with_mutex(state) { mut r =>
+                    r.focus()
+                    let is_in_branch = r.run.top() > 0
+                    r.parked.push(Parked { step: step.clone(), path: r.path() })
+                    is_in_branch
+                }
+                if is_in_branch {
+                    std.sync.Shared.with_mutex(state) { mut r =>
+                        r.focus()
+                        r.wait(.Parked)?
+                    }
+                }
+                let error = write_cancelled(state)?
+                std.sync.Shared.with_mutex(state) { mut r =>
+                    r.focus()
+                    r.mark_cancelled()
+                }
+                fail cancelled_error(error)
+            },
+        }
+    }
+
+    fn now() -> u64 { Clock.now() }
+
+    fn settle(step: OpenStep, response: str) fails { Stopped } {
+        let record = step_record(step, true, response)
+        let (lease, version) = std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.assert_can_write()?
+            r.run.open = .None
+            r.run.prepared = .None
+            (r.delivery.lease.clone(), r.version)
+        }
+        let problem = store_step_record(lease, record, version, [])
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            if problem is .Some(why) {
+                r.end(why)?
+            }
+            r.wrote(record)
+            r.settled(step, response)?
+        }
+    }
+
+    fn hold(step: OpenStep, response: str, wake_at: Option<u64>) fails { Stopped } {
+        let record = step_record(step, false, response)
+        let (lease, version) = std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.assert_can_write()?
+            r.run.open = .None
+            r.run.prepared = .None
+            (r.delivery.lease.clone(), r.version)
+        }
+        let problem = store_step_record(lease, record, version, [])
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            if problem is .Some(why) {
+                r.end(why)?
+            }
+            r.wrote(record)
+            r.suspend(wake_at)?
+        }
+    }
+
+    fn lease_for_write() -> Lease fails { Stopped } {
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.assert_can_write()?
+            r.delivery.lease.clone()
+        }
+    }
+
+    fn prepare(step: OpenStep, done: bool, response: str) -> StepWrite fails { Stopped } {
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.assert_can_write()?
+            if !done && r.run.call is .Some(call) && call.skip_watch {
+                r.land()?
+            }
+            let write = StepWrite { lease: r.delivery.lease.clone(), record: step_record(step, done, response), workflow_version: r.version }
+            r.run.prepared = .Some(write.record.clone())
+            write
+        }
+    }
+
+    fn wrote(problem: Option<Ending>) fails { Stopped } {
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.run.open = .None
+            if problem is .Some(why) {
+                r.end(why)?
+            }
+            let record = r.run.prepared.clone() ?? return
+            r.run.prepared = .None
+            r.wrote(record)
+            if record.done {
+                r.settled(OpenStep { key: record.key.clone(), kind: "", attempt: record.attempt, unfinished: .None }, record.response)?
+            }
+        }
+    }
+
+    fn suspend(wake_at: Option<u64>) fails { Stopped } {
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.suspend(wake_at)?
+        }
+    }
+
+    fn diverge(code: str, key: Option<str>, message: str) fails { Stopped } {
+        let now = Clock.now()
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.diverge(now, code, key, message)?
+        }
+    }
+
+    fn break_off(error: Thrown) fails { Stopped } {
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.end(.Broken(error.clone()))?
+        }
+    }
+
+    fn patched(id: str) -> bool fails { Stopped } {
+        let now = Clock.now()
+        let known = std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.patch(now, id)?
+        }
+        if known is .Some(answer) {
+            return answer
+        }
+        let key = "$PATCH_PREFIX$id"
+        write_attempt(state, OpenStep { key: key.clone(), kind: "patched", attempt: 0, unfinished: .None }, true, result_response("true"))?
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.patches.insert(key, true)
+        }
+        true
+    }
+
+    fn cancellation() -> Option<Cancellation> {
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            if r.run.frames[r.run.top()].trail.is_cancelled { r.delivery.cancellation.clone() } else { .None }
+        }
+    }
+
+    fn requested_cancellation() -> Option<Cancellation> {
+        std.sync.Shared.with_mutex(state) { mut r => r.delivery.cancellation.clone() }
+    }
+
+    fn open_key() -> Option<str> {
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.run.open.clone()
+        }
+    }
+
+    fn has_records() -> bool {
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.has_records
+        }
+    }
+
+    fn finish(raised: Option<Thrown>) -> Ending {
+        let now = Clock.now()
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.finish(now, raised)
+        }
+    }
+
+    fn store_result(value: str) -> Ending {
+        let is_stored = std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.records.contains(RESULT_KEY)
+        }
+        if is_stored {
+            return .Ran
+        }
+        let response = if invalid_result(value) is .Some(error) { error_response(error.encode(), .None, .None) } else { workflow_response(value) }
+        let record = StepRecord { key: RESULT_KEY, kind: .Some("result"), attempt: 0, done: true, response }
+        let written = try write_record(state, record, [])
+        if written.is_ok() { .Ran } else { std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.ending()
+        } }
+    }
+
+    fn open_branches(request: Request) -> Entry fails { Stopped } {
+        let now = Clock.now()
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.open_branches(now, request)?
+        }
+    }
+
+    fn enter_branch(branch: u64) -> bool {
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.enter_branch(branch)
+        }
+    }
+
+    fn add_node(node: u64, after: Vec<u64>) -> bool {
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.add_node(node, after)
+        }
+    }
+
+    fn leave_branch(has_raised: bool) {
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.leave_branch(has_raised)
+        }
+    }
+
+    fn await_node() {
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            let last = r.run.opened.len() - 1
+            r.run.opened[last].asked = true
+        }
+    }
+
+    fn close_branches(has_raised: bool) fails { Stopped } {
+        let now = Clock.now()
+        let has_all = std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            !has_raised && r.has_all()
+        }
+        let closing = std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.close_branches(now, has_raised)
+        }
+        match closing {
+            .Goes => (),
+            .Stops => fail Stopped {},
+            .Decides { step, decision } => {
+                write_record(state, step_record(step, true, decision_response(decision)), decision.held)?
+                std.sync.Shared.with_mutex(state) { mut r =>
+                    r.focus()
+                    r.decided(decision, step.key, has_all)?
+                }
+            },
+        }
+    }
+
+    fn begin_run(call: Option<u64>) {
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.run = Run {}
+            if r.rehearse(call) is .Some(number) {
+                r.run.call = r.flying.find_index({ c => c.number == number }).map { move i => r.flying[i].clone() }
+            } else {
+                r.has_news = false
+            }
+        }
+    }
+
+    fn is_rehearsing() -> bool {
+        std.sync.Shared.with_mutex(state) { mut r => r.rehearses.is_some() }
+    }
+
+    fn end_call() {
+        let now = Clock.now()
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            for (group, branch) in r.run.claimed_branches {
+                if group < r.groups.len() { let _ = r.groups[group].claimed.remove(branch) }
+            }
+            let call = r.run.call.clone() ?? return
+            let is_lost = !r.run.has_found && !r.is_abandoned(call)
+            if is_lost {
+                let _ = try r.diverge(now, NONDETERMINISTIC_REPLAY, .Some(call.key.clone()), "Step \"${call.key}\" would run, but another run of the workflow did not reach it")
+            }
+            // A step that was abandoned before it began has left no record.
+            let _ = try r.land()
+            r.run = Run {}
+        }
+    }
+
+    fn next_move(at_once: u64) -> Move {
+        let next = std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.next_move(at_once)
+        }
+        if next is .Some(move_on) {
+            return move_on.clone()
+        }
+        // Every branch has got to where it receives the cancellation.
+        let _ = try write_cancelled(state)
+        let after = std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.next_move(at_once)
+        }
+        after ?? .Ends
+    }
+
+    fn postpone(call: Call, wake_at: u64) {
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.postpone(call, wake_at)
+        }
+    }
+
+    fn problem() -> Option<Ending> {
+        std.sync.Shared.with_mutex(state) { mut r => r.ended.clone() }
+    }
+
+    fn is_early() -> bool {
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.run.is_early && r.run.frames[0].waits.is_some()
+        }
+    }
+
+    fn progress() -> Progress {
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.progress()
+        }
+    }
+
+    fn resume(progress: Progress) {
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.resume(progress)
+        }
+    }
+
+    fn landing(errand: Errand) -> Landing {
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.landing(errand)
+        }
+    }
+
+    fn landed(landing: Landing) {
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.focus()
+            r.landed(landing)
+        }
+    }
+
+    fn allow_chaining(allow: bool) {
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.allow_chain = allow
+        }
+    }
+}
+
+priv fn no_delivery() -> Delivery {
+    Delivery { workflow_id: "", lease: Lease { execution_id: "", token: 0, expires_at: 0 } }
+}
+
+priv fn step_record(step: OpenStep, done: bool, response: str) -> StepRecord {
+    StepRecord { key: step.key.clone(), kind: .Some(step.kind.clone()), attempt: step.attempt, done, response: response.clone() }
+}
+
+/// A call that was made is recorded, also if another branch has ended the delivery.
+fn Replay.assert_can_write(r: Replay) fails { Stopped } {
+    if r.run.call.is_none() {
+        r.assert_running()?
+    }
+}
+
+/// Takes in that the workflow goes on after a step, or that its thread is done.
+fn Replay.settled(mut r: Replay, step: OpenStep, response: str) fails { Stopped } {
+    // Fast path for normal step results: avoids re-parsing JSON we just built.
+    if response.ends_with(",\"type\":\"step-result\"}") {
+        if r.run.call.is_some() {
+            let can_continue = r.allow_chain && r.run.opened.len() == 1 && r.run.opened[0].chain_root.is_some() && r.ended.is_none() && !r.is_requested
+            if can_continue {
+                r.run.chain_ready = true
+                r.passed(step.key, .Result(""))
+                return
+            }
+            r.land()?
+        }
+        r.passed(step.key, .Result(""))
+        return
+    }
+    let parsed = Response.parse(response) ?? .Other("")
+    if r.run.call.is_some() {
+        // The next run could find that a short delay is over by now.
+        if parsed is .Delay { wake_at, passed: false } {
+            r.suspend(.Some(wake_at))?
+        }
+        r.land()?
+    }
+    r.passed(step.key, parsed)
+}
+
+priv fn store_step_record(lease: Lease, record: StepRecord, version: u64, held: Vec<str>) -> Option<Ending> needs { Heap } {
+    try {
+        let stored = if held.is_empty() { Heap.write_step(lease, record, version)? } else { Heap.write_decision(lease, record, version, held)? }
+        conflict(record, stored)
+    } catch {
+        LeaseLost {} => .Some(.Lost),
+        Infrastructure { message } => .Some(.Aborted(message)),
+    }
+}
+
+/// Writes a record, and ends the delivery if there is a problem. `held` are the steps that a
+/// decision ends.
+priv fn write_record(state: std.sync.Shared<std.sync.Mutex<Replay>>, record: StepRecord, held: Vec<str>) needs { Heap } fails { Stopped } {
+    let (lease, version) = std.sync.Shared.with_mutex(state) { mut r =>
+        r.focus()
+        (r.delivery.lease.clone(), r.version)
+    }
+    let problem = store_step_record(lease, record, version, held)
+    std.sync.Shared.with_mutex(state) { mut r =>
+        r.focus()
+        if problem is .Some(why) {
+            r.end(why)?
+        }
+        r.wrote(record)
+    }
+}
+
+priv fn write_attempt(state: std.sync.Shared<std.sync.Mutex<Replay>>, step: OpenStep, done: bool, response: str) needs { Heap } fails { Stopped } {
+    std.sync.Shared.with_mutex(state) { mut r =>
+        r.focus()
+        r.assert_can_write()?
+        r.run.open = .None
+    }
+    write_record(state, step_record(step, done, response), [])?
+}
+
+/// A record that is stored already stays, so the next delivery replays it.
+priv fn conflict(record: StepRecord, stored: StepRecord) -> Option<Ending> {
+    if stored.response == record.response && stored.done == record.done {
+        return .None
+    }
+    .Some(.Aborted("another delivery has recorded step \"${record.key}\""))
+}
+
+/// Records that the execution receives its cancellation at the steps that wait for it, and
+/// at the steps with branches around them. Returns the error.
+priv fn write_cancelled(state: std.sync.Shared<std.sync.Mutex<Replay>>) -> str needs { Heap } fails { Stopped } {
+    let (lease, version, error, records) = std.sync.Shared.with_mutex(state) { mut r =>
+        r.focus()
+        let error = cancelled_thrown(r.delivery.cancellation).encode()
+        (r.delivery.lease.clone(), r.version, error.clone(), r.cancelled_records(error))
+    }
+    let problem: Option<Ending> = try {
+        let stored = Heap.write_cancellation(lease, records, version)?
+        let problem: Option<Ending> = .None
+        for i in 0..records.len() {
+            if problem.is_none() { problem = conflict(records[i], stored[i]) }
+        }
+        problem
+    } catch {
+        LeaseLost {} => .Some(.Lost),
+        Infrastructure { message } => .Some(.Aborted(message)),
+    }
+    std.sync.Shared.with_mutex(state) { mut r =>
+        r.focus()
+        if problem is .Some(why) {
+            r.end(why)?
+        }
+        r.received(records)
+    }
+    error
+}
+
+priv fn cancelled_thrown(request: Option<Cancellation>) -> Thrown {
+    let reason: Option<str> = .None
+    let source: Option<str> = .None
+    if request is .Some(c) {
+        reason = c.reason.clone()
+        source = c.source.clone()
+    }
+    cancelled_error_of(reason, source)
+}
+
+/// The `WorkflowCancelledError` of the TypeScript API. It has both fields, also if they are
+/// `undefined`.
+pub fn cancelled_error_of(reason: Option<str>, source: Option<str>) -> Thrown {
+    let message = if reason is .Some(why) { "Execution was cancelled: $why" } else { "Execution was cancelled" }
+    let fields = "{\"reason\":${text_or_undefined(reason)},\"source\":${text_or_undefined(source)}}"
+    let error = Thrown.new("WorkflowCancelledError", message)
+    error.record = .Some("{\"$$type\":\"error\",\"fields\":$fields,\"message\":${std.json.encode(message)},\"name\":\"WorkflowCancelledError\"}")
+    error
+}
+
+priv fn text_or_undefined(text: Option<str>) -> str {
+    if text is .Some(t) { std.json.encode(t) } else { UNDEFINED }
+}
+
+priv fn cancelled_error(text: str) -> WorkflowCancelled {
+    let error = Thrown.decode(text) ?? Thrown.new("", "")
+    WorkflowCancelled {
+        reason: error.field<Option<str>>("reason") ?? .None,
+        source: error.field<Option<str>>("source") ?? .None,
+    }
+}

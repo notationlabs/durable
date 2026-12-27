@@ -1,0 +1,114 @@
+namespace durable
+
+/// The steps of one execution and its clock, in memory. For tests that deliver
+/// a workflow through the layers that a worker uses.
+pub struct History {
+    /// The latest attempt of each step.
+    pub records: Vec<StepRecord> = []
+    pub workflow_version: Option<u64> = .None
+    pub now: u64 = 0
+    /// How many writes have been tried.
+    pub writes: u64 = 0
+    /// Kills the worker instead of making this write, counted from 0.
+    pub die_at_write: Option<u64> = .None
+}
+
+pub fn History.new() -> History {
+    History {}
+}
+
+pub fn History.dies_at(write: u64) -> History {
+    History { die_at_write: .Some(write) }
+}
+
+/// Stores an attempt, unless the same or a later one is stored.
+pub fn History.write(mut h: History, record: StepRecord, workflow_version: u64) -> StepRecord fails { Infrastructure } {
+    let write = h.writes
+    h.writes += 1
+    if h.die_at_write is .Some(n) && n == write {
+        fail Infrastructure { message: "the worker died" }
+    }
+    if h.workflow_version.is_none() {
+        h.workflow_version = .Some(workflow_version)
+    }
+    for i in 0..h.records.len() {
+        if h.records[i].key == record.key {
+            if h.records[i].attempt >= record.attempt {
+                return h.records[i].clone()
+            }
+            h.records[i] = record.clone()
+            return record.clone()
+        }
+    }
+    h.records.push(record.clone())
+    record.clone()
+}
+
+pub layer History.Store(move history: std.sync.Shared<std.sync.Mutex<History>>): Heap, Clock {
+    fn read_steps(_execution_id: str, _lease: Option<Lease>) -> Recorded {
+        std.sync.Shared.with_mutex(history) { mut h => Recorded { steps: h.records.clone(), workflow_version: h.workflow_version } }
+    }
+
+    fn write_step(_lease: Lease, record: StepRecord, workflow_version: u64) -> StepRecord fails { LeaseLost, Infrastructure } {
+        std.sync.Shared.with_mutex(history) { mut h => h.write(record, workflow_version)? }
+    }
+
+    fn write_decision(_lease: Lease, record: StepRecord, workflow_version: u64, _held: Vec<str>) -> StepRecord fails { LeaseLost, Infrastructure } {
+        std.sync.Shared.with_mutex(history) { mut h => h.write(record, workflow_version)? }
+    }
+
+    fn write_cancellation(_lease: Lease, records: Vec<StepRecord>, workflow_version: u64) -> Vec<StepRecord> fails { LeaseLost, Infrastructure } {
+        std.sync.Shared.with_mutex(history) { mut h =>
+            // It is one transaction.
+            let before = h.records.clone()
+            errdefer h.records = before
+            [h.write(record, workflow_version)? for record in records]
+        }
+    }
+
+    fn now() -> u64 {
+        std.sync.Shared.with_mutex(history) { mut h => h.now }
+    }
+}
+
+/// How an execution went.
+pub struct Played {
+    pub outcome: RunOutcome
+    pub deliveries: u64
+    /// The time when it ended, or stopped to wait for something else.
+    pub ended_at: u64
+}
+
+/// Delivers an execution until it ends, or waits for something other than time.
+/// A wait takes no real time. After a delivery that failed, it delivers again,
+/// up to 100 deliveries.
+pub fn History.play(
+    history: std.sync.Shared<std.sync.Mutex<History>>,
+    workflow_id: str,
+    params: str,
+) -> Played needs { Router } {
+    let deliveries: u64 = 0
+    let last: RunOutcome = .Suspended(.None)
+    while deliveries < 100 {
+        deliveries += 1
+        last = try { Router.deliver(delivery_of(workflow_id, params))? } catch {
+            LeaseLost {} | Infrastructure { .. } => continue,
+        }
+        if last is .Suspended(.Some(at)) {
+            std.sync.Shared.with_mutex(history) { mut h => h.now = std.num.max(h.now, at) }
+            continue
+        }
+        break
+    }
+    let ended_at = std.sync.Shared.with_mutex(history) { mut h => h.now }
+    Played { outcome: last, deliveries, ended_at }
+}
+
+/// A delivery of the one execution that a `History` has.
+pub fn delivery_of(workflow_id: str, params: str) -> Delivery {
+    Delivery {
+        workflow_id: workflow_id.clone(),
+        lease: Lease { execution_id: "execution", token: 1, expires_at: std.u64.MAX },
+        params: params.clone(),
+    }
+}

@@ -1,0 +1,73 @@
+namespace durable_cloudflare
+
+// What the WebAssembly module and `worker/index.ts` say to each other. Everything is JSON in
+// UTF-8. A durable value is a string in it, in the form of a record, so that JavaScript passes
+// it on byte for byte.
+
+/// The JavaScript around the module. The function that you export needs it, and
+/// [[durable_cloudflare.Worker]] uses it.
+pub shareable extern service Host {
+    /// The length of the text that says what this instance is for. `take` copies it.
+    fn task() -> u32 = "durable_task"
+    /// Asks JavaScript to do something, waits until it is done, and answers with the length
+    /// of the reply. `take` copies it.
+    fn ask(what: [u8], input: [u8]) -> u32 = "durable_ask"
+    fn take(mut out: [u8]) = "durable_take"
+    /// Says how the task ended.
+    fn answer(text: [u8]) = "durable_answer"
+    /// Whether the delivery has lost its lease.
+    fn is_stopped() -> u32 = "durable_is_stopped"
+    /// Whether the delivery has to end at the next step.
+    fn is_handing_over() -> u32 = "durable_is_handing_over"
+    fn now() -> u64 = "durable_now"
+    fn log(level: u32, message: [u8], fields: [u8]) = "durable_log"
+}
+
+/// Why JavaScript has no answer.
+priv enum NoReply {
+    LeaseLost
+    /// The storage failed.
+    Broken(str)
+    /// A function of the author threw this error, which is in the form of a record.
+    Threw(str)
+}
+
+priv fn taken(length: u32) -> str needs { Host } {
+    let bytes: Vec<u8> = [0u8 for _ in 0..length.to_u64()]
+    Host.take(mut bytes)
+    std.text.from_utf8(bytes) ?? ""
+}
+
+/// The reply starts with a letter that says what the rest is.
+priv fn ask_text(what: str, input: str) -> str needs { Host } fails { NoReply } {
+    let reply = taken(Host.ask(std.bytes.of_str(what), std.bytes.of_str(input)))
+    if reply.is_empty() {
+        fail NoReply.Broken("JavaScript gave no reply to \"$what\"")
+    }
+    let rest = reply[1..reply.len()].clone()
+    match reply.byte(0) {
+        'o' => rest,
+        'l' => fail NoReply.LeaseLost,
+        't' => fail NoReply.Threw(rest),
+        _ => fail NoReply.Broken(rest),
+    }
+}
+
+/// Asks for something that the runtime keeps.
+priv fn ask<I: std.Json, O: std.Json>(what: str, input: I) -> O needs { Host } fails { durable.LeaseLost, durable.Infrastructure } {
+    let text = ask_text(what, std.json.encode(input)) catch {
+        NoReply.LeaseLost => fail durable.LeaseLost {},
+        NoReply.Broken(message) | NoReply.Threw(message) => fail durable.Infrastructure { message },
+    }
+    std.json.decode<O>(text) catch {
+        std.json.Bad { .. } => fail durable.Infrastructure { message: "JavaScript gave a reply to \"$what\" that can't be read" },
+    }
+}
+
+/// Like `ask`, for what needs no lease.
+priv fn look<I: std.Json, O: std.Json>(what: str, input: I) -> O needs { Host } fails { durable.Infrastructure } {
+    ask<I, O>(what, input) catch {
+        durable.LeaseLost {} => fail durable.Infrastructure { message: "the delivery has lost its lease" },
+        durable.Infrastructure { message } => fail durable.Infrastructure { message },
+    }
+}

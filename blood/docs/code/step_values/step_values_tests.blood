@@ -1,0 +1,27 @@
+namespace step_values
+
+test "each value is the same after a replay" {
+    provide { durable.Checker, Stock.Checked } {
+        durable.check(.{}, { => reserve_stock.run("42", "tea", 2) }, { _path, end =>
+            let expected = Reserved {
+                reservation: "res-42",
+                expires_at: 900_000,
+                quantity: 2,
+                has_priority: true,
+                note: .None,
+            }
+            if end is .Done(r) && r != expected { .Some("a value changed") } else { .None }
+        })
+    }
+}
+
+test "a product without reviews has no rating" {
+    provide { durable_sqlite.Memory, durable.TestWorker, rate_product.Route } {
+        for (id, stars, reviews) in [("rated", 9.0f64, 2.0f64), ("new", 0.0f64, 0.0f64)] {
+            let _ = durable.Executions.trigger(rate_product.trigger(stars, reviews).with_id(id))?
+        }
+        let _ = durable.dispatch_due(.{})?
+        assert durable.Executions.poll("rated")? is .Some(e) && e.outcome == .Some(.Completed("\"4.5 stars\""))
+        assert durable.Executions.poll("new")? is .Some(e) && e.outcome == .Some(.Completed("\"No reviews yet\""))
+    }
+}

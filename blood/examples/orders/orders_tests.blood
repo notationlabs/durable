@@ -1,0 +1,98 @@
+namespace orders
+
+/// The rule that a path of the order breaks.
+priv fn money_rule(path: durable.Path, end: durable.End<str>) -> Option<str> {
+    let charges = Payments.charge_count(path)
+    if charges > 1 {
+        return .Some("charged twice")
+    }
+    if end.failed_with<str, Refunded>() is .Some(_) && Payments.refund_count(path) != charges {
+        return .Some("kept the money")
+    }
+    .None
+}
+
+test "every order keeps the money rules" {
+    provide { durable.Checker, Payments.Checked, Courier.Checked } {
+        durable.check(.{ crashes: 2 }, { => place_order.run("42") }, { path, end => money_rule(path, end) })
+    }
+}
+
+@derive(durable.Workflow)
+priv fn forgets_refund(
+    order: str,
+) -> str needs { durable.Step, Payments, Courier } fails { Declined, Refunded, durable.WorkflowCancelled, durable.Stopped } {
+    let _ = durable.Step.try_run("charge", Declined.raise) { try Payments.charge(order, 1200) }?
+    durable.Step.try_run("book-courier", Lost.raise) { try Courier.book(order) } catch {
+        Lost {} => fail Refunded {},
+        _ => ?,
+    }
+}
+
+test "the checker finds a missing refund" {
+    let report = provide { durable.Checker, Payments.Checked, Courier.Checked } {
+        durable.explore(.{ crashes: 2 }, { => forgets_refund.run("42") }, { path, end => money_rule(path, end) })
+    }
+    let text = report.text()
+    assert text == """
+        kept the money
+          Payments.charge "42" 1200 -> "example"
+          Courier.book "42" -> Lost
+        """
+}
+
+// Runs against fake services, through the layers that a real worker uses.
+
+priv struct World {
+    priv charges: u64 = 0
+    priv refunds: u64 = 0
+}
+
+priv layer Payments.Fake(world: view std.sync.Shared<std.sync.Mutex<World>>): Payments {
+    fn charge(order: str, _pence: u64) -> str {
+        std.sync.Shared.with_mutex(world) { mut w => w.charges += 1 }
+        "ch-$order"
+    }
+
+    fn refund(_charge: str) {
+        std.sync.Shared.with_mutex(world) { mut w => w.refunds += 1 }
+    }
+}
+
+priv layer Courier.Loses: Courier {
+    fn book(_order: str) -> str fails { Lost } { fail Lost {} }
+}
+
+/// Delivers an order until it ends, and returns the deliveries, charges and refunds.
+priv fn deliver(move start: durable.History) -> (u64, u64, u64) {
+    let world = std.sync.Shared.new_mutex<World>(World {})
+    let history = std.sync.Shared.new_mutex<durable.History>(move start)
+    let played = provide {
+        durable.History.Store(history.share()),
+        durable.Step.Live,
+        Payments.Fake(world),
+        Courier.Loses,
+        durable.Router.Empty,
+        place_order.Route,
+    } {
+        durable.History.play(history, "place-order", place_order.params("42"))
+    }
+    let (charges, refunds) = std.sync.Shared.with_mutex(world) { mut w => (w.charges, w.refunds) }
+    std.sync.Shared.release_mutex(move world)
+    std.sync.Shared.release_mutex(move history)
+    assert played.outcome is .Failed(e) && e.name == "Refunded"
+    (played.deliveries, charges, refunds)
+}
+
+test "a run without a crash makes each call once" {
+    assert deliver(durable.History.new()) == (1, 1, 1)
+}
+
+test "a crash after the charge was recorded doesn't charge again" {
+    assert deliver(durable.History.dies_at(1)) == (2, 1, 1)
+    assert deliver(durable.History.dies_at(2)) == (2, 1, 2)
+}
+
+test "a crash before the charge was recorded charges again" {
+    assert deliver(durable.History.dies_at(0)) == (2, 2, 1)
+}

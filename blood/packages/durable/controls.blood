@@ -1,0 +1,84 @@
+namespace durable
+
+/// A dispatcher that only claims work when the caller calls tick. Start the
+/// tasks with serve in a sibling task, and stop them before leaving its scope.
+pub fn Dispatcher.manual(options: DispatcherOptions) -> Dispatcher requires options.is_valid() {
+    let d = Dispatcher.new(options)
+    d.manual = true
+    move d
+}
+
+/// Claims up to the number of free slots. The worker tasks run the deliveries
+/// and renew their leases. Returns as soon as the deliveries have been queued.
+pub fn Dispatcher.tick(d: Dispatcher) -> u64 needs { Leases, std.Log } fails { Infrastructure } {
+    if !d.manual { fail Infrastructure { message: "tick requires a manual dispatcher" } }
+    let result = d.turn.with { _ => try d.claim_slots() }
+    result?
+}
+
+priv fn Dispatcher.claim_slots(d: Dispatcher) -> u64 needs { Leases, std.Log } fails { Infrastructure } {
+    if d.stopping.is_set() { return 0 }
+    let slots = d.options.concurrency - d.active_deliveries()
+    if slots == 0 { return 0 }
+    let claimed = claim_up_to(d.options, slots, d.reported)?
+    d.enqueue(claimed.deliveries)
+    claimed.deliveries.len()
+}
+
+/// Counts a delivery from the claim until the attempt to save its outcome ends.
+pub fn Dispatcher.active_deliveries(d: Dispatcher) -> u64 {
+    d.active.load(std.sync.Ordering.SeqCst)
+}
+
+fn Dispatcher.enqueue(d: Dispatcher, deliveries: Vec<Delivery>) {
+    if deliveries.is_empty() { return }
+    let _ = d.active.fetch_add(deliveries.len(), std.sync.Ordering.SeqCst)
+    d.running.with { mut leases =>
+        for delivery in deliveries { leases.push(delivery.lease.clone()) }
+    }
+    d.ready.with { mut ready => ready.append_cloned(deliveries) }
+}
+
+/// Waits for the deliveries in progress to finish. Call stop first if the
+/// dispatcher is polling and new work can still arrive.
+pub fn Dispatcher.drain(d: Dispatcher) needs { std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    while d.active_deliveries() > 0 {
+        std.tasks.sleep(std.time.millis(1))?
+    }
+}
+
+/// Waits for the next delivery to finish, or returns at once if all slots are idle.
+pub fn Dispatcher.settled(d: Dispatcher) needs { std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    let before = d.finished_count()
+    while d.active_deliveries() > 0 && before == d.finished_count() {
+        std.tasks.sleep(std.time.millis(1))?
+    }
+}
+
+fn Dispatcher.finished_count(d: Dispatcher) -> u64 {
+    d.finished.with { n => n.load(std.sync.Ordering.SeqCst) }
+}
+
+/// Pass this handle to Executions.Notified in a client or HTTP server.
+pub fn Dispatcher.notifications(d: Dispatcher) -> std.sync.Shared<std.sync.Atomic<u64>> {
+    d.finished.share()
+}
+
+/// Lets local callers and HTTP waits see completions from this dispatcher
+/// between polls. Other workers can also finish executions, so waits still poll.
+pub layer Executions.Notified(move finished: std.sync.Shared<std.sync.Atomic<u64>>): Executions needs { Executions } {
+    fn generation() -> Option<u64> { .Some(finished.with { n => n.load(std.sync.Ordering.SeqCst) }) }
+    ..
+}
+
+fn manual_delivery(d: Dispatcher) -> Option<Delivery> needs { Shutdown, std.tasks.Tasks } {
+    loop {
+        let next = d.turn.with { _ => d.ready.with { mut ready => ready.try_remove(0) } }
+        if next.is_some() { return next }
+        if d.is_stopping() {
+            // A concurrent tick can finish its claim just before shutdown.
+            return d.turn.with { _ => d.ready.with { mut ready => ready.try_remove(0) } }
+        }
+        if (try std.tasks.sleep(std.time.millis(1))).is_err() { return .None }
+    }
+}

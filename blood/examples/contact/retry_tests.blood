@@ -1,0 +1,77 @@
+namespace contact
+
+@derive(Eq, durable.Failure, durable.Sample)
+enum PriceFailure {
+    // They share the attempts of the step, and there is no wait between them.
+    Unavailable { retry: durable.Retry = durable.Retry { max_attempts: 2, interval_ms: 0 } }
+    Busy { retry: durable.Retry = durable.Retry { max_attempts: 2, interval_ms: 0 } }
+    Unknown { item: str }
+}
+
+@derive(Eq, std.Json)
+struct Line {
+    item: str
+    count: u64
+}
+
+@derive(Eq, std.Json)
+struct Quote {
+    id: str
+    lines: Vec<Line>
+    note: Option<str>
+}
+
+impl durable.Sample for Quote {
+    fn sample(i: u64) -> Option<Self> { if i == 0 { .Some(a_quote()) } else { .None } }
+}
+
+fn a_quote() -> Quote {
+    Quote { id: "q-1", lines: [Line { item: "a \"pear\"", count: 1 }], note: .None }
+}
+
+@derive(durable.Activity)
+service Prices {
+    fn quote(items: Option<Vec<str>>) -> Quote fails { PriceFailure }
+}
+
+@derive(durable.Workflow)
+fn price(
+    items: Option<Vec<str>>,
+) -> Quote needs { Prices, durable.Step } fails { PriceFailure, durable.WorkflowCancelled, durable.Stopped } {
+    let quote = durable.Step.try_run("quote", PriceFailure.raise) { try Prices.quote(items) }?
+    durable.Step.delay("wait", 10)?
+    quote
+}
+
+fn check_price(rule_name: str) -> str {
+    provide { durable.Checker, Prices.Checked } {
+        durable.explore(.{ crashes: 0, cancels: false }, { => price.run(.Some(["apples"])) }, { path, end =>
+            if end is .Failed(error) && error.name == rule_name {
+                .Some("${error.name} at ${path.now}")
+            } else if end is .Done(q) && q != a_quote() {
+                .Some("changed by the replay")
+            } else {
+                .None
+            }
+        })
+    }.text()
+}
+
+test "attempts are counted over all of the failures that are retried" {
+    assert check_price("Unavailable") == """
+        Unavailable at 0
+          Prices.quote ["apples"] -> Unavailable {"maxAttempts":2,"retryInterval":0}
+          Prices.quote ["apples"] -> Unavailable {"maxAttempts":2,"retryInterval":0}
+        """
+}
+
+test "a failure without a policy ends the step" {
+    assert check_price("Unknown") == """
+        Unknown at 0
+          Prices.quote ["apples"] -> Unknown {"item":"example"}
+        """
+}
+
+test "a value is the same after a replay" {
+    assert check_price("no failure").starts_with("proved")
+}

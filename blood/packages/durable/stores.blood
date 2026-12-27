@@ -1,0 +1,171 @@
+namespace durable
+
+// Stores for the code around the workflows, such as an HTTP handler.
+
+/// The stores of a runtime. Open one with `Stores.store`. The operations of the
+/// service are what the storage has to offer.
+pub shareable service Stores {
+    /// `.None` if there is no such store yet.
+    fn read(key: StoreKey) -> Option<StoredState> fails { Infrastructure }
+    /// An ID for a store that is about to be made.
+    fn new_instance() -> str fails { Infrastructure }
+    /// Makes the store as `first` says, and answers with it. If another caller was
+    /// first, it answers with the store of that one.
+    fn create(key: StoreKey, first: StoredState) -> StoredState fails { Infrastructure }
+    /// Changes the store and wakes the workflows that wait for it, in one write.
+    /// Answers `false` and does neither if the store isn't as it was in `seen`. If that
+    /// is missing, the write makes the store first.
+    fn write(key: StoreKey, seen: StoredState, change: StoreChange) -> bool fails { Infrastructure }
+    /// The IDs under a name, in ascending order.
+    fn ids(name: str) -> Vec<str> fails { Infrastructure }
+    /// Deletes the store, if there is one, and wakes the workflows that wait for it.
+    fn remove(key: StoreKey) fails { Infrastructure }
+}
+
+/// A store as the code around the workflows uses it. Its operations take effect at
+/// once and aren't recorded, so a workflow can't use it.
+///
+/// If an operation fails with `Infrastructure`, the change may have been stored. A
+/// caller that repeats it has to recognise its own change, for example by an ID in
+/// the state.
+///
+/// The closures can run more than once, when something else changes the store at the
+/// same time. A failure that a closure raises leaves the state as it was.
+pub struct RuntimeStore<T> {
+    priv key: StoreKey
+}
+
+/// Opens the store of type `T` with this ID.
+pub fn Stores.store<T: Store>(id: str) -> RuntimeStore<T> {
+    RuntimeStore { key: store_key<T>(id) }
+}
+
+/// The IDs of all stores of type `T`, in ascending order.
+pub fn Stores.list<T: Store>() -> Vec<str> needs { Stores } fails { Infrastructure } {
+    Stores.ids(Store.store_name<T>())?
+}
+
+/// Deletes the store, whatever its state, if there is one.
+pub fn Stores.delete<T: Store>(id: str) needs { Stores } fails { Infrastructure } {
+    Stores.remove(store_key<T>(id))?
+}
+
+/// Reads a store, and makes it if there is none. A caller that is about to change it makes
+/// it with the change, so that a change that fails doesn't leave a store behind.
+priv fn RuntimeStore.read<T: Store + std.Json>(s: RuntimeStore<T>, to_change: bool = false) -> StoredState needs { Stores } fails { Infrastructure } {
+    if Stores.read(s.key)? is .Some(found) {
+        return found.clone()
+    }
+    let initial: T = Store.initial(s.key.id)
+    let first = StoredState { state: state_text(s.key, initial)?, instance: Stores.new_instance()?, version: 0, is_missing: true }
+    if to_change { first } else { Stores.create(s.key, first)? }
+}
+
+/// The text of a new state. A state that a record can't have leaves the store as it was.
+priv fn state_text<T: std.Json>(key: StoreKey, state: T) -> str fails { Infrastructure } {
+    let text = encode_value(state)
+    if problem_in(text) is .Some(why) {
+        fail Infrastructure { message: "${state_name(key)} is not a durable value: $why" }
+    }
+    text
+}
+
+priv fn state_of<T: std.Json>(key: StoreKey, found: StoredState) -> T fails { Infrastructure } {
+    decode_value<T>(found.state) ?? fail Infrastructure {
+        message: "the state of store ${key.name} ${std.json.encode(key.id)} doesn't fit its type any more",
+    }
+}
+
+pub fn RuntimeStore.get<T: Store + std.Json>(s: RuntimeStore<T>) -> Snapshot<T> needs { Stores } fails { Infrastructure } {
+    let found = s.read()?
+    Snapshot { state: state_of<T>(s.key, found)?, version: found.version, instance: found.instance.clone() }
+}
+
+/// Changes the state and returns the value from the successful call to `change`.
+pub fn RuntimeStore.update<T: Store + std.Json, R>(
+    s: RuntimeStore<T>,
+    change: (mut T) -> R fails E,
+) -> R needs { Stores } fails { Infrastructure, E } {
+    let (out, _) = s.apply(change)?
+    move out
+}
+
+/// Returns the state and versions from this write, even if another writer
+/// changes the store immediately afterwards.
+pub fn RuntimeStore.update_and_get<T: Store + std.Json>(
+    s: RuntimeStore<T>,
+    change: (mut T) -> () fails E,
+) -> Updated<T> needs { Stores } fails { Infrastructure, E } {
+    let (_, updated) = s.apply(change)?
+    move updated
+}
+
+/// Changes the state only if nothing has changed it since `snapshot`.
+pub fn RuntimeStore.update_from<T: Store + std.Json, R>(
+    s: RuntimeStore<T>,
+    snapshot: Snapshot<T>,
+    change: (mut T) -> R fails E,
+) -> R needs { Stores } fails { Infrastructure, StoreChanged, E } {
+    let (out, _) = s.apply_from(snapshot, change)?
+    move out
+}
+
+/// Like `update_and_get`, but raises `StoreChanged` if the snapshot is stale.
+pub fn RuntimeStore.update_from_and_get<T: Store + std.Json>(
+    s: RuntimeStore<T>,
+    snapshot: Snapshot<T>,
+    change: (mut T) -> () fails E,
+) -> Updated<T> needs { Stores } fails { Infrastructure, StoreChanged, E } {
+    let (_, updated) = s.apply_from(snapshot, change)?
+    move updated
+}
+
+priv fn RuntimeStore.apply<T: Store + std.Json, R>(
+    s: RuntimeStore<T>,
+    change: (mut T) -> R fails E,
+) -> (R, Updated<T>) needs { Stores } fails { Infrastructure, E } {
+    loop {
+        let seen = s.read(true)?
+        if s.write(seen, change)? is .Some(result) { return move result }
+    }
+}
+
+priv fn RuntimeStore.apply_from<T: Store + std.Json, R>(
+    s: RuntimeStore<T>,
+    snapshot: Snapshot<T>,
+    change: (mut T) -> R fails E,
+) -> (R, Updated<T>) needs { Stores } fails { Infrastructure, StoreChanged, E } {
+    loop {
+        let seen = s.read()?
+        if changed_since(snapshot, seen) is .Some(conflict) { fail conflict.clone() }
+        if s.write(seen, change)? is .Some(result) { return move result }
+    }
+}
+
+priv fn RuntimeStore.write<T: Store + std.Json, R>(
+    s: RuntimeStore<T>,
+    seen: StoredState,
+    change: (mut T) -> R fails E,
+) -> Option<(R, Updated<T>)> needs { Stores } fails { Infrastructure, E } {
+    let state = state_of<T>(s.key, seen)?
+    let out = change(mut state)?
+    if !Stores.write(s.key, seen, .Replace(state_text(s.key, state)?))? { return .None }
+    .Some((move out, Updated { state: move state, previous_version: seen.version, version: seen.version + 1 }))
+}
+
+/// Deletes the store only if nothing has changed it since `snapshot`. The next
+/// operation on it makes a new one.
+pub fn RuntimeStore.delete_from<T: Store + std.Json>(
+    s: RuntimeStore<T>,
+    snapshot: Snapshot<T>,
+) needs { Stores } fails { Infrastructure, StoreChanged } {
+    loop {
+        let seen = s.read()?
+        if changed_since(snapshot, seen) is .Some(conflict) {
+            fail conflict.clone()
+        }
+        if Stores.write(s.key, seen, .Delete)? {
+            return
+        }
+    }
+}

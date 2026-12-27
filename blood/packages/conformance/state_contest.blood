@@ -1,0 +1,241 @@
+namespace durable_conformance
+
+/// Like `Contest`, for stores, effects and children. The tasks change the same stores,
+/// settle the same effects, start the same children, and wait for what other tasks do
+/// at that moment.
+///
+/// Use it as the example of `Contest` shows.
+pub linear struct StateContest {
+    priv tasks: u64
+    priv seen: std.sync.Mutex<StateSeen>
+}
+
+priv struct StateSeen {
+    entered: u64 = 0
+    finished: u64 = 0
+    /// How many times an effect was new.
+    new_effects: u64 = 0
+    /// What all tasks have to agree on, by the name of the question.
+    answers: Map<str, str> = Map.new()
+    /// The leases of the parents, which all tasks use.
+    parents: Map<str, durable.Lease> = Map.new()
+    broken: Vec<str> = []
+}
+
+priv const ROUNDS: u64 = 10
+
+/// How long a task waits for another one, before it takes a wake to be lost.
+priv const PATIENCE_MS: u64 = 15_000
+
+/// `tasks` is the number of tasks that will call `enter`.
+pub fn StateContest.new(tasks: u64) -> StateContest {
+    StateContest { tasks, seen: std.sync.Mutex.new(StateSeen {}) }
+}
+
+/// What a task of a `StateContest` uses of the storage.
+pub bundle ContestedState = {
+    durable.Executions,
+    durable.Leases,
+    durable.Heap,
+    durable.Clock,
+    durable.Stores,
+    durable.StoreSteps,
+    durable.Effects,
+    durable.EffectSteps,
+    durable.Children,
+}
+
+/// Takes part, in a task of its own.
+pub fn StateContest.enter(c: StateContest) needs { ContestedState } {
+    let me = c.seen.with { mut seen =>
+        seen.entered += 1
+        seen.entered - 1
+    }
+    let done = try play_rounds(c, me)
+    let is_last = c.seen.with { mut seen =>
+        if done is .Err(e) {
+            seen.broken.push(e.detail.clone())
+        }
+        seen.finished += 1
+        seen.finished == c.tasks
+    }
+    if is_last {
+        let left = try look_at_the_end(c.tasks)
+        if left is .Err(e) {
+            c.seen.with { mut seen => seen.broken.push(e.detail.clone()) }
+        }
+    }
+}
+
+/// Checks that every task got the same answer to `question`.
+priv fn agree(c: StateContest, question: str, answer: str) fails { Broken } {
+    let first = c.seen.with { mut seen =>
+        if !seen.answers.contains(question) {
+            seen.answers.insert(question.clone(), answer.clone())
+        }
+        seen.answers.lookup(question) ?? ""
+    }
+    expect_text(answer, first, "$question, compared with another task")?
+}
+
+priv fn play_rounds(c: StateContest, me: u64) needs { ContestedState } fails { Broken } {
+    for round in 0..ROUNDS {
+        // Another task leads in each round, which does what the others wait for.
+        let leads = round % c.tasks == me
+        update_together(c, round, me)?
+        start_together(c, round, leads)?
+        settle_together(c, round, me)?
+        wait_for_change(round, me, leads)?
+        join_together(round, me, leads)?
+    }
+}
+
+/// All tasks make the same store and add an item to it.
+priv fn update_together(c: StateContest, round: u64, me: u64) needs { durable.Stores } fails { Broken } {
+    let id = "shared-$round"
+    box(id).update { mut b => b.items.push("$me") } catch { e => fail failed(e) }
+    agree(c, "the instance of `$id`", seen_box(id)?.instance)?
+}
+
+/// All tasks start the child of the same step.
+priv fn start_together(c: StateContest, round: u64, leads: bool) needs { ContestedState } fails { Broken } {
+    let id = "parent-$round"
+    if leads {
+        let lease = admit_and_claim(id)?
+        c.seen.with { mut seen => seen.parents.insert(id.clone(), lease.clone()) }
+    }
+    let until = durable.Clock.now() + PATIENCE_MS
+    loop {
+        let shared = c.seen.with { mut seen => seen.parents.lookup(id) }
+        if shared is .Some(lease) {
+            agree(c, "the child of `$id`", start_new(lease, "1", ship("{}"))?)?
+            return
+        }
+        expect(durable.Clock.now() < until, "the task that leads didn't trigger `$id`")?
+    }
+}
+
+/// All tasks begin, watch and settle the same effect, each with a result of its own.
+priv fn settle_together(c: StateContest, round: u64, me: u64) needs { ContestedState } fails { Broken } {
+    let effect = "effect-$round"
+    let id = "watcher-$round-$me"
+    let lease = admit_and_claim(id)?
+    let begun = begin(effect)?
+    if begun == "new" {
+        c.seen.with { mut seen => seen.new_effects += 1 }
+    } else if begun != "pending" {
+        agree(c, "the outcome of `$effect`", begun)?
+    }
+    watch(effect, id, "1")?
+    suspend(lease)?
+    let outcome = durable.EffectSteps.settle(charge_request(effect), ok("$me")) catch { e => fail failed(e) }
+    agree(c, "the outcome of `$effect`", outcome_label(outcome))?
+    // The effect has an outcome now, so the watch has to have woken the execution.
+    settle(claim_only(id)?, .Completed("null"))?
+}
+
+/// The task that leads changes a store once, and the others wait for that.
+priv fn wait_for_change(round: u64, me: u64, leads: bool) needs { ContestedState } fails { Broken } {
+    let signal = "signal-$round"
+    if leads {
+        box(signal).update { mut b => b.is_open = false } catch { e => fail failed(e) }
+        return
+    }
+    let id = "waiter-$round-$me"
+    let lease = admit_and_claim(id)?
+    // The wait has to start from the state that was looked at, so this is the state of an
+    // open box in the form of a record.
+    let open = durable.canonical_record(box_of([])) ?? fail Broken { detail: "the state of a box isn't JSON" }
+    let until = durable.Clock.now() + PATIENCE_MS
+    while seen_box(signal)?.state.is_open {
+        expect(durable.Clock.now() < until, "`$id` couldn't wait for `$signal`, which didn't change")?
+        let seen = stored_box(signal)?
+        if seen.state == open && change_with_step(lease, waiting_step("1"), signal, seen, .Watch)? is .Some(true) {
+            suspend(lease)?
+            let next = claim_when_due(id)?
+            expect(!seen_box(signal)?.state.is_open, "`$id` was woken before the change")?
+            settle(next, .Completed("null"))?
+            return
+        }
+    }
+    settle(lease, .Completed("null"))?
+}
+
+/// The task that leads ends an execution, and the others join it.
+priv fn join_together(round: u64, me: u64, leads: bool) needs { ContestedState } fails { Broken } {
+    let target = "target-$round"
+    let _ = answer_to(durable.Trigger { idempotent: true, ..event(target, "workflow") })?
+    if leads {
+        settle(claim_only(target)?, .Completed("$round"))?
+        return
+    }
+    let id = "joiner-$round-$me"
+    let lease = admit_and_claim(id)?
+    let found = join(lease, "1", target)?
+    if found == "active" {
+        suspend(lease)?
+        let next = claim_when_due(id)?
+        expect_text(join(next, "1", target)?, "completed $round", "the join of `$target` after the wake")?
+        settle(next, .Completed("null"))?
+    } else {
+        expect_text(found, "completed $round", "the join of `$target`")?
+        settle(lease, .Completed("null"))?
+    }
+}
+
+priv fn admit_and_claim(id: str) -> durable.Lease needs { durable.Executions, durable.Leases } fails { Broken } {
+    admit(id)?
+    claim_only(id)?
+}
+
+/// Waits until another task has woken the execution.
+priv fn claim_when_due(id: str) -> durable.Lease needs { durable.Leases, durable.Clock } fails { Broken } {
+    let until = durable.Clock.now() + PATIENCE_MS
+    loop {
+        let leases = leases_of(claim_with(.{ limit: 1, filter: .{ execution_ids: .Some([id.clone()]) } })?)
+        if leases.get_cloned(0) is .Some(lease) {
+            return lease
+        }
+        expect(durable.Clock.now() < until, "the wake of `$id` was lost")?
+    }
+}
+
+/// What the storage has to contain when all tasks are done.
+priv fn look_at_the_end(tasks: u64) needs { durable.Stores, durable.Effects } fails { Broken } {
+    let everyone = std.text.join(["$n" for n in 0..tasks], " ")
+    for round in 0..ROUNDS {
+        let found = seen_box("shared-$round")?
+        let items = found.state.items.clone()
+        items.sort()
+        expect_text(std.text.join(items, " "), everyone, "the items in `shared-$round`")?
+        expect_number(found.version, tasks, "the version of `shared-$round`")?
+        let effect = durable.Effects.read("effect-$round") catch { e => fail failed(e) }
+        let conflicts = if effect is .Some(e) { e.conflicts.len() } else { 0 }
+        expect_number(conflicts, tasks - 1, "the number of conflicts of `effect-$round`")?
+    }
+}
+
+/// Fails the test if the storage broke a guarantee, or if a task didn't take part.
+pub fn StateContest.check(move c: StateContest) needs { std.r#test.Asserts, std.sys.Stdio } {
+    let broken = StateContest.broken(move c)
+    if !broken.is_empty() {
+        for what in broken {
+            std.sys.Stdio.eprintln("broken with several tasks: $what")
+        }
+        std.r#test.fail_msg("The storage broke ${broken.len()} guarantees with several tasks")
+    }
+}
+
+/// What was wrong, for a test that looks at it itself.
+pub fn StateContest.broken(move c: StateContest) -> Vec<str> {
+    let StateContest { tasks, seen } = move c
+    let result = std.sync.Mutex.into_inner(move seen)
+    let broken = result.broken.clone()
+    if result.finished != tasks {
+        broken.push("$tasks tasks should have taken part, and ${result.finished} did")
+    }
+    if result.new_effects != ROUNDS {
+        broken.push("$ROUNDS effects should have been new once, and it was ${result.new_effects} times")
+    }
+    broken
+}

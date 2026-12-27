@@ -111,7 +111,7 @@ yield* step.all("reserve-and-ship", [
 
 ::
 
-On the first delivery, `label` can finish before `reserve`, so `reserved` is still false and `ship` does not run. On a later delivery, both recorded steps return at once during replay, so `reserve` can finish first, and `ship` then runs as a new step. The replay makes a different choice from the first delivery. Durable does not raise a replay error for this shared-variable case. A renamed or missing recorded step still [diverges](./replay-stability.md#inside-stepall-steprace-and-stepdag). The same applies to `step.race` and `step.dag`.
+On the first delivery, `label` can finish before `reserve`, so `reserved` is still false and `ship` does not run. On a later delivery, both recorded steps return at once during replay, so `reserve` can finish first, and `ship` then runs as a new step. The replay makes a different choice from the first delivery. Durable does not raise a replay error for this shared-variable case. A renamed or missing recorded step still [diverges](./replay-stability.md#divergence-inside-stepall-steprace-and-stepdag). The same applies to `step.race` and `step.dag`.
 
 To share data between branches safely, use one of these patterns:
 
@@ -275,13 +275,11 @@ This is why a `step.delay` is not a timeout for a slow `step.run`. See [Timeouts
 
 ## Delay and wait race priority
 
-When a `step.race` pits a store or join wait against a `step.delay`, both conditions can become ready before the next delivery runs – for example, when payment arrives before the deadline, but the delivery runs after the deadline has passed.
+When a delivery starts, a store or join wait from an earlier delivery gets to check its condition before an elapsed delay wins. Suppose the workflow was already waiting for payment, and both the payment and the deadline arrived while the worker was down. If the wait is the last step of its branch, payment wins on the next delivery.
 
-Within a single delivery, an unresolved `store.when` or `step.join` evaluates its condition before an elapsed `step.delay` decides the race, provided the wait is the final step in its branch. If payment arrived before the delivery ran, the `store.when` branch wins even if the deadline clock has also passed.
+The delay can still win if the branch has more steps after the wait, if it is waiting on an effect or if the worker died before recording the wait. A call that starts while the worker records the elapsed delay can still finish. For example, a `take` operation can remove an item from a queue even when the timer wins.
 
-If additional steps follow the wait in that branch, or if the waiting branch uses `step.effect`, the elapsed delay branch can still finish first and win.
-
-Once `step.race` records its decision under `key`, every later delivery returns that recorded winner regardless of timing or clock changes. Keep side effects after `step.race` behind an `index` check rather than inside the competing branches so an in-flight branch step never runs unwanted work when another branch wins.
+The recorded winner stays the same on replay. Check the winner’s `index` before performing an action that depends on the result.
 
 ## Step key uniqueness
 

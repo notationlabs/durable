@@ -11,6 +11,7 @@ Notation Durable serves its HTTP control plane through `createRoutes` in `packag
 | `POST /wait` | Long-polls up to `maxWait` and returns a `WaitResult` or `404` |
 | `POST /list` | Returns a cursor-paginated `ExecutionViewPage` |
 | `POST /cancel` | Records a cancellation request and returns `202`, `200`, or `404` |
+| `POST /clear-divergence` | Authorizes a write and returns `200` with `cleared` or `not-diverged`, or `404` for an unknown ID |
 | `POST /events` | Deprecated unbounded wait returning raw result or `500` error |
 
 Every route accepts `createRoutes` with an optional path prefix and standard JSON bodies. `/events` stays only for legacy callers, returning raw encoded results or errors rather than structured wait envelopes.
@@ -36,7 +37,7 @@ const next = async (): Promise<Response> => {
 
 ## Middleware and error status mapping
 
-`MiddlewareFunction` runs only on trigger requests and may mutate request context before freeze or return an early response. `ObservationMiddlewareFunction` runs before observation or cancel endpoints read any execution row, exposing a lazy loader so authorization avoids leaking ID existence.
+`MiddlewareFunction` runs only on trigger requests and may mutate request context before freeze or return an early response. `ObservationMiddlewareFunction` runs before reads, `/cancel` and `/clear-divergence`. Authorize each write explicitly. The lazy loader lets a policy deny access before reading the record.
 
 | Status | Meaning |
 | :--- | :--- |
@@ -47,9 +48,10 @@ const next = async (): Promise<Response> => {
 | `403` | Observation middleware denial with `FORBIDDEN` |
 | `404` | Unknown execution ID with `EXECUTION_NOT_FOUND` |
 | `409` | Admission conflict with `EXECUTION_ID_CONFLICT` or `EXECUTION_REQUEST_MISMATCH` |
+| `410` | `EXECUTION_PRUNED` on `/events` |
 | `500` | Unhandled server error with `INTERNAL_ERROR`, or `/events` terminal failure |
 
-`createHttpSdkFactory` throws `HttpRouteError` for non-admission HTTP failures, except missing execution `404` responses on poll, wait, and cancel requests, which resolve to `undefined`.
+`createHttpSdkFactory` throws `HttpRouteError` for non-admission HTTP failures, except missing execution `404` responses on poll, wait, cancel and clear-divergence requests, which resolve to `undefined`.
 
 ## Chunked `/wait` long-polling and disconnects
 

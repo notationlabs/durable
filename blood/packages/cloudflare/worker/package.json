@@ -1,0 +1,10 @@
+{
+  "name": "@notation/durable-blood-cloudflare",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": "./index.ts",
+  "peerDependencies": {
+    "@notation/durable": ">=0.12.0"
+  }
+}

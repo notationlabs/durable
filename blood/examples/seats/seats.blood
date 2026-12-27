@@ -1,0 +1,49 @@
+namespace seats
+
+@derive(Eq, durable.Failure)
+pub struct NotPaid {}
+
+@derive(durable.Activity)
+pub service Venue {
+    @durable.Activity(idempotent)
+    fn hold(booking: str)
+
+    @durable.Activity(idempotent)
+    fn release(booking: str)
+}
+
+@derive(durable.Activity)
+pub service Payments {
+    @durable.Activity(idempotent)
+    fn is_paid(booking: str) -> bool
+}
+
+/// Durable asks every minute whether the booking is paid.
+const PAYMENT: durable.Retry = durable.Retry { max_attempts: 3, interval_ms: 60_000 }
+
+/// Holds seats until the booking is paid. The venue gets the seats back if the
+/// customer doesn't pay, or if somebody cancels the booking.
+///
+/// The cancellation is caught around everything else, because it can arrive at any
+/// step, also at the release in `hold_until_paid`.
+@derive(durable.Workflow)
+pub fn hold_seats(booking: str) needs { Venue, Payments, durable.Step } fails { NotPaid, durable.WorkflowCancelled, durable.Stopped } {
+    hold_until_paid(booking) catch {
+        durable.WorkflowCancelled { reason, source } => {
+            durable.Step.run_unit("release-after-cancel") { Venue.release(booking) }?
+            fail durable.WorkflowCancelled { reason, source }
+        },
+        _ => ?,
+    }
+}
+
+priv fn hold_until_paid(booking: str) needs { Venue, Payments, durable.Step } fails { NotPaid, durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.run_unit("hold") { Venue.hold(booking) }?
+    durable.Step.poll("wait-for-payment", PAYMENT) { Payments.is_paid(booking) } catch {
+        durable.RetryableError { .. } => {
+            durable.Step.run_unit("release") { Venue.release(booking) }?
+            fail NotPaid {}
+        },
+        _ => ?,
+    }
+}

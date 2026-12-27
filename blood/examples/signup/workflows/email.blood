@@ -1,0 +1,17 @@
+namespace signup
+
+@derive(std.Json)
+priv struct Message {
+    to: str
+    subject: str
+}
+
+/// Sends with the function `sendEmail` of the Worker.
+pub layer Email.Js: Email needs { durable_cloudflare.Js } {
+    fn send(to: str, subject: str) fails { EmailFailed } {
+        let message = Message { to: to.clone(), subject: subject.clone() }
+        durable_cloudflare.Js.run("sendEmail", message) catch {
+            durable.Thrown { message, .. } => fail EmailFailed { message },
+        }
+    }
+}

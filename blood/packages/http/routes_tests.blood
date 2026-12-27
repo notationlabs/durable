@@ -1,0 +1,479 @@
+namespace durable_http
+
+// The cases follow test/observation-routes.test.ts, test/cancel-routes.test.ts,
+// test/clear-divergence.test.ts and test/idempotent-trigger.test.ts.
+
+priv struct Res {
+    status: u16
+    body: str
+}
+
+/// The value of a text member in the response.
+priv fn Res.text(r: Res, key: str) -> str {
+    let value = std.json.Value.parse(r.body) ?? return "not JSON"
+    let found = value.get_view(key) ?? return "missing"
+    found.as_str() ?? found.encode()
+}
+
+/// The status and code of an error, such as `404 EXECUTION_NOT_FOUND`.
+priv fn Res.error(r: Res) -> str {
+    let value = std.json.Value.parse(r.body) ?? return "not JSON"
+    if value.len() != 2 || value.get_view("message") is .None { return "not an error" }
+    "${r.status} ${r.text("code")}"
+}
+
+priv fn post(route: str, body: str) -> Res needs { http.Exchange } {
+    post_as("", route, body)
+}
+
+/// Sends a request with a bearer token.
+priv fn post_as(user: str, route: str, body: str) -> Res needs { http.Exchange } {
+    let server = http.TestServer.new() catch { e => return Res { status: 0, body: "$e" } }
+    let request = http.TestReq.post("/$route").body_json(body)
+    if !user.is_empty() { request = request.bearer(user) }
+    let got = server.call(request)
+    Res { status: got.status, body: std.bytes.to_str(got.body) ?? "not UTF-8" }
+}
+
+priv fn admit(id: str) needs { durable.Executions } fails { durable.TriggerError, durable.Infrastructure } {
+    let _ = durable.Executions.trigger(durable.Trigger {
+        execution_id: .Some(id.clone()),
+        workflow_id: "charge-order",
+        params: "{\"orderId\":42}",
+        context: "[[\"userId\",\"ada\"],[\"token\",\"secret\"]]",
+    })?
+}
+
+/// Starts a delivery of an execution that is due.
+priv fn claim(id: str) -> durable.Lease needs { durable.Leases } fails { durable.Infrastructure } {
+    let claimed = durable.Leases.claim_due(.{ filter: .{ execution_ids: .Some([id.clone()]) } })?
+    if claimed.deliveries.is_empty() { fail durable.Infrastructure { message: "$id is not due" } }
+    claimed.deliveries[0].lease.clone()
+}
+
+/// Delivers an execution as a worker does, with an outcome that the test chooses.
+priv fn deliver(id: str, outcome: durable.RunOutcome) needs { durable.Leases } fails { durable.LeaseLost, durable.Infrastructure } {
+    durable.Leases.acknowledge(claim(id)?, outcome)?
+}
+
+/// Prunes every execution that has ended.
+priv fn prune_ended() needs { durable.Pruning } fails { durable.Infrastructure } {
+    let _ = durable.Pruning.prune(.{ default: .{ completed: .Some(0), failed: .Some(0), cancelled: .Some(0) } }, 100)?
+}
+
+priv fn declined() -> durable.RunOutcome {
+    .Failed(durable.Thrown { name: "Declined", message: "Declined", code: .Some("CARD_DECLINED"), fields: "{\"pence\":1200}" })
+}
+
+priv struct WatchState {
+    down: bool = false
+    calls: Vec<str> = []
+}
+
+pub shareable service Watch {
+    /// Makes every operation fail, until it is called with `false`.
+    fn set_down(down: bool)
+    /// The operations since the last call to `take_calls`, such as `poll order-42`.
+    fn take_calls() -> Vec<str>
+}
+
+/// Notes each call to the storage, and can make it fail.
+pub layer Watched: durable.Executions, Watch needs { durable.Executions } {
+    let state: std.sync.Shared<std.sync.Mutex<WatchState>> = std.sync.Shared.new_mutex(WatchState {})
+
+    fn trigger(trigger: durable.Trigger) -> durable.TriggerAck fails { durable.TriggerError, durable.Infrastructure } {
+        std.sync.Shared.with_mutex(state) { mut s => enter(mut s, "trigger ${trigger.workflow_id}")? }
+        durable.Executions.trigger(trigger)?
+    }
+    fn poll(execution_id: str) -> Option<durable.Execution> fails { durable.ExecutionPruned, durable.Infrastructure } {
+        std.sync.Shared.with_mutex(state) { mut s => enter(mut s, "poll $execution_id")? }
+        durable.Executions.poll(execution_id)?
+    }
+    fn poll_ended(execution_id: str, timeout_ms: Option<u64>) -> Option<durable.Execution> fails { durable.ExecutionPruned, durable.Infrastructure } {
+        std.sync.Shared.with_mutex(state) { mut s => enter(mut s, "poll_ended $execution_id")? }
+        durable.Executions.poll_ended(execution_id, timeout_ms)?
+    }
+    fn list(request: durable.ListRequest) -> durable.ExecutionPage fails { durable.ListRequestError, durable.Infrastructure } {
+        std.sync.Shared.with_mutex(state) { mut s => enter(mut s, "list")? }
+        durable.Executions.list(request)?
+    }
+    fn list_pruned(request: durable.PrunedRequest) -> durable.PrunedPage fails { durable.ListRequestError, durable.Infrastructure } {
+        std.sync.Shared.with_mutex(state) { mut s => enter(mut s, "list_pruned")? }
+        durable.Executions.list_pruned(request)?
+    }
+    fn clear_divergence(execution_id: str) -> Option<bool> fails { durable.Infrastructure } {
+        std.sync.Shared.with_mutex(state) { mut s => enter(mut s, "clear_divergence $execution_id")? }
+        durable.Executions.clear_divergence(execution_id)?
+    }
+    fn cancel(execution_id: str, options: durable.CancelOptions) -> Option<durable.Execution> fails { durable.ExecutionPruned, durable.Infrastructure } {
+        std.sync.Shared.with_mutex(state) { mut s => enter(mut s, "cancel $execution_id")? }
+        durable.Executions.cancel(execution_id, options)?
+    }
+    fn set_down(down: bool) {
+        std.sync.Shared.with_mutex(state) { mut s => s.down = down }
+    }
+    fn take_calls() -> Vec<str> {
+        std.sync.Shared.with_mutex(state) { mut s => std.mem.take(mut s.calls) }
+    }
+}
+
+priv fn enter(mut s: WatchState, call: str) fails { durable.Infrastructure } {
+    if s.down {
+        fail durable.Infrastructure { message: "disk I/O error at /var/lib/app/executions.db" }
+    }
+    s.calls.push(call.clone())
+}
+
+/// The storage that programs use, in memory.
+pub bundle Storage = { durable_sqlite.Memory, durable.Clock.Manual, durable.Stored, durable.Children.Stored, Watched }
+
+priv const EXECUTION_ROUTES: [str; 3] = ["poll", "wait", "events"]
+
+pub bundle Quiet = { std.sys.Clock.Fixed, std.sys.Random.Live, std.Log.Null, durable.Shutdown.Never }
+
+/// Denies every request with `decision`, and doesn't read the execution.
+priv layer Observation.Always(decision: Decision): Observation {
+    fn decide(_req: http.Request, _request: ObservationRequest) -> Decision fails { durable.Infrastructure } {
+        decision
+    }
+}
+
+/// Lets a user see and cancel the executions with their ID in the context.
+pub layer Observation.Owner: Observation needs { durable.Executions } {
+    fn decide(req: http.Request, request: ObservationRequest) -> Decision fails { durable.Infrastructure } {
+        let user = req.bearer() ?? return .Unauthorized
+        let id = request.execution_id() ?? return .Forbidden
+        let found = durable.Executions.poll(id) catch { durable.ExecutionPruned { .. } => return .Forbidden, _ => ? }
+        if found is .Some(e) && e.details is .Some(d) && d.value<str>("userId") == .Some(user) { .Allow } else { .Forbidden }
+    }
+}
+
+/// Puts the caller's name in the context, as `RequireUser` in the docs does.
+priv layer Trigger.RequireUser: Trigger needs { Trigger } {
+    fn trigger(req: http.Request, move event: durable.Trigger) -> http.Response fails { durable.Infrastructure } {
+        let user = req.bearer() ?? return error_response(401, "UNAUTHORIZED", "Sign in first")
+        event.context = "[]"
+        Trigger.trigger(req, event.with_context("userId", user))?.with_header("X-User", user)
+    }
+}
+
+test "/trigger answers 202, 200 for a repeat, and 409 for a conflict" {
+    provide { Quiet, Storage, Trigger.Admit, Observation.Open, Routes(RouteOptions {}) } {
+        let event = "{\"workflowId\":\"charge-order\",\"executionId\":\"order-42\",\"params\":{\"b\":1,\"a\":2.0},\"idempotent\":true}"
+        let accepted = post("trigger", event)
+        assert accepted.status == 202
+        assert accepted.body == "{\"executionId\":\"order-42\",\"status\":\"accepted\"}"
+        // The same params, with other spacing, key order and number format.
+        let existing = post("trigger", event.replace("{\"b\":1,\"a\":2.0}", "{ \"a\": 2, \"b\": 1 }"))
+        assert existing.status == 200
+        assert existing.body == "{\"executionId\":\"order-42\",\"status\":\"existing\"}"
+        assert post("trigger", event.replace("2.0", "3")).error() == "409 EXECUTION_REQUEST_MISMATCH"
+        assert post("trigger", event.replace("charge-order", "refund")).error() == "409 EXECUTION_REQUEST_MISMATCH"
+        assert post("trigger", event.replace("true", "false")).error() == "409 EXECUTION_ID_CONFLICT"
+        deliver("order-42", .Completed("1"))?
+        prune_ended()?
+        assert post("trigger", event).error() == "409 EXECUTION_PRUNED"
+    }
+}
+
+test "/trigger refuses a body that isn't a trigger" {
+    provide { Quiet, Storage, Trigger.Admit, Observation.Open, Routes(RouteOptions {}) } {
+        for body in [
+            "{",
+            "[]",
+            "null",
+            "{}",
+            "{\"workflowId\":\"\"}",
+            "{\"workflowId\":7}",
+            "{\"workflowId\":\"w\",\"executionId\":\"\"}",
+            "{\"workflowId\":\"w\",\"executionId\":7}",
+            "{\"workflowId\":\"w\",\"context\":[]}",
+            "{\"workflowId\":\"w\",\"executionId\":\"a\",\"idempotent\":\"yes\"}",
+            "{\"workflowId\":\"w\",\"params\":{\"$$type\":\"widget\"}}",
+        ] {
+            assert post("trigger", body).error() == "400 INVALID_EXECUTION_EVENT"
+        }
+        assert Watch.take_calls().len() == 0
+        assert post("trigger", "{\"workflowId\":\"w\",\"idempotent\":true}").error() == "400 IDEMPOTENT_TRIGGER_REQUIRES_ID"
+    }
+}
+
+test "/trigger chooses an ID, and stores params and context" {
+    provide { Quiet, Storage, Trigger.Admit, Observation.Open, Routes(RouteOptions {}) } {
+        let accepted = post("trigger", "{\"workflowId\":\"w\",\"params\":{\"big\":{\"$$type\":\"bigint\",\"value\":\"18446744073709551615\"}},\"context\":{\"user\":\"ada\",\"at\":{\"$$type\":\"date\",\"value\":\"2026-10-29T12:00:00.000Z\"}}}")
+        assert accepted.status == 202
+        let id = accepted.text("executionId")
+        assert id.len() == 36
+        assert durable.Executions.poll(id)? is .Some(e)
+            && e.details is .Some(d)
+            && d.params == "{\"big\":{\"$$type\":\"bigint\",\"value\":\"18446744073709551615\"}}"
+            && d.context == "[[\"at\",{\"$$type\":\"date\",\"value\":\"2026-10-29T12:00:00.000Z\"}],[\"user\",\"ada\"]]"
+            && d.value<str>("user") == .Some("ada")
+        // A trigger without params has `undefined`, and so does one that says so.
+        for body in ["{\"executionId\":\"none\",\"idempotent\":true,\"workflowId\":\"w\"}", "{\"executionId\":\"none\",\"idempotent\":true,\"params\":{\"$$type\":\"undefined\"},\"workflowId\":\"w\"}"] {
+            assert post("trigger", body).status < 300
+        }
+        assert durable.Executions.poll("none")? is .Some(e) && e.details is .Some(d) && d.params == durable.UNDEFINED && d.context == "[]"
+    }
+}
+
+test "/poll sends a view of each state, without params or context" {
+    provide { Quiet, Storage, Trigger.Admit, Observation.Open, Routes(RouteOptions {}) } {
+        let start = "{\"admittedAt\":0,"
+        let end = "\"updatedAt\":0,\"workflowId\":\"charge-order\"}"
+        for id in ["admitted", "running", "suspended", "completed", "returns-nothing", "failed"] { admit(id)? }
+        let _ = claim("running")?
+        deliver("suspended", .Suspended(.None))?
+        for status in ["admitted", "running", "suspended"] {
+            assert post("poll", "{\"executionId\":\"$status\"}").body
+                == "$start\"executionId\":\"$status\",\"status\":\"$status\",$end"
+        }
+        deliver("completed", .Completed("{\"total\":1}"))?
+        assert post("poll", "{\"executionId\":\"completed\"}").body
+            == "$start\"executionId\":\"completed\",\"result\":{\"total\":1},\"status\":\"completed\",$end"
+        deliver("returns-nothing", .Completed(durable.UNDEFINED))?
+        assert post("poll", "{\"executionId\":\"returns-nothing\"}").text("result") == "{\"$$type\":\"undefined\"}"
+        deliver("failed", declined())?
+        assert post("poll", "{\"executionId\":\"failed\"}").text("error")
+            == "{\"$$type\":\"error\",\"code\":\"CARD_DECLINED\",\"fields\":{\"pence\":1200},\"message\":\"Declined\",\"name\":\"Declined\"}"
+        prune_ended()?
+        assert post("poll", "{\"executionId\":\"failed\"}").body
+            == "{\"executionId\":\"failed\",\"prunedAt\":0,\"status\":\"pruned\",\"terminalStatus\":\"failed\",\"workflowId\":\"charge-order\"}"
+    }
+}
+
+test "an unknown ID responds 404, and a malformed body 400" {
+    provide { Quiet, Storage, Trigger.Admit, Observation.Open, Routes(RouteOptions {}) } {
+        for route in ["poll", "wait", "events", "clear-divergence", "cancel"] {
+            assert post(route, "{\"executionId\":\"unknown\"}").error() == "404 EXECUTION_NOT_FOUND"
+        }
+        for route in ["poll", "wait", "events", "clear-divergence", "list"] {
+            for body in ["{", "[]", "null"] {
+                assert post(route, body).error() == "400 INVALID_OBSERVATION_REQUEST"
+            }
+        }
+        for route in ["poll", "wait", "events", "clear-divergence"] {
+            for body in ["{}", "{\"executionId\":42}", "{\"executionId\":\"\"}"] {
+                assert post(route, body).error() == "400 INVALID_OBSERVATION_REQUEST"
+            }
+        }
+        for timeout in ["-1", "\"10\"", "null"] {
+            assert post("wait", "{\"executionId\":\"a\",\"timeout\":$timeout}").error() == "400 INVALID_OBSERVATION_REQUEST"
+        }
+        assert post("missing", "{}").status == 404
+    }
+}
+
+test "/wait answers at once for an ended execution, and for a timeout of zero" {
+    provide { Quiet, Storage, Trigger.Admit, Observation.Open, Routes(RouteOptions {}) } {
+        admit("order-42")?
+        let timed_out = post("wait", "{\"executionId\":\"order-42\",\"timeout\":0}")
+        assert timed_out.status == 200
+        assert timed_out.text("status") == "timed-out"
+        assert timed_out.text("execution").contains("\"status\":\"admitted\"")
+        deliver("order-42", .Completed("\"receipt\""))?
+        assert post("wait", "{\"executionId\":\"order-42\"}").text("result") == "receipt"
+    }
+}
+
+test "/events sends the raw outcome of an ended execution" {
+    provide { Quiet, Storage, Trigger.Admit, Observation.Open, Routes(RouteOptions {}) } {
+        for id in ["order-42", "failed", "cancelled"] { admit(id)? }
+        let body = "{\"executionId\":\"order-42\"}"
+        deliver("order-42", .Completed("{\"receipt\":\"r-42\"}"))?
+        let completed = post("events", body)
+        assert completed.status == 200 && completed.body == "{\"receipt\":\"r-42\"}"
+        deliver("failed", declined())?
+        let failed = post("events", "{\"executionId\":\"failed\"}")
+        assert failed.status == 500 && failed.text("name") == "Declined"
+        let _ = durable.Executions.cancel("cancelled", .{ reason: .Some("abandoned"), force: true })?
+        let cancelled = post("events", "{\"executionId\":\"cancelled\"}")
+        assert cancelled.status == 500
+        assert cancelled.text("name") == "WorkflowCancelledError"
+        assert cancelled.text("message") == "Execution was cancelled: abandoned"
+        assert cancelled.text("fields") == "{\"reason\":\"abandoned\",\"source\":{\"$$type\":\"undefined\"}}"
+        prune_ended()?
+        assert post("events", body).error() == "410 EXECUTION_PRUNED"
+    }
+}
+
+test "/cancel answers 202 while the execution is active, and 200 once it has ended" {
+    provide { Quiet, Storage, Trigger.Admit, Observation.Open, Routes(RouteOptions {}) } {
+        admit("order-42")?
+        let requested = post("cancel", "{\"executionId\":\"order-42\",\"reason\":\"abandoned\"}")
+        assert requested.status == 202
+        assert requested.text("status") == "requested"
+        assert requested.text("execution").contains("\"cancellation\":{\"forced\":false,\"reason\":\"abandoned\",\"requestedAt\":0}")
+        let forced = post("cancel", "{\"executionId\":\"order-42\",\"force\":true}")
+        assert forced.status == 200
+        assert forced.text("status") == "cancelled" && forced.text("reason") == "abandoned"
+
+        admit("order-43")?
+        deliver("order-43", .Completed("1"))?
+        let ended = post("cancel", "{\"executionId\":\"order-43\",\"force\":true}")
+        assert ended.status == 200
+        assert ended.text("status") == "completed" && ended.text("cancellation") == "missing"
+    }
+}
+
+test "a malformed cancel responds 400 before the policy and the storage" {
+    provide { Quiet, Storage, Trigger.Admit, Observation.Always(.Forbidden), Routes(RouteOptions {}) } {
+        for body in [
+            "{",
+            "[]",
+            "null",
+            "{}",
+            "{\"executionId\":\"\"}",
+            "{\"executionId\":42}",
+            "{\"executionId\":\"order-42\",\"reason\":7}",
+            "{\"executionId\":\"order-42\",\"force\":\"yes\"}",
+        ] {
+            assert post("cancel", body).error() == "400 INVALID_CANCEL_REQUEST"
+        }
+        assert Watch.take_calls().len() == 0
+    }
+}
+
+test "/clear-divergence clears a parked execution once" {
+    provide { Quiet, Storage, Trigger.Admit, Observation.Open, Routes(RouteOptions {}) } {
+        admit("order-42")?
+        durable.Clock.Control.advance(7)
+        deliver("order-42", .Diverged(durable.Divergence {
+            code: "NONDETERMINISTIC_REPLAY",
+            step_key: .Some("charge"),
+            message: "Replay diverged",
+            detected_at: 0,
+        }))?
+        let body = "{\"executionId\":\"order-42\"}"
+        assert post("poll", body).text("divergence")
+            == "{\"code\":\"NONDETERMINISTIC_REPLAY\",\"detectedAt\":7,\"message\":\"Replay diverged\",\"stepKey\":\"charge\"}"
+        assert post("clear-divergence", body).body == "{\"status\":\"cleared\"}"
+        assert post("clear-divergence", body).body == "{\"status\":\"not-diverged\"}"
+    }
+}
+
+test "/list pages from the newest, and filters" {
+    provide { Quiet, Storage, Trigger.Admit, Observation.Open, Routes(RouteOptions {}) } {
+        for id in ["a", "b", "c", "d"] { admit(id)? }
+        let _ = claim("b")?
+        deliver("d", .Completed("1"))?
+        prune_ended()?
+        let first = post("list", "{\"limit\":2}")
+        assert first.status == 200
+        assert first.body.contains("\"executionId\":\"c\"") && first.body.contains("\"executionId\":\"b\"")
+        let second = post("list", "{\"limit\":2,\"cursor\":\"${first.text("cursor")}\"}")
+        assert second.body.contains("\"executionId\":\"a\"") && !second.body.contains("\"executionId\":\"b\"")
+        assert second.text("cursor") == "missing"
+        let running = post("list", "{\"status\":\"running\"}")
+        assert running.body.contains("\"executionId\":\"b\"") && !running.body.contains("\"executionId\":\"a\"")
+        assert post("list", "{\"status\":\"pruned\"}").body.contains("\"terminalStatus\"")
+        assert post("list", "{\"diverged\":true}").body == "{\"executions\":[]}"
+        assert post("list", "{\"workflowId\":\"other\"}").body == "{\"executions\":[]}"
+        assert post("list", "{\"limit\":5000}").status == 200
+    }
+}
+
+test "an invalid list request responds 400" {
+    provide { Quiet, Storage, Trigger.Admit, Observation.Open, Routes(RouteOptions {}) } {
+        for body in [
+            "{\"limit\":0}",
+            "{\"limit\":1.5}",
+            "{\"limit\":\"10\"}",
+            "{\"status\":\"done\"}",
+            "{\"cursor\":\"not-a-cursor\"}",
+            "{\"cursor\":7}",
+            "{\"workflowId\":42}",
+            "{\"diverged\":1}",
+        ] {
+            assert post("list", body).error() == "400 INVALID_LIST_REQUEST"
+        }
+    }
+}
+
+test "a denial is the same for a known and an unknown ID, and nothing is read or changed" {
+    for (decision, want) in [(Decision.Unauthorized, "401 UNAUTHORIZED"), (Decision.Forbidden, "403 FORBIDDEN")] {
+        provide { Quiet, Storage, Trigger.Admit, Observation.Always(decision), Routes(RouteOptions {}) } {
+            admit("known")?
+            let _ = Watch.take_calls()
+            for route in ["poll", "wait", "events", "cancel", "clear-divergence"] {
+                let known = post(route, "{\"executionId\":\"known\"}")
+                let unknown = post(route, "{\"executionId\":\"unknown\"}")
+                assert known.error() == want
+                assert known.body == unknown.body
+            }
+            assert post("list", "{}").error() == want
+            assert Watch.take_calls().len() == 0
+            // The policy doesn't apply to triggers.
+            assert post("trigger", "{\"workflowId\":\"w\"}").status == 202
+        }
+    }
+}
+
+test "a policy can read the execution, and hide the ones that others own" {
+    provide { Quiet, Storage, Trigger.Admit, Observation.Owner, Routes(RouteOptions {}) } {
+        admit("known")?
+        for route in ["poll", "cancel"] {
+            assert post_as("bob", route, "{\"executionId\":\"known\"}").error() == "403 FORBIDDEN"
+            assert post_as("bob", route, "{\"executionId\":\"unknown\"}").error() == "403 FORBIDDEN"
+            assert post(route, "{\"executionId\":\"known\"}").error() == "401 UNAUTHORIZED"
+        }
+        assert post_as("ada", "poll", "{\"executionId\":\"known\"}").status == 200
+        assert post_as("ada", "list", "{}").error() == "403 FORBIDDEN"
+    }
+}
+
+test "trigger middleware can refuse a request and replace the context" {
+    provide { Quiet, Storage, Trigger.Admit, Trigger.RequireUser, Observation.Open, Routes(RouteOptions {}) } {
+        let body = "{\"workflowId\":\"w\",\"executionId\":\"a\",\"context\":{\"userId\":\"admin\",\"role\":\"root\"}}"
+        assert post("trigger", body).error() == "401 UNAUTHORIZED"
+        assert Watch.take_calls().len() == 0
+        assert post_as("ada", "trigger", body).status == 202
+        assert durable.Executions.poll("a")? is .Some(e) && e.details is .Some(d) && d.context == "[[\"userId\",\"ada\"]]"
+        // It doesn't apply to the other routes.
+        assert post("poll", "{\"executionId\":\"a\"}").status == 200
+    }
+}
+
+test "a storage failure responds 500 without its message" {
+    provide { Quiet, Storage, Trigger.Admit, Observation.Open, Routes(RouteOptions {}) } {
+        Watch.set_down(true)
+        for route in ["poll", "wait", "events", "cancel", "clear-divergence", "list", "trigger"] {
+            let got = post(route, "{\"executionId\":\"a\",\"workflowId\":\"w\"}")
+            assert got.status == 500
+            assert got.body == "{\"code\":\"INTERNAL_ERROR\",\"message\":\"Internal error\"}"
+        }
+    }
+}
+
+test "the options are checked, and base_path comes before every route" {
+    for options in [RouteOptions { poll_interval: 0 }, RouteOptions { max_wait: 0 }, RouteOptions { base_path: "api" }] {
+        let refused = try {
+            provide { Quiet, Storage, Trigger.Admit, Observation.Open, Routes(options.clone()) } { false }
+        } catch { BadRouteOptions { .. } => true, _ => ? }
+        assert refused
+    }
+    provide { Quiet, Storage, Trigger.Admit, Observation.Open, Routes(RouteOptions { base_path: "/api/jobs" }) } {
+        assert post("api/jobs/list", "{}").status == 200
+        assert post("list", "{}").status == 404
+    }
+}
+
+priv fn break_row(id: str) needs { durable_db.Connection } fails { sql.Error } {
+    provide { durable_db.Over } { let _ = sql"UPDATE executions SET due_at = 'soon' WHERE execution_id = $id".exec()? }
+}
+
+test "/list names the executions that can't be read" {
+    provide { Quiet, Storage, Trigger.Admit, Observation.Open, Routes(RouteOptions {}) } {
+        for id in ["good", "bad"] { admit(id)? }
+        break_row("bad")?
+        assert post("list", "{}").body
+            == "{\"executions\":[{\"admittedAt\":0,\"executionId\":\"good\",\"status\":\"admitted\",\"updatedAt\":0,\"workflowId\":\"charge-order\"}],\"unreadable\":[\"bad\"]}"
+    }
+}
+
+test "the client rounds up a time with a fraction" {
+    let sent = "{\"status\":\"admitted\",\"executionId\":\"a\",\"workflowId\":\"w\",\"admittedAt\":0.5,\"updatedAt\":7,\"cancellation\":{\"forced\":false,\"requestedAt\":1.25,\"deliveredAt\":2.5}}"
+    let execution = read_execution(std.json.Value.parse(sent)?)?
+    assert execution.admitted_at == 1 && execution.updated_at == 7
+    assert execution.cancellation is .Some(c) && c.requested_at == 2 && c.delivered_at == .Some(3)
+}

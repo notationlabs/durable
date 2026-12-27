@@ -1,0 +1,441 @@
+namespace durable_http
+
+// The client against the routes, over a real socket. probes/http checks both
+// against the TypeScript library.
+
+@derive(Copy, std.Json, Eq, std.Show)
+priv struct Receipt {
+    total: u64
+}
+
+@derive(durable.Failure, Eq, std.Show)
+priv struct Declined {
+    code: str
+    pence: u64
+}
+
+priv fn fetch_config() -> http.ClientFetchConfig {
+    http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+}
+
+/// Serves until its task is cancelled or the program has to stop. It sends its port to
+/// `ready`, and closes `ready` if the server doesn't start.
+priv fn run_server(options: RouteOptions, ready: std.sync.Channel<u16>) needs { Server } {
+    serve_with_port(options, http.ServerConfig { drain_ms: 200 }) { port =>
+        let _ = ready.send(port)
+    } catch {
+        durable.Infrastructure { message } => std.Log.error(message),
+    }
+    std.sync.Channel.close(ready)
+}
+
+priv fn client_of(port: u16, options: RouteOptions) -> Client {
+    Client.new("http://127.0.0.1:$port${options.base_path}")
+}
+
+priv fn sleep_ms(ms: i64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms))
+}
+
+priv fn end_later(id: str, ms: i64, outcome: durable.RunOutcome) needs { durable.Leases, std.sys.Clock, std.Log } {
+    sleep_ms(ms)
+    deliver(id, outcome) catch {
+        durable.LeaseLost {} => std.Log.error("the lease was lost"),
+        durable.Infrastructure { message } => std.Log.error(message),
+    }
+}
+
+pub bundle Net = {
+    std.sys.Host,
+    http.LiteralLookup,
+    std.tasks.PoolTasks,
+    std.Log.Null,
+    durable.Shutdown.Never,
+}
+
+test "the client starts, reads, lists and cancels executions" {
+    provide { Net, http.ClientFetch(fetch_config()), Storage, Trigger.Admit, Observation.Open } {
+        let options = RouteOptions { base_path: "/durable" }
+        let ready: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move ready)
+        scope {
+            let server = fork { run_server(options, ready) }
+            defer std.tasks.Task.cancel(move server)
+            let port = ready.recv()?
+            let client = client_of(port, options)
+            let order = durable.Trigger {
+                execution_id: .Some("order-42"),
+                workflow_id: "charge-order",
+                params: durable.params_text("{\"pence\":18446744073709551615}"),
+                context: "[[\"userId\",\"ada\"]]",
+                idempotent: true,
+            }
+            assert client.trigger(order)? == durable.TriggerAck { execution_id: "order-42", existing: false }
+            assert client.trigger(order)? == durable.TriggerAck { execution_id: "order-42", existing: true }
+            assert durable.Executions.poll("order-42")? is .Some(stored)
+                && stored.details is .Some(d)
+                && d.params == order.params
+                && d.context == order.context
+
+            let conflict: Option<durable.TriggerErrorCode> = try { client.trigger(durable.Trigger { workflow_id: "other", ..order })?; .None } catch {
+                durable.TriggerError { code, .. } => .Some(code),
+                _ => ?,
+            }
+            assert conflict == .Some(durable.TriggerErrorCode.ExecutionRequestMismatch)
+
+            assert client.poll("order-42")? is .Some(execution) && execution.status == .Admitted && execution.details is .None
+            assert client.poll("unknown")? is .None
+
+            let page = client.list(.{ limit: 1 })?
+            assert page.executions.len() == 1 && page.cursor is .None
+            let bad = try { client.list(.{ limit: 0 })?; false } catch {
+                durable.ListRequestError { .. } => true,
+                _ => ?,
+            }
+            assert bad
+
+            assert client.clear_divergence("order-42")? == .Some(false)
+            assert client.clear_divergence("unknown")? == .None
+            assert client.cancel("order-42", .{ reason: .Some("abandoned") })? is .Some(asked)
+                && !asked.status.is_terminal()
+                && asked.cancellation is .Some(request)
+                && request.reason == .Some("abandoned")
+            assert client.cancel("order-42", .{ force: true })? is .Some(ended)
+                && ended.outcome == .Some(durable.RunOutcome.Cancelled { reason: .Some("abandoned"), source: .None })
+            assert client.cancel("unknown", .{})? is .None
+
+            assert client.list_pruned(.{})?.executions.is_empty()
+            prune_ended()?
+            let pruned = client.list_pruned(.{ workflow_id: .Some("charge-order"), limit: 1 })?
+            assert pruned.executions.len() == 1 && pruned.executions[0].terminal_status == .Cancelled
+            assert client.list(.{})?.executions.is_empty()
+        }
+    }
+}
+
+test "wait_for_result reads the result, and raises each other outcome" {
+    provide { Net, http.ClientFetch(fetch_config()), Storage, Trigger.Admit, Observation.Open } {
+        let options = RouteOptions {}
+        let ready: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move ready)
+        scope {
+            let server = fork { run_server(options, ready) }
+            defer std.tasks.Task.cancel(move server)
+            let port = ready.recv()?
+            let client = client_of(port, options)
+            for id in ["pruned", "done", "failed", "parent"] {
+                client.trigger(.{ workflow_id: "w", execution_id: .Some(id.clone()) })?
+            }
+            deliver("pruned", .Completed(durable.UNDEFINED))?
+            prune_ended()?
+            deliver("done", .Completed(durable.encode_value(Receipt { total: 9_007_199_254_740_993 })))?
+            assert client.wait_for_result<Receipt>("done")? == Receipt { total: 9_007_199_254_740_993 }
+
+            let failure = durable.Failure.to_thrown(Declined { code: "CARD_DECLINED", pence: 1200 })
+            deliver("failed", .Failed(failure))?
+            let declined: Option<Declined> = try { client.wait_for_result<Receipt>("failed")?; .None } catch {
+                durable.NoResult.Failed(raised) => durable.Failure.from_thrown<Declined>(raised),
+                _ => ?,
+            }
+            assert declined == .Some(Declined { code: "CARD_DECLINED", pence: 1200 })
+
+            let child = start_child(claim("parent")?)?
+            client.cancel("parent", .{ reason: .Some("late"), force: true })?
+            let cancelled: Option<(Option<str>, Option<str>)> = try { client.wait_for_result<Receipt>(child)?; .None } catch {
+                durable.NoResult.Cancelled { reason, source } => .Some((reason.clone(), source.clone())),
+                _ => ?,
+            }
+            assert cancelled == .Some((Option.Some("late"), Option.Some("parent")))
+
+            let pruned = try { client.wait_for_result<Receipt>("pruned")?; false } catch {
+                durable.ExecutionPruned { tombstone } => tombstone.terminal_status == .Completed,
+                _ => ?,
+            }
+            assert pruned
+
+            let unknown = try { client.wait_for_result<Receipt>("unknown")?; false } catch {
+                UnknownExecution {} => true,
+                _ => ?,
+            }
+            assert unknown
+        }
+    }
+}
+
+test "a wait outlasts max_wait, and other requests are answered meanwhile" {
+    provide { Net, http.ClientFetch(fetch_config()), Storage, Trigger.Admit, Observation.Open } {
+        let options = RouteOptions { max_wait: 60, poll_interval: 5 }
+        let ready: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move ready)
+        scope {
+            let server = fork { run_server(options, ready) }
+            defer std.tasks.Task.cancel(move server)
+            let port = ready.recv()?
+            let client = client_of(port, options)
+            client.trigger(.{ workflow_id: "w", execution_id: .Some("later") })?
+            let started = std.sys.Clock.now()
+            assert client.wait("later", .Some(150))? is .Some(execution) && execution.status == .Admitted
+            let waited = (std.sys.Clock.now() - started) / 1_000_000
+            assert waited >= 150
+            scope {
+                let task = fork { end_later("later", 200, .Completed("{\"total\":7}")) }
+                defer std.tasks.Task.cancel(move task)
+                assert client.wait_for_result<Receipt>("later")? == Receipt { total: 7 }
+            }
+        }
+    }
+}
+
+test "events waits for the outcome before choosing the status" {
+    provide { Net, http.ClientFetch(fetch_config()), Storage, Trigger.Admit, Observation.Open } {
+        let options = RouteOptions { max_wait: 20, poll_interval: 5 }
+        let ready: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move ready)
+        scope {
+            let server = fork { run_server(options, ready) }
+            defer std.tasks.Task.cancel(move server)
+            let client = client_of(ready.recv()?, options)
+            for id in ["ok", "declined"] {
+                admit(id)?
+                let _ = Watch.take_calls()
+                let outcome = if id == "ok" { durable.RunOutcome.Completed("7") } else { declined() }
+                scope {
+                    let task = fork { end_later(id, 100, outcome) }
+                    defer std.tasks.Task.cancel(move task)
+                    let response = send(client, "events", "{\"executionId\":\"$id\"}")?
+                    assert Watch.take_calls().len() >= 2
+                    if id == "ok" {
+                        assert response.status == 200 && read_response(response)?.as_u64() == .Some(7)
+                    } else {
+                        assert response.status == 500 && error_in(response).code == .Some("CARD_DECLINED")
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a storage failure during a wait returns 500 on the same request" {
+    provide { Net, http.ClientFetch(fetch_config()), Storage, Trigger.Admit, Observation.Open } {
+        let options = RouteOptions { max_wait: 5_000, poll_interval: 5 }
+        let ready: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move ready)
+        scope {
+            let server = fork { run_server(options, ready) }
+            defer std.tasks.Task.cancel(move server)
+            let port = ready.recv()?
+            let client = client_of(port, options)
+            client.trigger(.{ workflow_id: "w", execution_id: .Some("later") })?
+            scope {
+                let task = fork { fail_later(100) }
+                defer std.tasks.Task.cancel(move task)
+                let response = send(client, "wait", "{\"executionId\":\"later\"}")?
+                let error = error_in(response)
+                assert error.status == .Some(500u16)
+                assert error.code == .Some("INTERNAL_ERROR")
+                assert error.message == "Internal error"
+                assert Watch.take_calls().len() >= 2
+            }
+        }
+    }
+}
+
+priv fn start_child(parent: durable.Lease) -> str needs { durable.Children } fails { durable.LeaseLost, durable.Infrastructure } {
+    let started = durable.Children.start(parent, "start", .{ workflow_id: "w" })?
+    if started is .Child(id) { id.clone() } else { fail durable.Infrastructure { message: "no child" } }
+}
+
+priv fn fail_later(ms: i64) needs { Watch, std.sys.Clock } {
+    sleep_ms(ms)
+    Watch.set_down(true)
+}
+
+test "a wait stops reading once the caller disconnects" {
+    provide { Net, http.ClientFetch(fetch_config()), Storage, Trigger.Admit, Observation.Open } {
+        let options = RouteOptions { max_wait: 60_000, poll_interval: 5 }
+        let ready: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move ready)
+        let _ = durable.Executions.trigger(.{ workflow_id: "w", execution_id: .Some("slow") })?
+        scope {
+            let server = fork { run_server(options, ready) }
+            defer std.tasks.Task.cancel(move server)
+            let port = ready.recv()?
+            let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
+            let socket = std.sys.Net.connect(address, .None)?
+            errdefer std.sys.Net.close_quiet(move socket)
+            let body = "{\"executionId\":\"slow\"}"
+            std.sys.Net.send(socket, "POST /wait HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+            sleep_ms(200)
+            std.sys.Net.close_quiet(move socket)
+            sleep_ms(200)
+            assert Watch.take_calls().len() > 3
+            sleep_ms(200)
+            assert Watch.take_calls().len() == 0
+        }
+    }
+}
+
+test "a denial and a wrong address are failures, and not a missing execution" {
+    provide { Net, http.ClientFetch(fetch_config()), Storage, Trigger.Admit, Observation.Owner } {
+        let options = RouteOptions { base_path: "/durable" }
+        let ready: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move ready)
+        scope {
+            let server = fork { run_server(options, ready) }
+            defer std.tasks.Task.cancel(move server)
+            let port = ready.recv()?
+            let client = client_of(port, options)
+            client.trigger(.{ workflow_id: "w", execution_id: .Some("a") })?
+            let denied: Option<u16> = try { client.poll("a")?; .None } catch {
+                RequestError { status, .. } => status,
+                _ => ?,
+            }
+            assert denied == .Some(401u16)
+            let bob = Client.new(client.url).with_bearer("bob")
+            let hidden: Option<u16> = try { bob.poll("a")?; .None } catch {
+                RequestError { status, .. } => status,
+                _ => ?,
+            }
+            assert hidden == .Some(403u16)
+            let astray = Client.new("${client.url}/v2")
+            let missed: Option<u16> = try { astray.poll("a")?; .None } catch {
+                RequestError { status, .. } => status,
+                _ => ?,
+            }
+            assert missed == .Some(404u16)
+        }
+    }
+}
+
+test "a wait ends when its task is cancelled" {
+    provide { Net, http.ClientFetch(fetch_config()), Storage, Trigger.Admit, Observation.Open } {
+        let options = RouteOptions { max_wait: 60_000, poll_interval: 5 }
+        let ready: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move ready)
+        scope {
+            let server = fork { run_server(options, ready) }
+            defer std.tasks.Task.cancel(move server)
+            let port = ready.recv()?
+            let client = client_of(port, options)
+            let _ = client.trigger(.{ workflow_id: "w", execution_id: .Some("slow") })?
+            let started = std.sys.Clock.now()
+            let ended = try {
+                with_timeout(std.time.millis(200)) { client.wait("slow", .None)? }
+                false
+            } catch {
+                std.tasks.Timeout { .. } => true,
+                _ => ?,
+            }
+            assert ended
+            let waited = (std.sys.Clock.now() - started) / 1_000_000
+            assert waited < 20_000
+        }
+    }
+}
+
+/// Uses only `durable.Executions`, so it doesn't know where the executions are.
+priv fn cancel_if_active(id: str) -> Option<durable.Status> needs { durable.Executions } fails { durable.ExecutionPruned, durable.Infrastructure } {
+    let execution = durable.Executions.poll(id)? ?? return .None
+    if execution.status.is_terminal() { return .Some(execution.status) }
+    let cancelled = durable.Executions.cancel(id, .{ force: true })? ?? return .None
+    .Some(cancelled.status)
+}
+
+test "code for the local executions works over HTTP, and a wait there is one long request" {
+    provide { Net, http.ClientFetch(fetch_config()), Storage, Trigger.Admit, Observation.Open } {
+        let options = RouteOptions { max_wait: 5_000, poll_interval: 5 }
+        let ready: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move ready)
+        for id in ["done", "active", "local"] { admit(id)? }
+        deliver("done", .Completed("1"))?
+        assert cancel_if_active("local")? == .Some(.Cancelled)
+        scope {
+            let server = fork { run_server(options, ready) }
+            defer std.tasks.Task.cancel(move server)
+            let port = ready.recv()?
+            provide { Requests.Counter, Counted, Remote(client_of(port, options)) } {
+                assert durable.wait("active", .Some(150))? is .Some(e) && e.status == .Admitted
+                assert Requests.count() <= 3
+                assert cancel_if_active("active")? == .Some(.Cancelled)
+                assert cancel_if_active("done")? == .Some(.Completed)
+                assert cancel_if_active("nobody")? == .None
+                assert durable.Executions.trigger(.{ workflow_id: "w", execution_id: .Some("new") })?.existing == false
+                assert durable.wait("done", .None)? is .Some(e) && e.outcome == .Some(durable.RunOutcome.Completed { result: "1" })
+            }
+            provide { Remote(Client.new("${client_of(port, options).url}/astray")) } {
+                let message = try { cancel_if_active("done")?; "" } catch {
+                    durable.Infrastructure { message } => message.clone(),
+                    _ => ?,
+                }
+                assert message.starts_with("the Durable server responded 404")
+            }
+        }
+    }
+}
+
+pub shareable service Requests {
+    fn add()
+    fn count() -> u64
+}
+
+pub layer Requests.Counter: Requests {
+    let sent: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+
+    fn add() { let _ = sent.fetch_add(1, std.sync.Ordering.SeqCst) }
+    fn count() -> u64 { sent.load(std.sync.Ordering.SeqCst) }
+}
+
+/// Counts the requests that a client sends.
+pub layer Counted: http.Client needs { http.Client, Requests } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        Requests.add()
+        http.Client.open(req)?
+    }
+    ..
+}
+
+test "a result can be larger than the usual limit of the HTTP client" {
+    provide { Net, http.ClientFetch(fetch_config()), Storage, Trigger.Admit, Observation.Open } {
+        let options = RouteOptions {}
+        let ready: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move ready)
+        scope {
+            let server = fork { run_server(options, ready) }
+            defer std.tasks.Task.cancel(move server)
+            let client = client_of(ready.recv()?, options)
+            admit("export")?
+            let size = http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES + 1
+            deliver("export", .Completed(std.json.encode(std.text.repeat("x", size))))?
+            assert client.wait_for_result<str>("export")?.len() == size
+
+            admit("late")?
+            let task = fork { end_later("late", 200, .Completed(std.json.encode(std.text.repeat("x", size)))) }
+            defer std.tasks.Task.cancel(move task)
+            assert client.wait_for_result<str>("late")?.len() == size
+        }
+    }
+}
+
+test "a delivery notification ends an HTTP wait before the next database poll" {
+    let finished = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move finished)
+    provide { Net, http.ClientFetch(fetch_config()), Storage, durable.Executions.Notified(finished.share()), Trigger.Admit, Observation.Open } {
+        let options = RouteOptions { max_wait: 5_000, poll_interval: 4_000 }
+        let ready: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move ready)
+        scope {
+            let server = fork { run_server(options, ready) }
+            defer std.tasks.Task.cancel(move server)
+            let client = client_of(ready.recv()?, options)
+            client.trigger(.{ workflow_id: "w", execution_id: .Some("early") })?
+            let started = std.sys.Clock.now()
+            let task = fork {
+                end_later("early", 150, .Completed("7"))
+                let _ = finished.with { n => n.fetch_add(1, std.sync.Ordering.SeqCst) }
+            }
+            defer std.tasks.Task.cancel(move task)
+            assert client.wait_for_result<u64>("early")? == 7
+            assert std.sys.Clock.now() - started < 2_000_000_000
+        }
+    }
+}

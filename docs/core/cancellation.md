@@ -14,14 +14,13 @@ export const holdSeats = workflow<{ bookingId: string; seats: string[] }>(
       return await venue.hold(seats);
     });
 
-    yield* step.start("start-reminders", {
-      workflowId: "send-payment-reminders",
-      params: { bookingId },
-    });
-
-    const booking = step.store(Booking, { id: bookingId });
-
     try {
+      yield* step.start("start-reminders", {
+        workflowId: "send-payment-reminders",
+        params: { bookingId },
+      });
+
+      const booking = step.store(Booking, { id: bookingId });
       yield* booking.when("paid", (state) => state.paidAt);
     } catch (err) {
       if (err instanceof WorkflowCancelledError) {
@@ -34,6 +33,8 @@ export const holdSeats = workflow<{ bookingId: string; seats: string[] }>(
   }
 );
 ```
+
+The cancellation handler covers every step after the hold. A request can arrive before `start-reminders` as well as during the wait for payment.
 
 ## Requesting cancellation
 
@@ -163,6 +164,8 @@ A forced cancellation performs four actions in one atomic operation:
 4. Wakes any parent or peer executions waiting on it via `step.join` or `step.call`
 
 No workflow cleanup code runs, and `cancellation.deliveredAt` remains unset. Forced cancellation propagates to all non-terminal, non-detached descendants with `forced: true`.
+
+An activity that has already started can still finish. For example, the payment provider can accept a charge after the execution becomes `cancelled`. Check the provider’s records before issuing a refund or retrying the charge. Use the same idempotency key for every attempt at the charge.
 
 ## Repeated cancel calls
 

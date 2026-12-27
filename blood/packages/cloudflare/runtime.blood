@@ -1,0 +1,270 @@
+namespace durable_cloudflare
+
+// The layers that keep the records of an execution with the TypeScript runtime. The other
+// half of each one is in `worker/runtime.ts`. A lease isn't sent, because an instance of the
+// module makes one delivery.
+
+@derive(std.Json)
+priv struct Read {
+    steps: Vec<durable.StepRecord>
+    workflow_version: Option<u64>
+}
+
+@derive(std.Json)
+priv struct Write {
+    record: durable.StepRecord
+    workflow_version: u64
+    held: Vec<str>
+}
+
+@derive(std.Json)
+priv struct WriteCancellation {
+    records: Vec<durable.StepRecord>
+    workflow_version: u64
+}
+
+priv layer Heap: durable.Heap needs { Host } {
+    fn read_steps(_execution_id: str, _lease: Option<durable.Lease>) -> durable.Recorded fails { durable.LeaseLost, durable.Infrastructure } {
+        let read: Read = ask("read-steps", true)?
+        durable.Recorded { steps: read.steps.clone(), workflow_version: read.workflow_version }
+    }
+    fn write_step(_lease: durable.Lease, record: durable.StepRecord, workflow_version: u64) -> durable.StepRecord fails { durable.LeaseLost, durable.Infrastructure } {
+        ask("write-step", Write { record: record.clone(), workflow_version, held: [] })?
+    }
+    fn write_decision(_lease: durable.Lease, record: durable.StepRecord, workflow_version: u64, held: Vec<str>) -> durable.StepRecord fails { durable.LeaseLost, durable.Infrastructure } {
+        ask("write-step", Write { record: record.clone(), workflow_version, held: held.clone() })?
+    }
+    fn write_cancellation(_lease: durable.Lease, records: Vec<durable.StepRecord>, workflow_version: u64) -> Vec<durable.StepRecord> fails { durable.LeaseLost, durable.Infrastructure } {
+        ask("write-cancellation", WriteCancellation { records: records.clone(), workflow_version })?
+    }
+}
+
+priv layer Clock: durable.Clock needs { Host } {
+    fn now() -> u64 { Host.now() }
+}
+
+@derive(std.Json)
+priv struct StoreAndState {
+    key: durable.StoreKey
+    first: durable.StoredState
+}
+
+@derive(std.Json)
+priv struct ReceiptOf {
+    key: durable.StoreKey
+    step_key: str
+}
+
+@derive(std.Json)
+priv struct StoreWrite {
+    record: durable.StepRecord
+    workflow_version: u64
+    workflow_id: str
+    key: durable.StoreKey
+    seen: durable.StoredState
+    /// `keep`, `replace`, `delete` or `watch`.
+    change: str
+    state: Option<str>
+    receipt: Option<str>
+}
+
+/// TypeScript changes a store and stores the record of the step in two writes. So does this
+/// layer. After a crash in between, the step finds its receipt.
+priv layer StoreSteps: durable.StoreSteps needs { Host } {
+    fn read(key: durable.StoreKey) -> Option<durable.StoredState> fails { durable.Infrastructure } { look("read-store", key)? }
+    fn new_instance() -> str fails { durable.Infrastructure } { look("new-instance", true)? }
+    fn create(_lease: durable.Lease, key: durable.StoreKey, first: durable.StoredState) -> durable.StoredState fails { durable.LeaseLost, durable.Infrastructure } {
+        ask("create-store", StoreAndState { key: key.clone(), first: first.clone() })?
+    }
+    fn receipt(key: durable.StoreKey, _execution_id: str, step_key: str) -> Option<str> fails { durable.Infrastructure } {
+        look("read-receipt", ReceiptOf { key: key.clone(), step_key: step_key.clone() })?
+    }
+    fn write(step: durable.StepWrite, workflow_id: str, key: durable.StoreKey, seen: durable.StoredState, change: durable.StoreChange, receipt: Option<str>) -> bool fails { durable.LeaseLost, durable.Infrastructure } {
+        let (name, state) = match change {
+            .Keep => ("keep", Option<str>.None),
+            .Replace(state) => ("replace", Option<str>.Some(state.clone())),
+            .Delete => ("delete", Option<str>.None),
+            .Watch => ("watch", Option<str>.None),
+        }
+        ask("write-store", StoreWrite {
+            record: step.record.clone(),
+            workflow_version: step.workflow_version,
+            workflow_id: workflow_id.clone(),
+            key: key.clone(),
+            seen: seen.clone(),
+            change: name,
+            state,
+            receipt: receipt.clone(),
+        })?
+    }
+}
+
+@derive(std.Json)
+priv struct EffectBegin {
+    request: durable.StoredRequest
+    step_key: str
+}
+
+@derive(std.Json)
+priv struct EffectSettle {
+    request: durable.StoredRequest
+    outcome: Outcome
+}
+
+@derive(std.Json)
+priv struct EffectWatch {
+    effect_id: str
+    step_key: str
+}
+
+/// `status` says which other field is set.
+@derive(std.Json)
+priv struct Outcome {
+    status: str
+    result: Option<str> = .None
+    error: Option<str> = .None
+}
+
+priv fn Outcome.of(outcome: durable.EffectOutcome) -> Outcome {
+    match outcome {
+        .Settled(result) => Outcome { status: "settled", result: .Some(result.clone()) },
+        .Failed(error) => Outcome { status: "failed", error: .Some(error.clone()) },
+    }
+}
+
+priv fn Outcome.effect(o: Outcome) -> durable.EffectOutcome {
+    if o.error is .Some(error) { .Failed(error.clone()) } else { .Settled(o.result.clone() ?? durable.UNDEFINED) }
+}
+
+priv layer EffectSteps: durable.EffectSteps needs { Host, durable.Step } {
+    fn begin(request: durable.StoredRequest) -> durable.EffectBegun fails { durable.Infrastructure } {
+        let begun: Outcome = look("begin-effect", EffectBegin { request: request.clone(), step_key: durable.Step.open_key() ?? "effect" })?
+        match begun.status {
+            "new" => .New,
+            "pending" => .Pending,
+            "rejected" => .Mismatch,
+            _ => .Ended(begun.effect()),
+        }
+    }
+    fn before_call(_lease: durable.Lease, _effect_id: str, _is_limited: bool) fails { durable.LeaseLost, durable.Infrastructure } {
+        if Host.is_stopped() != 0 { fail durable.LeaseLost {} }
+    }
+    fn settle(request: durable.StoredRequest, outcome: durable.EffectOutcome) -> durable.EffectOutcome fails { durable.Infrastructure } {
+        let stored: Outcome = look("settle-effect", EffectSettle { request: request.clone(), outcome: Outcome.of(outcome) })?
+        stored.effect()
+    }
+    fn watch(effect_id: str, _execution_id: str, step_key: str) fails { durable.Infrastructure } {
+        let _: bool = look("watch-effect", EffectWatch { effect_id: effect_id.clone(), step_key: step_key.clone() })?
+    }
+}
+
+@derive(std.Json)
+priv struct StartChild {
+    step_key: str
+    workflow_id: str
+    params: str
+    is_detached: bool
+}
+
+@derive(std.Json)
+priv struct ChildStarted {
+    execution_id: Option<str> = .None
+    /// The workflow of the other child that the step has started before.
+    earlier_workflow_id: Option<str> = .None
+    /// Why the runtime refuses the child.
+    message: str = ""
+}
+
+@derive(std.Json)
+priv struct Join {
+    target: str
+    step_key: str
+}
+
+/// `status` is `completed`, `failed`, `cancelled`, `waiting`, `pruned` or `not-found`.
+@derive(std.Json)
+priv struct Joined {
+    status: str
+    result: Option<str> = .None
+    error: Option<str> = .None
+    reason: Option<str> = .None
+    source: Option<str> = .None
+}
+
+priv layer Children: durable.Children needs { Host } {
+    fn start(_lease: durable.Lease, step_key: str, child: durable.ChildRequest) -> durable.Started fails { durable.LeaseLost, durable.Infrastructure } {
+        let started: ChildStarted = ask("start-child", StartChild {
+            step_key: step_key.clone(),
+            workflow_id: child.workflow_id.clone(),
+            params: child.params.clone(),
+            is_detached: child.detached,
+        })?
+        if started.execution_id is .Some(id) { return .Child(id.clone()) }
+        if started.earlier_workflow_id is .Some(id) { .Mismatch(id.clone()) } else { .Refused(started.message.clone()) }
+    }
+    fn look(join: durable.JoinRequest) -> durable.JoinTarget fails { durable.Infrastructure } {
+        let joined: Joined = look("join", Join { target: join.target.clone(), step_key: join.step_key.clone() })?
+        match joined.status {
+            "waiting" => .Active,
+            "pruned" => .Pruned,
+            "not-found" => .Missing,
+            "cancelled" => .Ended(.Cancelled { reason: joined.reason.clone(), source: joined.source.clone() }),
+            "failed" => .Ended(.Failed(durable.Thrown.decode(joined.error ?? "") ?? durable.Thrown.new("Error", "the execution failed"))),
+            _ => .Ended(.Completed(joined.result.clone() ?? durable.UNDEFINED)),
+        }
+    }
+}
+
+/// Makes each step of a branch in another instance of the module, because a module has only
+/// one thread.
+priv layer Branches: durable.Branches needs { Host } {
+    fn at_once() -> u64 { look<bool, u64>("branch-limit", true) ?? 1 }
+    fn is_remote() -> bool { true }
+    fn send(errand: durable.Errand) { let _ = try look<durable.Errand, bool>("send-errand", errand) }
+    fn next_landing() -> durable.Landing {
+        look<bool, durable.Landing>("next-landing", true) catch {
+            durable.Infrastructure { message } => durable.Landing { number: .None, ended: .Some(.Aborted(message)) },
+        }
+    }
+    fn errand() -> Option<durable.Errand> { look<bool, Option<durable.Errand>>("errand", true) ?? .None }
+    fn land(landing: durable.Landing) { let _ = try look<durable.Landing, bool>("land", landing) }
+}
+
+/// The destination of the delivery says when it has to hand over.
+priv layer Shutdown: durable.Shutdown needs { Host } {
+    fn is_requested() -> bool { Host.is_handing_over() != 0 }
+    fn give_up() {}
+}
+
+/// Runs no more steps when another worker has the execution.
+priv layer StopsWithoutLease: durable.Step needs { durable.Step, Host } {
+    fn begin(kind: str, key: str) -> durable.Begun fails { durable.WorkflowCancelled, durable.Stopped } {
+        let begun = durable.Step.begin(kind, key)?
+        if begun is .Open(_) && Host.is_stopped() != 0 {
+            durable.Step.wrote(.Some(.Lost))?
+        }
+        begun
+    }
+    ..
+}
+
+priv layer Log: durable.Log needs { Host } {
+    fn write(level: std.log.Level, message: str, fields: [std.log.Field]) {
+        let code: u32 = match level { .Trace | .Debug => 0, .Info => 1, .Warn => 2, .Error => 3 }
+        let data = "{"
+        for i in 0..fields.len {
+            if i > 0 { data.push(",") }
+            data.push(std.json.encode(fields[i].key()))
+            data.push(":")
+            data.push(match fields[i] {
+                .Str(_, value) => std.json.encode(value),
+                .Int(_, value) => std.json.encode(value),
+                .Uint(_, value) => std.json.encode(value),
+                .Float(_, value) => std.json.encode(value),
+                .Bool(_, value) => std.json.encode(value),
+            })
+        }
+        data.push("}")
+        Host.log(code, std.bytes.of_str(message), std.bytes.of_str(data))
+    }
+}

@@ -1,0 +1,151 @@
+namespace durable
+
+@derive(Store, std.Json, Eq)
+priv struct Desk {
+    inbox: Vec<str> = []
+    is_open: bool = true
+}
+
+@derive(Store, std.Json)
+@durable.Store(name: "counter")
+priv struct Counter {
+    n: u64 = 0
+}
+
+/// Its first state depends on the ID.
+@derive(std.Json)
+priv struct Room {
+    label: str
+}
+
+impl Store for Room {
+    fn store_name() -> str { "room" }
+    fn initial(id: str) -> Room { Room { label: "room $id" } }
+}
+
+test "a store has a name and a first state" {
+    assert store_key<Desk>("7") == StoreKey { name: "durable.Desk", id: "7" }
+    assert store_key<Counter>("7").name == "counter"
+    let first: Desk = Store.initial("7")
+    assert first == Desk {}
+    let room: Room = Store.initial("7")
+    assert room.label == "room 7"
+}
+
+/// Two messages, and the end of the day.
+priv layer Post: Outside needs { Stores } {
+    fn events() -> Vec<str> { ["a arrives", "b arrives"] }
+    fn happen(event: str) fails { Infrastructure } {
+        Stores.store<Desk>("7").update { mut d => d.inbox.push(event[0..1].clone()) }?
+    }
+}
+
+priv fn first_message(d: Desk) -> Option<str> { d.inbox.get_cloned(0) }
+
+priv fn pop_message(mut d: Desk) -> Option<str> {
+    (try d.inbox.remove(0)).ok()
+}
+
+/// Takes a message, or waits for one for `within` milliseconds.
+@derive(Workflow)
+priv fn next_message(within: Option<u64>) -> str needs { Step, StoreSteps } fails { WorkflowCancelled, Stopped } {
+    let desk = Step.store<Desk>("7")
+    let ms = within ?? return desk.take("take") { mut d => pop_message(mut d) }?
+    desk.when_some_by("wait", .After(ms), { d => first_message(d) })? ?? "late"
+}
+
+/// The shortest path on which `next_message` returns `wanted`, at `at` or later.
+priv fn path_to(within: Option<u64>, wanted: str, at: u64 = 0) -> str {
+    provide { Checker, CheckedStores, Post } {
+        explore(.{}, { => next_message.run(within) }, { path, end =>
+            if end is .Done(got) && got == wanted && path.now >= at { .Some("found") } else { .None }
+        })
+    }.text()
+}
+
+test "take waits for the first message" {
+    assert path_to(.None, "a") == "found\n  a arrives"
+    assert path_to(.None, "b") == "found\n  b arrives"
+    assert path_to(.None, "c").starts_with("proved")
+}
+
+test "a message can come before the deadline, with it, and never" {
+    assert path_to(.Some(100), "a") == "found\n  a arrives"
+    assert path_to(.Some(100), "a", 100) == "found\n  100 ms pass\n  a arrives"
+    assert path_to(.Some(100), "late") == "found\n  100 ms pass"
+}
+
+test "a rule can look at the stores" {
+    let text = provide { Checker, CheckedStores, Post } {
+        explore(.{}, { => next_message.run(.None) }, { path, end =>
+            if end is .Done(_) && path.store<Desk>("7") is .Some(desk) && desk.inbox.len() == 1 { .Some("one left") } else { .None }
+        })
+    }.text()
+    assert text == "one left\n  a arrives\n  b arrives"
+}
+
+/// Waits for a second message, for 100 ms or for the given time.
+@derive(Workflow)
+priv fn sees_message(within: Option<u64>) -> str needs { Step, StoreSteps } fails { WorkflowCancelled, Stopped } {
+    let desk = Step.store<Desk>("7")
+    let ms = within ?? return desk.when_some("wait", { d => d.inbox.get_cloned(1) })?
+    desk.when_some_by("wait", .After(ms), { d => d.inbox.get_cloned(1) })? ?? "late"
+}
+
+/// The same workflow after a deploy that adds a deadline of 50 ms, or changes it to that.
+@derive(Workflow)
+priv fn sees_message_soon(within: Option<u64>) -> str needs { Step, StoreSteps } fails { WorkflowCancelled, Stopped } {
+    let _ = within
+    Step.store<Desk>("7").when_some_by("wait", .After(50), { d => d.inbox.get_cloned(1) })? ?? "late"
+}
+
+test "a deadline can be added to a wait that has begun, and doesn't move after that" {
+    // The old code recorded the wait, and the new code recorded it again.
+    let added = provide { Checker, CheckedStores, Outside.Quiet } {
+        upgrade(.{ cancels: false }, { => sees_message.run(.None) }, { => sees_message_soon.run(.None) }, { path, end =>
+            if end is .Done("late") && path.records[0].attempt > 0 { .Some("${path.now} ms") } else { .None }
+        })
+    }.text()
+    assert added == "50 ms\n  the new code is deployed\n  50 ms pass"
+    let moved = provide { Checker, CheckedStores, Post } {
+        upgrade(.{}, { => sees_message.run(.Some(100)) }, { => sees_message_soon.run(.Some(100)) }, { path, end =>
+            if end is .Done("late") && path.now != 100 && path.now != 50 { .Some("moved") } else { .None }
+        })
+    }.text()
+    assert moved.starts_with("proved")
+}
+
+@derive(Eq, Failure)
+priv struct Overdrawn {
+    by: u64
+}
+
+priv fn Counter.withdraw(mut c: Counter, amount: u64) fails { Overdrawn } {
+    // The change that a failure leaves behind isn't stored.
+    let before = c.n
+    c.n = 0
+    if amount > before { fail Overdrawn { by: amount - before } }
+    c.n = before - amount
+}
+
+@derive(Workflow)
+priv fn withdraws(_p: ()) -> u64 needs { Step, StoreSteps } fails { Overdrawn, WorkflowCancelled, Stopped } {
+    let account = Step.store<Counter>("a")
+    account.update("deposit") { mut c => c.n = 10 }?
+    let _ = account.try_update("withdraw", Overdrawn.raise) { mut c => try c.withdraw(4) }?
+    let left = account.select("left") { c => c.n }?
+    let _ = account.try_update("again", Overdrawn.raise) { mut c => try c.withdraw(7) }? catch {
+        Overdrawn { by } => return left * 10 + by,
+        _ => ?,
+    }
+    0
+}
+
+test "a closure can fail, and the store stays as it was" {
+    provide { Checker, CheckedStores, Outside.Quiet } {
+        check(.{}, { => withdraws.run(()) }, { path, end =>
+            if !(end is .Done(61) | .Stopped | .Cancelled) { return .Some("another end") }
+            if end is .Done(_) && !(path.store<Counter>("a") is .Some(c) && c.n == 6) { .Some("the store changed") } else { .None }
+        })
+    }
+}

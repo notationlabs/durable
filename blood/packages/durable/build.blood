@@ -1,0 +1,126 @@
+namespace durable
+
+// Shorter ways to build the code that the derives write.
+
+/// `path<types>(args)`, for a function that the deriver lists in `uses`.
+pub fn generic_call(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    path: str,
+    types: Vec<std.meta.Ty>,
+    args: Vec<std.meta.Expr>,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    std.meta.push_expr(mut b, .Call {
+        callee: std.meta.declared_use(s, path)?,
+        type_args: types.clone(),
+        has_member: false,
+        member: "",
+        args: [std.meta.read_arg(arg) for arg in args],
+    })
+}
+
+/// `service.op(args)`.
+pub fn op_call(
+    mut b: std.meta.Builder,
+    service: std.meta.Def,
+    op: str,
+    args: Vec<std.meta.CallArg>,
+) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .Call {
+        callee: service,
+        type_args: [],
+        has_member: true,
+        member: op.clone(),
+        args: args.clone(),
+    })
+}
+
+/// `value?`.
+pub fn propagate(mut b: std.meta.Builder, value: std.meta.Expr) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .Propagate { value })
+}
+
+/// The failures in `fails` that an outcome can have, which are all but those of Durable
+/// itself.
+///
+/// They are sorted by path, because the compiler gives them in an order that depends on
+/// what else is in the workspace. `durable.Thrown` stands for every error, so it comes
+/// first, and the code that is built around it asks for the others before it.
+pub fn own_failures(s: std.meta.Schema, fails: Vec<std.meta.Def>) -> Vec<std.meta.Def> {
+    let out = [f for f in fails if !is_ending(std.meta.def_info(s, f).path)]
+    out.sort_by { x, y => failure_order(s, x).cmp(failure_order(s, y)) }
+    out
+}
+
+pub fn is_ending(path: str) -> bool { path == "durable.Stopped" || path == "durable.WorkflowCancelled" }
+
+priv fn failure_order(s: std.meta.Schema, f: std.meta.Def) -> str {
+    let path = std.meta.def_info(s, f).path.clone()
+    if path == "durable.Thrown" { "" } else { path }
+}
+
+pub fn read_param(name: str, ty: std.meta.Ty) -> std.meta.ParamSig {
+    std.meta.ParamSig { name: name.clone(), ty, convention: .Read, attrs: [], refined: .None }
+}
+
+pub fn own(text: str) -> str { text.clone() }
+
+/// The patterns that match each value of the failure `error`, with an
+/// expression that makes the same value again. A `catch` arm can't name a
+/// failure as a whole and also check its type.
+pub fn failure_patterns(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    error: std.meta.Def,
+) -> Vec<(std.meta.Pat, std.meta.Expr)> fails { std.meta.Refused } {
+    match std.meta.def_info(s, error).shape {
+        .Struct { fields, .. } => {
+            let (pats, inits) = take_apart(mut b, fields)
+            let pat = std.meta.push_pat(mut b, .Struct { ty: error, fields: pats })
+            [(pat, std.meta.push_expr(mut b, .StructInit { ty: error, type_args: [], fields: inits }))]
+        },
+        .Enum { variants, .. } => {
+            let out: Vec<(std.meta.Pat, std.meta.Expr)> = []
+            for v in variants {
+                let (pats, inits) = take_apart(mut b, v.fields)
+                let pat = std.meta.push_pat(mut b, .Variant { ty: error, variant: v.name.clone(), fields: pats })
+                out.push((pat, make_variant(mut b, error, v, inits)))
+            }
+            out
+        },
+        _ => fail std.meta.Refused { field: "", reason: "a failure is a struct or an enum" },
+    }
+}
+
+priv fn take_apart(
+    mut b: std.meta.Builder,
+    fields: Vec<std.meta.Field>,
+) -> (Vec<std.meta.PatField>, Vec<std.meta.FieldInit>) {
+    let pats: Vec<std.meta.PatField> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    for f in fields {
+        let bound = "field_${f.name}"
+        pats.push(std.meta.PatField { name: f.name.clone(), pat: std.meta.bind_pat(mut b, bound) })
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value: std.meta.local(mut b, bound) })
+    }
+    (pats, inits)
+}
+
+/// A value of the variant `v`.
+priv fn make_variant(
+    mut b: std.meta.Builder,
+    ty: std.meta.Def,
+    v: std.meta.Variant,
+    inits: Vec<std.meta.FieldInit>,
+) -> std.meta.Expr {
+    if v.positional {
+        return std.meta.push_expr(mut b, .Call {
+            callee: ty,
+            type_args: [],
+            has_member: true,
+            member: v.name.clone(),
+            args: [std.meta.CallArg { convention: .Move, value: f.value } for f in inits],
+        })
+    }
+    std.meta.push_expr(mut b, .EnumInit { ty, type_args: [], variant: v.name.clone(), fields: inits.clone() })
+}

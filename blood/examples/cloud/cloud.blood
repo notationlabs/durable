@@ -1,0 +1,67 @@
+namespace cloud
+
+// The Blood versions of the workflows in docs/core/step-graphs.md.
+
+@derive(durable.Activity)
+pub shareable service Cloud {
+    @durable.Activity(idempotent)
+    fn create_queue(app: str) -> str
+
+    @durable.Activity(idempotent)
+    fn create_cdn(app: str) -> str
+
+    @durable.Activity(idempotent)
+    fn is_cdn_ready(cdn: str) -> bool
+
+    @durable.Activity(idempotent)
+    fn create_function(app: str, queue: str) -> str
+
+    @durable.Activity(idempotent)
+    fn create(resource: str) -> str
+}
+
+const MINUTE: u64 = 60_000
+
+@derive(Eq, std.Json)
+pub struct Deployed {
+    pub cdn: str
+    pub function: str
+}
+
+/// The function needs the queue, and doesn't wait for the CDN.
+@derive(durable.Workflow)
+pub fn deploy(
+    app: str,
+) -> Deployed needs { Cloud, durable.Step, durable.Branches } fails { durable.RetryableError, durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.graph("deploy") { g =>
+        let queue = g.node("queue") { => durable.Step.run("queue:create") { Cloud.create_queue(app) }? }?
+        let cdn = g.node("cdn") { =>
+            let id = durable.Step.run("cdn:create") { Cloud.create_cdn(app) }?
+            durable.Step.poll("cdn:ready", .{ max_attempts: 30, interval_ms: MINUTE }) { Cloud.is_cdn_ready(id) }?
+            id
+        }?
+        let function = g.after("fn", queue) { queue =>
+            durable.Step.run("fn:create") { Cloud.create_function(app, queue) }?
+        }?
+        Deployed { cdn: g.get(cdn)?, function: g.get(function)? }
+    }?
+}
+
+/// Something to create after the resources that it depends on.
+@derive(Eq, std.Json)
+pub struct Resource {
+    pub id: str
+    pub depends_on: Vec<str>
+}
+
+/// Creates resources in the order of their dependencies. Each one comes after
+/// those that it depends on in the list.
+@derive(durable.Workflow)
+pub fn deploy_all(
+    resources: Vec<Resource>,
+) needs { Cloud, durable.Step, durable.Branches } fails { durable.WorkflowCancelled, durable.Stopped } {
+    let jobs: Vec<durable.Job> = [durable.Job { id: r.id.clone(), after: r.depends_on.clone() } for r in resources]
+    let _: Vec<str> = durable.Step.graph_of("deploy", jobs) { job, _inputs =>
+        durable.Step.run("create:${job.id}") { Cloud.create(job.id) }?
+    }?
+}

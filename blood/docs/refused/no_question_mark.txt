@@ -1,0 +1,1 @@
+`durable.Step.run_unit` raises `durable.WorkflowCancelled`, `durable.Stopped`, which are not handled here — write `try ...`, or handle them with `catch`

@@ -1,0 +1,499 @@
+namespace durable
+
+// Two workers deliver the same execution. The model tries every order in which they, the
+// clock, a store and the faults can act, and runs the transitions of
+// execution.blood, which the storage runs too.
+//
+// The workflow calls an activity, waits for a value in a store, and completes.
+// A worker can stop between any two of its actions, for any length of time. It can
+// also crash, or release its lease after a storage error.
+//
+// With `cancels`, somebody can also cancel the execution at any moment, with force or
+// without it. The workflow then has a cleanup step, and ends cancelled.
+
+priv const MODEL_LEASE_MS: u64 = 2_000
+
+/// The time never changes. A tick moves every stored time one second into the past
+/// instead, so that the model has a finite number of states.
+priv const MODEL_NOW: u64 = 1_000_000
+
+priv const MODEL_TICK: u64 = 1_000
+
+/// A lease that expired longer ago than the longest redelivery delay of the model
+/// can be claimed, however old it is.
+priv const MODEL_OLDEST: u64 = 991_000
+
+/// The token of the latest lease. Only equality of tokens matters, so the model
+/// renumbers them after each move.
+priv const MODEL_TOKEN: u64 = 10
+
+@derive(Copy, Eq, Hash)
+priv enum WaitPhase {
+    Nothing
+    Waiting
+    Done
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ModelEnd {
+    Completed
+    Suspended
+    Cancelled
+}
+
+/// What a worker does next. A worker that crashed is `Idle` too.
+@derive(Eq, Hash)
+priv enum WorkerJob {
+    Idle
+    /// It has the lease and reads the step records next. `cancel` is whether the
+    /// claim found a cancellation that wasn't delivered.
+    Read { lease: Lease, cancel: bool }
+    /// It records the cancellation at the step without a result.
+    Cancel { lease: Lease }
+    Cleanup { lease: Lease }
+    Call { lease: Lease }
+    WriteCall { lease: Lease }
+    /// It looks at the store, and stores the result of the wait in one transaction.
+    Wait { lease: Lease }
+    /// Only with `LeaseBug.LateRegistration`.
+    Register { lease: Lease }
+    Finish { lease: Lease, end: ModelEnd }
+}
+
+@derive(Eq, Hash)
+priv struct LeaseWorld {
+    db: ExecutionState
+    called: WaitPhase
+    waited: WaitPhase
+    /// The execution is registered as a waiter of the store.
+    waiter: bool
+    store_has_value: bool
+    cleaned: bool
+    jobs: [WorkerJob; 2]
+    faults: u64
+    // What the rules need to know about the past.
+    claimer: u64
+    calls: u64
+    takeovers: u64
+    endings: u64
+    broken: Option<str>
+}
+
+@derive(Copy, Eq, Hash)
+priv enum LeaseMove {
+    Claim(u64)
+    Work(u64)
+    Renew(u64)
+    Release(u64)
+    Crash(u64)
+    PutValue
+    Cancel
+    Force
+    Tick
+}
+
+@derive(Copy, Eq)
+priv enum LeaseBug {
+    None
+    /// Fenced writes accept any lease.
+    NoFence
+    /// A suspended delivery forgets the wakes that came while it ran.
+    DropsWakes
+    /// The look at the store and the registration are two transactions.
+    LateRegistration
+    /// A claim keeps the token of the lease that it takes over.
+    ReusesToken
+    /// A cancellation doesn't make the execution due.
+    CancelsQuietly
+    /// The workflow ends after a cancellation without its cleanup.
+    SkipsCleanup
+    /// A forced cancellation leaves the lease to its holder.
+    ForceKeepsLease
+}
+
+@derive(Copy)
+priv struct LeaseProtocol {
+    bug: LeaseBug = .None
+    /// Crashes and releases. With 2, the rules hold too, but the proof takes too
+    /// long for a test without `--release`.
+    max_faults: u64 = 1
+    /// How often a worker can claim an execution whose lease has expired.
+    max_takeovers: u64 = 2
+    max_expired: Option<u64> = .None
+    /// Whether somebody cancels the execution.
+    cancels: bool = false
+    /// How far the clock of the second worker is ahead.
+    skew: u64 = 0
+    /// To show that the model gets to a status, a test says that it can't.
+    never: Option<Status> = .None
+}
+
+priv fn LeaseProtocol.clock(m: LeaseProtocol, w: u64) -> u64 { if w == 1 { MODEL_NOW + m.skew } else { MODEL_NOW } }
+
+priv fn job_lease(job: WorkerJob) -> Option<Lease> {
+    match job {
+        .Idle => .None,
+        .Read { lease, .. } => .Some(lease.clone()),
+        .Cancel { lease } | .Cleanup { lease } | .Call { lease } | .WriteCall { lease } | .Wait { lease } | .Register { lease } => .Some(lease.clone()),
+        .Finish { lease, .. } => .Some(lease.clone()),
+    }
+}
+
+/// Checks the lease as a fenced write does, and notes a write that it lets through
+/// although another worker has claimed the execution since.
+priv fn fenced(m: LeaseProtocol, mut s: LeaseWorld, w: u64, lease: Lease) -> bool {
+    if !s.db.is_held_by(lease) && !(m.bug is .NoFence) {
+        s.jobs[w] = .Idle
+        return false
+    }
+    if s.db.status.is_terminal() {
+        s.broken = .Some("wrote after the end")
+    }
+    if s.claimer != w {
+        s.broken = .Some("a stale worker wrote")
+    }
+    true
+}
+
+priv fn tick_back(t: Option<u64>, oldest: u64) -> Option<u64> {
+    if t is .Some(at) { .Some(std.num.max(at - MODEL_TICK, oldest)) } else { .None }
+}
+
+/// Makes states equal that differ in ways that decide nothing.
+priv fn normalise(mut s: LeaseWorld) {
+    s.db.updated_at = MODEL_NOW
+    if s.db.cancellation is .Some(c) {
+        s.db.cancellation = .Some(Cancellation {
+            requested_at: MODEL_NOW,
+            delivered_at: if c.delivered_at.is_some() { .Some(MODEL_NOW) } else { .None },
+            ..c.clone()
+        })
+    }
+    s.calls = std.num.min(s.calls, 2)
+    let latest = s.db.lease_token
+    let first = job_lease(s.jobs[0])
+    let second = job_lease(s.jobs[1])
+    let same = first is .Some(a) && second is .Some(b) && a.token == b.token
+    for w in 0..2 {
+        if job_lease(s.jobs[w]) is .Some(lease) {
+            let stale = if same { MODEL_TOKEN - 1 } else { MODEL_TOKEN - 1 - w }
+            s.jobs[w] = with_token(s.jobs[w], if lease.token == latest { MODEL_TOKEN } else { stale })
+        }
+    }
+    s.db.lease_token = MODEL_TOKEN
+}
+
+/// The same job with another token. `expires_at` of a worker's copy of its lease is
+/// never read.
+priv fn with_token(job: WorkerJob, token: u64) -> WorkerJob {
+    let lease = Lease { execution_id: "x", token, expires_at: 0 }
+    match job {
+        .Idle => .Idle,
+        .Read { cancel, .. } => .Read { lease, cancel },
+        .Cancel { .. } => .Cancel { lease },
+        .Cleanup { .. } => .Cleanup { lease },
+        .Call { .. } => .Call { lease },
+        .WriteCall { .. } => .WriteCall { lease },
+        .Wait { .. } => .Wait { lease },
+        .Register { .. } => .Register { lease },
+        .Finish { end, .. } => .Finish { lease, end },
+    }
+}
+
+priv fn do_work(m: LeaseProtocol, mut s: LeaseWorld, w: u64) {
+    let now = m.clock(w)
+    let job = s.jobs[w].clone()
+    match job {
+        .Idle => (),
+        .Read { lease, cancel } => {
+            let received = s.db.cancellation is .Some(c) && c.delivered_at.is_some()
+            s.jobs[w] = if received && s.cleaned {
+                .Finish { lease, end: .Cancelled }
+            } else if received {
+                .Cleanup { lease }
+            } else if cancel && !(s.waited is .Done) {
+                .Cancel { lease }
+            } else if s.called is .Done {
+                .Wait { lease }
+            } else {
+                .Call { lease }
+            }
+        },
+        .Cancel { lease } => {
+            if !fenced(m, mut s, w, lease) { return }
+            let _ = s.db.deliver_cancellation(now)
+            s.waiter = false
+            s.db.stored_step(true, 1)
+            s.jobs[w] = if m.bug is .SkipsCleanup { .Finish { lease, end: .Cancelled } } else { .Cleanup { lease } }
+        },
+        .Cleanup { lease } => {
+            if !fenced(m, mut s, w, lease) { return }
+            s.cleaned = true
+            s.db.stored_step(true, 1)
+            s.jobs[w] = .Finish { lease, end: .Cancelled }
+        },
+        .Call { lease } => {
+            if s.called is .Done && s.db.is_held_by(lease) {
+                s.broken = .Some("the holder repeated a recorded call")
+            }
+            s.calls += 1
+            s.jobs[w] = .WriteCall { lease }
+        },
+        .WriteCall { lease } => {
+            if !fenced(m, mut s, w, lease) { return }
+            s.called = .Done
+            s.db.stored_step(true, 1)
+            s.jobs[w] = .Wait { lease }
+        },
+        .Wait { lease } => {
+            if s.waited is .Done || s.store_has_value {
+                if !fenced(m, mut s, w, lease) { return }
+                s.waited = .Done
+                s.waiter = false
+                s.db.stored_step(true, 1)
+                s.jobs[w] = .Finish { lease, end: .Completed }
+                return
+            }
+            if m.bug is .LateRegistration {
+                s.jobs[w] = .Register { lease }
+                return
+            }
+            if !fenced(m, mut s, w, lease) { return }
+            s.waited = .Waiting
+            s.waiter = true
+            s.db.stored_step(false, 1)
+            s.jobs[w] = .Finish { lease, end: .Suspended }
+        },
+        .Register { lease } => {
+            if !fenced(m, mut s, w, lease) { return }
+            s.waited = .Waiting
+            s.waiter = true
+            s.jobs[w] = .Finish { lease, end: .Suspended }
+        },
+        .Finish { lease, end } => {
+            if !fenced(m, mut s, w, lease) { return }
+            let outcome: RunOutcome = match end {
+                .Completed => .Completed("null"),
+                .Suspended => .Suspended(.None),
+                .Cancelled => .Cancelled { reason: .None, source: .None },
+            }
+            // Only `NoFence` gets here with a lease that isn't current.
+            let current = Lease { execution_id: "x", token: s.db.lease_token, expires_at: 0 }
+            let _ = try s.db.acknowledge(current, outcome, now)
+            if m.bug is .DropsWakes && end is .Suspended {
+                s.db.due_at = .None
+            }
+            if !(end is .Suspended) {
+                s.endings += 1
+            }
+            s.jobs[w] = .Idle
+        },
+    }
+}
+
+impl verify.Model<LeaseWorld, LeaseMove> for LeaseProtocol {
+    fn init(_m: Self, mut out: Vec<LeaseWorld>) {
+        out.push(LeaseWorld {
+            db: ExecutionState.admitted("x", "w", "{}", "[]", MODEL_NOW),
+            called: .Nothing,
+            waited: .Nothing,
+            waiter: false,
+            store_has_value: false,
+            cleaned: false,
+            jobs: [.Idle, .Idle],
+            faults: 0,
+            claimer: 0,
+            calls: 0,
+            takeovers: 0,
+            endings: 0,
+            broken: .None,
+        })
+    }
+
+    fn actions(m: Self, s: LeaseWorld, mut out: Vec<LeaseMove>) {
+        for w in 0..2 {
+            if s.jobs[w] is .Idle {
+                let allowed = s.db.lease_expires_at.is_none() || s.takeovers < m.max_takeovers
+                if allowed && s.db.next_claim_at() is .Some(at) && at <= m.clock(w) {
+                    out.push(.Claim(w))
+                }
+                continue
+            }
+            out.push(.Work(w))
+            out.push(.Renew(w))
+            if s.faults < m.max_faults {
+                out.push(.Release(w))
+                out.push(.Crash(w))
+            }
+        }
+        if !s.store_has_value { out.push(.PutValue) }
+        if m.cancels && !s.db.status.is_terminal() {
+            if s.db.cancellation.is_none() { out.push(.Cancel) }
+            out.push(.Force)
+        }
+        out.push(.Tick)
+    }
+
+    fn step(m: Self, before: LeaseWorld, a: LeaseMove) -> Option<LeaseWorld> {
+        let s = before.clone()
+        match a {
+            .Claim(w) => {
+                let token = s.db.lease_token
+                let took_over = s.db.lease_expires_at.is_some()
+                match s.db.claim(m.clock(w), MODEL_LEASE_MS, m.max_expired) {
+                    .Leased(lease) => {
+                        if took_over {
+                            s.takeovers += 1
+                            if m.bug is .ReusesToken {
+                                s.db.lease_token = token
+                                lease.token = token
+                            }
+                        }
+                        s.claimer = w
+                        let cancel = s.db.cancellation is .Some(c) && c.delivered_at.is_none()
+                        s.jobs[w] = .Read { lease, cancel }
+                    },
+                    .Exhausted { .. } => {
+                        s.waiter = false
+                        s.endings += 1
+                    },
+                }
+            },
+            .Work(w) => do_work(m, mut s, w),
+            .Renew(w) => {
+                let lease = job_lease(s.jobs[w]) ?? return .None
+                if (try s.db.renew(lease, m.clock(w), MODEL_LEASE_MS)).is_err() {
+                    s.jobs[w] = .Idle
+                }
+            },
+            .Release(w) => {
+                let lease = job_lease(s.jobs[w]) ?? return .None
+                let _ = try s.db.release(lease, m.clock(w))
+                s.jobs[w] = .Idle
+                s.faults += 1
+            },
+            .Crash(w) => {
+                s.jobs[w] = .Idle
+                s.faults += 1
+            },
+            .PutValue => {
+                s.store_has_value = true
+                if s.waiter {
+                    let _ = s.db.wake(MODEL_NOW, MODEL_NOW)
+                }
+            },
+            .Cancel => {
+                let due_at = s.db.due_at
+                let _ = s.db.cancel(CancelRequest {}, MODEL_NOW)
+                if m.bug is .CancelsQuietly {
+                    s.db.due_at = due_at
+                }
+            },
+            .Force => {
+                let held = s.db.lease_expires_at
+                let token = s.db.lease_token
+                let _ = s.db.cancel(CancelRequest { force: true }, MODEL_NOW)
+                if m.bug is .ForceKeepsLease {
+                    s.db.lease_expires_at = held
+                    s.db.lease_token = token
+                }
+                s.waiter = false
+                s.endings += 1
+            },
+            .Tick => {
+                s.db.due_at = tick_back(s.db.due_at, MODEL_NOW - MODEL_TICK)
+                s.db.claimed_due_at = tick_back(s.db.claimed_due_at, MODEL_NOW - MODEL_TICK)
+                s.db.lease_expires_at = tick_back(s.db.lease_expires_at, MODEL_OLDEST)
+                s.db.redeliver_at = tick_back(s.db.redeliver_at, MODEL_NOW - MODEL_TICK)
+            },
+        }
+        normalise(mut s)
+        .Some(s)
+    }
+
+    fn check(m: Self, s: LeaseWorld, mut broken: Vec<verify.FailureId>) {
+        if s.broken is .Some(rule) {
+            broken.push(verify.FailureId.invariant("lease", .Custom(rule.clone())))
+        }
+        if m.never is .Some(status) && s.db.status == status {
+            broken.push(verify.FailureId.invariant("lease", .Custom("got there")))
+        }
+        if s.endings > 1 {
+            broken.push(verify.FailureId.invariant("lease", .Custom("ended twice")))
+        }
+        if s.calls > 1 && s.faults == 0 && s.takeovers == 0 {
+            broken.push(verify.FailureId.invariant("lease", .Custom("repeated a call without a fault")))
+        }
+        if s.db.cancellation is .Some(c) {
+            let received = c.delivered_at.is_some()
+            if s.db.status is .Cancelled && !c.forced && !(received && s.cleaned) {
+                broken.push(verify.FailureId.invariant("lease", .Custom("ended without its cleanup")))
+            }
+            if s.db.status is .Completed && received {
+                broken.push(verify.FailureId.invariant("lease", .Custom("forgot the cancellation")))
+            }
+        }
+        // An execution that isn't due can only be one that waits for the store.
+        let waits = s.waiter && !s.store_has_value && s.db.lease_expires_at.is_none() && s.db.cancellation.is_none()
+        if !s.db.status.is_terminal() && s.db.next_claim_at().is_none() && !waits {
+            broken.push(verify.FailureId.invariant("lease", .Custom("nothing will wake it")))
+        }
+    }
+}
+
+priv fn prove_leases(m: LeaseProtocol) -> verify.Proof<LeaseMove> {
+    verify.spec<LeaseProtocol, LeaseWorld, LeaseMove>(m).try_explore(.{ name: "leases", max_states: .Some(300_000) }).verdict
+}
+
+priv fn broken_by(m: LeaseProtocol, rule: str) -> verify.BreakVerdict {
+    verify.breaks(rule, prove_leases(m), op: .Some("lease"), kind: .Some(.Custom(rule.clone())))
+}
+
+test "the lease protocol keeps its rules, whatever two workers do" {
+    prove_leases(LeaseProtocol {}).assert_proved()
+}
+
+test "the lease protocol keeps its rules with a delivery limit" {
+    prove_leases(LeaseProtocol { max_expired: .Some(2) }).assert_proved()
+}
+
+test "the lease protocol keeps its rules when the clocks of the workers differ" {
+    prove_leases(LeaseProtocol { skew: 1_000 }).assert_proved()
+}
+
+test "the model finds a write that isn't fenced" {
+    broken_by(LeaseProtocol { bug: .NoFence }, "a stale worker wrote").assert_caught()
+}
+
+test "the model finds a claim that reuses a token" {
+    broken_by(LeaseProtocol { bug: .ReusesToken }, "a stale worker wrote").assert_caught()
+}
+
+test "the model finds a wake that is lost at the end of a delivery" {
+    broken_by(LeaseProtocol { bug: .DropsWakes }, "nothing will wake it").assert_caught()
+}
+
+test "the model finds a wait that is registered too late" {
+    broken_by(LeaseProtocol { bug: .LateRegistration }, "nothing will wake it").assert_caught()
+}
+
+test "the model gets to both ends of an execution" {
+    broken_by(LeaseProtocol { never: .Some(.Completed) }, "got there").assert_caught()
+    broken_by(LeaseProtocol { never: .Some(.Failed), max_expired: .Some(2) }, "got there").assert_caught()
+}
+
+test "a cancelled execution cleans up or ends at once, whatever two workers do" {
+    prove_leases(LeaseProtocol { cancels: true, max_takeovers: 1 }).assert_proved()
+}
+
+test "the model finds a cancellation that wakes nobody" {
+    broken_by(LeaseProtocol { cancels: true, bug: .CancelsQuietly }, "nothing will wake it").assert_caught()
+}
+
+test "the model finds a cancellation without its cleanup" {
+    broken_by(LeaseProtocol { cancels: true, bug: .SkipsCleanup }, "ended without its cleanup").assert_caught()
+}
+
+test "the model finds a forced cancellation that leaves the lease" {
+    broken_by(LeaseProtocol { cancels: true, bug: .ForceKeepsLease }, "wrote after the end").assert_caught()
+}

@@ -1,0 +1,120 @@
+namespace durable_http
+
+// The equivalent of the two kinds of middleware in packages/http-server. Each is a
+// service, and a middleware is a layer that wraps it.
+
+/// Answers `/trigger`. A layer that wraps it can refuse the request, change the
+/// event before it is admitted, and change the response.
+///
+/// The context of the event starts with what the caller sent. Clear it, or replace
+/// every value that the application trusts, such as the user:
+///
+/// ```blood
+/// layer RequireUser: durable_http.Trigger needs { durable_http.Trigger } {
+///     fn trigger(req: http.Request, move event: durable.Trigger) -> http.Response fails { durable.Infrastructure } {
+///         let user = user_of(req) ?? return http.Response.error_json(401, "UNAUTHORIZED", "Sign in first")
+///         event.context = "[]"
+///         durable_http.Trigger.trigger(req, event.with_context("userId", user))?
+///     }
+/// }
+/// ```
+///
+/// It doesn't protect the other routes. `Observation` does.
+pub shareable service Trigger {
+    fn trigger(req: http.Request, move event: durable.Trigger) -> http.Response fails { durable.Infrastructure }
+}
+
+/// Admits the execution.
+pub layer Trigger.Admit: Trigger needs { durable.Executions } {
+    fn trigger(_req: http.Request, move event: durable.Trigger) -> http.Response fails { durable.Infrastructure } {
+        if event.idempotent && event.execution_id is .None {
+            return refusal(.IdempotentTriggerRequiresId, "An idempotent admission requires an executionId")
+        }
+        let ack = durable.Executions.trigger(event) catch {
+            durable.TriggerError { code, message } => return refusal(code, message),
+            _ => ?,
+        }
+        if ack.existing {
+            ack_response(200, ack.execution_id, "existing")
+        } else {
+            ack_response(202, ack.execution_id, "accepted")
+        }
+    }
+}
+
+/// What a request to a route other than `/trigger` wants to do.
+@derive(Eq)
+pub enum ObservationRequest {
+    Poll { execution_id: str }
+    Wait { execution_id: str }
+    Events { execution_id: str }
+    List(durable.ListRequest)
+    /// `/list` with the status `pruned`.
+    ListPruned(durable.PrunedRequest)
+    Cancel { execution_id: str, force: bool }
+    /// This changes the execution, like `Cancel`.
+    ClearDivergence { execution_id: str }
+}
+
+/// The execution that the request names. It is `.None` for `List` and `ListPruned`.
+pub fn ObservationRequest.execution_id(r: ObservationRequest) -> Option<str> {
+    match r {
+        .Poll { execution_id } => .Some(execution_id.clone()),
+        .Wait { execution_id } => .Some(execution_id.clone()),
+        .Events { execution_id } => .Some(execution_id.clone()),
+        .Cancel { execution_id, .. } => .Some(execution_id.clone()),
+        .ClearDivergence { execution_id } => .Some(execution_id.clone()),
+        .List(_) | .ListPruned(_) => .None,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Decision {
+    Allow
+    /// The response is `401`.
+    Unauthorized
+    /// The response is `403`. Use it for an unknown ID too, so that a caller can't
+    /// find out which executions exist.
+    Forbidden
+}
+
+/// Decides who can use the routes other than `/trigger`. The routes ask it before
+/// they read an execution. A layer that needs the execution, with its context,
+/// lists `durable.Executions` in `needs` and calls `poll`.
+pub shareable service Observation {
+    fn decide(req: http.Request, request: ObservationRequest) -> Decision fails { durable.Infrastructure }
+}
+
+/// Lets everyone who can reach the server read every result, and cancel every
+/// execution.
+pub layer Observation.Open: Observation {
+    fn decide(_req: http.Request, _request: ObservationRequest) -> Decision fails { durable.Infrastructure } {
+        .Allow
+    }
+}
+
+priv fn refusal(code: durable.TriggerErrorCode, message: str) -> http.Response {
+    let status: u16 = match code {
+        .ExecutionIdConflict | .ExecutionPruned | .ExecutionRequestMismatch => 409,
+        .InvalidExecutionEvent | .IdempotentTriggerRequiresId => 400,
+    }
+    error_response(status, code.as_str(), message)
+}
+
+priv fn json_response(status: u16, move json: str) -> http.Response {
+    http.Response.text(status, move json).with_content_type("application/json")
+}
+
+priv fn error_response(status: u16, code: str, message: str) -> http.Response {
+    let m: Vec<Member> = []
+    add_text(mut m, "code", code)
+    add_text(mut m, "message", message)
+    json_response(status, object(move m))
+}
+
+priv fn ack_response(status: u16, execution_id: str, ack: str) -> http.Response {
+    let m: Vec<Member> = []
+    add_text(mut m, "executionId", execution_id)
+    add_text(mut m, "status", ack)
+    json_response(status, object(move m))
+}

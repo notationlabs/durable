@@ -1,0 +1,167 @@
+namespace fulfilment
+
+// The orders on the real runtime, with a database in memory and the calls of the
+// branches on threads.
+
+/// What the fake services do and have seen.
+priv struct Records {
+    /// How many times the insurer gives no answer.
+    priv silent: u64 = 0
+    priv calls: Vec<str> = []
+}
+
+priv layer Warehouse.Fake(move records: std.sync.Shared<std.sync.Mutex<Records>>): Warehouse {
+    fn reserve(order: str) { std.sync.Shared.with_mutex(records) { mut r => r.calls.push("reserve $order") } }
+    fn release(order: str) { std.sync.Shared.with_mutex(records) { mut r => r.calls.push("release $order") } }
+    fn hand_over(order: str) { std.sync.Shared.with_mutex(records) { mut r => r.calls.push("hand over $order") } }
+}
+
+priv layer Insurer.Fake(move records: std.sync.Shared<std.sync.Mutex<Records>>): Insurer {
+    fn insure(_effect_id: str, order: str) -> durable.Performed<str, durable.NoFailure> {
+        let is_silent = std.sync.Shared.with_mutex(records) { mut r =>
+            r.calls.push("insure $order")
+            r.silent > 0
+        }
+        if is_silent { .Unknown } else { .Settled("policy-$order") }
+    }
+
+    fn find_policy(effect_id: str) -> durable.Found<str, durable.NoFailure> {
+        let is_silent = std.sync.Shared.with_mutex(records) { mut r =>
+            r.calls.push("find")
+            if r.silent > 0 { r.silent -= 1 }
+            r.silent > 0
+        }
+        if is_silent { .Unknown } else { .Settled("found-$effect_id") }
+    }
+
+    fn revoke(order: str) { std.sync.Shared.with_mutex(records) { mut r => r.calls.push("revoke $order") } }
+}
+
+/// When things happen, in minutes after the start.
+priv struct Plan {
+    priv workflow_id: str = "fulfil"
+    priv minutes: u64
+    priv silent: u64 = 0
+    priv pays_at: Option<u64> = .None
+    priv cancels_at: Option<u64> = .None
+}
+
+priv struct Ran {
+    /// Each execution with its outcome, the oldest first.
+    priv executions: Vec<str>
+    priv calls: Vec<str>
+    /// How many waits there were after each minute.
+    priv waits: Vec<u64>
+}
+
+priv fn count_waits() -> u64 needs { durable_db.Connection } fails { sql.Error } {
+    provide { durable_db.Over } {
+        sql.scalar<i64>("SELECT (SELECT count(*) FROM store_waiters) + (SELECT count(*) FROM join_waiters) + (SELECT count(*) FROM effect_waiters)", [])?.to_u64()
+     }
+}
+
+priv fn one(text: str) -> Vec<str> { [text.clone()] }
+
+/// Runs the order "42", one minute after another.
+priv fn play(plan: Plan) -> Ran needs { std.tasks.Tasks, std.sys.Random, std.Log } {
+    let records = std.sync.Shared.new_mutex<Records>(Records { silent: plan.silent })
+    let waits: Vec<u64> = []
+    let executions: Vec<str> = try {
+        provide {
+            durable_sqlite.Memory,
+            durable.Clock.Manual,
+            durable.Stored,
+            durable.Stores.Stored,
+            durable.StoreSteps.Stored,
+            durable.EffectSteps.Stored,
+            durable.Children.Stored,
+            durable.Step.Live,
+            durable.Branches.Live,
+            Warehouse.Fake(records.share()),
+            Insurer.Fake(records.share()),
+            durable.Router.Empty,
+            fulfil.Route,
+            first_news.Route,
+            deliver_parcel.Route,
+        } {
+            let _ = durable.Executions.trigger(durable.Trigger {
+                workflow_id: plan.workflow_id.clone(),
+                params: fulfil.params("42"),
+                execution_id: .Some("x"),
+            })?
+            for minute in 0..=plan.minutes {
+                if plan.pays_at == .Some(minute) { pay("42")? }
+                if plan.cancels_at == .Some(minute) {
+                    let _ = durable.Executions.cancel("x", .{ reason: .Some("rain") })?
+                }
+                // A delivery can make another execution due.
+                while durable.dispatch_due(.{})? > 0 {}
+                waits.push(count_waits()?)
+                durable.Clock.Control.advance(MINUTE)
+            }
+            let out: Vec<str> = []
+            for e in durable.Executions.list(.{})?.executions {
+                out.push(match e.outcome {
+                    .Some(.Completed(result)) => "${e.workflow_id} $result",
+                    .Some(.Failed(f)) => "${e.workflow_id} $f",
+                    .Some(.Cancelled { reason, .. }) => "${e.workflow_id} cancelled ${reason ?? "-"}",
+                    _ => "${e.workflow_id} ${e.status.as_str()} ${if e.divergence is .Some(d) { d.message.clone() } else { "" }}",
+                })
+            }
+            out.reverse()
+            out
+        }
+    } catch {
+        durable.Infrastructure { message } => one(message),
+        durable.TriggerError { message, .. } => one(message),
+        durable.ListRequestError { message } => one(message),
+        durable.ExecutionPruned { .. } => one("pruned"),
+        e => one(durable.storage_failed(e).message),
+    }
+    let calls = std.sync.Shared.with_mutex(records) { mut r => r.calls.clone() }
+    std.sync.Shared.release_mutex(move records)
+    Ran { executions, calls, waits }
+}
+
+/// What `play` needs from the test.
+priv bundle Machine = { std.sys.Clock.Fixed, std.tasks.PoolTasks, durable.Random.Sequence, std.Log.Null }
+
+test "a paid order is delivered and insured at the same time" {
+    let ran = provide { Machine } { play(Plan { minutes: 90, pays_at: .Some(10) }) }
+    assert ran.executions == ["fulfil \"track-42\"", "deliver-parcel \"track-42\""]
+    assert ran.calls == ["reserve 42", "insure 42", "hand over 42"]
+    // It waits for the payment, and then for the child.
+    assert ran.waits[9] == 1 && ran.waits[10] == 1 && ran.waits[90] == 0
+}
+
+test "the deadline ends the wait for the payment" {
+    let ran = provide { Machine } { play(Plan { minutes: 31, pays_at: .Some(31) }) }
+    assert ran.executions == ["fulfil null"] && ran.calls == ["reserve 42", "release 42"]
+    assert ran.waits[29] == 1 && ran.waits[30] == 0
+    // A payment that comes with the deadline still counts.
+    let tied = provide { Machine } { play(Plan { minutes: 90, pays_at: .Some(30) }) }
+    assert tied.executions[0] == "fulfil \"track-42\""
+}
+
+test "a cancellation ends a race of waits" {
+    let ran = provide { Machine } { play(Plan { minutes: 12, cancels_at: .Some(10) }) }
+    assert ran.executions == ["fulfil cancelled rain"] && ran.calls == ["reserve 42", "release 42"]
+    assert ran.waits[9] == 1 && ran.waits[10] == 0
+}
+
+test "a cancellation reaches the child and the effect while nobody knows its outcome" {
+    let ran = provide { Machine } { play(Plan { minutes: 90, pays_at: .Some(1), silent: 9, cancels_at: .Some(2) }) }
+    assert ran.executions == ["fulfil cancelled rain", "deliver-parcel cancelled rain"]
+    // Nothing asks the insurer after the cancellation, and the parcel stays.
+    assert ran.calls == ["reserve 42", "insure 42", "revoke 42", "release 42"]
+    assert ran.waits[1] == 2 && ran.waits[2] == 0
+}
+
+test "the branches that lose a race don't wait any longer" {
+    let paid = provide { Machine } { play(Plan { workflow_id: "first-news", minutes: 200, silent: 9, pays_at: .Some(1) }) }
+    assert paid.executions == ["first-news \"Paid\"", "deliver-parcel \"track-42\""]
+    // The payment, the child and the outcome of the effect.
+    assert paid.waits[0] == 3 && paid.waits[1] == 0 && paid.waits[200] == 0
+    let late = provide { Machine } { play(Plan { workflow_id: "first-news", minutes: 200, silent: 9 }) }
+    assert late.executions[0] == "first-news \"Nothing\"" && late.waits[9] == 2 && late.waits[10] == 0
+}

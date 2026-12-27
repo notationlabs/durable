@@ -1,0 +1,265 @@
+namespace durable_http
+
+// The bodies of requests and responses are in the format of the records, which is plain
+// JSON with a tagged object for each value that JSON doesn't have. A value goes from the
+// storage to a client and back without a conversion. docs/internals/value-codec.md
+// describes the format.
+//
+// A record is always valid, but a body can be any text. `checked` follows `decode` of
+// packages/core/src/base/durable-value.ts, so that both servers refuse the same bodies.
+
+/// The text is not a value in the format of the records.
+@derive(Eq, std.Show)
+pub struct BadWire {
+    pub message: str
+}
+
+/// The largest time that a JavaScript `Date` can have, in milliseconds.
+priv const MAX_DATE_MS: i64 = 8_640_000_000_000_000
+
+priv struct Member {
+    key: str
+    json: str
+}
+
+priv fn parse(text: str) -> std.json.Value fails { BadWire } {
+    std.json.Value.parse(text) catch {
+        bad => fail BadWire { message: "not JSON: ${bad.format()}" },
+    }
+}
+
+/// The value as a record has it, so that equal values have equal text, whatever their key
+/// order, spacing and number format.
+priv fn checked(value: std.json.Value) -> str fails { BadWire } {
+    match value {
+        .Number { value: n } => number_text(n.text)?,
+        .List { .. } => list(checked_items(value)?),
+        .Object { .. } => if value.get_view("$$type") is .Some(tag) {
+            checked_tag(value, tag.as_str() ?? "")?
+        } else {
+            object(checked_members(value)?)
+        },
+        _ => value.encode(),
+    }
+}
+
+priv fn checked_items(value: std.json.Value) -> Vec<str> fails { BadWire } {
+    let .List { items } = value else { fail BadWire { message: "expected an array" } }
+    let parts: Vec<str> = []
+    for i in 0..items.len() { parts.push(checked(items.get(i))?) }
+    parts
+}
+
+priv fn checked_members(value: std.json.Value) -> Vec<Member> fails { BadWire } {
+    let .Object { keys, values } = value else { fail BadWire { message: "expected an object" } }
+    let members: Vec<Member> = []
+    for i in 0..keys.len() {
+        members.push(Member { key: keys.get(i).clone(), json: checked(values.get(i))? })
+    }
+    members
+}
+
+priv fn checked_tag(value: std.json.Value, tag: str) -> str fails { BadWire } {
+    match tag {
+        "undefined" => {
+            expect_members(value, [], [])?
+            durable.UNDEFINED.clone()
+        },
+        "object" => {
+            expect_members(value, ["value"], [])?
+            tagged_if_ambiguous(checked_members(member_of(value, "value")?)?)
+        },
+        "bigint" => {
+            expect_members(value, ["value"], [])?
+            let digits = member_of(value, "value")?.as_str() ?? ""
+            if !is_integer(digits) { fail BadWire { message: "a bigint must be an integer string" } }
+            tagged("bigint", "value", std.json.encode(digits))
+        },
+        "date" => {
+            expect_members(value, ["value"], [])?
+            let date: Option<durable.Date> = try durable.decode_value<durable.Date>(value.encode())
+            if !(date is .Some(d) && d.ms <= MAX_DATE_MS && d.ms >= -MAX_DATE_MS) {
+                fail BadWire { message: "a date must be an ISO 8601 date string" }
+            }
+            tagged("date", "value", member_of(value, "value")?.encode())
+        },
+        "set" => {
+            expect_members(value, ["values"], [])?
+            let values = member_of(value, "values")?
+            let parts = checked_items(values)?
+            expect_distinct(parts, "values")?
+            tagged("set", "values", list(parts))
+        },
+        "map" => checked_map(value)?,
+        "error" => checked_error(value)?,
+        _ => fail BadWire { message: "unknown $$type \"$tag\"" },
+    }
+}
+
+priv fn tagged(tag: str, key: str, json: str) -> str {
+    "{\"$$type\":\"$tag\",\"$key\":$json}"
+}
+
+priv fn checked_map(value: std.json.Value) -> str fails { BadWire } {
+    expect_members(value, ["entries"], [])?
+    let .List { items } = member_of(value, "entries")? else { fail BadWire { message: "entries must be an array" } }
+    let entries: Vec<str> = []
+    let keys: Vec<str> = []
+    for i in 0..items.len() {
+        let pair = checked_items(items.get(i))?
+        if pair.len() != 2 { fail BadWire { message: "an entry must be a [key, value] pair" } }
+        keys.push(pair[0].clone())
+        entries.push(list(pair))
+    }
+    expect_distinct(keys, "keys")?
+    tagged("map", "entries", list(entries))
+}
+
+/// A JavaScript `Map` or `Set` has each primitive value once. Two objects are never the same.
+priv fn expect_distinct(texts: Vec<str>, what: str) fails { BadWire } {
+    let primitives = texts.filter { t => !durable.is_object_record(t) }
+    primitives.sort()
+    for i in 1..primitives.len() {
+        if primitives[i] == primitives[i - 1] { fail BadWire { message: "duplicate $what" } }
+    }
+}
+
+/// The members of an error that aren't fields, also if `fields` has them.
+priv const ERROR_KEYS: [str; 5] = ["name", "message", "stack", "code", "cause"]
+
+priv fn checked_error(value: std.json.Value) -> str fails { BadWire } {
+    expect_members(value, ["message", "name"], ["cause", "code", "errors", "fields", "stack"])?
+    let members: Vec<Member> = []
+    add_text(mut members, "$$type", "error")
+    for key in ["code", "message", "name", "stack"] {
+        if value.get_view(key) is .Some(found) {
+            add_text(mut members, key, found.as_str() ?? fail BadWire { message: "$key must be a string" })
+        }
+    }
+    if value.get_view("cause") is .Some(cause) { add(mut members, "cause", checked(cause)?) }
+    if value.get_view("errors") is .Some(errors) { add(mut members, "errors", list(checked_items(errors)?)) }
+    if value.get_view("fields") is .Some(found) {
+        let fields = checked_object(found)?
+        fields.retain { m => !is_error_key(m.key) }
+        if !fields.is_empty() { add(mut members, "fields", tagged_if_ambiguous(move fields)) }
+    }
+    object(move members)
+}
+
+priv fn is_error_key(key: str) -> bool {
+    for known in ERROR_KEYS {
+        if known == key { return true }
+    }
+    false
+}
+
+/// The members of a value that has to be a plain object. One with its own `$type` member
+/// comes in a tag.
+priv fn checked_object(value: std.json.Value) -> Vec<Member> fails { BadWire } {
+    let .Some(tag) = value.get_view("$$type") else { return checked_members(value)? }
+    if (tag.as_str() ?? "") != "object" { fail BadWire { message: "expected an object" } }
+    expect_members(value, ["value"], [])?
+    checked_members(member_of(value, "value")?)?
+}
+
+/// An object with its own `$type` member is wrapped, so that it is never read as
+/// a tag.
+priv fn tagged_if_ambiguous(move members: Vec<Member>) -> str {
+    let ambiguous = false
+    for member in members {
+        if member.key == "$$type" { ambiguous = true }
+    }
+    let text = object(move members)
+    if ambiguous { tagged("object", "value", text) } else { text }
+}
+
+priv fn member_of(value: std.json.Value, key: str) -> view std.json.Value from { value } fails { BadWire } {
+    match value.get_view(key) {
+        .Some(found) => found,
+        .None => fail BadWire { message: "a tag is missing $key" },
+    }
+}
+
+/// A tag has every `required` member, and no others except those in `optional`.
+priv fn expect_members(value: std.json.Value, required: [str], optional: [str]) fails { BadWire } {
+    for key in required {
+        let _ = member_of(value, key)?
+    }
+    if value is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let known = keys.get(i) == "$$type"
+            for key in required {
+                if keys.get(i) == key { known = true }
+            }
+            for key in optional {
+                if keys.get(i) == key { known = true }
+            }
+            if !known { fail BadWire { message: "unexpected tag key \"${keys.get(i)}\"" } }
+        }
+    }
+}
+
+priv fn list(parts: Vec<str>) -> str {
+    "[${std.text.join(parts, ",")}]"
+}
+
+/// Writes an object with its keys in order. Of two members with the same key, the
+/// last one counts, as in `JSON.parse`.
+priv fn object(move members: Vec<Member>) -> str {
+    // The sort is stable, so members with the same key stay in order.
+    members.sort_by { a, b => compare_keys(a.key, b.key) }
+    let out = "{"
+    for i in 0..members.len() {
+        if i + 1 < members.len() && members[i + 1].key == members[i].key { continue }
+        if out.len() > 1 { out.push(",") }
+        out.push(std.json.encode(members[i].key))
+        out.push(":")
+        out.push(members[i].json)
+    }
+    out.push("}")
+    out
+}
+
+/// Compares two keys by their UTF-16 code units, as JavaScript does. UTF-8 bytes
+/// give the same order, except that a character outside the basic plane comes
+/// before U+E000 to U+FFFF.
+priv fn compare_keys(a: str, b: str) -> Ordering {
+    let shared = std.num.min(a.len(), b.len())
+    for i in 0..shared {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x != y {
+            if x >= 0xf0 && y >= 0xee && y < 0xf0 { return .Less }
+            if y >= 0xf0 && x >= 0xee && x < 0xf0 { return .Greater }
+            return x.cmp(y)
+        }
+    }
+    a.len().cmp(b.len())
+}
+
+priv fn is_digits(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) < '0' || text.byte(i) > '9' { return false }
+    }
+    text.len() > 0
+}
+
+/// An integer without leading zeros, and not `-0`.
+priv fn is_integer(text: str) -> bool {
+    let digits: view str = if text.starts_with("-") { text[1..] } else { text[..] }
+    if !is_digits(digits) { return false }
+    if digits.starts_with("0") { return text == "0" }
+    true
+}
+
+/// The number as JavaScript reads and writes it. Digits that a JavaScript number can't hold
+/// are lost, as they are in TypeScript, which sends such an integer as a `bigint`.
+priv fn number_text(text: str) -> str fails { BadWire } {
+    // Each integer with so few digits is a JavaScript number.
+    if text.len() <= 15 && is_integer(text) { return text.clone() }
+    let x = std.num.parse_f64(text) catch {
+        std.Malformed { .. } => fail BadWire { message: "$text is not a number" },
+    }
+    if x.is_nan() || x.is_infinite() { fail BadWire { message: "$text is not a finite number" } }
+    durable.encode_value<f64>(x)
+}

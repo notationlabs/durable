@@ -1,0 +1,106 @@
+namespace durable
+
+/// What a task of a worker needs besides a database, the activities and the workflows of
+/// the app. See `durable.work`.
+pub bundle Worker = {
+    Clock.System,
+    Stored,
+    StoreSteps.Stored,
+    EffectSteps.Stored,
+    Children.Stored,
+    Step.Live,
+    Step.HandsOver,
+    Log.Live,
+    Router.Empty,
+}
+
+/// What a program needs besides a database to start and observe executions, and to use the
+/// stores of the workflows.
+pub bundle Client = { Clock.System, Stored, Stores.Stored, Effects.Stored }
+
+/// `Worker` for tests. It has a clock that `Clock.Control` moves, and works together with
+/// `durable_sqlite.Memory` and `dispatch_due`. A workflow that logs also needs a layer for
+/// `Log`, such as `Log.Silent`.
+pub bundle TestWorker = {
+    std.sys.Clock.Fixed,
+    std.tasks.PoolTasks,
+    std.Log.Null,
+    Random.Sequence,
+    Clock.Manual,
+    Stored,
+    Stores.Stored,
+    Effects.Stored,
+    StoreSteps.Stored,
+    EffectSteps.Stored,
+    Children.Stored,
+    Step.Live,
+    Router.Empty,
+}
+
+/// Runs workflows until the program has to stop. It returns when every delivery has ended
+/// or is handed over to another worker.
+///
+/// It calls `serve` on several threads. Each thread makes its own deliveries, so each call
+/// provides the layers. Blood wants them in a function of their own, and not in the
+/// closure. The threads share a database connection, which is faster than one each:
+///
+/// ```blood
+/// fn serve(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Live, durable.Shutdown } fails { durable.Infrastructure } {
+///     provide { durable.Worker, Email.Smtp, onboarding.Route } {
+///         worker.run()?
+///     }
+/// }
+///
+/// provide { durable_host.Serving, durable_sqlite.File("app.db", .{}) } {
+///     let result = durable_host.with_signals() { move stop =>
+///         provide { durable_host.Signals(move stop) } {
+///             try durable.work(.{ concurrency: 4 }) { worker => try serve(worker) }
+///         }
+///     }?
+///     result?
+/// }
+/// ```
+///
+/// It fails if a thread can't start, for example because the database can't be opened or
+/// two workflows have the same ID. An error of the database after that is logged, and the
+/// worker tries again.
+pub fn work(
+    options: DispatcherOptions = DispatcherOptions {},
+    serve: Dispatcher -> std.Result<(), Infrastructure> from {},
+) needs { std.tasks.Tasks } fails { Infrastructure } {
+    let dispatcher = Dispatcher.new(options)
+    defer Dispatcher.close(move dispatcher)
+    dispatcher.serve(serve)?
+}
+
+/// Runs the tasks of this dispatcher until stop or shutdown. Call once per dispatcher.
+pub fn Dispatcher.serve(
+    dispatcher: Dispatcher,
+    serve: Dispatcher -> std.Result<(), Infrastructure> from {},
+) needs { std.tasks.Tasks } fails { Infrastructure } {
+    let failure: Option<str> = .None
+    scope {
+        let tasks: Vec<std.tasks.Task<Option<str>, std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..dispatcher.tasks() {
+            let task = fork {
+                let ended = serve(dispatcher)
+                if ended is .Err(e) {
+                    dispatcher.stop()
+                    Option<str>.Some(e.message.clone())
+                } else {
+                    Option<str>.None
+                }
+            }
+            tasks.push_linear(move task)
+        }
+        tasks.drain_with { move task =>
+            let problem = std.tasks.Task.join_ok(move task)
+            if failure.is_none() {
+                failure = move problem
+            }
+        }
+    }
+    if failure is .Some(message) {
+        fail Infrastructure { message: message.clone() }
+    }
+}

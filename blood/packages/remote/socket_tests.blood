@@ -1,0 +1,9 @@
+namespace durable_remote
+
+test "a reconnect expires even if the host sleeps or the wall clock moves back" {
+    let stop = ReconnectDeadline { monotonic_ns: 90_000_000_000, wall_ms: 91_000 }
+    assert !reconnect_expired(stop, 89_999_999_999, 90_999)
+    assert reconnect_expired(stop, 1_000_000, 91_000)
+    assert reconnect_expired(stop, 1_000_000, 3_601_000)
+    assert reconnect_expired(stop, 90_000_000_000, 0)
+}

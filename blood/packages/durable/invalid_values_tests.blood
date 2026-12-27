@@ -1,0 +1,261 @@
+namespace durable
+
+// Values that a record can't have. The probe `interop` compares the records of a step and of
+// a workflow with those of TypeScript.
+
+@derive(std.Json, Eq)
+priv struct Rates {
+    priv name: str = "a \"null\" name"
+    priv note: Option<str> = .None
+    priv rates: Vec<Rate> = []
+}
+
+@derive(Copy, std.Json, Eq)
+priv struct Rate { priv value: f64 }
+
+@derive(std.Json)
+priv struct Tree { priv children: Vec<Tree> }
+
+priv fn deep(levels: u64) -> Tree {
+    let tree = Tree { children: [] }
+    for _ in 0..levels { tree = Tree { children: [move tree] } }
+    tree
+}
+
+priv fn nan() -> f64 { std.f64.NAN }
+
+priv fn why<T: std.Json>(value: T) -> str { problem_in(encode_value(value)) ?? "fine" }
+
+test "a non-finite optional number is not an explicit null" {
+    assert why(Optional<f64>.Value(nan())) == "it is not a finite number"
+    assert why(Optional<f32>.Value(std.f32.INFINITY)) == "it is not a finite number"
+    let readings: Vec<Optional<f64>> = [.Null, .Value(2.5), .Value(std.f64.INFINITY)]
+    assert why(readings) == "the value at \"[2]\" is not a finite number"
+    assert encode_value(Optional<f64>.Null) == "null"
+    assert encode_value(Optional<u64>.Value(1234)) == "1234"
+    assert encode_value(Optional<bool>.Value(true)) == "true"
+    assert encode_value(Optional<str>.Value("ok")) == "\"ok\""
+}
+
+test "the reason says what is wrong, and where" {
+    assert why(1.5f64) == "fine"
+    assert why(nan()) == "it is not a finite number"
+    assert why(std.f64.INFINITY) == "it is not a finite number"
+    assert why(Rates {}) == "fine"
+    assert why(Rates { rates: [Rate { value: 1.0 }, Rate { value: nan() }] }) == "the value at \"rates[1].value\" is not a finite number"
+    let map: Map<str, Vec<f64>> = Map.new()
+    map.insert("a-b", [nan()])
+    assert why(map) == "the value at \"[\"a-b\"][0]\" is not a finite number"
+    assert why(Entries<str, f64> { entries: [("x", nan())] }) == "the value at \"entries[0][1]\" is not a finite number"
+    assert why(Values<f64> { values: [0.0, nan()] }) == "the value at \"values[1]\" is not a finite number"
+    assert why(deep(50)) == "fine"
+    assert why(deep(70)) == "it has more than 120 levels"
+    // The app can have the same keys.
+    let same = "{\"$$type\":\"invalid\",\"value\":[\"a\",\"b\"]}"
+    assert why(std.json.Value.parse(same)?) == "fine"
+}
+
+@derive(Workflow)
+priv fn returns_nan(_p: ()) -> f64 needs { Step } fails { WorkflowCancelled, Stopped } {
+    let _ = Step.run<f64>("one") { 1.0 }?
+    nan()
+}
+
+@derive(Workflow)
+priv fn has_nan_step(_p: ()) -> f64 needs { Step } fails { WorkflowCancelled, Stopped } {
+    Step.run("mean") { nan() }?
+}
+
+@derive(Workflow)
+priv fn catches_nan(_p: ()) -> str needs { Step } fails { WorkflowCancelled, Stopped } {
+    let mean = Step.try_run("mean", InvalidValue.raise) { .Ok(nan()) } catch {
+        InvalidValue { message, .. } => return message,
+        _ => ?,
+    }
+    "$mean"
+}
+
+@derive(Eq, Failure, Sample)
+struct TooHot { degrees: f64 }
+
+@derive(Workflow)
+priv fn fails_with_nan(_p: ()) needs { Step } fails { TooHot, WorkflowCancelled, Stopped } {
+    let _ = Step.try_run("heat", TooHot.raise) { Result<bool, TooHot>.Err(TooHot { degrees: nan() }) }?
+}
+
+priv const MEAN: str = "is not a durable value: it is not a finite number"
+
+test "an invalid result is recorded as an error, which the workflow can catch" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { History.Store(h.share()), Step.Live } {
+        for _ in 0..2 {
+            assert text(catches_nan.deliver(next(h, 0, catches_nan.params(())))?) == "completed \"Step \\\"mean\\\" result $MEAN\""
+        }
+        let record = std.sync.Shared.with_mutex(h) { mut history => history.records[0].response.clone() }
+        assert record == "{\"backOffStrategy\":\"decay\",\"err\":{\"$$type\":\"error\",\"code\":\"INVALID_STEP_VALUE\",\"fields\":{\"stepKey\":\"mean\"},\"message\":\"Step \\\"mean\\\" result $MEAN\",\"name\":\"WorkflowValueError\"},\"maxAttempts\":1,\"retryInterval\":60000,\"type\":\"step-error\"}"
+    }
+}
+
+test "an invalid value that the workflow doesn't catch fails the execution" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { History.Store(h.share()), Step.Live } {
+        // The second delivery replays the record.
+        for _ in 0..2 {
+            let outcome = has_nan_step.deliver(next(h, 0, has_nan_step.params(())))?
+            assert outcome is .Failed(error) && error.message == "Step \"mean\" result $MEAN"
+        }
+    }
+}
+
+test "an invalid result of a workflow fails the execution" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { History.Store(h.share()), Step.Live } {
+        for _ in 0..2 {
+            let outcome = returns_nan.deliver(next(h, 0, returns_nan.params(())))?
+            assert outcome is .Failed(error) && error.message == "Workflow result $MEAN" && error.field<str>("stepKey") == .Some(RESULT_KEY)
+        }
+        assert keys(h) == "one $RESULT_KEY"
+    }
+}
+
+test "a failure that can't be read again without a field is an invalid value" {
+    let h = std.sync.Shared.new_mutex<History>(History.new())
+    defer std.sync.Shared.release_mutex(move h)
+    provide { History.Store(h.share()), Step.Live } {
+        for _ in 0..2 {
+            let outcome = fails_with_nan.deliver(next(h, 0, fails_with_nan.params(())))?
+            assert outcome is .Failed(error) && error.message == "Step \"heat\" failure is not a durable value: a field of TooHot can't be recorded"
+        }
+    }
+}
+
+@derive(Store, std.Json, Eq)
+@Store(name: "gauge")
+priv struct Gauge { priv level: f64 = 1.0 }
+
+@derive(Workflow)
+priv fn sets_gauge(_p: ()) -> str needs { Step, StoreSteps } fails { WorkflowCancelled, Stopped } {
+    let gauge = Step.own_store<Gauge>()
+    let refused = try {
+        let _ = gauge.try_update("set", InvalidValue.raise) { mut g =>
+            g.level = nan()
+            .Ok(())
+        }?
+        "stored"
+    } catch {
+        InvalidValue { message, .. } => message,
+        _ => ?,
+    }
+    "$refused, level ${gauge.get("get")?.state.level}"
+}
+
+@derive(Workflow)
+priv fn charges(_p: ()) -> f64 needs { Step, EffectSteps } fails { EffectError, WorkflowCancelled, Stopped } {
+    let request = EffectRequest { effect_id: "pay", operation: "charge", input: Rate { value: 1.0 }, retry_in_ms: 10 }
+    // The first answer of the other system can't be recorded, and the next one can.
+    Step.effect("pay", request, { _ => Found<f64, NoFailure>.Settled(5.0) }, { _ => Performed<f64, NoFailure>.Settled(nan()) })?
+}
+
+@derive(Workflow)
+priv fn asks_with_nan(_p: ()) -> f64 needs { Step, EffectSteps } fails { EffectError, WorkflowCancelled, Stopped } {
+    let request = EffectRequest { effect_id: "bad", operation: "charge", input: Rate { value: nan() }, retry_in_ms: 10 }
+    Step.effect("bad", request, { _ => Found<f64, NoFailure>.Unknown }, { _ => Performed<f64, NoFailure>.Settled(1.0) })?
+}
+
+@derive(Workflow)
+priv fn starts_with_nan(_p: ()) -> str needs { Step, Children } fails { ChildError, WorkflowCancelled, Stopped } {
+    Step.start_child("child", .{ workflow_id: "x", params: encode_value(Rate { value: nan() }) })?
+}
+
+@derive(Workflow)
+priv fn takes_rate(rate: f64) -> f64 needs { Step } fails { WorkflowCancelled, Stopped } {
+    Step.run("same") { rate }?
+}
+
+priv fn outcome_now(id: str) -> str needs { Executions } fails { ExecutionPruned, Infrastructure } {
+    let e = Executions.poll(id)? ?? return "missing"
+    if e.outcome is .Some(outcome) { text(outcome) } else { e.status.as_str().clone() }
+}
+
+test "an invalid state leaves the store as it was" {
+    provide { durable_sqlite.Memory, TestWorker, sets_gauge.Route } {
+        let _ = Executions.trigger(sets_gauge.trigger(()).with_id("x"))?
+        let _ = dispatch_due(.{})?
+        assert outcome_now("x")? == "completed \"Store state for \\\"gauge\\\" is not a durable value: the value at \\\"level\\\" is not a finite number, level 1.0\""
+
+        let refused = try Stores.store<Gauge>("x").update { mut g => g.level = nan() }
+        assert refused is .Err(Infrastructure { message }) && message == "Store state for \"gauge\" is not a durable value: the value at \"level\" is not a finite number"
+        assert Stores.store<Gauge>("x").get()?.version == 0
+    }
+}
+
+test "an effect whose result is invalid stays pending, and is looked up again" {
+    provide { durable_sqlite.Memory, TestWorker, charges.Route, asks_with_nan.Route } {
+        let _ = Executions.trigger(charges.trigger(()).with_id("x"))?
+        let _ = dispatch_due(.{})?
+        assert outcome_now("x")? == "admitted"
+        assert (Effects.read("pay")? ?? fail Infrastructure { message: "gone" }).outcome.is_none()
+        Clock.Control.advance(1_000)
+        let _ = dispatch_due(.{})?
+        assert outcome_now("x")? == "completed 5"
+
+        let _ = Executions.trigger(asks_with_nan.trigger(()).with_id("y"))?
+        let _ = dispatch_due(.{})?
+        assert (Executions.poll("y")? ?? fail Infrastructure { message: "gone" }).outcome is .Some(.Failed(error))
+            && error.message == "step.effect \"bad\": input: the value at \"value\" is not a finite number"
+    }
+}
+
+priv fn trigger_refusal(trigger: Trigger) -> str needs { Executions } fails { Infrastructure } {
+    try { Executions.trigger(trigger)?.execution_id } catch {
+        TriggerError { code: .InvalidExecutionEvent, message } => message,
+        TriggerError { code, .. } => code.as_str(),
+        Infrastructure { message } => fail Infrastructure { message },
+    }
+}
+
+test "a trigger and a child with an invalid value are refused" {
+    provide { durable_sqlite.Memory, TestWorker, takes_rate.Route, starts_with_nan.Route } {
+        assert trigger_refusal(takes_rate.trigger(nan()).with_id("x"))? == "params: the value at \"rate\" is not a finite number"
+        assert trigger_refusal(takes_rate.trigger(1.0).with_context("k", nan()).with_context("z", 1u64).with_id("x"))? == "context \"k\": it is not a finite number"
+        assert outcome_now("x")? == "missing"
+
+        let _ = Executions.trigger(starts_with_nan.trigger(()).with_id("y"))?
+        let _ = dispatch_due(.{})?
+        assert (Executions.poll("y")? ?? fail Infrastructure { message: "gone" }).outcome is .Some(.Failed(error))
+            && error.message == "params: the value at \"value\" is not a finite number"
+    }
+}
+
+test "a policy that TypeScript recorded can have a fraction" {
+    let recorded = Thrown.decode("{\"$$type\":\"error\",\"fields\":{\"maxAttempts\":5,\"retryInterval\":337.5},\"message\":\"busy\",\"name\":\"RetryableError\"}")?
+    let failure: Option<RetryableError> = Failure.from_thrown(recorded)
+    assert failure == .Some(RetryableError { message: "busy", retry: Retry { max_attempts: 5, interval_ms: 338 } })
+    let endless = Thrown.decode("{\"$$type\":\"error\",\"fields\":{\"maxAttempts\":1.7976931348623157e+308,\"retryInterval\":1e+300},\"message\":\"busy\",\"name\":\"RetryableError\"}")?
+    let longest: Option<RetryableError> = Failure.from_thrown(endless)
+    assert longest == .Some(RetryableError { message: "busy", retry: Retry { max_attempts: MAX_SAFE, interval_ms: MAX_SAFE } })
+    assert !error_response("1", .Some(Retry { max_attempts: std.u64.MAX, interval_ms: std.u64.MAX }), .None).contains("${std.u64.MAX}")
+}
+
+@derive(Workflow)
+priv fn cancels_itself(_p: ()) needs { Step } fails { WorkflowCancelled, Stopped } {
+    fail WorkflowCancelled { reason: .Some("own"), source: .None }
+}
+
+test "a workflow that raises the cancellation itself is cancelled only if somebody asked for it" {
+    provide { durable_sqlite.Memory, TestWorker, cancels_itself.Route } {
+        for id in ["asked", "not"] { let _ = Executions.trigger(cancels_itself.trigger(()).with_id(id))? }
+        let _ = Executions.cancel("asked", .{ reason: .Some("abandoned") })?
+        let _ = dispatch_due(.{})?
+        assert outcome_now("asked")? == "cancelled abandoned"
+        assert outcome_now("not")?.contains("Execution was cancelled: own")
+    }
+}
+
+test "a delay that TypeScript recorded without a time is over" {
+    assert Response.parse("{\"type\":\"step-delay\",\"wakeAt\":null}")? is .Delay { wake_at, passed } && wake_at == 0 && !passed
+    assert Response.parse("{\"type\":\"step-delay\",\"wakeAt\":12.5}")? is .Delay { wake_at, .. } && wake_at == 13
+}

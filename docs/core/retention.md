@@ -103,7 +103,7 @@ type PrunedExecutionRecord = ExecutionTombstone & { status: "pruned" };
 Because the tombstone stays, the execution ID stays in use:
 
 - A trigger with the ID `order-42` throws `ExecutionAdmissionError` with `EXECUTION_ID_CONFLICT`, as it does for any used ID.
-- An [idempotent trigger](./executions.md#chosen-ids-and-idempotent-triggers) with the ID `order-42` throws `ExecutionAdmissionError` with `EXECUTION_PRUNED`. The params it would compare are gone, so it can never return `"existing"`, and it never admits a new execution.
+- An [idempotent trigger](./executions.md#starting-executions-chosen-ids-and-idempotent-triggers) with the ID `order-42` throws `ExecutionAdmissionError` with `EXECUTION_PRUNED`. The params it would compare are gone, so it can never return `"existing"`, and it never admits a new execution.
 
 So a late retry of the trigger for `order-42` cannot charge the card a second time.
 
@@ -115,7 +115,7 @@ The waiter is deleted in the same write that records the joiner's join step. Aft
 
 A waiter whose joiner is terminal or missing does not hold the target back, because that joiner never reads the target again. Some waiters stay registered for good, such as one that a stale lease holder registered after the step was recorded. The tombstone write deletes the waiters that are left on the target.
 
-A stale lease holder of a pruned execution can also register store, effect or join waiters after the cleanup has deleted that execution's waiters. These waiters are harmless. A wake requested for a tombstone is ignored, and a join waiter whose joiner is pruned does not hold its target back. They stay in the backend as unused rows.
+A stale delivery can still register an effect or join waiter after cleanup. Wakes for a tombstone are ignored, and a pruned joiner cannot hold its target back. Store waiter registration checks the delivery lease and rejects a stale caller.
 
 A `step.join` or `step.call` that reads a target after it was pruned records and throws `WorkflowJoinError` with code `JOIN_TARGET_PRUNED`:
 
@@ -186,7 +186,7 @@ try {
 
 An ID that was never admitted still responds `404` `EXECUTION_NOT_FOUND`. The deprecated `/events` route responds with the result or the recorded error, and a pruned execution has neither, so it responds `410`. The HTTP SDK's `waitForResult` throws `ExecutionPrunedError`, and `trigger` throws `ExecutionAdmissionError` with `EXECUTION_PRUNED`.
 
-[Observation middleware](./http-server.md#observation-middleware) receives the tombstone from `load()` for a pruned execution. The tombstone has no `params` or `context`, so a policy that reads them must decide what to do with a tombstone.
+[Observation middleware](./http-server.md#auth-and-execution-privacy-observation-middleware) receives the tombstone from `load()` for a pruned execution. The tombstone has no `params` or `context`, so a policy that reads them must decide what to do with a tombstone.
 
 ## Running the pruner
 
@@ -218,7 +218,9 @@ If a process stops between the two phases, the tombstones stay marked as pending
 
 ### Stale lease holders
 
-Store commits are not fenced by the lease. A process that still runs a delivery of an execution after its lease has ended could otherwise apply a step's store update a second time once cleanup has deleted the step's receipt. So a store commit that carries a step ID of a pruned execution is rejected in the commit's own write: the store client throws, and nothing is written. The runtime treats the rejection as an infrastructure error, so the stale delivery stops without acknowledging. The tombstone stays as it is.
+A delivery passes its lease when it reads replay history, starts a child or writes to a store. If a second worker takes over, or a forced cancellation revokes the lease, the runtime rejects those operations with `LeaseLostError`. An expired lease stays current until another claim or a revocation. See [Leases & Delivery](../authoring/delivery-guarantees.md#fencing-tokens-and-leaselost).
+
+Store commits also check the execution ID on a step receipt. A tombstone prevents a stale request from applying a step again after cleanup deletes its receipt. An ordinary [external store update](./external-store-access.md) has no step ID or workflow lease.
 
 ### Upgrading a SQLite database
 

@@ -1,0 +1,584 @@
+namespace durable_sqlite
+
+// `sql.sqlite` has a layer like this one, with two properties that don't suit
+// Durable. It fails at once when another process is opening the file, and it
+// sets `synchronous` to `NORMAL`, so a power failure can undo a commit that a
+// caller has already acted on.
+
+/// How a connection is used.
+@derive(Eq)
+pub struct Options {
+    /// How long an operation waits for another process, or for another task of
+    /// this one, before it fails with `sql.Error.Busy`.
+    pub busy_ms: u64 = 5_000
+}
+
+/// Maximum number of concurrent `BEGIN IMMEDIATE` transactions coalesced into one commit.
+priv const MAX_GROUP: u64 = 64
+
+@derive(Copy, Eq)
+priv enum TurnKind {
+    Normal
+    Immediate
+}
+
+/// The only connection of a layer. A transaction holds it until it ends.
+priv linear struct Conn {
+    /// Always has one database. It is in a list so that it stays on the heap. The
+    /// connection moves between tasks at each statement, and a `bsqlite.Database` is
+    /// large enough that copying it took longer than running the statement.
+    db: Vec<bsqlite.Database>
+    /// The transaction that is open, or 0.
+    tx: u64
+    ready: Vec<Prepared>
+    /// Maps statement SQL text to its slot in `ready`.
+    by_text: Map<str, u64>
+    tick: u64
+    /// Tasks whose `BEGIN IMMEDIATE` work is staged in the currently open SQLite
+    /// transaction, waiting for the single `COMMIT` to finish.
+    committers: Vec<std.sync.Sink<Result<(), sql.Error>>>
+    /// Whether the currently open SQLite transaction is a `BEGIN IMMEDIATE` eligible for
+    /// group commit. Read-only (`DEFERRED`/`ReadOnly`) and `EXCLUSIVE` transactions never
+    /// join or hand off a group commit.
+    is_immediate: bool
+    /// Whether the active logical transaction is wrapped in `SAVEPOINT _gc`.
+    in_savepoint: bool
+}
+
+/// The connection while no transaction is open, and who waits for it. A channel for all
+/// of them has no order, so a task could wait forever while others use the connection
+/// again and again.
+priv linear struct Line {
+    /// Length 1 when nobody uses the connection (holding `.Some(conn)`, or `.None` after
+    /// a fault closed it); empty while a task holds it.
+    idle: Vec<Option<Conn>>
+    /// The longest wait is first.
+    waiting: Vec<Turn>
+    next_turn: u64
+}
+
+/// A task that waits for the connection.
+priv linear struct Turn {
+    id: u64
+    kind: TurnKind
+    /// Has room for the connection, so that whoever returns it doesn't wait.
+    hand: std.sync.Sink<Option<Conn>>
+}
+
+priv struct Pool {
+    /// `.None` for a database in memory.
+    path: Option<str>
+    busy_ms: u64
+    line: std.sync.Mutex<Line>
+    /// Has the connection between the statements of a transaction.
+    in_tx: std.sync.Mutex<Vec<Conn>>
+    next_tx: std.sync.Atomic<u64>
+}
+
+/// A database file that several processes can use at once. The file and its folder are
+/// created if they don't exist. Each `File` layer has its own connection.
+pub layer File(path: str, options: Options): durable_db.Connection needs { std.sys.Fs, std.sys.Clock } fails { durable.Infrastructure } {
+    let pool: Pool = open_file_pool(path, options)?
+    defer close_pool(move pool)
+
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val]) -> sql.BatchOut fails { sql.Error } { run_in_pool(pool, tx, kind, s, params)? }
+    fn exec_script(s: str) fails { sql.Error } { script_in_pool(pool, s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { begin_in_pool(pool, mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { commit_in_pool(pool, tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { rollback_in_pool(pool, tx_id)? }
+}
+
+/// A database of its own in memory, for tests.
+pub layer Memory: durable_db.Connection fails { durable.Infrastructure } {
+    let pool: Pool = open_memory()?
+    defer close_memory(move pool)
+
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val]) -> sql.BatchOut fails { sql.Error } {
+        provide { std.sys.Fs.Empty, std.sys.Clock.Fixed } { run_in_pool(pool, tx, kind, s, params)? }
+    }
+    fn exec_script(s: str) fails { sql.Error } {
+        provide { std.sys.Fs.Empty, std.sys.Clock.Fixed } { script_in_pool(pool, s)? }
+    }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        provide { std.sys.Fs.Empty, std.sys.Clock.Fixed } { begin_in_pool(pool, mode)? }
+    }
+    fn commit(tx_id: u64) fails { sql.Error } {
+        provide { std.sys.Fs.Empty, std.sys.Clock.Fixed } { commit_in_pool(pool, tx_id)? }
+    }
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        provide { std.sys.Fs.Empty, std.sys.Clock.Fixed } { rollback_in_pool(pool, tx_id)? }
+    }
+}
+
+priv fn open_memory() -> Pool fails { durable.Infrastructure } {
+    provide { std.sys.Fs.Empty, std.sys.Clock.Fixed } {
+        open_pool(.None, Options {}.busy_ms) catch { e => fail durable.storage_failed(sql_error(e, .None)) }
+    }
+}
+
+priv fn close_memory(move pool: Pool) {
+    provide { std.sys.Fs.Empty } { close_pool(move pool) }
+}
+
+priv fn open_file_pool(path: str, options: Options) -> Pool needs { std.sys.Fs, std.sys.Clock } fails { durable.Infrastructure } {
+    open_pool(.Some(path.clone()), options.busy_ms) catch {
+        e => fail durable.Infrastructure { message: "can't open the database \"$path\": ${reason_of(e)}" },
+    }
+}
+
+priv fn reason_of(e: bsqlite.Error) -> str {
+    match e {
+        .Io => "it can't be created, read or written",
+        _ => bsqlite.error_text(e),
+    }
+}
+
+priv fn open_pool(path: Option<str>, busy_ms: u64) -> Pool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_database(path, busy_ms)?
+    let idle: Vec<Option<Conn>> = Vec.new_linear()
+    idle.push_linear(.Some(new_conn(move db)))
+    Pool {
+        path: path.clone(),
+        busy_ms,
+        line: std.sync.Mutex.new(Line { idle: move idle, waiting: Vec.new_linear(), next_turn: 0 }),
+        in_tx: std.sync.Mutex.new(Vec.new_linear()),
+        next_tx: std.sync.Atomic.new(1u64),
+    }
+}
+
+/// Closing a connection rolls back what is open on it.
+priv fn close_pool(move pool: Pool) needs { std.sys.Fs } {
+    let Pool { line, in_tx, .. } = move pool
+    let Line { idle, waiting, .. } = std.sync.Mutex.into_inner(move line)
+    for turn in move waiting { leave(move turn) }
+    for slot in move idle {
+        match move slot {
+            .Some(conn) => close_conn(move conn),
+            .None => (),
+        }
+    }
+    for conn in move std.sync.Mutex.into_inner(move in_tx) { close_conn(move conn) }
+}
+
+priv fn finish_committers(move committers: Vec<std.sync.Sink<Result<(), sql.Error>>>, res: Result<(), sql.Error>) {
+    for sink in move committers {
+        let _ = std.sync.Sink.send(sink, res)
+        std.sync.Sink.release(move sink)
+    }
+}
+
+priv fn close_conn(move conn: Conn) needs { std.sys.Fs } {
+    let Conn { db, ready, committers, .. } = move conn
+    finish_committers(move committers, .Err(.Connection))
+    finish_all(move ready, mut db.items[0])
+    for one in move db { bsqlite.Database.close(move one) }
+}
+
+priv fn new_conn(move db: bsqlite.Database) -> Conn {
+    let kept: Vec<bsqlite.Database> = Vec.new_linear()
+    kept.push_linear(move db)
+    Conn { db: move kept, tx: 0, ready: Vec.new_linear(), by_text: Map.new(), tick: 0, committers: Vec.new_linear(), is_immediate: false, in_savepoint: false }
+}
+
+/// Opens the database, and waits while another process has it to itself. That
+/// happens when the file is new, and for a moment when a process opens it or is
+/// the last to close it.
+priv fn open_database(path: Option<str>, busy_ms: u64) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(file) = path else { return bsqlite.Database.open_memory_rw()? }
+    let give_up_at = std.sys.Clock.now() + durable.nanos_of(busy_ms)
+    loop {
+        match move (try open_file(file, busy_ms)) {
+            .Ok(db) => return move db,
+            .Err(e) => {
+                if !(e is .Busy) || std.sys.Clock.now() >= give_up_at {
+                    fail e
+                }
+            },
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn open_file(path: str, busy_ms: u64) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    // `open_rw` checks the whole file. A connection that is opened with it repeats the
+    // check whenever another connection has written, so with several processes each
+    // write would take longer as the file grows. A trusted connection doesn't check.
+    bsqlite.Database.close(bsqlite.Database.open_rw(path)?)
+    let db = bsqlite.Database.open_rw_trusted(path)?
+    errdefer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.millis(std.num.min(busy_ms, 2_147_483_647).to_i64()))
+    let _ = db.exec("PRAGMA journal_mode = WAL")?
+    let _ = db.exec("PRAGMA synchronous = FULL")?
+    move db
+}
+
+/// Takes the connection for a statement or a transaction, and opens another if
+/// a fault closed it. A database in memory is lost with its connection.
+priv fn take_idle(pool: Pool, kind: TurnKind = .Normal) -> Conn needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let slot = match move wait_in_line(pool, kind) {
+        .Some(slot) => move slot,
+        .None => fail .Busy,
+    }
+    match move slot {
+        .Some(conn) => move conn,
+        .None => {
+            if pool.path.is_none() {
+                give_back(pool, .None)
+                fail .Connection
+            }
+            match move (try open_database(pool.path, pool.busy_ms)) {
+                .Ok(db) => new_conn(move db),
+                .Err(e) => {
+                    give_back(pool, .None)
+                    fail sql_error(e, .None)
+                },
+            }
+        },
+    }
+}
+
+priv linear enum WaitOutcome {
+    Got(Option<Conn>)
+    Queued { id: u64, hand: std.sync.Channel<Option<Conn>> }
+}
+
+/// The connection when it is this task's turn, or `.None` if that takes too long.
+priv fn wait_in_line(pool: Pool, kind: TurnKind) -> Option<Option<Conn>> {
+    // Fast path: take the idle connection without allocating a channel.
+    let outcome: WaitOutcome = pool.line.with { mut line =>
+        if line.waiting.is_empty() && !line.idle.is_empty_linear() {
+            match move (try line.idle.pop_linear()) {
+                .Ok(slot) => return WaitOutcome.Got(move slot),
+                .Err(_) => (),
+            }
+        }
+        line.next_turn += 1
+        let hand: std.sync.Channel<Option<Conn>> = std.sync.Channel.new(1)
+        let id = line.next_turn
+        line.waiting.push_linear(Turn { id, kind, hand: std.sync.Channel.sink(hand) })
+        WaitOutcome.Queued { id, hand: move hand }
+    }
+    match move outcome {
+        .Got(slot) => .Some(move slot),
+        .Queued { id, hand } => {
+            let got = std.sync.Channel.recv_timeout(hand, durable.nanos_of(pool.busy_ms))
+            if got is .Err(_) {
+                pool.line.with { mut line => leave_line(mut line, id) }
+            }
+            // The connection can have come between the end of the wait and the end of the turn.
+            let slots = std.sync.Channel.into_vec<Option<Conn>>(move hand)
+            match move got {
+                .Ok(slot) => {
+                    for other in move slots { give_back(pool, move other) }
+                    .Some(move slot)
+                },
+                .Err(_) => {
+                    let late = slots.try_pop()
+                    for other in move slots { give_back(pool, move other) }
+                    move late
+                },
+            }
+        },
+    }
+}
+
+/// Ends a turn, if it hasn't come yet.
+priv fn leave_line(mut line: Line, id: u64) {
+    let found = line.waiting.find_index { turn => turn.id == id }
+    let .Some(at) = found else { return }
+    match move line.waiting.try_remove(at) {
+        .Some(turn) => leave(move turn),
+        .None => (),
+    }
+}
+
+priv fn leave(move turn: Turn) {
+    let Turn { hand, .. } = move turn
+    std.sync.Sink.release(move hand)
+}
+
+/// Passes the connection to the task that has waited longest.
+priv fn give_back(pool: Pool, move slot: Option<Conn>) {
+    pool.line.with { mut line =>
+        let current = move slot
+        loop {
+            match move line.waiting.try_remove(0) {
+                .None => {
+                    line.idle.push_linear(move current)
+                    return
+                },
+                .Some(turn) => {
+                    let Turn { hand, .. } = move turn
+                    match move std.sync.Sink.send(hand, move current) {
+                        .Ok(_) => {
+                            std.sync.Sink.release(move hand)
+                            return
+                        },
+                        .Err(refused) => {
+                            std.sync.Sink.release(move hand)
+                            current = match move refused {
+                                .Full { item } => move item,
+                                .Closed { item } => move item,
+                            }
+                        },
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// Makes the connection available to the next user, after rolling back what the
+/// last one left open. Any staged group committers must already have been flushed.
+priv fn put_idle(pool: Pool, move conn: Conn) needs { std.sys.Fs } {
+    if !conn.committers.is_empty_linear() {
+        let pending = std.mem.replace(mut conn.committers, Vec.new_linear())
+        finish_committers(move pending, .Err(.Transaction))
+    }
+    conn.is_immediate = false
+    conn.in_savepoint = false
+    if conn.db.items[0].is_in_transaction() && !conn.db.items[0].is_poisoned() {
+        let _ = try conn.db.items[0].exec("ROLLBACK")
+    }
+    if conn.db.items[0].is_poisoned() || conn.db.items[0].is_in_transaction() {
+        close_conn(move conn)
+        give_back(pool, .None)
+        return
+    }
+    conn.tx = 0
+    give_back(pool, .Some(move conn))
+}
+
+priv linear enum CommitHandoff {
+    Handed(std.sync.Channel<Result<(), sql.Error>>)
+    Lost
+    Flush(Conn)
+}
+
+/// Checks under `pool.line` whether a queued `BEGIN IMMEDIATE` waiter can join this open
+/// SQLite transaction. Allocates a wakeup channel only when a handoff actually occurs.
+priv fn try_handoff_commit(pool: Pool, move conn: Conn) -> CommitHandoff {
+    let current = move conn
+    if !current.is_immediate || current.db.items[0].is_poisoned() || !current.db.items[0].is_in_transaction() || current.committers.len_linear() + 1 >= MAX_GROUP {
+        return CommitHandoff.Flush(move current)
+    }
+    pool.line.with { mut line =>
+        loop {
+            let found: Option<u64> = .None
+            for i in 0..line.waiting.len_linear() {
+                if line.waiting.view_linear()[i].kind is .Immediate {
+                    found = .Some(i)
+                    break
+                }
+            }
+            let .Some(idx) = found else {
+                return CommitHandoff.Flush(move current)
+            }
+            match move line.waiting.try_remove(idx) {
+                .None => return CommitHandoff.Flush(move current),
+                .Some(turn) => {
+                    let Turn { hand, .. } = move turn
+                    let done: std.sync.Channel<Result<(), sql.Error>> = std.sync.Channel.new(1)
+                    current.committers.push_linear(std.sync.Channel.sink(done))
+                    current.tx = 0
+                    current.in_savepoint = false
+                    match move std.sync.Sink.send(hand, .Some(move current)) {
+                        .Ok(_) => {
+                            std.sync.Sink.release(move hand)
+                            return CommitHandoff.Handed(move done)
+                        },
+                        .Err(refused) => {
+                            std.sync.Sink.release(move hand)
+                            let _ = std.sync.Channel.into_vec<Result<(), sql.Error>>(move done)
+                            let recovered = match move refused {
+                                .Full { item } => move item,
+                                .Closed { item } => move item,
+                            }
+                            match move recovered {
+                                .Some(c) => {
+                                    current = move c
+                                    match move (try current.committers.pop_linear()) {
+                                        .Ok(s) => std.sync.Sink.release(move s),
+                                        .Err(_) => (),
+                                    }
+                                },
+                                .None => return CommitHandoff.Lost,
+                            }
+                        },
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// Commits the open SQLite transaction and wakes every staged committer with the result.
+priv fn flush_commit(pool: Pool, move conn: Conn) -> Result<(), sql.Error> needs { std.sys.Fs } {
+    let out = try run_prepared(mut conn.db.items[0], mut conn.ready, mut conn.by_text, mut conn.tick, "COMMIT", [], .Exec)
+    let res: Result<(), sql.Error> = match move out {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e),
+    }
+    let pending = std.mem.replace(mut conn.committers, Vec.new_linear())
+    finish_committers(move pending, res)
+    put_idle(pool, move conn)
+    res
+}
+
+/// A failed commit can be followed by a deferred rollback after another task has
+/// begun a transaction. Check the ID under the lock so that a stale rollback never
+/// takes the new task's connection away, even briefly.
+priv fn take_tx(pool: Pool, tx: u64) -> Conn fails { sql.Error } {
+    let found = pool.in_tx.with { mut active =>
+        if active.is_empty_linear() || active.view_linear()[0].tx != tx {
+            return Option<Conn>.None
+        }
+        active.try_pop()
+    }
+    match move found {
+        .Some(conn) => move conn,
+        .None => fail .Transaction,
+    }
+}
+
+priv fn put_tx(pool: Pool, move conn: Conn) {
+    pool.in_tx.with { mut active => active.push_linear(move conn) }
+}
+
+priv fn run_in_pool(
+    pool: Pool,
+    tx: sql.TxScope,
+    kind: sql.BatchKind,
+    s: str,
+    params: [sql.Val],
+) -> sql.BatchOut needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    match tx {
+        .Auto => {
+            let conn = take_idle(pool)?
+            let out = try run_prepared(mut conn.db.items[0], mut conn.ready, mut conn.by_text, mut conn.tick, s, params, kind)
+            put_idle(pool, move conn)
+            out?
+        },
+        .In(id) => {
+            let conn = take_tx(pool, id)?
+            let out = try run_prepared(mut conn.db.items[0], mut conn.ready, mut conn.by_text, mut conn.tick, s, params, kind)
+            // A constraint with ON CONFLICT ROLLBACK can end the whole group.
+            // Retire the ID before a caller that caught the error can write again.
+            if conn.db.items[0].is_in_transaction() && !conn.db.items[0].is_poisoned() {
+                put_tx(pool, move conn)
+            } else {
+                put_idle(pool, move conn)
+            }
+            out?
+        },
+    }
+}
+
+priv fn script_in_pool(pool: Pool, s: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let conn = take_idle(pool)?
+    let out = try exec_on(mut conn, s)
+    put_idle(pool, move conn)
+    out?
+}
+
+priv fn begin_in_pool(pool: Pool, mode: sql.TxMode) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let kind: TurnKind = if mode is .Immediate { .Immediate } else { .Normal }
+    let conn = take_idle(pool, kind)?
+    if mode is .Immediate && !conn.committers.is_empty_linear() {
+        // Joined an already-open group commit; isolate this transaction in a savepoint.
+        let sp = try run_prepared(mut conn.db.items[0], mut conn.ready, mut conn.by_text, mut conn.tick, "SAVEPOINT _gc", [], .Exec)
+        if sp is .Err(e) {
+            if conn.db.items[0].is_in_transaction() && !conn.db.items[0].is_poisoned() {
+                let _ = flush_commit(pool, move conn)
+            } else {
+                put_idle(pool, move conn)
+            }
+            fail e
+        }
+        conn.is_immediate = true
+        conn.in_savepoint = true
+    } else {
+        let stmt = match mode {
+            .Deferred | .ReadOnly => "BEGIN DEFERRED",
+            .Immediate => "BEGIN IMMEDIATE",
+            .Exclusive => "BEGIN EXCLUSIVE",
+        }
+        let began = try run_prepared(mut conn.db.items[0], mut conn.ready, mut conn.by_text, mut conn.tick, stmt, [], .Exec)
+        if began is .Err(e) {
+            put_idle(pool, move conn)
+            fail e
+        }
+        conn.is_immediate = mode is .Immediate
+        conn.in_savepoint = false
+    }
+    let id = std.sync.Atomic.fetch_add(pool.next_tx, 1, std.sync.Ordering.Relaxed)
+    conn.tx = id
+    put_tx(pool, move conn)
+    id
+}
+
+priv fn commit_in_pool(pool: Pool, tx: u64) needs { std.sys.Fs } fails { sql.Error } {
+    let conn = take_tx(pool, tx)?
+    if conn.in_savepoint {
+        let rel = try run_prepared(mut conn.db.items[0], mut conn.ready, mut conn.by_text, mut conn.tick, "RELEASE _gc", [], .Exec)
+        conn.in_savepoint = false
+        if rel is .Err(e) {
+            // RELEASE can fail with this writer's changes still in the transaction.
+            // Committing the group now would persist a write we reported as failed.
+            put_idle(pool, move conn)
+            fail e
+        }
+    }
+    match move try_handoff_commit(pool, move conn) {
+        .Lost => fail .Connection,
+        .Handed(done) => {
+            let res = std.sync.Channel.recv(done) ?? .Err(.Connection)
+            let _ = std.sync.Channel.into_vec<Result<(), sql.Error>>(move done)
+            res?
+        },
+        .Flush(c) => flush_commit(pool, move c)?,
+    }
+}
+
+priv fn rollback_in_pool(pool: Pool, tx: u64) needs { std.sys.Fs } fails { sql.Error } {
+    let conn = take_tx(pool, tx)?
+    if conn.in_savepoint {
+        conn.in_savepoint = false
+        let rolled = try run_prepared(mut conn.db.items[0], mut conn.ready, mut conn.by_text, mut conn.tick, "ROLLBACK TO _gc", [], .Exec)
+        let released = if rolled.is_ok() {
+            try run_prepared(mut conn.db.items[0], mut conn.ready, mut conn.by_text, mut conn.tick, "RELEASE _gc", [], .Exec)
+        } else {
+            move rolled
+        }
+        if released is .Err(e) {
+            put_idle(pool, move conn)
+            fail e
+        }
+        // End the group here. Repeated rollbacks would otherwise let the queue
+        // keep earlier writers waiting indefinitely without reaching MAX_GROUP.
+        return flush_commit(pool, move conn)?
+    }
+    put_idle(pool, move conn)
+}
+
+priv fn exec_on(mut conn: Conn, s: str) needs { std.sys.Fs } fails { sql.Error } {
+    let _ = conn.db.items[0].exec(s) catch { e => fail sql_error(e, conn.db.items[0].last_constraint_kind()) }
+}
+
+priv fn sql_error(e: bsqlite.Error, kind: Option<bsqlite.ConstraintKind>) -> sql.Error {
+    match e {
+        .Io | .BrokenPipe => .Connection,
+        .Busy => .Busy,
+        .Constraint => match kind {
+            .Some(.Unique) | .Some(.PrimaryKey) | .Some(.RowId) => .UniqueViolation,
+            .Some(.ForeignKey) => .ForeignKeyViolation,
+            _ => .Constraint,
+        },
+        .Sql { at } => .Syntax { at },
+        .NotFound => .NotFound,
+        .Mismatch | .IntegerOverflow => .Decode,
+        .Transaction => .Transaction,
+        .Usage | .Unsupported | .Ambiguous => .Usage,
+        .Truncated | .Corrupt | .InvalidHeader | .ResourceLimit | .Full => .Internal,
+    }
+}

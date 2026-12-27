@@ -1,0 +1,8 @@
+{
+  "name": "durable-cutover",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@notation/durable": "0.12.0"
+  }
+}

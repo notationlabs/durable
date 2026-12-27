@@ -1,0 +1,20 @@
+namespace charge
+
+/// What a customer minds: being charged twice, or being told something that isn't so.
+priv fn broken_promise(path: durable.Path, end: durable.End<Receipt>) -> Option<str> {
+    let charges = Payments.charge_count(path)
+    if charges > 1 {
+        return .Some("charged twice")
+    }
+    match end {
+        .Done(.Paid(_)) => if charges == 0 { .Some("a receipt for no payment") } else { .None },
+        .Done(.Declined) => if charges > 0 { .Some("declined, but charged") } else { .None },
+        _ => .None,
+    }
+}
+
+test "an order is charged once on every path" {
+    provide { durable.Checker, Payments.Checked, durable.EffectSteps.Checked } {
+        durable.check(.{ crashes: 2 }, { => charge_order.run("42", 1200) }, { path, end => broken_promise(path, end) })
+    }
+}

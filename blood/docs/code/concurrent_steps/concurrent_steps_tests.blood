@@ -1,0 +1,14 @@
+namespace concurrent_steps
+
+test "each cancelled branch cleans up" {
+    provide { durable.Checker, durable.Branches.Live, Warehouse.Checked, Courier.Checked } {
+        durable.check(.{}, { => parallel_fulfilment.run("42") }, { path, end =>
+            if end is .Cancelled && path.now == 0 && path.records.len() > 1
+                && (Warehouse.release_count(path) == 0 || Courier.cancel_count(path) == 0) {
+                .Some("didn't clean up")
+            } else {
+                .None
+            }
+        })
+    }
+}

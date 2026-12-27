@@ -1,0 +1,160 @@
+namespace durable_remote
+
+pub layer Runtime: durable.Executions, durable.Leases, durable.Clock needs { Connection } {
+    fn now() -> u64 { Connection.now() }
+    fn wake_count() -> Option<u64> { .Some(Connection.generation()) }
+    fn trigger(trigger: durable.Trigger) -> durable.TriggerAck fails { durable.TriggerError, durable.Infrastructure } {
+        if trigger.problem() is .Some(message) { fail durable.TriggerError { code: .InvalidExecutionEvent, message } }
+        let params = durable.canonical_record(trigger.params) ?? fail durable.TriggerError { code: .InvalidExecutionEvent, message: "invalid params" }
+        let context = durable.canonical_record(trigger.context) ?? fail durable.TriggerError { code: .InvalidExecutionEvent, message: "invalid context" }
+        let id = optional("executionId", trigger.execution_id)
+        let result = ask("executions", "admit", "{\"workflowId\":${q(trigger.workflow_id)},\"params\":$params,\"context\":{\"$$type\":\"map\",\"entries\":$context},\"idempotent\":${trigger.idempotent}$id}")?
+        let status = string(result, "status")?
+        if status == "rejected" {
+            let code = durable.TriggerErrorCode.parse(string(result, "code")?) ?? fail problem("unknown trigger rejection")
+            fail durable.TriggerError { code, message: string(result, "message")? }
+        }
+        if status != "accepted" && status != "existing" { fail problem("unexpected admission result") }
+        durable.TriggerAck { existing: status == "existing", execution_id: string(result, "executionId")? }
+    }
+    fn poll(execution_id: str) -> Option<durable.Execution> fails { durable.ExecutionPruned, durable.Infrastructure } { get(execution_id)? }
+    fn poll_ended(execution_id: str, _timeout_ms: Option<u64>) -> Option<durable.Execution> fails { durable.ExecutionPruned, durable.Infrastructure } { get(execution_id)? }
+    fn list(request: durable.ListRequest) -> durable.ExecutionPage fails { durable.ListRequestError, durable.Infrastructure } {
+        let status: Option<str> = if request.status is .Some(s) { Option<str>.Some(s.as_str()) } else { .None }
+        let result = page(request.limit, status, request.workflow_id, request.cursor, request.diverged)?
+        let executions: Vec<durable.Execution> = []
+        for row in rows(result)? { executions.push(execution(row)?) }
+        durable.ExecutionPage { executions, cursor: opt_text(result, "cursor") }
+    }
+    fn list_pruned(request: durable.PrunedRequest) -> durable.PrunedPage fails { durable.ListRequestError, durable.Infrastructure } {
+        let result = page(request.limit, .Some("pruned"), request.workflow_id, request.cursor, .None)?
+        let executions: Vec<durable.Tombstone> = []
+        for row in rows(result)? { executions.push(tombstone(row)?) }
+        durable.PrunedPage { executions, cursor: opt_text(result, "cursor") }
+    }
+    fn clear_divergence(execution_id: str) -> Option<bool> fails { durable.Infrastructure } {
+        let result = ask("executions", "clearDivergence", q(execution_id))?
+        match string(result, "status")? {
+            "cleared" => .Some(true),
+            "not-diverged" => .Some(false),
+            "rejected" => .None,
+            _ => fail problem("invalid clearDivergence reply"),
+        }
+    }
+    fn cancel(execution_id: str, options: durable.CancelOptions) -> Option<durable.Execution> fails { durable.ExecutionPruned, durable.Infrastructure } {
+        let reason = optional("reason", options.reason)
+        let _ = ask("executions", "cancel", "{\"executionId\":${q(execution_id)},\"force\":${options.force}$reason}")?
+        get(execution_id)?
+    }
+    fn claim_due(request: durable.ClaimRequest) -> durable.Claimed fails { durable.Infrastructure } { claim(request)? }
+    fn renew(lease: durable.Lease, lease_ms: u64) -> durable.Lease fails { durable.LeaseLost, durable.Infrastructure } {
+        let reply = fenced("executions", "renew", "{\"lease\":${lease_json(lease)},\"duration\":$lease_ms}")?
+        read_lease(field(reply, "lease")?)?
+    }
+    fn release(lease: durable.Lease) fails { durable.LeaseLost, durable.Infrastructure } {
+        let _ = fenced("executions", "release", "{\"lease\":${lease_json(lease)}}")?
+    }
+    fn acknowledge(lease: durable.Lease, outcome: durable.RunOutcome) fails { durable.LeaseLost, durable.Infrastructure } {
+        let encoded = match outcome {
+            .Suspended(at) => "{\"status\":\"suspended\"${optional("wakeAt", at)}}",
+            .Diverged(d) => "{\"status\":\"diverged\",\"code\":${q(d.code)},\"message\":${q(d.message)}${optional("stepKey", d.step_key)}}",
+            _ => record(durable.outcome_text(outcome))?,
+        }
+        let _ = fenced("executions", "acknowledge", "{\"lease\":${lease_json(lease)},\"outcome\":$encoded}")?
+    }
+}
+
+priv fn page(limit: u64, status: Option<str>, workflow: Option<str>, cursor: Option<str>, diverged: Option<bool>) -> std.json.Value needs { Connection } fails { durable.ListRequestError, durable.Infrastructure } {
+    if limit == 0 { fail durable.ListRequestError { message: "limit must be a positive integer" } }
+    if cursor is .Some(c) && (std.num.parse_u64(c) ?? std.u64.MAX) > std.i64.MAX.to_u64() { fail durable.ListRequestError { message: "invalid cursor" } }
+    let filter = optional("status", status)
+    filter.push(optional("workflowId", workflow))
+    filter.push(optional("cursor", cursor))
+    filter.push(optional("diverged", diverged))
+    ask("executions", "list", "{\"limit\":$limit$filter}")?
+}
+
+priv fn rows(v: std.json.Value) -> Vec<std.json.Value> fails { durable.Infrastructure } { list(field(v, "executions")?)? }
+
+priv fn tombstone(row: std.json.Value) -> durable.Tombstone fails { durable.Infrastructure } {
+    durable.Tombstone {
+        execution_id: string(row, "executionId")?,
+        workflow_id: string(row, "workflowId")?,
+        terminal_status: durable.Status.parse(string(row, "terminalStatus")?) ?? fail problem("invalid terminal status"),
+        pruned_at: time(row, "prunedAt")?,
+    }
+}
+
+fn get(id: str) -> Option<durable.Execution> needs { Connection } fails { durable.ExecutionPruned, durable.Infrastructure } {
+    let row = ask("executions", "get", q(id))?
+    if missing(row) { return .None }
+    if string(row, "status")? == "pruned" { fail durable.ExecutionPruned { tombstone: tombstone(row)? } }
+    .Some(execution(row)?)
+}
+
+priv fn execution(row: std.json.Value) -> durable.Execution fails { durable.Infrastructure } {
+    let status = durable.Status.parse(string(row, "status")?) ?? fail problem("invalid execution status")
+    let context = field(row, "context")?
+    let out = durable.Execution {
+        execution_id: string(row, "executionId")?,
+        workflow_id: string(row, "workflowId")?,
+        status,
+        admitted_at: time(row, "admittedAt")?,
+        updated_at: time(row, "updatedAt")?,
+        outcome: .None,
+        workflow_version: .None,
+        divergence: .None,
+        details: .Some(durable.ExecutionDetails {
+            params: value(field(row, "params")?)?,
+            context: value(field(context, "entries")?)?,
+            unacknowledged_deliveries: number(row, "unacknowledgedDeliveryCount")?,
+            expired_deliveries: number(row, "expiredDeliveryCount")?,
+        }),
+    }
+    if maybe(row, "outcome") is .Some(o) { out.outcome = .Some(terminal(o)?) }
+    if maybe(row, "workflowVersion").is_some() { out.workflow_version = .Some(number(row, "workflowVersion")?) }
+    if maybe(row, "parent") is .Some(p) {
+        out.parent = .Some(durable.Parent { execution_id: string(p, "executionId")?, step_key: string(p, "stepKey")?, detached: field(p, "detached")?.as_bool() ?? fail problem("missing detached flag") })
+    }
+    if maybe(row, "cancellation") is .Some(c) {
+        let delivered: Option<u64> = if maybe(c, "deliveredAt").is_some() { Option<u64>.Some(time(c, "deliveredAt")?) } else { .None }
+        out.cancellation = .Some(durable.Cancellation {
+            reason: opt_text(c, "reason"), source: opt_text(c, "source"), forced: field(c, "forced")?.as_bool() ?? fail problem("missing forced flag"),
+            requested_at: time(c, "requestedAt")?, delivered_at: delivered,
+        })
+    }
+    if maybe(row, "divergence") is .Some(d) {
+        out.divergence = .Some(durable.Divergence { code: string(d, "code")?, step_key: opt_text(d, "stepKey"), message: string(d, "message")?, detected_at: time(d, "detectedAt")? })
+    }
+    out
+}
+
+priv fn read_lease(row: std.json.Value) -> durable.Lease fails { durable.Infrastructure } {
+    durable.Lease { execution_id: string(row, "executionId")?, token: number(row, "token")?, expires_at: time(row, "expiresAt")? }
+}
+
+priv fn claim(request: durable.ClaimRequest) -> durable.Claimed needs { Connection } fails { durable.Infrastructure } {
+    let filter: Vec<str> = []
+    if request.filter.execution_ids is .Some(ids) { filter.push("\"executionIds\":${std.json.encode(ids)}") }
+    if request.filter.workflow_ids is .Some(ids) { filter.push("\"workflowIds\":${std.json.encode(ids)}") }
+    let limit = optional("maxExpiredDeliveries", request.max_expired_deliveries)
+    let result = ask("executions", "claimDue", "{\"duration\":${request.lease_ms},\"limit\":${request.limit},\"filter\":{${std.text.join(filter, ",")}},\"onDeliveryLimit\":true$limit}")?
+    let claimed = durable.Claimed { deliveries: [], exhausted: [] }
+    for row in list(field(result, "limited")?)? {
+        claimed.exhausted.push(durable.Exhausted { execution_id: string(row, "executionId")?, deliveries: number(row, "deliveries")? })
+    }
+    for row in list(field(result, "leases")?)? {
+        let lease = read_lease(row)?
+        let e = get(lease.execution_id) catch {
+            durable.ExecutionPruned { .. } => continue,
+            _ => ?,
+        } ?? continue
+        if e.status.is_terminal() { continue }
+        let details = e.details ?? fail problem("missing event")
+        claimed.deliveries.push(durable.Delivery {
+            workflow_id: e.workflow_id.clone(), lease, params: details.params.clone(),
+            context: details.context.clone(), cancellation: e.cancellation.clone(),
+        })
+    }
+    claimed
+}

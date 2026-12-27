@@ -57,6 +57,8 @@ Writing the unfinished step before `registerWaiter` ensures any timed `wakeAt` d
 
 `update` and matched `take` wrap the draft in a write-recording proxy that captures mutated property paths into `changedPaths` in `O(changes)` time, including array index and length updates. If an updater returns a replacement object or schema validation transforms the state, the client falls back to a structural diff between previous and next state.
 
+A workflow supplies its delivery lease. The store client checks the token inside every transaction that creates, changes or deletes a store or registers a waiter. This prevents a late request from recreating a waiter after forced cancellation. External writers can update a store independently.
+
 Inside `commitStoreMutation`, one `IMMEDIATE` transaction advances the store version, inspects matching waiters, and wakes executions whose recorded `sinceVersion` is older and whose `readPaths` intersect `changedPaths`. Waiters stay registered across spurious wakes until the step records a final outcome, the execution cancels, or the store deletes.
 
 Suppose a waiter recorded `[["items", 0, "status"]]`:

@@ -1,0 +1,32 @@
+namespace steps
+
+@derive(Eq, std.Json)
+pub struct Invoice {
+    pub id: str
+    pub email: str
+}
+
+/// The checker also tries a list with both.
+impl durable.Sample for Invoice {
+    fn sample(i: u64) -> Option<Self> {
+        match i {
+            0 => .Some(Invoice { id: "inv-1", email: "ada@example.com" }),
+            1 => .Some(Invoice { id: "inv-2", email: "bo@example.com" }),
+            _ => .None,
+        }
+    }
+}
+
+@derive(durable.Activity)
+pub service Invoices {
+    fn overdue(customer_id: str) -> Vec<Invoice>
+    fn send_reminder(invoice: Invoice)
+}
+
+@derive(durable.Workflow)
+pub fn reminders(customer_id: str) needs { durable.Step, Invoices } fails { durable.WorkflowCancelled, durable.Stopped } {
+    let overdue = durable.Step.run("load-overdue") { Invoices.overdue(customer_id) }?
+    for invoice in overdue {
+        durable.Step.run_unit("remind:${invoice.id}") { Invoices.send_reminder(invoice) }?
+    }
+}

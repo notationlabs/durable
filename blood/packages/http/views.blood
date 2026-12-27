@@ -1,0 +1,228 @@
+namespace durable_http
+
+// Views as the routes send them and the client reads them. The shapes are in
+// packages/core/src/base/observation.ts.
+
+/// An execution, or what is left of it.
+priv enum View {
+    Live(durable.Execution)
+    Pruned(durable.Tombstone)
+}
+
+// Writing
+
+priv fn add(mut members: Vec<Member>, key: str, json: str) {
+    members.push(Member { key: key.clone(), json: json.clone() })
+}
+
+priv fn add_text(mut members: Vec<Member>, key: str, text: str) {
+    add(mut members, key, std.json.encode(text))
+}
+
+priv fn add_optional_text(mut members: Vec<Member>, key: str, text: Option<str>) {
+    if text is .Some(t) { add_text(mut members, key, t) }
+}
+
+priv fn add_optional_number(mut members: Vec<Member>, key: str, number: Option<u64>) {
+    if number is .Some(n) { add(mut members, key, "$n") }
+}
+
+priv fn view_json(view: View) -> str {
+    match view {
+        .Live(execution) => execution_json(execution),
+        .Pruned(tombstone) => {
+            let m: Vec<Member> = []
+            add_text(mut m, "status", "pruned")
+            add_text(mut m, "executionId", tombstone.execution_id)
+            add_text(mut m, "workflowId", tombstone.workflow_id)
+            add_text(mut m, "terminalStatus", tombstone.terminal_status.as_str())
+            add(mut m, "prunedAt", "${tombstone.pruned_at}")
+            object(move m)
+        },
+    }
+}
+
+priv fn execution_json(e: durable.Execution) -> str {
+    let m: Vec<Member> = []
+    add_text(mut m, "executionId", e.execution_id)
+    add_text(mut m, "workflowId", e.workflow_id)
+    add_text(mut m, "status", e.status.as_str())
+    add(mut m, "admittedAt", "${e.admitted_at}")
+    add(mut m, "updatedAt", "${e.updated_at}")
+    add_optional_number(mut m, "workflowVersion", e.workflow_version)
+    if e.parent is .Some(parent) {
+        let p: Vec<Member> = []
+        add_text(mut p, "executionId", parent.execution_id)
+        add_text(mut p, "stepKey", parent.step_key)
+        add(mut p, "detached", std.json.encode(parent.detached))
+        add(mut m, "parent", object(move p))
+    }
+    if e.cancellation is .Some(cancellation) {
+        let c: Vec<Member> = []
+        add_optional_text(mut c, "reason", cancellation.reason)
+        add_optional_text(mut c, "source", cancellation.source)
+        add(mut c, "forced", std.json.encode(cancellation.forced))
+        add(mut c, "requestedAt", "${cancellation.requested_at}")
+        add_optional_number(mut c, "deliveredAt", cancellation.delivered_at)
+        add(mut m, "cancellation", object(move c))
+    }
+    if e.divergence is .Some(divergence) {
+        let d: Vec<Member> = []
+        add_text(mut d, "code", divergence.code)
+        add_optional_text(mut d, "stepKey", divergence.step_key)
+        add_text(mut d, "message", divergence.message)
+        add(mut d, "detectedAt", "${divergence.detected_at}")
+        add(mut m, "divergence", object(move d))
+    }
+    match e.outcome {
+        .Some(.Completed(result)) => add(mut m, "result", result),
+        .Some(.Failed(error)) => add(mut m, "error", error.encode()),
+        .Some(.Cancelled { reason, source }) => {
+            add_optional_text(mut m, "reason", reason)
+            add_optional_text(mut m, "source", source)
+        },
+        _ => (),
+    }
+    object(move m)
+}
+
+/// `{ status, execution }`, for an execution that isn't terminal.
+priv fn envelope_json(status: str, execution: durable.Execution) -> str {
+    let m: Vec<Member> = []
+    add_text(mut m, "status", status)
+    add(mut m, "execution", execution_json(execution))
+    object(move m)
+}
+
+/// The text of a JSON object with its members as `[name, value]` pairs. The context of an
+/// execution is an object in a request, and pairs in the storage.
+priv fn pairs_json(object: std.json.Value) -> str fails { BadWire } {
+    let parts: Vec<str> = []
+    for m in checked_object(object)? {
+        parts.push(list([std.json.encode(m.key), m.json.clone()]))
+    }
+    list(parts)
+}
+
+/// The opposite of `pairs_json`.
+priv fn object_json(pairs: std.json.Value) -> str fails { BadWire } {
+    let .List { items } = pairs else { fail BadWire { message: "the context must be a list of [name, value] pairs" } }
+    let members: Vec<Member> = []
+    for i in 0..items.len() {
+        let pair = checked_items(items.get(i))?
+        let name = (items.get(i).at(0) ?? std.json.Value.Null).as_str()
+        if pair.len() != 2 || name.is_none() {
+            fail BadWire { message: "the context must be a list of [name, value] pairs" }
+        }
+        members.push(Member { key: name ?? "", json: pair[1].clone() })
+    }
+    tagged_if_ambiguous(move members)
+}
+
+// Reading
+
+priv fn missing(key: str) -> RequestError {
+    no_answer("the response has no valid $key")
+}
+
+priv fn text_in(value: std.json.Value, key: str) -> str fails { RequestError } {
+    let found = value.get_view(key) ?? fail missing(key)
+    found.as_str() ?? fail missing(key)
+}
+
+priv fn number_in(value: std.json.Value, key: str) -> u64 fails { RequestError } {
+    optional_number_in(value, key) ?? fail missing(key)
+}
+
+priv fn flag_in(value: std.json.Value, key: str) -> bool fails { RequestError } {
+    let found = value.get_view(key) ?? fail missing(key)
+    found.as_bool() ?? fail missing(key)
+}
+
+priv fn optional_text_in(value: std.json.Value, key: str) -> Option<str> {
+    let found = value.get_view(key) ?? return .None
+    found.as_str()
+}
+
+// A server in TypeScript can send a time with a fraction.
+priv fn optional_number_in(value: std.json.Value, key: str) -> Option<u64> {
+    let found = value.get_view(key) ?? return .None
+    let number = found.as_f64() ?? return .None
+    .Some(durable.whole_ms(number))
+}
+
+priv fn read_view(value: std.json.Value) -> View fails { RequestError } {
+    if text_in(value, "status")? == "pruned" {
+        let ended = text_in(value, "terminalStatus")?
+        return .Pruned(durable.Tombstone {
+            execution_id: text_in(value, "executionId")?,
+            workflow_id: text_in(value, "workflowId")?,
+            terminal_status: durable.Status.parse(ended) ?? fail missing("terminalStatus"),
+            pruned_at: number_in(value, "prunedAt")?,
+        })
+    }
+    .Live(read_execution(value)?)
+}
+
+priv fn read_execution(value: std.json.Value) -> durable.Execution fails { RequestError } {
+    let name = text_in(value, "status")?
+    let status = durable.Status.parse(name) ?? fail missing("status")
+    let execution = durable.Execution {
+        execution_id: text_in(value, "executionId")?,
+        workflow_id: text_in(value, "workflowId")?,
+        status,
+        outcome: read_outcome(value, status)?,
+        admitted_at: number_in(value, "admittedAt")?,
+        updated_at: number_in(value, "updatedAt")?,
+        workflow_version: optional_number_in(value, "workflowVersion"),
+        divergence: .None,
+    }
+    if value.get_view("parent") is .Some(parent) {
+        execution.parent = .Some(durable.Parent {
+            execution_id: text_in(parent, "executionId")?,
+            step_key: text_in(parent, "stepKey")?,
+            detached: flag_in(parent, "detached")?,
+        })
+    }
+    if value.get_view("cancellation") is .Some(cancellation) {
+        execution.cancellation = .Some(durable.Cancellation {
+            reason: optional_text_in(cancellation, "reason"),
+            source: optional_text_in(cancellation, "source"),
+            forced: flag_in(cancellation, "forced")?,
+            requested_at: number_in(cancellation, "requestedAt")?,
+            delivered_at: optional_number_in(cancellation, "deliveredAt"),
+        })
+    }
+    if value.get_view("divergence") is .Some(divergence) {
+        execution.divergence = .Some(durable.Divergence {
+            code: text_in(divergence, "code")?,
+            step_key: optional_text_in(divergence, "stepKey"),
+            message: text_in(divergence, "message")?,
+            detected_at: number_in(divergence, "detectedAt")?,
+        })
+    }
+    execution
+}
+
+priv fn read_outcome(value: std.json.Value, status: durable.Status) -> Option<durable.RunOutcome> fails { RequestError } {
+    match status {
+        .Admitted | .Running | .Suspended => .None,
+        .Completed => {
+            let result = value.get_view("result") ?? fail missing("result")
+            .Some(.Completed(read_value(result)?))
+        },
+        .Failed => {
+            let error = value.get_view("error") ?? fail missing("error")
+            .Some(.Failed(durable.Thrown.decode(read_value(error)?) ?? fail missing("error")))
+        },
+        .Cancelled => .Some(.Cancelled {
+            reason: optional_text_in(value, "reason"),
+            source: optional_text_in(value, "source"),
+        }),
+    }
+}
+
+/// A value of the app, in the form of a record.
+priv fn read_value(value: std.json.Value) -> str fails { RequestError } {
+    checked(value) catch { BadWire { message } => fail no_answer("the response has an invalid value: $message") }
+}

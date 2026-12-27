@@ -1,0 +1,74 @@
+namespace retention
+
+priv bundle Shop = { durable_sqlite.Memory, durable.TestWorker, ship_order.Route, charge_order.Route, track_order.Route }
+
+/// Triggers an order, and lets it end after a day.
+priv fn ship(order_id: str) needs {
+    durable.Executions,
+    durable.Leases,
+    durable.Router,
+    durable.Clock.Control,
+    std.tasks.Tasks,
+    std.Log,
+} fails { durable.TriggerError, durable.Infrastructure } {
+    let _ = durable.Executions.trigger(ship_order.trigger("42").with_id(order_id))?
+    let _ = durable.dispatch_due(.{})?
+    durable.Clock.Control.advance(DAY)
+    let _ = durable.dispatch_due(.{})?
+}
+
+test "an order is pruned a week after it has ended" {
+    provide { Shop } {
+        ship("order-42")?
+        durable.Clock.Control.advance(7 * DAY - 1)
+        assert prune_now()? == 0 && check_order("order-42")? == "completed"
+        durable.Clock.Control.advance(1)
+        assert prune_now()? == 1 && check_order("order-42")? == "completed, and pruned"
+        assert check_order("order-43")? == "unknown"
+
+        assert durable.Executions.list(.{})?.executions.is_empty()
+        assert durable.Executions.list_pruned(.{})?.executions[0].execution_id == "order-42"
+    }
+}
+
+/// The code with which Durable refuses the trigger.
+priv fn refusal(trigger: durable.Trigger) -> str needs { durable.Executions } fails { durable.Infrastructure } {
+    let _ = durable.Executions.trigger(trigger) catch {
+        durable.TriggerError { code, .. } => return code.as_str(),
+        _ => ?,
+    }
+    "accepted"
+}
+
+test "the ID of a pruned order can't be used again" {
+    provide { Shop } {
+        ship("order-42")?
+        durable.Clock.Control.advance(7 * DAY)
+        let _ = prune_now()?
+        let again = ship_order.trigger("42")
+        assert refusal(again.with_id("order-42"))? == "EXECUTION_ID_CONFLICT"
+        assert refusal(again.once("order-42"))? == "EXECUTION_PRUNED"
+    }
+}
+
+test "a workflow has its own policy, and a join of a pruned order fails" {
+    provide { Shop } {
+        ship("order-42")?
+        let _ = durable.Executions.trigger(charge_order.trigger("42").with_id("charge-42"))?
+        let _ = durable.dispatch_due(.{})?
+        durable.Clock.Control.advance(1_000)
+        let _ = durable.dispatch_due(.{})?
+        durable.Clock.Control.advance(8 * DAY)
+        assert prune_now()? == 1 && check_order("charge-42")? == "completed"
+
+        let _ = durable.Executions.trigger(track_order.trigger("order-42").with_id("track"))?
+        assert durable.dispatch_due(.{})? == 1
+        assert durable.Executions.poll("track")? is .Some(e)
+            && e.outcome is .Some(o)
+            && track_order.result(o)? == "shipped long ago"
+    }
+}
+
+test "the options of the worker have the policy" {
+    assert options().is_valid() && options().retain == .Some(policy())
+}

@@ -3,7 +3,8 @@ import type { Logger } from "pino";
 import { DEFAULT_LEASE_DURATION, WorkflowRunner, type WorkflowRouter } from "@durable/core";
 import { liveRecord } from "@durable/runtime-conformance";
 import { MemoryRuntime } from "@durable/test-runtime";
-import { workflow } from "@durable/sdk";
+import { defineStore, workflow } from "@durable/sdk";
+import { testSchema } from "@durable/test-utils";
 
 const logger = { info() {}, error() {}, warn() {}, debug() {} } as unknown as Logger;
 
@@ -20,7 +21,22 @@ const work = (name: string, ms: number) => () => {
   return name;
 };
 
+const Approval = defineStore("approval", testSchema<{ granted: boolean }>(), {
+  initial: () => ({ granted: false }),
+});
+
 const router = {
+  waits: workflow(async function* (step) {
+    const approval = step.store(Approval, { id: "request" });
+    return yield* step.all(
+      "both",
+      [
+        approval.when("first", (state) => state.granted, { deadline: START + SECOND }),
+        approval.when("second", (state) => state.granted, { deadline: START + SECOND }),
+      ],
+      { concurrency: 1 }
+    );
+  }),
   steps: workflow(async function* (step) {
     const a = yield* step.run("a", work("a", 10 * SECOND));
     const b = yield* step.run("b", work("b", 10 * SECOND));
@@ -122,6 +138,16 @@ test("a delivery whose deadline has passed when it starts still runs one step", 
   expect(ran).toEqual(["a", "b"]);
   expect(await deliver(id, 0)).toEqual({ status: "completed", result: "abc" });
   expect(ran).toEqual(["a", "b", "c"]);
+});
+
+test("a delivery past its deadline still reaches a second waiting branch", async () => {
+  const { deliver, admit } = setup();
+  const id = await admit("waits");
+
+  expect(await deliver(id, 0)).toEqual({ status: "suspended", wakeAt: START });
+  expect(await deliver(id, 0)).toEqual({ status: "suspended", wakeAt: START + SECOND });
+  now += SECOND;
+  expect(await deliver(id, 0)).toMatchObject({ status: "completed" });
 });
 
 test("a delivery without a deadline does not hand over", async () => {

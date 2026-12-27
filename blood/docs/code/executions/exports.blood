@@ -1,0 +1,39 @@
+namespace executions
+
+pub fn start_export(
+    account_id: str,
+    month: str,
+) -> str needs { durable.Executions } fails { durable.TriggerError, durable.Infrastructure } {
+    let trigger = export_report.trigger(account_id, month).once("export:$account_id:$month")
+    durable.Executions.trigger(trigger)?.execution_id
+}
+
+pub enum Export {
+    NotFound
+    Pruned
+    Ready { url: str }
+    Failed { name: str }
+    Cancelled
+    Active(durable.Status)
+}
+
+pub fn get_export(execution_id: str) -> Export needs { durable.Executions } fails { durable.Infrastructure } {
+    let found = durable.Executions.poll(execution_id) catch {
+        durable.ExecutionPruned { .. } => return .Pruned,
+        _ => ?,
+    }
+    let execution = found ?? return .NotFound
+    let outcome = execution.outcome ?? return .Active(execution.status)
+    try { .Ready(export_report.result(outcome)?) } catch {
+        QuotaExceeded { .. } => .Failed("QuotaExceeded"),
+        durable.NoResult.Failed(failure) => .Failed(failure.name.clone()),
+        durable.NoResult.Cancelled { .. } => .Cancelled,
+        durable.NoResult.Unfinished => .Active(execution.status),
+    }
+}
+
+pub fn cancel_export(
+    execution_id: str,
+) -> Option<durable.Execution> needs { durable.Executions } fails { durable.ExecutionPruned, durable.Infrastructure } {
+    durable.Executions.cancel(execution_id, .{ reason: .Some("cancelled by user") })?
+}

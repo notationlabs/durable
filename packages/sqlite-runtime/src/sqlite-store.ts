@@ -6,6 +6,8 @@ import { runTransaction } from "./sqlite-transaction";
 import {
   cloneStoreState,
   CasStoreClient,
+  LeaseLostError,
+  type ExecutionLease,
   decodeStoreValue,
   encodeStoreValue,
   prunedStoreStepError,
@@ -78,8 +80,10 @@ export class SqliteStoreClient extends CasStoreClient {
     definition: StoreDefinition;
     id: string;
     snapshot: StoreSnapshot<unknown>;
+    lease?: ExecutionLease;
   }): Promise<StoreSnapshot<unknown>> {
     return runTransaction(this.db, () => {
+      this.checkLease(params.lease);
       const row = this.getStoreRow(params.definition.name, params.id);
       if (row) return toSnapshot(row);
       this.insertStoreRow({
@@ -110,6 +114,7 @@ export class SqliteStoreClient extends CasStoreClient {
     mutation: StoreMutation
   ): Promise<StoreMutationCommitResult> {
     return runTransaction(this.db, (): StoreMutationCommitResult => {
+      this.checkLease(mutation.lease, mutation.stepId?.executionId);
       if (mutation.stepId) {
         this.rejectPrunedStep(mutation.stepId);
         const applied = this.getAppliedStepRow({
@@ -223,6 +228,7 @@ export class SqliteStoreClient extends CasStoreClient {
     deletion: StoreDeletion
   ): Promise<StoreMutationCommitResult> {
     return runTransaction(this.db, (): StoreMutationCommitResult => {
+      this.checkLease(deletion.lease, deletion.stepId?.executionId);
       if (deletion.stepId) {
         this.rejectPrunedStep(deletion.stepId);
         const applied = this.getAppliedStepRow({
@@ -290,6 +296,7 @@ export class SqliteStoreClient extends CasStoreClient {
 
   async registerWaiter(waiter: StoreWaiter): Promise<void> {
     runTransaction(this.db, () => {
+      this.checkLease(waiter.lease, waiter.executionId);
       this.storeWaitersDao.upsertWaiter(waiter);
 
       // Lost-wakeup guard: if an update committed between the caller's
@@ -306,6 +313,14 @@ export class SqliteStoreClient extends CasStoreClient {
         this.executions.wakeInTransaction(waiter.executionId);
       }
     });
+  }
+
+  private checkLease(lease?: ExecutionLease, stepExecutionId?: string) {
+    if (!lease) return;
+    const executionId = stepExecutionId ?? lease.executionId;
+    if (executionId !== lease.executionId || this.executions.leaseStatus(lease) !== "current") {
+      throw new LeaseLostError(executionId);
+    }
   }
 
   private rejectPrunedStep(stepId: StoreStepId) {

@@ -143,7 +143,13 @@ export class RuntimeHost {
       Date.now() - REPLY_RETENTION
     );
     const now = this.clock();
-    return { message: send({ type: "hello", protocol: RUNTIME_PROTOCOL, now }), accepted: true };
+    const message = send({
+      type: "hello",
+      protocol: RUNTIME_PROTOCOL,
+      now,
+      capabilities: ["delivery-leases"],
+    });
+    return { message, accepted: true };
   }
 
   /** Handles one message from a process, and returns the message to send back, if any. */

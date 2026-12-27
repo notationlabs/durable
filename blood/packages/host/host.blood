@@ -1,0 +1,118 @@
+namespace durable_host
+
+/// What a program with Durable needs from the computer: threads, files, the network, the
+/// clock, and lines on stderr for problems. Provide it once in `main`, and name it in the
+/// `needs` of functions that open a database.
+///
+/// Use `Serving` at the entry point for a worker that handles SIGTERM or Ctrl-C.
+/// The application passes its shutdown request to `Signals` inside `with_signals`.
+///
+/// It doesn't have `std.sys.Env`, because threads can't share it. A `main` that reads its
+/// arguments provides `std.sys.SystemEnv` too.
+pub bundle Live = {
+    std.sys.SystemFs,
+    std.sys.Clock.Live,
+    std.sys.Random.Live,
+    std.sys.SystemProcess,
+    std.sys.SystemStdio,
+    std.sys.Net.Live,
+    std.sys.Dns.Live,
+    std.sys.TlsRoots.Live,
+    std.sys.Poll.Live,
+    std.tasks.PoolTasks,
+    Stderr,
+}
+
+/// Install the system signal service in the application. Worker tasks take
+/// `Live` and `durable.Shutdown` so only the owning thread watches signals.
+pub bundle Serving = { Live, std.sys.Signals.Live }
+
+/// Prints log events from the level `Info` as lines on stderr. The package `log` of Blood
+/// has layers with more options.
+pub layer Stderr: std.Log needs { std.sys.Stdio } {
+    fn enabled(level: std.log.Level, _target: str) -> bool { level.severity() >= std.log.Level.Info.severity() }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        if level.severity() >= std.log.Level.Info.severity() {
+            std.sys.Stdio.eprintln(line_of(level, msg, fields))
+        }
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+priv fn line_of(level: std.log.Level, msg: str, fields: [std.log.Field]) -> str {
+    let line = "${level.as_str()} $msg"
+    for field in fields {
+        line.push(match field {
+            .Str(name, value) => " $name=${std.json.encode(value)}",
+            .Int(name, value) => " $name=$value",
+            .Uint(name, value) => " $name=$value",
+            .Float(name, value) => " $name=$value",
+            .Bool(name, value) => " $name=$value",
+        })
+    }
+    line
+}
+
+/// Share the shutdown request with every delivery and HTTP handler.
+/// Provide this layer inside the callback of `with_signals`.
+pub layer Signals(move stop: std.sync.Shared<std.sync.WaitFlag>): durable.Shutdown needs { std.sys.Process } {
+    defer drop_stop(move stop)
+    fn is_requested() -> bool { stop.with { flag => flag.is_set() } }
+    fn give_up() { std.sys.Process.exit(1) }
+}
+
+priv fn drop_stop(move stop: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.release_with(move stop) { move f => std.sync.WaitFlag.close(move f) }
+}
+
+/// Watch SIGTERM and Ctrl-C on the thread that opened the watcher. Run the
+/// application in a child task. Return its result after shutdown or completion.
+/// A second signal takes its usual action once the watcher has closed.
+pub fn with_signals<R: std.Portable>(
+    run: (move std.sync.Shared<std.sync.WaitFlag>) -> R from {},
+) -> R needs { std.sys.Signals, std.tasks.Tasks } fails { durable.Infrastructure } {
+    if std.tasks.Tasks.carrier_limit() < 2 {
+        fail durable.Infrastructure { message: "watching signals needs two threads" }
+    }
+    let watcher = std.sys.Signals.open([.Term, .Int]) catch {
+        _ => fail durable.Infrastructure { message: "can't watch the signals SIGTERM and SIGINT" },
+    }
+    let done = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move done)
+    let stop = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer drop_stop(move stop)
+    scope {
+        let work = fork {
+            defer done.notify_all()
+            run(stop.share())
+        }
+        let watched = try watch_signals(move watcher, done, stop)
+        let result = std.tasks.Task.join_ok(move work)
+        watched?
+        result
+    }
+}
+
+priv fn watch_signals(
+    move watcher: std.sys.SignalWatcher,
+    done: std.sync.WaitFlag,
+    stop: std.sync.Shared<std.sync.WaitFlag>,
+) needs { std.sys.Signals } fails { durable.Infrastructure } {
+    let failed = false
+    while !done.is_set() {
+        let received = try std.sys.Signals.try_recv(watcher)
+        if received is .Err(_) || received is .Ok(.Some(_)) {
+            stop.with { flag => flag.notify_all() }
+            failed = received.is_err()
+            break
+        }
+        let _ = done.wait_timeout(10_000_000)
+    }
+    std.sys.Signals.close(move watcher) catch {
+        _ => fail durable.Infrastructure { message: "can't close the signal watcher" },
+    }
+    if failed { fail durable.Infrastructure { message: "can't read the signal watcher" } }
+}

@@ -1,0 +1,53 @@
+namespace durable
+
+// Children in SQLite. examples/shipping has the tests of the steps, and probes/interop
+// compares the rows with those of TypeScript.
+
+priv const CHILD: ChildRequest = ChildRequest { workflow_id: "child", params: "{\"n\":1}" }
+
+priv fn claimed_parent() -> Lease needs { Executions, Leases } fails { Infrastructure, TriggerError } {
+    let _ = Executions.trigger(Trigger { workflow_id: "parent", execution_id: .Some("p") })?
+    Leases.claim_due(ClaimRequest { lease_ms: 1_000 })?.deliveries[0].lease.clone()
+}
+
+test "a repeated start of a step answers with the same child" {
+    provide { durable_sqlite.Memory, TestWorker } {
+        let lease = claimed_parent()?
+        let .Child(id) = Children.start(lease, "s", CHILD)? else { fail Infrastructure { message: "no child" } }
+        assert Children.start(lease, "s", CHILD)? is .Child(again) && again == id
+        assert Children.start(lease, "s", ChildRequest { detached: true, ..CHILD })? is .Mismatch("child")
+        assert Children.start(lease, "s", ChildRequest { params: UNDEFINED, ..CHILD })? is .Mismatch("child")
+        assert Children.start(lease, "other", CHILD)? is .Child(second) && second != id
+    }
+}
+
+test "a worker whose execution was cancelled by force starts no child" {
+    provide { durable_sqlite.Memory, TestWorker } {
+        let lease = claimed_parent()?
+        let _ = Executions.cancel("p", .{ force: true })?
+        let is_lost = try {
+            let _ = Children.start(lease, "s", CHILD)?
+            false
+        } catch {
+            LeaseLost {} => true,
+            _ => ?,
+        }
+        assert is_lost && Executions.list(.{})?.executions.len() == 1
+    }
+}
+
+test "an ignored start request leaves no child behind" {
+    provide { durable_sqlite.Memory, durable_db.Over, TestWorker } {
+        let lease = claimed_parent()?
+        sql.exec_script("CREATE TRIGGER skip BEFORE INSERT ON start_requests BEGIN SELECT RAISE(IGNORE); END;")?
+        let refused = try {
+            let _ = Children.start(lease, "s", CHILD)?
+            false
+        } catch { Infrastructure { .. } => true, _ => ? }
+        assert refused && Executions.list(.{})?.executions.len() == 1
+        sql.exec_script("DROP TRIGGER skip")?
+        let .Child(id) = Children.start(lease, "s", CHILD)? else { fail Infrastructure { message: "no child" } }
+        assert Children.start(lease, "s", CHILD)? is .Child(again) && again == id
+        assert Executions.list(.{})?.executions.len() == 2
+    }
+}

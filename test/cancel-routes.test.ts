@@ -120,6 +120,7 @@ for (const backendKind of backendKinds) {
       const error = await decoded(response);
       expect(error).toBeInstanceOf(WorkflowCancelledError);
       expect(error).toMatchObject({ reason: "abandoned" });
+      expect((error as Error).stack).toBeUndefined();
     });
 
     for (const status of [401, 403] as const) {

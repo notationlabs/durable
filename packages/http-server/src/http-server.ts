@@ -329,6 +329,7 @@ export const createEventsHandler = (params: ObservationParams): RouteHandler =>
           reason: outcome.reason,
           source: outcome.source,
         });
+        delete error.stack;
         return durableJson(encodeThrownValue(error), 500);
       }
       if (outcome.status === "timed-out") {

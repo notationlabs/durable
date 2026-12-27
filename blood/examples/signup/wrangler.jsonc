@@ -1,0 +1,14 @@
+{
+  "name": "signup",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-10-15",
+  "compatibility_flags": ["nodejs_compat"],
+  "build": {
+    "command": "npm run build"
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "DISPATCHER_DO", "class_name": "Dispatcher" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Dispatcher"] }],
+  "observability": { "enabled": true, "traces": { "enabled": true } }
+}

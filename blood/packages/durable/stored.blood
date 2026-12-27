@@ -1,0 +1,620 @@
+namespace durable
+
+/// Keeps executions in a database, and creates the tables that are missing. The
+/// database can be a file that several processes share.
+///
+/// Another part of Durable that has tables of its own is another layer over the
+/// same `durable_db.Connection`. `sql.Db` isn't shareable, and a workflow with
+/// branches uses the layer from several threads, so each operation provides `Over`.
+/// The other layer uses the functions in schema.blood to change an execution in
+/// the same transaction as its own tables.
+pub layer Stored: Executions, Leases, Heap, Pruning needs { durable_db.Connection, Clock, std.sys.Random } fails { Infrastructure } {
+    let _ready: bool = prepare_tables()?
+    let saw_unreadable: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn trigger(trigger: Trigger) -> TriggerAck fails { TriggerError, Infrastructure } {
+        provide { durable_db.Over } { store_trigger(trigger)? }
+    }
+    fn poll(execution_id: str) -> Option<Execution> fails { ExecutionPruned, Infrastructure } {
+        provide { durable_db.Over } { read_execution(execution_id)? }
+    }
+    fn poll_ended(execution_id: str, _timeout_ms: Option<u64>) -> Option<Execution> fails { ExecutionPruned, Infrastructure } {
+        provide { durable_db.Over } { read_execution(execution_id)? }
+    }
+    fn list(request: ListRequest) -> ExecutionPage fails { ListRequestError, Infrastructure } {
+        provide { durable_db.Over } { read_page(request)? }
+    }
+    fn list_pruned(request: PrunedRequest) -> PrunedPage fails { ListRequestError, Infrastructure } {
+        provide { durable_db.Over } { read_pruned_page(request)? }
+    }
+    fn clear_divergence(execution_id: str) -> Option<bool> fails { Infrastructure } {
+        provide { durable_db.Over } { store_cleared(execution_id)? }
+    }
+    fn cancel(execution_id: str, options: CancelOptions) -> Option<Execution> fails { ExecutionPruned, Infrastructure } {
+        provide { durable_db.Over } { store_cancellation(execution_id, options)? }
+    }
+
+    fn claim_due(request: ClaimRequest) -> Claimed fails { Infrastructure } {
+        provide { durable_db.Over } { store_claims(request, saw_unreadable)? }
+    }
+    fn renew(lease: Lease, lease_ms: u64) -> Lease fails { LeaseLost, Infrastructure } {
+        provide { durable_db.Over } { store_renewal(lease, lease_ms)? }
+    }
+    fn release(lease: Lease) fails { LeaseLost, Infrastructure } {
+        provide { durable_db.Over } { store_release(lease)? }
+    }
+    fn acknowledge(lease: Lease, outcome: RunOutcome) fails { LeaseLost, Infrastructure } {
+        provide { durable_db.Over } { store_outcome(lease, outcome)? }
+    }
+
+    fn read_steps(execution_id: str, lease: Option<Lease>) -> Recorded fails { LeaseLost, Infrastructure } {
+        provide { durable_db.Over } { read_latest_steps(execution_id, lease)? }
+    }
+    fn write_step(lease: Lease, record: StepRecord, workflow_version: u64) -> StepRecord fails { LeaseLost, Infrastructure } {
+        provide { durable_db.Over } { store_step(lease, record, workflow_version)? }
+    }
+    fn write_decision(lease: Lease, record: StepRecord, workflow_version: u64, held: Vec<str>) -> StepRecord fails { LeaseLost, Infrastructure } {
+        provide { durable_db.Over } { store_decision(lease, record, workflow_version, held)? }
+    }
+    fn write_cancellation(lease: Lease, records: Vec<StepRecord>, workflow_version: u64) -> Vec<StepRecord> fails { LeaseLost, Infrastructure } {
+        provide { durable_db.Over } { store_received(lease, records, workflow_version)? }
+    }
+
+    fn prune(retain: Retention, limit: u64) -> PruneResult fails { Infrastructure } {
+        provide { durable_db.Over } { prune_stored(retain, limit)? }
+    }
+}
+
+/// The canonical form of `text`, if it starts with `first`.
+priv fn canonical_as(text: str, first: str) -> Option<str> {
+    let out = canonical_record(text) ?? return .None
+    if out.starts_with(first) { .Some(out) } else { .None }
+}
+
+priv fn store_trigger(trigger: Trigger) -> TriggerAck needs { sql.Db, Clock, std.sys.Random } fails { TriggerError, Infrastructure } {
+    if trigger.workflow_id.is_empty() {
+        fail TriggerError { code: .InvalidExecutionEvent, message: "workflow_id must not be empty" }
+    }
+    if trigger.execution_id is .Some(id) && id.is_empty() {
+        fail TriggerError { code: .InvalidExecutionEvent, message: "execution_id must not be empty" }
+    }
+    if trigger.idempotent && trigger.execution_id.is_none() {
+        fail TriggerError { code: .IdempotentTriggerRequiresId, message: "An idempotent trigger requires an execution_id" }
+    }
+    if trigger.problem() is .Some(message) { fail TriggerError { code: .InvalidExecutionEvent, message } }
+    let params = canonical_record(trigger.params) ?? return fail TriggerError { code: .InvalidExecutionEvent, message: "params must be a value as `encode_value` writes it" }
+    let context = if trigger.context == "[]" {
+        "[]"
+    } else {
+        canonical_as(trigger.context, "[") ?? return fail TriggerError { code: .InvalidExecutionEvent, message: "context must be a list of [name, value] pairs" }
+    }
+    let id = match trigger.execution_id {
+        .Some(id) => id.clone(),
+        .None => random_id()?,
+    }
+    let state = ExecutionState.admitted(id, trigger.workflow_id, params, context, Clock.now())
+    // The insert and the read of an execution that has the ID share a transaction,
+    // so of two equal triggers at the same time one finds the other's execution.
+    let found = try {
+        sql.tx_write { tx =>
+            if insert_execution(tx, state)? { return Option<ExecutionState>.None }
+            // An ignored insert with no existing row did not admit this execution.
+            .Some(load_execution(tx, id)? ?? fail sql.Error.Internal)
+        }?
+    } catch { e => fail storage_failed(e) }
+    let .Some(earlier) = found else {
+        return TriggerAck { execution_id: id, existing: false }
+    }
+    if !trigger.idempotent {
+        fail TriggerError { code: .ExecutionIdConflict, message: "Execution \"$id\" already exists" }
+    }
+    if earlier.pruned_at.is_some() {
+        fail TriggerError { code: .ExecutionPruned, message: "Execution \"$id\" was pruned, so the request cannot be compared with it" }
+    }
+    if earlier.workflow_id != trigger.workflow_id || earlier.params != params {
+        fail TriggerError { code: .ExecutionRequestMismatch, message: "Execution \"$id\" was admitted with a different workflow ID or params" }
+    }
+    TriggerAck { execution_id: id, existing: true }
+}
+
+priv fn random_id() -> str needs { std.sys.Random } fails { Infrastructure } {
+    let id = std.Uuid.v4() catch { _ => fail Infrastructure { message: "the system has no random bytes" } }
+    "$id"
+}
+
+/// A column of the execution has a value that this version doesn't know.
+priv fn unreadable(execution_id: str) -> Infrastructure {
+    Infrastructure { message: "the row of execution \"$execution_id\" can't be read" }
+}
+
+priv fn seen_at(e: ExecutionState, now: u64) -> Execution {
+    let outcome: Option<RunOutcome> = if e.outcome is .Some(text) { try outcome_of(text) } else { .None }
+    Execution {
+        execution_id: e.execution_id.clone(),
+        workflow_id: e.workflow_id.clone(),
+        status: e.status_at(now),
+        outcome,
+        admitted_at: e.admitted_at,
+        updated_at: e.updated_at,
+        workflow_version: e.workflow_version,
+        divergence: e.divergence.clone(),
+        parent: e.parent.clone(),
+        cancellation: e.cancellation.clone(),
+        details: .Some(ExecutionDetails {
+            params: e.params.clone(),
+            context: e.context.clone(),
+            unacknowledged_deliveries: e.unacknowledged_at(now),
+            expired_deliveries: e.expired_at(now),
+        }),
+    }
+}
+
+priv fn tombstone_of(e: ExecutionState) -> Option<Tombstone> {
+    let at = e.pruned_at ?? return .None
+    .Some(Tombstone {
+        execution_id: e.execution_id.clone(),
+        workflow_id: e.workflow_id.clone(),
+        terminal_status: e.status,
+        pruned_at: at,
+    })
+}
+
+priv fn read_execution(execution_id: str) -> Option<Execution> needs { sql.Db, Clock } fails { ExecutionPruned, Infrastructure } {
+    let found = try {
+        sql.tx { tx => load_execution(tx, execution_id)? }?
+    } catch {
+        sql.Error.Decode => fail unreadable(execution_id),
+        e => fail storage_failed(e),
+    }
+    let .Some(e) = found else { return .None }
+    if tombstone_of(e) is .Some(tombstone) {
+        fail ExecutionPruned { tombstone: tombstone.clone() }
+    }
+    .Some(seen_at(e, Clock.now()))
+}
+
+priv const MAX_LIST_LIMIT: u64 = 1_000
+
+/// The limit of a page, and the sequence that all of its executions come before.
+priv fn page_bounds(limit: u64, cursor: Option<str>) -> (u64, u64) fails { ListRequestError } {
+    if limit == 0 {
+        fail ListRequestError { message: "limit must be a positive integer" }
+    }
+    let before = std.i64.MAX.to_u64()
+    if cursor is .Some(text) {
+        before = std.num.parse_u64(text) ?? fail ListRequestError { message: "cursor is not a list cursor" }
+        if before > std.i64.MAX.to_u64() {
+            fail ListRequestError { message: "cursor is not a list cursor" }
+        }
+    }
+    (std.num.min(limit, MAX_LIST_LIMIT), before)
+}
+
+priv fn read_page(request: ListRequest) -> ExecutionPage needs { sql.Db, Clock } fails { ListRequestError, Infrastructure } {
+    let (limit, before) = page_bounds(request.limit, request.cursor)?
+    let now = Clock.now()
+    let filters: Vec<sql.Query> = [sql"rowid < $before", sql"pruned_at IS NULL"]
+    if request.workflow_id is .Some(id) {
+        filters.push(sql"workflow_id = $id")
+    }
+    if request.status is .Some(status) {
+        filters.push(if status is .Running {
+            sql"lease_expires_at > $now"
+        } else {
+            sql"status = ${status.as_str()} AND (lease_expires_at IS NULL OR lease_expires_at <= $now)"
+        })
+    }
+    if request.diverged is .Some(diverged) {
+        filters.push(if diverged { sql"divergence_code IS NOT NULL" } else { sql"divergence_code IS NULL" })
+    }
+    let page = try {
+        rows_of_page<ExecutionRow>(row_columns(), sql.where_all(filters.view_of()), limit) { row => row.sequence }?
+    } catch { e => fail storage_failed(e) }
+    let executions: Vec<Execution> = []
+    let unreadable = page.unreadable.clone()
+    for row in page.rows {
+        match try row_state(row) {
+            .Ok(state) => executions.push(seen_at(state, now)),
+            .Err(_) => unreadable.push(row.execution_id.clone()),
+        }
+    }
+    ExecutionPage { executions, cursor: page.cursor.clone(), unreadable }
+}
+
+priv struct PageRows<T> {
+    rows: Vec<T>
+    /// The IDs of the executions on the page whose rows can't be read.
+    unreadable: Vec<str>
+    cursor: Option<str>
+}
+
+@derive(sql.Row)
+priv struct PlaceRow {
+    execution_id: str
+    sequence: u64
+}
+
+/// A page of the executions that match, the newest first. `sequence_of` reads the rowid from
+/// a row.
+priv fn rows_of_page<T: sql.Row>(
+    columns: sql.Query,
+    matching: sql.Query,
+    limit: u64,
+    sequence_of: |T| -> u64,
+) -> PageRows<T> needs { sql.Db } fails { sql.Error } {
+    // One more than the limit shows whether there is another page.
+    let end = sql"FROM executions $matching ORDER BY rowid DESC LIMIT ${limit + 1}"
+    let found = try { sql"SELECT $columns $end".query_as<T>()? } catch {
+        sql.Error.Decode => return rows_one_by_one<T>(columns, end, limit)?,
+        e => fail e,
+    }
+    let cursor: Option<str> = .None
+    if found.len() > limit {
+        cursor = .Some("${sequence_of(found[limit - 1])}")
+        found.truncate(limit)
+    }
+    PageRows { rows: found, unreadable: [], cursor }
+}
+
+/// One bad value fails a whole query, so this reads each row with a query of its own.
+priv fn rows_one_by_one<T: sql.Row>(columns: sql.Query, end: sql.Query, limit: u64) -> PageRows<T> needs { sql.Db } fails { sql.Error } {
+    let places = sql"SELECT execution_id, rowid AS sequence $end".query_as<PlaceRow>()?
+    let page = PageRows<T> { rows: [], unreadable: [], cursor: .None }
+    for i in 0..std.num.min(limit, places.len()) {
+        let row = try { sql"SELECT $columns FROM executions WHERE rowid = ${places[i].sequence}".query_opt<T>()? } catch {
+            sql.Error.Decode => {
+                page.unreadable.push(places[i].execution_id.clone())
+                continue
+            },
+            e => fail e,
+        }
+        if row is .Some(_) { page.rows.append_move([row ?? continue]) }
+    }
+    if places.len() > limit { page.cursor = .Some("${places[limit - 1].sequence}") }
+    page
+}
+
+priv fn store_cleared(execution_id: str) -> Option<bool> needs { sql.Db, Clock } fails { Infrastructure } {
+    let now = Clock.now()
+    try {
+        sql.tx_write { tx =>
+            match load_execution_with_rowid(tx, execution_id)? {
+                .None => .None,
+                .Some((rowid, found)) => {
+                    let e = found.clone()
+                    let cleared = e.clear_divergence(now)
+                    if cleared {
+                        save_execution_at(tx, rowid, e)?
+                    }
+                    .Some(cleared)
+                },
+            }
+        }?
+    } catch { e => fail storage_failed(e) }
+}
+
+priv fn store_cancellation(execution_id: str, options: CancelOptions) -> Option<Execution> needs { sql.Db, Clock } fails { ExecutionPruned, Infrastructure } {
+    let request = CancelRequest { reason: options.reason.clone(), force: options.force }
+    try {
+        sql.tx_write { tx =>
+            let now = Clock.now()
+            cancel_execution(tx, execution_id, request, now)?
+            if load_execution(tx, execution_id)? is .Some(e) {
+                if tombstone_of(e) is .Some(tombstone) {
+                    fail ExecutionPruned { tombstone: tombstone.clone() }
+                }
+                Option<Execution>.Some(seen_at(e, now))
+            } else {
+                .None
+            }
+        }?
+    } catch {
+        ExecutionPruned { tombstone } => fail ExecutionPruned { tombstone },
+        sql.Error.Decode => fail unreadable(execution_id),
+        e => fail storage_failed(e),
+    }
+}
+
+/// `IN` with a list that can be empty, which `sql.list` refuses.
+priv fn one_of(ids: Vec<str>) -> sql.Query {
+    if ids.is_empty() { sql"IN (NULL)" } else { sql"IN ${sql.list(ids.view_of())}" }
+}
+
+/// The `columns` of up to `limit` executions that are due.
+priv fn due_executions(request: ClaimRequest, columns: sql.Query, now: u64, limit: u64) -> sql.Query {
+    let filters: Vec<sql.Query> = [sql"next_claim_at <= $now"]
+    // `bsqlite` only stops at the limit if it doesn't have to sort. The index has the
+    // executions of the same time in the order of their IDs.
+    let order = sql"next_claim_at"
+    if request.filter.execution_ids is .Some(ids) {
+        filters.push(sql"execution_id ${one_of(ids)}")
+        order = sql"next_claim_at, execution_id"
+    }
+    if request.filter.workflow_ids is .Some(ids) {
+        filters.push(sql"workflow_id ${one_of(ids)}")
+    }
+    sql"SELECT $columns FROM executions ${sql.where_all(filters.view_of())} ORDER BY $order LIMIT $limit"
+}
+
+priv fn store_claims(request: ClaimRequest, saw_unreadable: std.sync.Atomic<bool>) -> Claimed needs { sql.Db, Clock } fails { Infrastructure } {
+    try {
+        // An idle dispatcher asks all the time, so look before taking the lock that
+        // every writer needs.
+        if !saw_unreadable.load(std.sync.Ordering.Relaxed) {
+            if request.limit == 0 {
+                return Claimed { deliveries: [], exhausted: [] }
+            }
+            // Fast path: covering index seek on `idx_blood_executions_claim`.
+            if due_executions(request, sql"execution_id", Clock.now(), 1).query_opt<IdRow>()?.is_none() {
+                return Claimed { deliveries: [], exhausted: [] }
+            }
+        } else {
+            let seen = first_due(request)?
+            if !seen.is_readable {
+                return Claimed { deliveries: [], exhausted: [], unreadable: seen.unreadable.clone() }
+            }
+        }
+        let claimed = sql.tx_write { tx => claim_in(tx, request)? }?
+        if !claimed.unreadable.is_empty() {
+            saw_unreadable.store(true, std.sync.Ordering.Relaxed)
+        }
+        claimed
+    } catch { e => fail storage_failed(e) }
+}
+
+priv struct FirstDue {
+    /// Whether an execution is due whose row can be read.
+    is_readable: bool
+    /// The executions that are due before it.
+    unreadable: Vec<str>
+}
+
+/// An execution whose row can't be read stays due. If that counted as something to claim, an
+/// idle dispatcher would take the write lock each time.
+priv fn first_due(request: ClaimRequest) -> FirstDue needs { sql.Db, Clock } fails { sql.Error } {
+    let now = Clock.now()
+    let unreadable: Vec<str> = []
+    if request.limit == 0 {
+        return FirstDue { is_readable: false, unreadable }
+    }
+    // Fast path: fetch the first due row directly in one query.
+    let fast: Result<Option<ExecutionRow>, sql.Error> = try due_executions(request, row_columns(), now, 1).query_opt<ExecutionRow>()
+    match move fast {
+        .Ok(.None) => return FirstDue { is_readable: false, unreadable },
+        .Ok(.Some(row)) => {
+            if (try row_state(row)).is_ok() {
+                return FirstDue { is_readable: true, unreadable }
+            }
+        },
+        .Err(.Decode) => (),
+        .Err(e) => fail e,
+    }
+    let limit: u64 = 1
+    loop {
+        let due = due_executions(request, sql"execution_id", now, limit).query_as<IdRow>()?
+        for i in unreadable.len()..due.len() {
+            let id = due[i].execution_id.clone()
+            let _ = sql.tx { tx => load_execution(tx, id)? } catch {
+                sql.Error.Decode => {
+                    unreadable.push(id)
+                    continue
+                },
+                e => fail e,
+            }
+            // Another process can have pruned or claimed it since.
+            return FirstDue { is_readable: true, unreadable }
+        }
+        if due.len() < limit {
+            return FirstDue { is_readable: false, unreadable }
+        }
+        limit = std.u64.saturating_mul(limit, 4)
+    }
+}
+
+/// The largest number that a `LIMIT` can have.
+priv const MAX_LIMIT: u64 = 9_223_372_036_854_775_807
+
+priv fn claim_in(tx: sql.Tx, request: ClaimRequest) -> Claimed needs { sql.Db, Clock } fails { sql.Error } {
+    // The clock is read under the write lock. Otherwise a claim that waited for the
+    // lock would issue a lease that is already partly over.
+    let now = Clock.now()
+    let claimed = Claimed { deliveries: [], exhausted: [] }
+    let limit = std.num.min(request.limit, MAX_LIMIT)
+    // Fast path: read all candidate rows in one query when every row decodes cleanly.
+    let fast: Result<Vec<ExecutionRow>, sql.Error> = try tx.query_as<ExecutionRow>(due_executions(request, row_columns(), now, limit))
+    if fast is .Ok(rows) {
+        let all_ok = for row in rows {
+            if Status.parse(row.status).is_none() {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_ok {
+            for row in rows {
+                let e = row_state(row)?
+                claim_execution(tx, row.sequence, e, request, now, mut claimed)?
+            }
+            return claimed
+        }
+    } else if fast is .Err(e) && !(e is .Decode) {
+        fail e
+    }
+    // Executions whose rows can't be read stay due, so each query finds them again. Then the
+    // next query has to return more, until it finds others behind them.
+    let wanted = limit
+    let seen: Set<str> = Set.new()
+    while wanted > 0 {
+        let due = tx.query_as<IdRow>(due_executions(request, sql"execution_id", now, limit))?
+        for row in due {
+            if wanted == 0 { break }
+            if !seen.insert(row.execution_id.clone()) { continue }
+            let found = load_execution_with_rowid(tx, row.execution_id) catch {
+                sql.Error.Decode => {
+                    claimed.unreadable.push(row.execution_id.clone())
+                    continue
+                },
+                e => fail e,
+            }
+            let (rowid, e) = found ?? continue
+            claim_execution(tx, rowid, e, request, now, mut claimed)?
+            wanted -= 1
+        }
+        if due.len() < limit { break }
+        limit = std.num.min(std.u64.saturating_mul(limit, 2), MAX_LIMIT)
+    }
+    claimed
+}
+
+priv fn claim_execution(tx: sql.Tx, rowid: u64, found: ExecutionState, request: ClaimRequest, now: u64, mut claimed: Claimed) needs { sql.Db } fails { sql.Error } {
+    let e = found.clone()
+    match e.claim(now, request.lease_ms, request.max_expired_deliveries) {
+        .Leased(lease) => {
+            save_claimed_at(tx, rowid, e, request.lease_ms)?
+            claimed.deliveries.push(Delivery {
+                workflow_id: e.workflow_id.clone(),
+                lease: lease.clone(),
+                params: e.params.clone(),
+                context: e.context.clone(),
+                cancellation: e.cancellation.clone(),
+            })
+        },
+        .Exhausted { deliveries: count } => {
+            save_ended_at(tx, rowid, e, now)?
+            claimed.exhausted.push(Exhausted { execution_id: e.execution_id.clone(), deliveries: count })
+        },
+    }
+}
+
+priv fn store_renewal(lease: Lease, lease_ms: u64) -> Lease needs { sql.Db, Clock } fails { LeaseLost, Infrastructure } {
+    try {
+        sql.tx_write { tx =>
+            let (rowid, e) = load_held_with_rowid(tx, lease)?
+            let renewed = e.renew(lease, Clock.now(), lease_ms)?
+            save_renewed_at(tx, rowid, e)?
+            renewed
+        }?
+    } catch {
+        LeaseLost {} => fail LeaseLost {},
+        e => fail storage_failed(e),
+    }
+}
+
+priv fn store_release(lease: Lease) needs { sql.Db, Clock } fails { LeaseLost, Infrastructure } {
+    try {
+        sql.tx_write { tx =>
+            let (rowid, e) = load_held_with_rowid(tx, lease)?
+            e.release(lease, Clock.now())?
+            save_outcome_at(tx, rowid, e)?
+        }?
+    } catch {
+        LeaseLost {} => fail LeaseLost {},
+        e => fail storage_failed(e),
+    }
+}
+
+priv fn store_outcome(lease: Lease, outcome: RunOutcome) needs { sql.Db, Clock } fails { LeaseLost, Infrastructure } {
+    try {
+        sql.tx_write { tx =>
+            let now = Clock.now()
+            let (rowid, e) = load_held_with_rowid(tx, lease)?
+            e.acknowledge(lease, outcome, now)?
+            if e.status.is_terminal() {
+                save_ended_at(tx, rowid, e, now)?
+            } else {
+                save_outcome_at(tx, rowid, e)?
+            }
+        }?
+    } catch {
+        LeaseLost {} => fail LeaseLost {},
+        e => fail storage_failed(e),
+    }
+}
+
+@derive(Copy, sql.Row)
+priv struct MetaRow {
+    lease_token: u64
+    lease_expires_at: Option<StoredMs>
+    pruned_at: Option<StoredMs>
+    workflow_version: Option<u64>
+}
+
+priv fn read_latest_steps(execution_id: str, lease: Option<Lease>) -> Recorded needs { sql.Db } fails { LeaseLost, Infrastructure } {
+    let (found, rows) = try {
+        sql.tx { tx =>
+            let found = tx.query_opt<MetaRow>(sql"SELECT lease_token, lease_expires_at, pruned_at, workflow_version FROM executions WHERE execution_id = $execution_id")?
+            let rows = tx.query_as<StepRow>(sql"SELECT step_key, step_kind, step_attempt, step_done, step_response FROM step_responses WHERE execution_id = $execution_id ORDER BY step_key, step_attempt")?
+            (move found, move rows)
+        }?
+    } catch { e => fail storage_failed(e) }
+    if lease is .Some(l) {
+        let held = found ?? fail LeaseLost {}
+        if l.execution_id != execution_id || held.lease_token != l.token || held.lease_expires_at.is_none() {
+            fail LeaseLost {}
+        }
+    }
+    let recorded = Recorded {}
+    if found is .Some(e) {
+        // A late delivery would take an empty history for a new execution, and repeat
+        // calls that were recorded.
+        if e.pruned_at.is_some() {
+            fail Infrastructure { message: "execution \"$execution_id\" was pruned" }
+        }
+        recorded.workflow_version = e.workflow_version
+    }
+    for i in 0..rows.len() {
+        // The next row is a later attempt at the same step.
+        let is_latest = i + 1 == rows.len() || rows[i + 1].step_key != rows[i].step_key
+        if is_latest {
+            recorded.steps.push(row_record(rows[i]))
+        }
+    }
+    recorded
+}
+
+priv fn store_step(lease: Lease, record: StepRecord, workflow_version: u64) -> StepRecord needs { sql.Db } fails { LeaseLost, Infrastructure } {
+    try {
+        sql.tx_write { tx => write_step(tx, lease, record, workflow_version)? }?
+    } catch {
+        LeaseLost {} => fail LeaseLost {},
+        e => fail storage_failed(e),
+    }
+}
+
+priv fn store_decision(lease: Lease, record: StepRecord, workflow_version: u64, held: Vec<str>) -> StepRecord needs { sql.Db } fails { LeaseLost, Infrastructure } {
+    try {
+        sql.tx_write { tx => write_decision(tx, lease, record, workflow_version, held)? }?
+    } catch {
+        LeaseLost {} => fail LeaseLost {},
+        e => fail storage_failed(e),
+    }
+}
+
+priv fn store_received(lease: Lease, records: Vec<StepRecord>, workflow_version: u64) -> Vec<StepRecord> needs { sql.Db, Clock } fails { LeaseLost, Infrastructure } {
+    try {
+        sql.tx_write { tx =>
+            let _ = load_held(tx, lease)?
+            let stored: Vec<StepRecord> = []
+            let conflicts = false
+            for record in records {
+                let earlier = stored_attempt(tx, lease.execution_id, record)? ?? record.clone()
+                conflicts = conflicts || earlier.response != record.response || !earlier.done
+                stored.push(earlier)
+            }
+            if conflicts {
+                return move stored
+            }
+            for record in records { let _ = write_step(tx, lease, record, workflow_version)? }
+            let e = load_held(tx, lease)?
+            if !e.deliver_cancellation(Clock.now()) {
+                fail Infrastructure { message: "nobody has cancelled execution \"${lease.execution_id}\"" }
+            }
+            save_execution(tx, e)?
+            move stored
+        }?
+    } catch {
+        LeaseLost {} => fail LeaseLost {},
+        Infrastructure { message } => fail Infrastructure { message },
+        e => fail storage_failed(e),
+    }
+}

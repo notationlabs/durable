@@ -1,0 +1,20 @@
+namespace http_server
+
+/// Serves the routes until the program has to stop.
+pub fn serve(port: u16) needs {
+    Sessions,
+    durable.Executions,
+    durable.Shutdown,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.Log,
+} fails { durable.Infrastructure } {
+    provide {
+        durable_http.Trigger.Admit,
+        RequireUser,
+        OwnExecutionsOnly,
+    } {
+        durable_http.serve(.{ base_path: "/durable" }, http.ServerConfig { port })?
+    }
+}

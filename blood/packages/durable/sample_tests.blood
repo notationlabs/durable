@@ -1,0 +1,25 @@
+namespace durable
+
+test "samples of plain types" {
+    assert sample_count<bool>() == 2 && sample_count<str>() == 1 && sample_count<Option<bool>>() == 3
+    assert sample_at<bool>(1, 1) == false && sample_at<bool>(1, 2) == true
+}
+
+priv fn samples<T: Sample>() -> Vec<T> { [sample_at<T>(i, 1) for i in 0..sample_count<T>()] }
+
+test "a list and a map have an empty sample and samples with entries" {
+    assert samples<Vec<bool>>() == [[], [true], [false], [true, false]]
+    assert samples<Vec<str>>() == [[], ["example"]]
+    let maps = samples<Map<str, bool>>()
+    assert maps.len() == 3 && maps[0].is_empty()
+    assert maps[1].get_cloned("example") == .Some(true) && maps[2].get_cloned("example") == .Some(false)
+}
+
+/// An activity can return each kind of number that a step can record.
+priv fn has_sample<T: Sample + std.Json>() -> bool { ok_outcomes<T>().len() == 1 }
+
+test "every number has a sample" {
+    assert has_sample<u8>() && has_sample<u16>() && has_sample<u32>() && has_sample<u64>()
+    assert has_sample<i8>() && has_sample<i16>() && has_sample<i32>() && has_sample<i64>()
+    assert has_sample<f32>() && has_sample<f64>()
+}

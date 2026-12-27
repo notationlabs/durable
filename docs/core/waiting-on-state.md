@@ -121,10 +121,15 @@ for (let turn = 0; ; turn++) {
   );
 
   if (waited.status === "timed-out") {
-    yield* conversation.update("close", (draft) => {
-      draft.status = "closed";
+    const after = yield* conversation.update(`close:${turn}`, (draft) => {
+      if (draft.inbox.length === 0) {
+        draft.status = "closed";
+      }
     });
-    return "closed";
+    if (after.state.status === "closed") {
+      return "closed";
+    }
+    continue;
   }
 
   const message = yield* conversation.take(
@@ -140,4 +145,4 @@ for (let turn = 0; ; turn++) {
 }
 ```
 
-Each key contains `turn`, because every step in a loop needs its own key. If another workflow takes the message first, `take` waits for the next message, without a deadline.
+A message can arrive between the timeout and the update. Check the inbox again in the update, so a competing write makes the updater reconsider whether to close. Each step in the loop has a key that includes `turn`. If another workflow takes the message first, `take` waits for the next message, without a deadline.

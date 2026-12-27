@@ -1,0 +1,165 @@
+namespace durable_conformance
+
+/// Uses a storage from several tasks at the same moment, which the cases of a `Suite`
+/// don't do. They all trigger the same executions, share out the deliveries, and then
+/// prune what has ended.
+///
+/// ```blood
+/// let contest = durable_conformance.Contest.new(4)
+/// let _ = std.tasks.all_n(4, 4) { _ => try enter(path, contest) }
+/// durable_conformance.Contest.check(move contest)
+///
+/// fn enter(path: str, contest: durable_conformance.Contest) needs { .. } fails { .. } {
+///     provide { MyStorage(path), durable.Clock.System } { contest.enter() }
+/// }
+/// ```
+///
+/// All tasks use the same storage, which is empty at first. If the storage supports it,
+/// test both a connection for each task and a connection that all of them share. The tasks
+/// need the real clock, because `durable.Clock.Manual` belongs to one task.
+pub linear struct Contest {
+    priv tasks: u64
+    priv seen: std.sync.Mutex<Seen>
+}
+
+priv struct Seen {
+    /// The tasks that have triggered every execution.
+    triggered: u64 = 0
+    finished: u64 = 0
+    accepted: u64 = 0
+    claimed: Vec<str> = []
+    /// How many executions have ended.
+    ended: u64 = 0
+    pruned: u64 = 0
+    broken: Vec<str> = []
+}
+
+priv const CONTESTED: u64 = 20
+
+/// Longer than any contest, so that no lease expires.
+priv const CONTEST_LEASE_MS: u64 = 3_600_000
+
+/// `tasks` is the number of tasks that will call `enter`.
+pub fn Contest.new(tasks: u64) -> Contest {
+    Contest { tasks, seen: std.sync.Mutex.new(Seen {}) }
+}
+
+/// What a task of a `Contest` uses of the storage.
+pub bundle Contested = {
+    durable.Executions,
+    durable.Leases,
+    durable.Heap,
+    durable.Pruning,
+    durable.Children,
+    durable.Clock,
+}
+
+/// Takes part, in a task of its own.
+pub fn Contest.enter(c: Contest) needs { Contested } {
+    let done = try contend(c)
+    c.seen.with { mut seen =>
+        if done is .Err(e) {
+            seen.broken.push(e.detail.clone())
+        }
+        seen.finished += 1
+    }
+}
+
+priv fn contend(c: Contest) needs { Contested } fails { Broken } {
+    for i in 0..CONTESTED {
+        let answer = answer_to(durable.Trigger { idempotent: true, ..event("contested-${i + 10}", "workflow") })?
+        expect(answer == "accepted" || answer == "existing", "an idempotent trigger was answered with $answer")?
+        if answer == "accepted" {
+            c.seen.with { mut seen => seen.accepted += 1 }
+        }
+    }
+    c.seen.with { mut seen => seen.triggered += 1 }
+    // Every execution has been triggered by now, so an empty claim means that all of
+    // them are leased or have ended.
+    loop {
+        let claimed = durable.Leases.claim_due(.{ limit: 3, lease_ms: CONTEST_LEASE_MS }) catch { e => fail failed(e) }
+        if claimed.deliveries.is_empty() {
+            break
+        }
+        for lease in leases_of(claimed) {
+            c.seen.with { mut seen => seen.claimed.push(lease.execution_id.clone()) }
+            store(lease, step("1", "1"))?
+            settle(lease, .Completed("1"))?
+            c.seen.with { mut seen => seen.ended += 1 }
+        }
+    }
+    prune_together(c)?
+}
+
+/// Prunes until all of the executions are, and looks at them meanwhile.
+priv fn prune_together(c: Contest) needs { Contested } fails { Broken } {
+    let until = durable.Clock.now() + PATIENCE_MS
+    // A trigger that comes after the pruning gets another answer, and another task can still
+    // have a lease.
+    while c.seen.with({ mut seen => (seen.triggered < c.tasks || seen.ended < CONTESTED) && seen.broken.is_empty() }) {
+        expect(durable.Clock.now() < until, "a task didn't trigger or end its executions")?
+    }
+    loop {
+        for i in 0..CONTESTED {
+            expect_whole("contested-${i + 10}")?
+        }
+        let result = durable.Pruning.prune(keep_nothing(), 3) catch { e => fail failed(e) }
+        expect(result.failed.is_empty(), "an execution couldn't be pruned while another task did it")?
+        let (all, has_failed) = c.seen.with { mut seen =>
+            seen.pruned += result.pruned
+            (seen.pruned, !seen.broken.is_empty())
+        }
+        if all >= CONTESTED || has_failed {
+            return
+        }
+        expect(durable.Clock.now() < until, "only $all of $CONTESTED executions were pruned")?
+    }
+}
+
+/// Checks that an execution is there with all that it had, or with its tombstone. A join
+/// mustn't wait in either case.
+priv fn expect_whole(id: str) needs { Contested } fails { Broken } {
+    let joined = durable.Children.look(request_to_join("joiner", "1", id)) catch { e => fail failed(e) }
+    let answer = joined_text(joined)
+    expect(answer == "completed 1" || answer == "pruned", "a join of `$id` while it is pruned was answered with `$answer`")?
+    let e = try { durable.Executions.poll(id)? } catch {
+        durable.ExecutionPruned { .. } => return,
+        durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
+    }
+    let found = e ?? fail Broken { detail: "`$id` is missing" }
+    expect_text(details_of(found)?.params, event(id, "workflow").params, "the params of `$id` while it is pruned")?
+}
+
+/// Fails the test if the storage broke a guarantee, or if a task didn't take part.
+pub fn Contest.check(move c: Contest) needs { std.r#test.Asserts, std.sys.Stdio } {
+    let broken = Contest.broken(move c)
+    if !broken.is_empty() {
+        for what in broken {
+            std.sys.Stdio.eprintln("broken with several tasks: $what")
+        }
+        std.r#test.fail_msg("The storage broke ${broken.len()} guarantees with several tasks")
+    }
+}
+
+/// What was wrong, for a test that looks at it itself.
+pub fn Contest.broken(move c: Contest) -> Vec<str> {
+    let Contest { tasks, seen } = move c
+    let result = std.sync.Mutex.into_inner(move seen)
+    let broken = result.broken.clone()
+    if result.finished != tasks {
+        broken.push("$tasks tasks should have taken part, and ${result.finished} did")
+    }
+    if result.accepted != CONTESTED {
+        broken.push("$CONTESTED executions should have been started, and ${result.accepted} were")
+    }
+    if result.pruned != CONTESTED {
+        broken.push("$CONTESTED executions should have been pruned once, and it was ${result.pruned} times")
+    }
+    let claimed = result.claimed.clone()
+    claimed.sort()
+    let want = std.text.join(["contested-${i + 10}" for i in 0..CONTESTED], " ")
+    if std.text.join(claimed, " ") != want {
+        broken.push("each execution should have been leased once, and these were: ${std.text.join(claimed, " ")}")
+    }
+    broken
+}

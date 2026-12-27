@@ -1,0 +1,98 @@
+namespace durable_cloudflare
+
+/// What a function that calls [[durable_cloudflare.serve]] provides besides the services and
+/// the workflows of the app.
+pub bundle Worker = {
+    Host,
+    Clock,
+    Heap,
+    StoreSteps,
+    EffectSteps,
+    Children,
+    Branches,
+    Shutdown,
+    durable.Step.Live,
+    durable.Step.HandsOver,
+    StopsWithoutLease,
+    Log,
+    Functions,
+    durable.Router.Empty,
+    std.tasks.PoolTasks,
+}
+
+@derive(std.Json)
+priv struct Task {
+    /// `.None` to list the workflows.
+    delivery: Option<Given>
+}
+
+@derive(std.Json)
+priv struct Given {
+    workflow_id: str
+    execution_id: str
+    params: str
+    context: str
+    cancellation: Option<durable.Cancellation>
+}
+
+/// `status` says which other fields are set.
+@derive(std.Json)
+priv struct Answer {
+    status: str
+    /// A result or an error, in the form of a record.
+    value: Option<str> = .None
+    reason: Option<str> = .None
+    source: Option<str> = .None
+    wake_at: Option<u64> = .None
+    code: Option<str> = .None
+    step_key: Option<str> = .None
+    message: str = ""
+}
+
+/// Does what the Worker wants from this instance of the module, which is mostly a delivery.
+/// Export a function that calls it, under the name `durable_deliver`:
+///
+/// ```blood
+/// @export("durable_deliver")
+/// pub fn deliver() {
+///     provide { durable_cloudflare.Worker, Email.Js, onboarding.Route } {
+///         durable_cloudflare.serve()
+///     }
+/// }
+/// ```
+pub fn serve() needs { Host, durable.Router } {
+    let given = taken(Host.task())
+    let answer = try {
+        let task = std.json.decode<Task>(given)?
+        if task.delivery is .Some(d) {
+            std.json.encode(answer_to(d))
+        } else {
+            std.json.encode(durable.Router.workflow_ids())
+        }
+    } catch {
+        std.json.Bad { .. } => std.json.encode(Answer { status: "infrastructure", message: "The task from JavaScript can't be read. Build the module and the Worker with the same version of Durable for Blood" }),
+    }
+    Host.answer(std.bytes.of_str(answer))
+}
+
+priv fn answer_to(given: Given) -> Answer needs { durable.Router } {
+    let delivery = durable.Delivery {
+        workflow_id: given.workflow_id.clone(),
+        // JavaScript has the real lease.
+        lease: durable.Lease { execution_id: given.execution_id.clone(), token: 0, expires_at: std.u64.MAX },
+        params: given.params.clone(),
+        context: given.context.clone(),
+        cancellation: given.cancellation.clone(),
+    }
+    let outcome = try { durable.Router.deliver(delivery)? } catch {
+        durable.LeaseLost {} => return Answer { status: "lease-lost" },
+        durable.Infrastructure { message } => return Answer { status: "infrastructure", message },
+    }
+    match outcome {
+        .Completed(result) => Answer { status: "completed", value: .Some(result.clone()) },
+        .Failed(error) => Answer { status: "failed", value: .Some(error.encode()) },
+        .Cancelled { reason, source } => Answer { status: "cancelled", reason: reason.clone(), source: source.clone() },
+        .Suspended(wake_at) => Answer { status: "suspended", wake_at },
+        .Diverged(d) => Answer { status: "diverged", code: .Some(d.code.clone()), step_key: d.step_key.clone(), message: d.message.clone() },
+    }
+}

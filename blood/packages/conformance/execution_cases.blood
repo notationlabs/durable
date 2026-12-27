@@ -1,0 +1,1415 @@
+namespace durable_conformance
+
+// The cases of packages/runtime-conformance/src/execution.ts, in about the same order. Some
+// cases that are separate there are one case here.
+
+@derive(Copy, std.Enum)
+priv enum ExecutionCase {
+    @std.Name(text: "admission: a new ID is reserved and returned")
+    UnusedIdIsReserved
+    @std.Name(text: "admission: an ID in use is refused, and its execution doesn't change")
+    UsedIdIsRejected
+    @std.Name(text: "admission: an ID stays reserved after a delivery fails or crashes")
+    IdStaysReserved
+    @std.Name(text: "admission: an execution without an ID gets a new one")
+    NewIdIsChosen
+    @std.Name(text: "admission: params and context are stored as they were sent")
+    EventIsKept
+    @std.Name(text: "admission: a delivery has the params and context of its execution")
+    DeliveryHasEvent
+    @std.Name(text: "admission: an invalid trigger is refused, and stores nothing")
+    InvalidEventIsRefused
+    @std.Name(text: "admission: a new execution is due at once")
+    AdmittedIsDue
+    @std.Name(text: "wakes: two wakes before a delivery make one delivery")
+    WakesMerge
+    @std.Name(text: "wakes: the earliest of several wakes counts")
+    EarliestWakeCounts
+    @std.Name(text: "wakes: a wake during a delivery is kept after it is acknowledged")
+    WakeDuringDelivery
+    @std.Name(text: "wakes: a suspended execution is due at its wake time")
+    WakeAtIsKept
+    @std.Name(text: "wakes: an earlier wake during a delivery comes before the wake time")
+    EarlierWakeWins
+    @std.Name(text: "wakes: a suspended execution without a wake isn't due")
+    NoWakeNoDelivery
+    @std.Name(text: "wakes: a delivery that crashes after a wake time is made again")
+    CrashAfterWakeTime
+    @std.Name(text: "wakes: a later wake during an overdue delivery keeps its own time")
+    FutureWakeStaysFuture
+    @std.Name(text: "wakes: a wake for an unknown execution creates nothing")
+    UnknownIsNotWoken
+    @std.Name(text: "wakes: a wake doesn't deliver an execution that is leased")
+    WakeDoesNotBreakLease
+    @std.Name(text: "wakes: a delivery that is never acknowledged is made again")
+    LostDeliveryKeepsWakes
+    @std.Name(text: "wakes: an execution that has ended ignores a wake")
+    EndedIsNotWoken
+    @std.Name(text: "wakes: the end of an execution clears its wakes")
+    EndClearsWakes
+    @std.Name(text: "wakes: a claim returns each execution once")
+    ClaimReturnsOnce
+    @std.Name(text: "clock: all times come from the clock of the runtime")
+    ClockIsUsed
+    @std.Name(text: "outcomes: a suspended execution has no outcome")
+    SuspendedHasNoOutcome
+    @std.Name(text: "outcomes: a result is stored as it was returned")
+    ResultIsKept
+    @std.Name(text: "outcomes: a failure keeps its name, message, code, cause, fields and stack")
+    FailureIsKept
+    @std.Name(text: "outcomes: a failure with a value that is no error is stored as an error")
+    PlainThrow
+    @std.Name(text: "outcomes: the first outcome of an execution stays")
+    FirstOutcomeStays
+    @std.Name(text: "outcomes: an outcome from a stale lease doesn't replace the stored one")
+    LateOutcomeIsLost
+    @std.Name(text: "outcomes: a delivery without an outcome doesn't change the status")
+    ErrorChangesNothing
+    @std.Name(text: "leases: two connections can't lease the same execution")
+    OneLeaseForTwoClients
+    @std.Name(text: "leases: many claims never lease an execution twice")
+    ManyClaimsShareOut
+    @std.Name(text: "leases: a claim returns what was due first, up to its limit")
+    ClaimLimit
+    @std.Name(text: "leases: a claim can be limited to some executions")
+    ClaimFilterById
+    @std.Name(text: "leases: a claim can be limited to some workflows")
+    ClaimFilterByWorkflow
+    @std.Name(text: "leases: a claimed execution is running")
+    ClaimedIsRunning
+    @std.Name(text: "leases: an expired lease is replaced by one with a higher token")
+    ExpiredIsClaimable
+    @std.Name(text: "leases: an execution that never suspended is admitted when its lease expires")
+    ExpiredIsAdmitted
+    @std.Name(text: "leases: an execution that suspended is suspended when its lease expires")
+    ExpiredIsSuspended
+    @std.Name(text: "leases: renewals keep a lease past its first expiry")
+    RenewalKeepsLease
+    @std.Name(text: "leases: a stale lease can't be renewed")
+    StaleRenewalIsLost
+    @std.Name(text: "leases: an expired lease stays current until the next claim")
+    ExpiredStaysCurrent
+    @std.Name(text: "leases: a released execution is due after the redelivery delay")
+    ReleaseDelays
+    @std.Name(text: "leases: a suspended outcome ends the lease")
+    SuspendEndsLease
+    @std.Name(text: "leases: a lease for an unknown execution is lost")
+    UnknownLeaseIsLost
+    @std.Name(text: "leases: leases and tokens stay after a restart")
+    LeaseAfterRestart
+    @std.Name(text: "redelivery: each release delays the next delivery at least as long as the last")
+    DelayGrows
+    @std.Name(text: "redelivery: a release and an expired lease both count")
+    ReleaseAndExpiryCount
+    @std.Name(text: "redelivery: an outcome resets the delay")
+    OutcomeResetsDelay
+    @std.Name(text: "redelivery: wakes wait for the delay")
+    DelayHoldsWakes
+    @std.Name(text: "delivery limit: a claim that reaches the limit fails the execution")
+    LimitFails
+    @std.Name(text: "delivery limit: an execution that reached the limit is reported once")
+    LimitIsReportedOnce
+    @std.Name(text: "delivery limit: a lease that is held and has expired is counted")
+    ExpiredIsCounted
+    @std.Name(text: "delivery limit: releases don't count")
+    ReleaseIsNotExpired
+    @std.Name(text: "delivery limit: a new step that is done resets the count")
+    NewStepResetsLimit
+    @std.Name(text: "delivery limit: a step that was stored before doesn't reset the count")
+    OldStepKeepsLimit
+    @std.Name(text: "delivery limit: a step that isn't done doesn't reset the count")
+    OpenStepKeepsLimit
+    @std.Name(text: "delivery limit: an outcome resets the count")
+    OutcomeResetsLimit
+    @std.Name(text: "fencing: a stale lease can't write a step")
+    StaleStepIsLost
+    @std.Name(text: "fencing: a stale lease can't write an outcome")
+    StaleOutcomeIsLost
+    @std.Name(text: "fencing: a holder that paused can't disturb the next one")
+    PausedHolderIsLost
+    @std.Name(text: "fencing: the same step can be written twice")
+    SameStepTwice
+    @std.Name(text: "fencing: the results of steps are stored exactly")
+    ResultsAreExact
+    @std.Name(text: "fencing: a stored step isn't replaced, and the write returns it")
+    StoredStepStays
+    @std.Name(text: "fencing: a late wake makes one delivery at most")
+    LateWakeDeliversOnce
+    @std.Name(text: "idempotent triggers: the first is accepted like any other")
+    IdempotentIsAccepted
+    @std.Name(text: "idempotent triggers: a repeat finds the execution, and changes nothing")
+    RepeatIsExisting
+    @std.Name(text: "idempotent triggers: a repeat can have another context")
+    RepeatIgnoresContext
+    @std.Name(text: "idempotent triggers: a repeat can have its params in another order")
+    RepeatIgnoresKeyOrder
+    @std.Name(text: "idempotent triggers: a repeat can write its numbers in another form")
+    RepeatIgnoresNumberForm
+    @std.Name(text: "idempotent triggers: another workflow or other params are refused")
+    OtherRequestIsRefused
+    @std.Name(text: "idempotent triggers: a repeat finds an execution that wasn't idempotent")
+    RepeatOfPlainTrigger
+    @std.Name(text: "idempotent triggers: a repeat finds an execution that has ended")
+    RepeatAfterEnd
+    @std.Name(text: "idempotent triggers: of two connections, one starts the execution")
+    RepeatOnPeer
+    @std.Name(text: "idempotent triggers: an ID is needed")
+    IdempotentNeedsId
+    @std.Name(text: "idempotent triggers: a trigger that isn't idempotent conflicts")
+    PlainRepeatConflicts
+    @std.Name(text: "idempotent triggers: a repeat finds the execution after a restart")
+    RepeatAfterRestart
+    @std.Name(text: "list: a list without executions is one empty page")
+    EmptyList
+    @std.Name(text: "list: the newest execution is first, as poll returns it")
+    NewestFirst
+    @std.Name(text: "list: the order is the order of admission, also if the clock goes back")
+    OrderOfAdmission
+    @std.Name(text: "list: a page has 50 executions by default")
+    DefaultPage
+    @std.Name(text: "list: a page has at most `limit` executions, and the last has no cursor")
+    PageLimit
+    @std.Name(text: "list: a page has at most 1000 executions")
+    LargestPage
+    @std.Name(text: "list: pages don't move when executions are added")
+    PagesDoNotMove
+    @std.Name(text: "list: a list can be limited to a workflow")
+    ListByWorkflow
+    @std.Name(text: "list: a list can be limited to a status, at the time of the clock")
+    ListByStatus
+    @std.Name(text: "list: a limit of 0 and a wrong cursor are refused")
+    BadListIsRefused
+    @std.Name(text: "list: a cursor works after a restart")
+    CursorAfterRestart
+    @std.Name(text: "durability: executions and their wakes stay after a restart")
+    StateAfterRestart
+}
+
+/// Triggers, wakes, outcomes, leases, the delivery limit, fencing and lists.
+pub fn executions(options: Options) -> Suite {
+    new_suite(.Executions, [std.Name.name(c) for c in std.Variants.values<ExecutionCase>()], options)
+}
+
+/// Runs a case of `executions` on the storage that `next` asked for.
+pub fn Suite.run_executions(mut s: Suite) needs { Runtime } {
+    let case = ExecutionCase.at(case_in(s, .Executions)) ?? return
+    let restart = begin_part(s)
+    let done = try run_execution_case(case, mut restart)
+    end_part(mut s, restart, if done is .Err(e) { .Some(e.detail.clone()) } else { .None })
+}
+
+priv fn run_execution_case(case: ExecutionCase, mut restart: Restart) needs { Runtime } fails { Broken } {
+    match case {
+        .UnusedIdIsReserved => unused_id_is_reserved()?,
+        .UsedIdIsRejected => used_id_is_rejected()?,
+        .IdStaysReserved => id_stays_reserved()?,
+        .NewIdIsChosen => new_id_is_chosen()?,
+        .EventIsKept => event_is_kept()?,
+        .DeliveryHasEvent => delivery_has_event()?,
+        .InvalidEventIsRefused => invalid_event_is_refused()?,
+        .AdmittedIsDue => admitted_is_due()?,
+        .WakesMerge => wakes_merge()?,
+        .EarliestWakeCounts => earliest_wake_counts()?,
+        .WakeDuringDelivery => wake_during_delivery()?,
+        .WakeAtIsKept => wake_at_is_kept()?,
+        .EarlierWakeWins => earlier_wake_wins()?,
+        .NoWakeNoDelivery => no_wake_no_delivery()?,
+        .CrashAfterWakeTime => crash_after_wake_time()?,
+        .FutureWakeStaysFuture => future_wake_stays_future()?,
+        .UnknownIsNotWoken => unknown_is_not_woken()?,
+        .WakeDoesNotBreakLease => wake_does_not_break_lease()?,
+        .LostDeliveryKeepsWakes => lost_delivery_keeps_wakes()?,
+        .EndedIsNotWoken => ended_is_not_woken()?,
+        .EndClearsWakes => end_clears_wakes()?,
+        .ClaimReturnsOnce => claim_returns_once()?,
+        .ClockIsUsed => clock_is_used()?,
+        .SuspendedHasNoOutcome => suspended_has_no_outcome()?,
+        .ResultIsKept => result_is_kept()?,
+        .FailureIsKept => failure_is_kept()?,
+        .PlainThrow => plain_throw()?,
+        .FirstOutcomeStays => first_outcome_stays()?,
+        .LateOutcomeIsLost => late_outcome_is_lost()?,
+        .ErrorChangesNothing => error_changes_nothing()?,
+        .OneLeaseForTwoClients => one_lease_for_two_clients()?,
+        .ManyClaimsShareOut => many_claims_share_out()?,
+        .ClaimLimit => claim_limit()?,
+        .ClaimFilterById => claim_filter_by_id()?,
+        .ClaimFilterByWorkflow => claim_filter_by_workflow()?,
+        .ClaimedIsRunning => claimed_is_running()?,
+        .ExpiredIsClaimable => expired_is_claimable()?,
+        .ExpiredIsAdmitted => expired_is_admitted()?,
+        .ExpiredIsSuspended => expired_is_suspended()?,
+        .RenewalKeepsLease => renewal_keeps_lease()?,
+        .StaleRenewalIsLost => stale_renewal_is_lost()?,
+        .ExpiredStaysCurrent => expired_stays_current()?,
+        .ReleaseDelays => release_delays()?,
+        .SuspendEndsLease => suspend_ends_lease()?,
+        .UnknownLeaseIsLost => unknown_lease_is_lost()?,
+        .LeaseAfterRestart => lease_after_restart(mut restart)?,
+        .DelayGrows => delay_grows()?,
+        .ReleaseAndExpiryCount => release_and_expiry_count()?,
+        .OutcomeResetsDelay => outcome_resets_delay()?,
+        .DelayHoldsWakes => delay_holds_wakes()?,
+        .LimitFails => limit_fails()?,
+        .LimitIsReportedOnce => limit_is_reported_once()?,
+        .ExpiredIsCounted => expired_is_counted()?,
+        .ReleaseIsNotExpired => release_is_not_expired()?,
+        .NewStepResetsLimit => new_step_resets_limit()?,
+        .OldStepKeepsLimit => old_step_keeps_limit()?,
+        .OpenStepKeepsLimit => open_step_keeps_limit()?,
+        .OutcomeResetsLimit => outcome_resets_limit()?,
+        .StaleStepIsLost => stale_step_is_lost()?,
+        .StaleOutcomeIsLost => stale_outcome_is_lost()?,
+        .PausedHolderIsLost => paused_holder_is_lost()?,
+        .SameStepTwice => same_step_twice()?,
+        .ResultsAreExact => results_are_exact()?,
+        .StoredStepStays => stored_step_stays()?,
+        .LateWakeDeliversOnce => late_wake_delivers_once()?,
+        .IdempotentIsAccepted => idempotent_is_accepted()?,
+        .RepeatIsExisting => repeat_is_existing()?,
+        .RepeatIgnoresContext => repeat_ignores_context()?,
+        .RepeatIgnoresKeyOrder => repeat_ignores_key_order()?,
+        .RepeatIgnoresNumberForm => repeat_ignores_number_form()?,
+        .OtherRequestIsRefused => other_request_is_refused()?,
+        .RepeatOfPlainTrigger => repeat_of_plain_trigger()?,
+        .RepeatAfterEnd => repeat_after_end()?,
+        .RepeatOnPeer => repeat_on_peer()?,
+        .IdempotentNeedsId => idempotent_needs_id()?,
+        .PlainRepeatConflicts => plain_repeat_conflicts()?,
+        .RepeatAfterRestart => repeat_after_restart(mut restart)?,
+        .EmptyList => empty_list()?,
+        .NewestFirst => newest_first()?,
+        .OrderOfAdmission => order_of_admission()?,
+        .DefaultPage => default_page()?,
+        .PageLimit => page_limit()?,
+        .LargestPage => largest_page()?,
+        .PagesDoNotMove => pages_do_not_move()?,
+        .ListByWorkflow => list_by_workflow()?,
+        .ListByStatus => list_by_status()?,
+        .BadListIsRefused => bad_list_is_refused()?,
+        .CursorAfterRestart => cursor_after_restart(mut restart)?,
+        .StateAfterRestart => state_after_restart(mut restart)?,
+    }
+}
+
+priv fn unused_id_is_reserved() needs { Runtime } fails { Broken } {
+    let order = durable.Trigger { params: "{\"order\":42}", ..event("order-42", "charge-order") }
+    expect_answer(order, "accepted", "a trigger with a new ID")?
+    let e = look("order-42")?
+    expect_text(e.workflow_id, "charge-order", "the workflow ID")?
+    expect_text(details_of(e)?.params, "{\"order\":42}", "the params")?
+}
+
+priv fn used_id_is_rejected() needs { Runtime } fails { Broken } {
+    expect_answer(durable.Trigger { context: "[[\"tenant\",\"acme\"]]", ..event("order-42", "charge-order") }, "accepted", "a trigger with a new ID")?
+    let before = look("order-42")?
+    advance(10)
+    let other = durable.Trigger { params: "{\"order\":43}", context: "[[\"tenant\",\"other\"]]", ..event("order-42", "refund-order") }
+    expect_answer(other, "EXECUTION_ID_CONFLICT", "a trigger with a used ID")?
+    expect_unchanged(before)?
+    expect_due("order-42")?
+}
+
+priv fn id_stays_reserved() needs { Runtime } fails { Broken } {
+    let _ = admit_ended("fails", boom())?
+    expect_answer(event("fails", "workflow"), "EXECUTION_ID_CONFLICT", "a trigger with the ID of a failed execution")?
+
+    admit("crashes")?
+    let _ = claim_one("crashes")?
+    advance(REDELIVER_AFTER)
+    expect_answer(event("crashes", "workflow"), "EXECUTION_ID_CONFLICT", "a trigger with the ID of an execution whose worker crashed")?
+}
+
+priv fn new_id_is_chosen() needs { Runtime } fails { Broken } {
+    admit("existing")?
+    let ids: Set<str> = Set.new()
+    let _ = ids.insert("existing")
+    for i in 0u64..20 {
+        let params = "{\"i\":$i}"
+        let ack = try { durable.Executions.trigger(durable.Trigger { workflow_id: "workflow", params: params.clone() })? } catch {
+            durable.TriggerError { message, .. } => fail Broken { detail: "a trigger without an ID was refused: $message" },
+            durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
+        }
+        expect(!ack.execution_id.is_empty(), "an execution got an empty ID")?
+        expect(!ack.existing, "a trigger without an ID found an execution")?
+        expect(ids.insert(ack.execution_id.clone()), "two executions got the ID `${ack.execution_id}`")?
+        expect_text(look_inside(ack.execution_id)?.params, params, "the params")?
+    }
+}
+
+priv fn event_is_kept() needs { Runtime } fails { Broken } {
+    // A text that says `undefined`, an object with a key of the encoding, and an object that
+    // looks like an error all have to stay what they are.
+    let params = "{\"empty\":{},\"float\":1.5,\"holes\":[1,{\"$$type\":\"undefined\"}],\"int\":42,\"list\":[1,\"two\",{\"three\":[null]}],\"missing\":{\"$$type\":\"undefined\"},\"negative\":-3,\"nested\":{\"a\":{\"b\":{\"c\":\"d\"}}},\"no\":false,\"nothing\":null,\"report\":{\"message\":\"Ship it\",\"name\":\"launch\",\"stack\":\"web\"},\"tagged\":{\"$$type\":\"object\",\"value\":{\"$$type\":\"undefined\"}},\"text\":\"é🚀 \\\"quoted\\\"\\n\",\"yes\":true}"
+    let context = "[[\"tenant\",\"acme\"],[\"count\",2],[\"7\",{\"roles\":[\"admin\"]}],[\"nothing\",{\"$$type\":\"undefined\"}]]"
+    expect_answer(durable.Trigger { workflow_id: "charge-order", execution_id: .Some("event"), params: params.clone(), context: context.clone() }, "accepted", "the trigger")?
+    let d = look_inside("event")?
+    expect_text(d.params, params, "the params")?
+    expect_text(d.context, context, "the context")?
+
+    expect_answer(durable.Trigger { workflow_id: "workflow", execution_id: .Some("bare") }, "accepted", "a trigger without params")?
+    let bare = look_inside("bare")?
+    expect_text(bare.params, durable.UNDEFINED, "the params of a trigger without params")?
+    expect_text(bare.context, "[]", "the context of a trigger without context")?
+}
+
+priv fn delivery_has_event() needs { Runtime } fails { Broken } {
+    let sent = durable.Trigger { params: "{\"order\":42}", context: "[[\"tenant\",\"acme\"]]", ..event("delivery", "charge-order") }
+    expect_answer(sent, "accepted", "the trigger")?
+    let claimed = claim_with(.{ limit: 100 })?
+    expect_number(claimed.deliveries.len(), 1, "the number of deliveries")?
+    let d: view durable.Delivery = claimed.deliveries[0]
+    expect_text(d.lease.execution_id, "delivery", "the ID in the lease")?
+    expect_number(d.lease.expires_at, durable.Clock.now() + LEASE_MS, "the end of the lease")?
+    expect_text(d.workflow_id, "charge-order", "the workflow ID of the delivery")?
+    expect_text(d.params, "{\"order\":42}", "the params of the delivery")?
+    expect_text(d.context, "[[\"tenant\",\"acme\"]]", "the context of the delivery")?
+}
+
+priv fn invalid_event_is_refused() needs { Runtime } fails { Broken } {
+    let valid = event("invalid", "workflow")
+    let refused = [
+        ("params that aren't JSON", durable.Trigger { params: "{", ..valid.clone() }),
+        ("a number that JSON doesn't have", durable.Trigger { params: "{\"n\":NaN}", ..valid.clone() }),
+        ("a context that isn't JSON", durable.Trigger { context: "", ..valid.clone() }),
+        ("a context that isn't a list", durable.Trigger { context: "{\"tenant\":\"acme\"}", ..valid.clone() }),
+        ("an empty workflow ID", durable.Trigger { workflow_id: "", ..valid.clone() }),
+        ("an empty execution ID", durable.Trigger { execution_id: .Some(""), ..valid.clone() }),
+    ]
+    for (what, trigger) in refused {
+        expect_answer(trigger, "INVALID_EXECUTION_EVENT", "a trigger with $what")?
+        expect(find("invalid")?.is_none(), "a trigger with $what stored an execution")?
+        expect_nothing_due()?
+    }
+    admit("invalid")?
+}
+
+priv fn admitted_is_due() needs { Runtime } fails { Broken } {
+    admit("a")?
+    let e = look("a")?
+    expect_text(e.status.as_str(), "admitted", "the status")?
+    expect_number(e.admitted_at, durable.Clock.now(), "the time of admission")?
+    expect_number(e.updated_at, durable.Clock.now(), "the time of the last change")?
+    expect(e.outcome.is_none(), "a new execution has an outcome")?
+    let _ = claim_one("a")?
+}
+
+priv fn wakes_merge() needs { Runtime } fails { Broken } {
+    admit_suspended("twice")?
+    wake_now("twice")?
+    wake_now("twice")?
+    expect_due("twice")?
+    expect_nothing_due()?
+
+    admit("admitted-and-woken")?
+    wake_now("admitted-and-woken")?
+    expect_due("admitted-and-woken")?
+}
+
+priv fn earliest_wake_counts() needs { Runtime } fails { Broken } {
+    admit_suspended("a")?
+    let now = durable.Clock.now()
+    wake_at("a", now + 200)?
+    wake_at("a", now + 100)?
+    wake_at("a", now + 300)?
+    let _ = expect_due_in(100, "a")?
+}
+
+priv fn wake_during_delivery() needs { Runtime } fails { Broken } {
+    admit("a")?
+    let lease = claim_one("a")?
+    wake_at("a", durable.Clock.now() + 50)?
+    suspend(lease)?
+    let next = expect_due_in(50, "a")?
+    expect(next.token > lease.token, "a later lease should have a higher token")?
+}
+
+priv fn wake_at_is_kept() needs { Runtime } fails { Broken } {
+    admit("a")?
+    settle(claim_one("a")?, .Suspended(.Some(durable.Clock.now() + 500)))?
+    let _ = expect_due_in(500, "a")?
+}
+
+priv fn earlier_wake_wins() needs { Runtime } fails { Broken } {
+    admit("a")?
+    let lease = claim_one("a")?
+    let now = durable.Clock.now()
+    wake_at("a", now + 100)?
+    settle(lease, .Suspended(.Some(now + 500)))?
+    let _ = expect_due_in(100, "a")?
+}
+
+priv fn no_wake_no_delivery() needs { Runtime } fails { Broken } {
+    admit_suspended("a")?
+    advance(LONG_AFTER)
+    expect_nothing_due()?
+    expect_status("a", "suspended")?
+    expect_counts("a", 0, 0)?
+}
+
+priv fn crash_after_wake_time() needs { Runtime } fails { Broken } {
+    admit("a")?
+    settle(claim_one("a")?, .Suspended(.Some(durable.Clock.now() + 100)))?
+    advance(100)
+    let crashed = claim_one("a")?
+    let next = expect_due_in(REDELIVER_AFTER, "a")?
+    expect(next.token > crashed.token, "a later lease should have a higher token")?
+    settle(next, .Completed("\"done\""))?
+}
+
+priv fn future_wake_stays_future() needs { Runtime } fails { Broken } {
+    admit_suspended("a")?
+    wake_at("a", durable.Clock.now() - 500)?
+    let lease = claim_one("a")?
+    wake_at("a", durable.Clock.now() + 300)?
+    suspend(lease)?
+    expect_nothing_due()?
+    let _ = expect_due_in(300, "a")?
+}
+
+priv fn unknown_is_not_woken() needs { Runtime } fails { Broken } {
+    expect(!wake("ghost", durable.Clock.now())?, "an unknown execution took a wake")?
+    expect(find("ghost")?.is_none(), "a wake created an execution")?
+    expect_nothing_due()?
+    admit("ghost")?
+}
+
+priv fn wake_does_not_break_lease() needs { Runtime } fails { Broken } {
+    admit("a")?
+    let _ = claim_one("a")?
+    expect_nothing_due()?
+    wake_now("a")?
+    let _ = expect_due_in(REDELIVER_AFTER, "a")?
+}
+
+priv fn lost_delivery_keeps_wakes() needs { Runtime } fails { Broken } {
+    admit("a")?
+    let (_, current) = take_over("a")?
+    suspend(current)?
+    advance(LONG_AFTER)
+    expect_nothing_due()?
+}
+
+priv fn ended_is_not_woken() needs { Runtime } fails { Broken } {
+    let _ = admit_ended("completed", .Completed("1"))?
+    let _ = admit_ended("failed", boom())?
+    for id in ["completed", "failed"] {
+        expect(!wake(id, durable.Clock.now())?, "an execution that has ended took a wake")?
+    }
+    advance(LONG_AFTER)
+    expect_nothing_due()?
+}
+
+priv fn end_clears_wakes() needs { Runtime } fails { Broken } {
+    admit("a")?
+    let lease = claim_one("a")?
+    wake_now("a")?
+    settle(lease, .Completed("null"))?
+    advance(LONG_AFTER)
+    expect_nothing_due()?
+}
+
+priv fn claim_returns_once() needs { Runtime } fails { Broken } {
+    for id in ["a", "b", "c"] {
+        admit(id)?
+    }
+    wake_at("b", durable.Clock.now() - 1)?
+    wake_now("b")?
+    expect_due("a b c")?
+    expect_nothing_due()?
+}
+
+priv fn clock_is_used() needs { Runtime } fails { Broken } {
+    // Far from the start time of the other cases, and from the real time.
+    durable.Clock.Control.set(5_000)
+    admit("a")?
+    expect_number(look("a")?.admitted_at, 5_000, "the time of admission")?
+    let lease = claim_one("a")?
+    advance(7)
+    settle(lease, .Suspended(.Some(1_700_000_000_000)))?
+    expect_number(look("a")?.updated_at, 5_007, "the time of the last change")?
+    expect_nothing_due()?
+    wake_at("a", 5_100)?
+    let _ = expect_due_in(93, "a")?
+    let _ = expect_due_in(REDELIVER_AFTER, "a")?
+}
+
+priv fn suspended_has_no_outcome() needs { Runtime } fails { Broken } {
+    admit("a")?
+    let lease = claim_one("a")?
+    let admitted_at = durable.Clock.now()
+    advance(5)
+    settle(lease, .Suspended(.Some(durable.Clock.now() + 1_000)))?
+    let e = look("a")?
+    expect_text(e.status.as_str(), "suspended", "the status")?
+    expect_number(e.admitted_at, admitted_at, "the time of admission")?
+    expect_number(e.updated_at, admitted_at + 5, "the time of the last change")?
+    expect(e.outcome.is_none(), "a suspended execution has an outcome")?
+}
+
+priv fn expect_outcome(id: str, want: str) needs { Runtime } fails { Broken } {
+    let got = match look(id)?.outcome {
+        .Some(.Completed(result)) => "completed $result",
+        .Some(.Failed(error)) => "failed ${error.encode()}",
+        _ => "neither completed nor failed",
+    }
+    expect_text(got, want, "the outcome of `$id`")?
+}
+
+priv fn result_is_kept() needs { Runtime } fails { Broken } {
+    let result = "{\"amount\":12.5,\"error\":{\"$$type\":\"error\",\"message\":\"bad input\",\"name\":\"TypeError\"},\"lines\":[{\"sku\":\"a\"}],\"missing\":{\"$$type\":\"undefined\"},\"tagged\":{\"$$type\":\"object\",\"value\":{\"$$type\":\"error\"}}}"
+    let _ = admit_ended("receipt", .Completed(result.clone()))?
+    expect_status("receipt", "completed")?
+    expect_outcome("receipt", "completed $result")?
+    let _ = admit_ended("void", .Completed(durable.UNDEFINED))?
+    expect_status("void", "completed")?
+    expect_outcome("void", "completed ${durable.UNDEFINED}")?
+}
+
+priv fn failure_is_kept() needs { Runtime } fails { Broken } {
+    let cause = "{\"$$type\":\"error\",\"code\":\"CARD_DECLINED\",\"message\":\"card \\\"declined\\\"\",\"name\":\"PaymentDeclinedError\"}"
+    let text = "{\"$$type\":\"error\",\"cause\":$cause,\"code\":\"TIMEOUT\",\"fields\":{\"gateway\":\"stripe\"},\"message\":\"stripe timed out\",\"name\":\"GatewayTimeoutError\",\"stack\":\"at charge (pay.ts:4)\"}"
+    let error = durable.Thrown.decode(text) ?? fail Broken { detail: "the error of the case isn't one" }
+    let _ = admit_ended("a", .Failed(error))?
+    expect_status("a", "failed")?
+    for _ in 0..2 {
+        expect_outcome("a", "failed $text")?
+    }
+}
+
+/// TypeScript code can throw any value, and the outcome has to be an error in both languages.
+priv fn plain_throw() needs { Runtime } fails { Broken } {
+    let thrown = durable.Thrown.decode("\"out of stock\"") ?? fail Broken { detail: "a text can't be thrown" }
+    let _ = admit_ended("a", .Failed(thrown))?
+    expect_outcome("a", "failed ${durable.Thrown.new("Error", "out of stock").encode()}")?
+}
+
+priv fn first_outcome_stays() needs { Runtime } fails { Broken } {
+    let lease = admit_ended("a", .Completed("\"first\""))?
+    let before = look("a")?
+    advance(10)
+    expect_lost(lease)?
+    expect_unchanged(before)?
+    advance(LONG_AFTER)
+    expect_nothing_due()?
+}
+
+priv fn late_outcome_is_lost() needs { Runtime } fails { Broken } {
+    admit("a")?
+    let (slow, current) = take_over("a")?
+    settle(current, .Completed("\"fast\""))?
+    let before = look("a")?
+    expect(!acknowledge(slow, .Completed("\"slow\""))?, "an outcome was stored with a stale lease")?
+    expect_unchanged(before)?
+    advance(LONG_AFTER)
+    expect_nothing_due()?
+}
+
+priv fn error_changes_nothing() needs { Runtime } fails { Broken } {
+    admit_suspended("a")?
+    let before = look("a")?
+    let _ = deliver_again("a")?
+    advance(REDELIVER_AFTER)
+    let after = look("a")?
+    expect_text(after.status.as_str(), "suspended", "the status")?
+    expect_number(after.updated_at, before.updated_at, "the time of the last change")?
+    expect(after.outcome.is_none(), "an execution without an outcome has one")?
+    let _ = claim_one("a")?
+}
+
+priv fn one_lease_for_two_clients() needs { Runtime } fails { Broken } {
+    admit("a")?
+    let _ = claim_one_on_peer("a")?
+    expect_nothing_due()?
+}
+
+priv fn many_claims_share_out() needs { Runtime } fails { Broken } {
+    let ids: Vec<str> = []
+    for i in 10u64..30 {
+        let id = "many-$i"
+        admit(id)?
+        ids.push(id)
+    }
+    let leases: Vec<durable.Lease> = []
+    for _ in 0u64..3 {
+        leases.append_move(claim(4)?)
+        let claimed = Peer.claim_due(.{ limit: 4, lease_ms: LEASE_MS }) catch { e => fail failed(e) }
+        leases.append_move(leases_of(claimed))
+    }
+    expect_text(sorted_ids_of(leases), std.text.join(ids, " "), "what all claims returned")?
+}
+
+priv fn claim_limit() needs { Runtime } fails { Broken } {
+    for id in ["late", "early", "middle"] {
+        admit_suspended(id)?
+    }
+    let now = durable.Clock.now()
+    wake_at("late", now + 30)?
+    wake_at("early", now + 10)?
+    wake_at("middle", now + 20)?
+    advance(30)
+    expect_text(ids_of(claim(0)?), "", "a claim with a limit of 0")?
+    expect_text(ids_of(claim(2)?), "early middle", "a claim with a limit of 2")?
+    expect_text(ids_of(claim(2)?), "late", "the next claim")?
+}
+
+priv fn expect_claimed(filter: durable.ClaimFilter, ids: str) needs { Runtime } fails { Broken } {
+    let claimed = claim_with(.{ limit: 100, filter: filter.clone() })?
+    expect_text(sorted_ids_of(leases_of(claimed)), ids, "what a claim with a filter returned")?
+}
+
+priv fn claim_filter_by_id() needs { Runtime } fails { Broken } {
+    for id in ["a", "b", "c", "d"] {
+        admit(id)?
+    }
+    expect_claimed(.{ execution_ids: .Some([]) }, "")?
+    expect_claimed(.{ execution_ids: .Some(["d", "b", "unknown"]) }, "b d")?
+    for id in ["a", "c"] {
+        expect_status(id, "admitted")?
+        expect_counts(id, 0, 0)?
+    }
+    expect_due("a c")?
+}
+
+priv fn claim_filter_by_workflow() needs { Runtime } fails { Broken } {
+    admit_to("a", "send-email")?
+    admit_to("b", "render-video")?
+    admit_to("c", "send-email")?
+    admit_to("d", "ping")?
+    expect_claimed(.{ workflow_ids: .Some([]) }, "")?
+    expect_claimed(.{ workflow_ids: .Some(["send-email", "ping", "unknown"]) }, "a c d")?
+    expect_status("b", "admitted")?
+    expect_due("b")?
+}
+
+priv fn claimed_is_running() needs { Runtime } fails { Broken } {
+    admit("a")?
+    expect_status("a", "admitted")?
+    let _ = claim_one("a")?
+    expect_status("a", "running")?
+    expect_counts("a", 0, 0)?
+}
+
+priv fn expired_is_claimable() needs { Runtime } fails { Broken } {
+    admit("a")?
+    let first = claim_one("a")?
+    advance(LEASE_MS - 1)
+    expect_nothing_due()?
+    expect_status("a", "running")?
+    advance(REDELIVER_AFTER - LEASE_MS + 1)
+    let second = claim_one("a")?
+    expect(second.token > first.token, "a later lease should have a higher token")?
+    expect_status("a", "running")?
+    expect_counts("a", 1, 1)?
+}
+
+priv fn expired_is_admitted() needs { Runtime } fails { Broken } {
+    admit("a")?
+    let _ = claim_one("a")?
+    advance(LEASE_MS)
+    expect_status("a", "admitted")?
+    expect_counts("a", 1, 1)?
+}
+
+priv fn expired_is_suspended() needs { Runtime } fails { Broken } {
+    admit_suspended("a")?
+    let _ = deliver_again("a")?
+    advance(LEASE_MS)
+    expect_status("a", "suspended")?
+    expect_counts("a", 1, 1)?
+}
+
+priv fn renewal_keeps_lease() needs { Runtime } fails { Broken } {
+    admit("a")?
+    let lease = claim_one("a")?
+    for _ in 0u64..5 {
+        advance(LEASE_MS - 1)
+        let renewed = renew(lease)? ?? fail Broken { detail: "the holder of a lease couldn't renew it" }
+        expect_text(renewed.execution_id, "a", "the ID in the renewed lease")?
+        expect_number(renewed.token, lease.token, "the token of the renewed lease")?
+        expect_number(renewed.expires_at, durable.Clock.now() + LEASE_MS, "the end of the renewed lease")?
+        lease = renewed.clone()
+        expect_nothing_due()?
+        expect_status("a", "running")?
+    }
+    settle(lease, .Completed("\"done\""))?
+    expect_status("a", "completed")?
+    expect_counts("a", 0, 0)?
+}
+
+priv fn stale_renewal_is_lost() needs { Runtime } fails { Broken } {
+    admit("a")?
+    let (stale, current) = take_over("a")?
+    expect(renew(stale)?.is_none(), "a stale lease was renewed")?
+    advance(LEASE_MS)
+    expect_status("a", "admitted")?
+    expect(renew(current)?.is_some(), "the current lease couldn't be renewed")?
+}
+
+priv fn expired_stays_current() needs { Runtime } fails { Broken } {
+    admit("a")?
+    let lease = claim_one("a")?
+    advance(REDELIVER_AFTER * 3)
+    store(lease, step("1", "1"))?
+    let renewed = renew(lease)? ?? fail Broken { detail: "an expired lease that nobody replaced couldn't be renewed" }
+    expect_number(renewed.token, lease.token, "the token of the renewed lease")?
+    expect_number(renewed.expires_at, durable.Clock.now() + LEASE_MS, "the end of the renewed lease")?
+    expect_status("a", "running")?
+    expect_counts("a", 0, 0)?
+    expect_nothing_due()?
+    suspend(lease)?
+}
+
+priv fn release_delays() needs { Runtime } fails { Broken } {
+    admit_suspended("a")?
+    let before = look("a")?
+    advance(1)
+    // It is overdue, so only the redelivery delay can hold the next delivery back.
+    wake_at("a", before.updated_at)?
+    let woken = look("a")?
+    let first = claim_one("a")?
+    advance(1)
+    give_back(first)?
+    let released = look("a")?
+    expect_text(released.status.as_str(), "suspended", "the status")?
+    expect_number(released.updated_at, woken.updated_at, "the time of the last change")?
+    expect(released.outcome.is_none(), "a released execution has an outcome")?
+    expect_counts("a", 1, 0)?
+    expect_lost(first)?
+    let second = expect_due_in(durable.redelivery_delay(1), "a")?
+    expect(second.token > first.token, "a later lease should have a higher token")?
+}
+
+priv fn suspend_ends_lease() needs { Runtime } fails { Broken } {
+    admit("woken")?
+    let woken = claim_one("woken")?
+    wake_at("woken", durable.Clock.now() + 50)?
+    suspend(woken)?
+    expect_status("woken", "suspended")?
+    expect_lost(woken)?
+    suspend(expect_due_in(50, "woken")?)?
+
+    admit("timed")?
+    let timed = claim_one("timed")?
+    settle(timed, .Suspended(.Some(durable.Clock.now() + 70)))?
+    expect_lost(timed)?
+    suspend(expect_due_in(70, "timed")?)?
+
+    admit("idle")?
+    let idle = claim_one("idle")?
+    suspend(idle)?
+    expect_lost(idle)?
+    advance(LONG_AFTER)
+    expect_nothing_due()?
+    expect_status("idle", "suspended")?
+    expect_counts("idle", 0, 0)?
+}
+
+priv fn unknown_lease_is_lost() needs { Runtime } fails { Broken } {
+    expect_lost(durable.Lease { execution_id: "ghost", token: 1, expires_at: durable.Clock.now() + LEASE_MS })?
+    expect(find("ghost")?.is_none(), "a lease for an unknown execution created it")?
+    expect_steps("ghost", [])?
+}
+
+priv fn lease_after_restart(mut restart: Restart) needs { Runtime } fails { Broken } {
+    let .Some(notes) = restart.before else {
+        admit("a")?
+        restart.wanted = .Some(["${claim_one("a")?.token}"])
+        return
+    }
+    let token = std.num.parse_u64(notes[0]) ?? 0
+    let held = durable.Lease { execution_id: "a", token, expires_at: durable.Clock.now() + LEASE_MS }
+    expect_status("a", "running")?
+    expect_nothing_due()?
+    expect(renew(held)?.is_some(), "a lease from before the restart couldn't be renewed")?
+    let next = expect_due_in(REDELIVER_AFTER, "a")?
+    expect(next.token > held.token, "a lease after the restart should have a higher token")?
+    expect_lost(held)?
+}
+
+priv fn delay_grows() needs { Runtime } fails { Broken } {
+    admit("a")?
+    let lease = claim_one("a")?
+    let last: u64 = 0
+    for attempt in 1u64..=6 {
+        give_back(lease)?
+        expect_counts("a", attempt, 0)?
+        let delay: u64 = 0
+        let next = claim(100)?
+        while next.is_empty() {
+            expect(delay < 3_600_000, "a released execution wasn't due within an hour")?
+            advance(100)
+            delay += 100
+            next = claim(100)?
+        }
+        expect(delay > 0, "a released execution was due at once")?
+        expect(delay >= last, "delay $attempt was $delay ms, and the one before was $last ms")?
+        last = delay
+        lease = next[0].clone()
+    }
+}
+
+priv fn release_and_expiry_count() needs { Runtime } fails { Broken } {
+    admit("a")?
+    give_back(claim_one("a")?)?
+    let _ = expect_due_in(durable.redelivery_delay(1), "a")?
+    advance(LEASE_MS)
+    expect_counts("a", 2, 1)?
+    let _ = expect_due_in(durable.redelivery_delay(2), "a")?
+    expect_counts("a", 2, 1)?
+}
+
+priv fn outcome_resets_delay() needs { Runtime } fails { Broken } {
+    admit("a")?
+    for i in 1u64..=3 {
+        give_back(claim_one("a")?)?
+        advance(durable.redelivery_delay(i))
+    }
+    expect_counts("a", 3, 0)?
+    suspend(claim_one("a")?)?
+    expect_status("a", "suspended")?
+    expect_counts("a", 0, 0)?
+    let _ = deliver_again("a")?
+}
+
+priv fn delay_holds_wakes() needs { Runtime } fails { Broken } {
+    admit("a")?
+    give_back(claim_one("a")?)?
+    wake_now("a")?
+    expect_nothing_due()?
+    let _ = expect_due_in(durable.redelivery_delay(1), "a")?
+}
+
+priv const LIMIT: u64 = 3
+
+priv fn claim_limited() -> durable.Claimed needs { Runtime } fails { Broken } {
+    claim_with(.{ limit: 100, max_expired_deliveries: .Some(LIMIT) })?
+}
+
+/// Claims `id` with the delivery limit. It has to be the only execution that is due.
+priv fn claim_below_limit(id: str) -> durable.Lease needs { Runtime } fails { Broken } {
+    let claimed = claim_limited()?
+    expect(claimed.exhausted.is_empty(), "`$id` reached the delivery limit too early")?
+    let leases = leases_of(claimed)
+    expect_text(ids_of(leases), id, "what a claim with a delivery limit returned")?
+    leases[0].clone()
+}
+
+/// Checks that a claim returns no delivery, because `id` reaches the limit.
+priv fn expect_limit_reached(id: str) needs { Runtime } fails { Broken } {
+    let claimed = claim_limited()?
+    expect_text(ids_of(leases_of(claimed)), "", "what a claim over the limit returned")?
+    let reached = std.text.join(["${e.execution_id} ${e.deliveries}" for e in claimed.exhausted], ", ")
+    expect_text(reached, "$id $LIMIT", "the executions that a claim reports for the limit")?
+    expect_status(id, "failed")?
+}
+
+/// Lets the lease expire, and the longest redelivery delay pass.
+priv fn expire() needs { Runtime } { advance(LEASE_MS + durable.REDELIVERY_DELAY_MAX) }
+
+/// Makes the last delivery of `id` that the limit allows, and answers with its lease.
+priv fn use_up_limit(id: str) -> durable.Lease needs { Runtime } fails { Broken } {
+    for _ in 1..LIMIT {
+        let _ = claim_below_limit(id)?
+        expire()
+    }
+    claim_below_limit(id)?
+}
+
+priv fn limit_fails() needs { Runtime } fails { Broken } {
+    admit("a")?
+    let _ = use_up_limit("a")?
+    expire()
+    expect_limit_reached("a")?
+    let e = look("a")?
+    expect_number(e.updated_at, durable.Clock.now(), "the time of the last change")?
+    expect_counts("a", 0, 0)?
+    expect(e.outcome is .Some(.Failed(error)) && error.name == "DeliveryLimitError" && durable.code_or_empty(error) == "DELIVERY_LIMIT_REACHED" && error.field<u64>("deliveries") == .Some(LIMIT), "the failure should be a DeliveryLimitError with its code and the number of deliveries: ${shown(e)}")?
+    expect(!wake("a", durable.Clock.now())?, "an execution that has ended took a wake")?
+    expire()
+    expect_nothing_due()?
+}
+
+priv fn limit_is_reported_once() needs { Runtime } fails { Broken } {
+    admit("a")?
+    let _ = use_up_limit("a")?
+    expire()
+    expect_limit_reached("a")?
+    expire()
+    let later = claim_limited()?
+    expect(later.exhausted.is_empty() && later.deliveries.is_empty(), "an execution that reached the limit was claimed again")?
+}
+
+priv fn expired_is_counted() needs { Runtime } fails { Broken } {
+    admit("a")?
+    let _ = claim_below_limit("a")?
+    expect_counts("a", 0, 0)?
+    advance(LEASE_MS)
+    expect_counts("a", 1, 1)?
+    expire()
+    let _ = claim_below_limit("a")?
+    expect_counts("a", 1, 1)?
+}
+
+priv fn release_is_not_expired() needs { Runtime } fails { Broken } {
+    admit("a")?
+    for _ in 0..LIMIT * 2 {
+        give_back(claim_below_limit("a")?)?
+        advance(durable.REDELIVERY_DELAY_MAX)
+    }
+    expect_status("a", "admitted")?
+    expect_counts("a", LIMIT * 2, 0)?
+    // Only a claim over an expired lease checks the limit.
+    let _ = claim_below_limit("a")?
+    expire()
+    let _ = claim_below_limit("a")?
+}
+
+priv fn new_step_resets_limit() needs { Runtime } fails { Broken } {
+    admit("a")?
+    let lease = use_up_limit("a")?
+    store(lease, step("1", "1"))?
+    expect_status("a", "running")?
+    expect_counts("a", 0, 0)?
+    for _ in 1..LIMIT {
+        expire()
+        let _ = claim_below_limit("a")?
+    }
+    expire()
+    expect_limit_reached("a")?
+}
+
+priv fn old_step_keeps_limit() needs { Runtime } fails { Broken } {
+    admit("a")?
+    for _ in 0..LIMIT {
+        store(claim_below_limit("a")?, step("1", "1"))?
+        expire()
+    }
+    expect_limit_reached("a")?
+}
+
+priv fn open_step_keeps_limit() needs { Runtime } fails { Broken } {
+    admit("a")?
+    for attempt in 1..=LIMIT {
+        store(claim_below_limit("a")?, durable.StepRecord { attempt, done: false, ..step("1", "") })?
+        expire()
+    }
+    expect_limit_reached("a")?
+}
+
+priv fn outcome_resets_limit() needs { Runtime } fails { Broken } {
+    admit("a")?
+    suspend(use_up_limit("a")?)?
+    wake_now("a")?
+    let _ = use_up_limit("a")?
+    expect_status("a", "running")?
+}
+
+priv fn stale_step_is_lost() needs { Runtime } fails { Broken } {
+    admit("a")?
+    let (stale, current) = take_over("a")?
+    store(current, step("1", "\"current\""))?
+    for record in [step("1", "\"stale\""), durable.StepRecord { attempt: 2, ..step("1", "\"stale\"") }, step("2", "\"stale\"")] {
+        expect(write(stale, record)?.is_none(), "a step was stored with a stale lease")?
+    }
+    expect_steps("a", [step("1", "\"current\"")])?
+}
+
+priv fn stale_outcome_is_lost() needs { Runtime } fails { Broken } {
+    admit_suspended("a")?
+    wake_now("a")?
+    let (stale, current) = take_over("a")?
+    let before = look("a")?
+    expect_text(before.status.as_str(), "running", "the status")?
+    expect_lost(stale)?
+    expect_unchanged(before)?
+    settle(current, .Completed("\"current\""))?
+    expect_outcome("a", "completed \"current\"")?
+}
+
+priv fn paused_holder_is_lost() needs { Runtime } fails { Broken } {
+    admit("a")?
+    let paused = claim_one("a")?
+    store(paused, step("1", "\"before\""))?
+    advance(REDELIVER_AFTER)
+    let current = claim_one_on_peer("a")?
+    expect_lost(paused)?
+    let stored = try { Peer.write_step(current, step("2", "\"after\""), VERSION)? } catch {
+        durable.LeaseLost {} => fail Broken { detail: "the peer lost its lease when a stale holder wrote" },
+        durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
+    }
+    expect(stored == step("2", "\"after\""), "the peer got another record than the one that it stored")?
+    expect_text(look_on_peer("a")?.status.as_str(), "running", "the status for the peer")?
+    expect_steps("a", [step("1", "\"before\""), step("2", "\"after\"")])?
+}
+
+priv fn same_step_twice() needs { Runtime } fails { Broken } {
+    admit("a")?
+    let lease = claim_one("a")?
+    let record = step("1", "{\"receipt\":\"r-1\"}")
+    store(lease, record)?
+    store(lease, record)?
+    expect_steps("a", [record.clone()])?
+}
+
+priv fn results_are_exact() needs { Runtime } fails { Broken } {
+    admit("a")?
+    let lease = claim_one("a")?
+    // Any text has to come back as it was written, also one that isn't JSON.
+    let responses = ["0", "1", "1.5", "false", "null", "\"1\"", "", "\"é🚀\"", "{\"b\": 1, \"a\": 2}", durable.result_response("0")]
+    let records: Vec<durable.StepRecord> = []
+    for i in 0..responses.len() {
+        let record = durable.StepRecord { response: responses[i].clone(), ..step("${i + 10}", "") }
+        store(lease, record)?
+        store(lease, record)?
+        records.push(record)
+    }
+    expect_steps("a", records)?
+}
+
+priv fn stored_step_stays() needs { Runtime } fails { Broken } {
+    admit("a")?
+    let lease = claim_one("a")?
+    let first = step("1", "\"r-1\"")
+    store(lease, first)?
+    expect_written(lease, durable.StepRecord { done: false, ..step("1", "\"r-2\"") }, first)?
+    expect_steps("a", [first.clone()])?
+    give_back(lease)?
+    expect_steps("a", [first.clone()])?
+}
+
+priv fn late_wake_delivers_once() needs { Runtime } fails { Broken } {
+    admit("a")?
+    let (_, current) = take_over("a")?
+    suspend(current)?
+    // The holder that lost its lease wakes the execution, for example with a change to
+    // a store.
+    suspend(deliver_again("a")?)?
+    advance(LONG_AFTER)
+    expect_nothing_due()?
+    expect_status("a", "suspended")?
+    expect_counts("a", 0, 0)?
+
+    admit("done")?
+    let (_, last) = take_over("done")?
+    settle(last, .Completed("\"ok\""))?
+    expect(!wake("done", durable.Clock.now())?, "an execution that has ended took a wake")?
+    expect_nothing_due()?
+}
+
+priv fn charge() -> durable.Trigger {
+    durable.Trigger {
+        execution_id: .Some("order-42"),
+        workflow_id: "charge-order",
+        params: "{\"amount\":{\"currency\":\"USD\",\"value\":30},\"order\":42}",
+        context: "[[\"token\",\"first\"]]",
+        idempotent: true,
+    }
+}
+
+priv fn idempotent_is_accepted() needs { Runtime } fails { Broken } {
+    expect_answer(charge(), "accepted", "the first idempotent trigger")?
+    let e = look("order-42")?
+    expect_text(e.workflow_id, "charge-order", "the workflow ID")?
+    expect_text(details_of(e)?.params, charge().params, "the params")?
+    expect_text(e.status.as_str(), "admitted", "the status")?
+    expect_number(e.admitted_at, durable.Clock.now(), "the time of admission")?
+    expect_due("order-42")?
+}
+
+priv fn repeat_is_existing() needs { Runtime } fails { Broken } {
+    expect_answer(charge(), "accepted", "the first idempotent trigger")?
+    let before = look("order-42")?
+    advance(10)
+    expect_answer(charge(), "existing", "a repeat")?
+    expect_text(answer_on_peer(charge())?, "existing", "the answer of the peer to a repeat")?
+    expect_unchanged(before)?
+    expect_due("order-42")?
+}
+
+priv fn repeat_ignores_context() needs { Runtime } fails { Broken } {
+    expect_answer(charge(), "accepted", "the first idempotent trigger")?
+    expect_answer(durable.Trigger { context: "[[\"token\",\"refreshed\"]]", ..charge() }, "existing", "a repeat with another context")?
+    expect_text(look_inside("order-42")?.context, "[[\"token\",\"first\"]]", "the context")?
+}
+
+priv fn repeat_ignores_key_order() needs { Runtime } fails { Broken } {
+    expect_answer(charge(), "accepted", "the first idempotent trigger")?
+    let reordered = "{ \"order\": 42, \"amount\": { \"value\": 30, \"currency\": \"USD\" } }"
+    expect_answer(durable.Trigger { params: reordered, ..charge() }, "existing", "a repeat with its params in another order")?
+}
+
+priv fn repeat_ignores_number_form() needs { Runtime } fails { Broken } {
+    expect_answer(durable.Trigger { params: "{\"amount\":30,\"rate\":0.5,\"tip\":0}", ..charge() }, "accepted", "the first idempotent trigger")?
+    let rewritten = "{\"amount\":30.0,\"rate\":5e-1,\"tip\":-0}"
+    expect_answer(durable.Trigger { params: rewritten, ..charge() }, "existing", "a repeat with its numbers in another form")?
+}
+
+priv fn other_request_is_refused() needs { Runtime } fails { Broken } {
+    expect_answer(charge(), "accepted", "the first idempotent trigger")?
+    let before = look("order-42")?
+    advance(10)
+    expect_answer(durable.Trigger { workflow_id: "refund-order", ..charge() }, "EXECUTION_REQUEST_MISMATCH", "a repeat for another workflow")?
+    let others = [
+        "{\"amount\":{\"currency\":\"USD\",\"value\":40},\"order\":42}",
+        "{\"amount\":{\"currency\":\"USD\",\"value\":30},\"extra\":true,\"order\":42}",
+        "{\"amount\":{\"currency\":\"USD\",\"value\":30},\"note\":{\"$$type\":\"undefined\"},\"order\":42}",
+        "{\"order\":42}",
+        "{}",
+        durable.UNDEFINED,
+    ]
+    for params in others {
+        expect_answer(durable.Trigger { params: params.clone(), ..charge() }, "EXECUTION_REQUEST_MISMATCH", "a repeat with the params `$params`")?
+    }
+    expect_unchanged(before)?
+    expect_due("order-42")?
+    expect_answer(charge(), "existing", "a repeat")?
+
+    // No params aren't the same as params without fields.
+    let bare = durable.Trigger { execution_id: .Some("bare"), params: durable.UNDEFINED, ..charge() }
+    expect_answer(bare, "accepted", "a trigger without params")?
+    expect_answer(durable.Trigger { params: "{}", ..bare.clone() }, "EXECUTION_REQUEST_MISMATCH", "a repeat with empty params")?
+}
+
+priv fn repeat_of_plain_trigger() needs { Runtime } fails { Broken } {
+    expect_answer(durable.Trigger { idempotent: false, ..charge() }, "accepted", "a trigger that isn't idempotent")?
+    expect_answer(charge(), "existing", "an idempotent repeat")?
+}
+
+priv fn repeat_after_end() needs { Runtime } fails { Broken } {
+    expect_answer(charge(), "accepted", "the first idempotent trigger")?
+    settle(claim_one("order-42")?, boom())?
+    expect_answer(durable.Trigger { execution_id: .Some("order-43"), ..charge() }, "accepted", "a trigger with another ID")?
+    settle(claim_one("order-43")?, .Completed("\"receipt\""))?
+    for id in ["order-42", "order-43"] {
+        let repeat = durable.Trigger { execution_id: .Some(id.clone()), ..charge() }
+        expect_answer(repeat, "existing", "a repeat after the end")?
+        expect_answer(durable.Trigger { workflow_id: "refund-order", ..repeat.clone() }, "EXECUTION_REQUEST_MISMATCH", "a repeat after the end for another workflow")?
+    }
+    expect_nothing_due()?
+}
+
+priv fn repeat_on_peer() needs { Runtime } fails { Broken } {
+    expect_text(answer_on_peer(charge())?, "accepted", "the answer of the peer to the first trigger")?
+    expect_answer(charge(), "existing", "a repeat")?
+    expect_due("order-42")?
+    expect_listed(.{}, "order-42")?
+}
+
+priv fn idempotent_needs_id() needs { Runtime } fails { Broken } {
+    expect_answer(durable.Trigger { execution_id: .None, ..charge() }, "IDEMPOTENT_TRIGGER_REQUIRES_ID", "an idempotent trigger without an ID")?
+    expect_nothing_due()?
+    expect_listed(.{}, "")?
+}
+
+priv fn plain_repeat_conflicts() needs { Runtime } fails { Broken } {
+    expect_answer(charge(), "accepted", "the first idempotent trigger")?
+    expect_answer(durable.Trigger { idempotent: false, ..charge() }, "EXECUTION_ID_CONFLICT", "a repeat that isn't idempotent")?
+    expect_due("order-42")?
+}
+
+priv fn repeat_after_restart(mut restart: Restart) needs { Runtime } fails { Broken } {
+    if restart.before.is_none() {
+        expect_answer(charge(), "accepted", "the first idempotent trigger")?
+        restart.wanted = .Some([])
+        return
+    }
+    expect_answer(charge(), "existing", "a repeat after a restart")?
+    expect_answer(durable.Trigger { workflow_id: "refund-order", ..charge() }, "EXECUTION_REQUEST_MISMATCH", "a repeat after a restart for another workflow")?
+    expect_due("order-42")?
+}
+
+priv fn empty_list() needs { Runtime } fails { Broken } {
+    let empty = page(.{})?
+    expect_text(ids_on(empty), "", "the list")?
+    expect(empty.cursor.is_none(), "an empty page has a cursor")?
+}
+
+priv fn newest_first() needs { Runtime } fails { Broken } {
+    for id in ["a", "b", "c", "d"] {
+        admit(id)?
+        advance(1)
+    }
+    for lease in claim(100)? {
+        suspend(lease)?
+    }
+    admit("e")?
+    let all = page(.{})?
+    expect(all.cursor.is_none(), "the only page has a cursor")?
+    expect_text(ids_on(all), "e d c b a", "the list")?
+    for e in all.executions {
+        expect_unchanged(e)?
+    }
+}
+
+priv fn order_of_admission() needs { Runtime } fails { Broken } {
+    admit("first")?
+    let now = durable.Clock.now()
+    durable.Clock.Control.set(now - 900_000)
+    expect_text(answer_on_peer(event("second", "workflow"))?, "accepted", "the answer of the peer")?
+    durable.Clock.Control.set(now)
+    admit("third")?
+    expect_listed(.{}, "third second first")?
+    expect_text(ids_on(page_on_peer(.{})?), "third second first", "the list of the peer")?
+    expect(look("second")?.admitted_at < look("first")?.admitted_at, "the time of admission should come from the clock")?
+}
+
+/// Triggers `count` executions, and answers with their IDs from the newest on.
+priv fn admit_many(count: u64) -> Vec<str> needs { Runtime } fails { Broken } {
+    let ids: Vec<str> = []
+    for i in 0..count {
+        let id = "e-$i"
+        admit(id)?
+        ids.push(id)
+    }
+    ids.reverse()
+    ids
+}
+
+priv fn expect_page(request: durable.ListRequest, ids: Vec<str>, more: bool) -> Option<str> needs { Runtime } fails { Broken } {
+    let found = page(request)?
+    expect_text(ids_on(found), std.text.join(ids, " "), "the page")?
+    expect(found.cursor.is_some() == more, if more { "a page has no cursor, but it isn't the last" } else { "the last page has a cursor" })?
+    found.cursor.clone()
+}
+
+priv fn default_page() needs { Runtime } fails { Broken } {
+    let ids = admit_many(120)?
+    let first = expect_page(.{}, ids.slice(0, 50), true)?
+    let second = expect_page(.{ cursor: first }, ids.slice(50, 100), true)?
+    let _ = expect_page(.{ cursor: second }, ids.slice(100, 120), false)?
+}
+
+priv fn page_limit() needs { Runtime } fails { Broken } {
+    for id in ["a", "b", "c", "d"] {
+        admit(id)?
+    }
+    let first = expect_page(.{ limit: 2 }, ["d", "c"], true)?
+    let _ = expect_page(.{ limit: 2, cursor: first }, ["b", "a"], false)?
+    let _ = expect_page(.{ limit: 4 }, ["d", "c", "b", "a"], false)?
+}
+
+priv fn largest_page() needs { Runtime } fails { Broken } {
+    let ids = admit_many(1_001)?
+    let first = expect_page(.{ limit: 5_000 }, ids.slice(0, 1_000), true)?
+    let _ = expect_page(.{ limit: 5_000, cursor: first }, ids.slice(1_000, 1_001), false)?
+}
+
+priv fn pages_do_not_move() needs { Runtime } fails { Broken } {
+    let earlier = admit_many(7)?
+    let seen: Vec<str> = []
+    let found = page(.{ limit: 2 })?
+    let added: u64 = 0
+    loop {
+        for e in found.executions {
+            seen.push(e.execution_id.clone())
+        }
+        let .Some(cursor) = found.cursor else { break }
+        let next = durable.ListRequest { limit: 2, cursor: .Some(cursor.clone()) }
+        let later = event("later-$added", "workflow")
+        added += 1
+        // The connections take turns to add an execution and to read the next page.
+        if added % 2 == 0 {
+            expect_answer(later, "accepted", "a trigger between two pages")?
+            found = page_on_peer(next)?
+        } else {
+            expect_text(answer_on_peer(later)?, "accepted", "the answer of the peer to a trigger between two pages")?
+            found = page(next)?
+        }
+    }
+    expect_text(std.text.join(seen, " "), std.text.join(earlier, " "), "the pages of the list")?
+    expect_listed(.{ limit: 2 }, "later-${added - 1} later-${added - 2}")?
+}
+
+priv fn list_by_workflow() needs { Runtime } fails { Broken } {
+    for (id, workflow_id) in [("charge-1", "charge"), ("refund-1", "refund"), ("charge-2", "charge"), ("refund-2", "refund"), ("charge-3", "charge")] {
+        admit_to(id, workflow_id)?
+    }
+    expect_all_listed(.{ workflow_id: .Some("charge"), limit: 2 }, "charge-3 charge-2 charge-1")?
+    expect_all_listed(.{ workflow_id: .Some("refund") }, "refund-2 refund-1")?
+    expect_all_listed(.{ workflow_id: .Some("unknown") }, "")?
+}
+
+priv fn expect_status_listed(status: durable.Status, ids: str) needs { Runtime } fails { Broken } {
+    expect_all_listed(.{ status: .Some(status), limit: 1 }, ids)?
+}
+
+priv fn list_by_status() needs { Runtime } fails { Broken } {
+    admit_suspended("suspended")?
+    let _ = admit_ended("completed", .Completed("\"receipt\""))?
+    let _ = admit_ended("failed", boom())?
+    admit_to("expired", "refund")?
+    let _ = claim_one("expired")?
+    advance(LEASE_MS)
+    // The redelivery delay keeps `expired` out of this claim.
+    admit("running")?
+    let _ = claim_one("running")?
+    admit("admitted")?
+
+    expect_status_listed(.Admitted, "admitted expired")?
+    expect_status_listed(.Running, "running")?
+    expect_status_listed(.Suspended, "suspended")?
+    expect_status_listed(.Completed, "completed")?
+    expect_status_listed(.Failed, "failed")?
+    expect_status_listed(.Cancelled, "")?
+    expect_listed(.{ workflow_id: .Some("refund"), status: .Some(.Admitted) }, "expired")?
+    expect_listed(.{ workflow_id: .Some("refund"), status: .Some(.Running) }, "")?
+
+    advance(LEASE_MS)
+    expect_status_listed(.Admitted, "admitted running expired")?
+    expect_status_listed(.Running, "")?
+}
+
+priv fn bad_list_is_refused() needs { Runtime } fails { Broken } {
+    admit("a")?
+    // `e30` is JSON in base64, which could be the cursor of another storage.
+    for request in [durable.ListRequest { limit: 0 }, .{ cursor: .Some("not a cursor") }, .{ cursor: .Some("e30") }, .{ cursor: .Some("") }] {
+        let refused = try { let _ = durable.Executions.list(request)?; false } catch {
+            durable.ListRequestError { .. } => true,
+            durable.Infrastructure { message } => fail failed(durable.Infrastructure { message }),
+        }
+        expect(refused, "a list with the limit ${request.limit} and the cursor `${request.cursor ?? "none"}` should be refused")?
+    }
+}
+
+priv fn cursor_after_restart(mut restart: Restart) needs { Runtime } fails { Broken } {
+    let .Some(notes) = restart.before else {
+        for id in ["a", "b", "c"] {
+            admit(id)?
+        }
+        restart.wanted = .Some([expect_page(.{ limit: 2 }, ["c", "b"], true)? ?? ""])
+        return
+    }
+    admit("d")?
+    let _ = expect_page(.{ limit: 2, cursor: .Some(notes[0].clone()) }, ["a"], false)?
+    expect_listed(.{}, "d c b a")?
+}
+
+priv fn state_after_restart(mut restart: Restart) needs { Runtime } fails { Broken } {
+    let ids = ["admitted", "delayed", "woken", "idle", "in-flight", "finished"]
+    let .Some(before) = restart.before else {
+        admit("delayed")?
+        settle(claim_one("delayed")?, .Suspended(.Some(durable.Clock.now() + 500)))?
+        admit_suspended("woken")?
+        wake_at("woken", durable.Clock.now() + 200)?
+        admit_suspended("idle")?
+        admit("in-flight")?
+        let _ = claim_one("in-flight")?
+        let _ = admit_ended("finished", .Completed("{\"receipt\":\"r-1\"}"))?
+        expect_answer(durable.Trigger { context: "[[\"tenant\",\"acme\"]]", ..event("admitted", "charge-order") }, "accepted", "the last trigger")?
+        let notes: Vec<str> = []
+        for id in ids {
+            notes.push(shown(look(id)?))
+        }
+        restart.wanted = .Some(notes)
+        return
+    }
+    for i in 0..ids.len() {
+        expect_text(shown(look(ids[i])?), before[i], "the execution after the restart")?
+    }
+    suspend(claim_one("admitted")?)?
+    suspend(expect_due_in(200, "woken")?)?
+    suspend(expect_due_in(300, "delayed")?)?
+    suspend(expect_due_in(REDELIVER_AFTER - 500, "in-flight")?)?
+    expect_answer(event("finished", "workflow"), "EXECUTION_ID_CONFLICT", "a trigger with a used ID")?
+}

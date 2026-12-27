@@ -1,0 +1,19 @@
+/// Runs workflows on Cloudflare Workers, as WebAssembly. The records stay with the TypeScript
+/// dispatcher of Durable. `worker/index.ts` is the JavaScript side.
+Package {
+    name: "durable_cloudflare"
+    version: "0.1.0"
+    deps: [Dep { name: "durable", caps: [.Clock, .Random, .Scheduler] }]
+    ffi: Ffi {
+        symbols: [
+            "durable_answer"
+            "durable_ask"
+            "durable_is_handing_over"
+            "durable_is_stopped"
+            "durable_log"
+            "durable_now"
+            "durable_take"
+            "durable_task"
+        ]
+    }
+}
