@@ -4,7 +4,7 @@ A TypeScript worker and a Blood worker can take turns on a running execution. Ke
 
 **Check the keys before a cutover.** A step with a new key cannot reuse the old result. Let executions that depend on generated TypeScript keys finish on their original code. See [Moving from TypeScript](docs/core/moving-from-typescript.md) and the [API comparison](PARITY.md).
 
-The [release order](#release-order) matters. The docs use the language switch in the docs framework. We tested Durable in local workerd. A live deployment of the Durable runtime remains untested.
+The [release order](#release-order) matters. The docs use the language switch in the docs framework. We ran the conformance checks in local `workerd` and [benchmarked Blood workflows on a deployed Worker](../bench/cloudflare/results/2026-12-27-blood.md).
 
 ## Verification
 
@@ -146,6 +146,6 @@ An elapsed handover deadline no longer prevents a sibling branch from registerin
 1. The docs framework now includes the language switch on `main` at `f856677`. The lockfile pins that revision. After updating the framework, run `pnpm --filter @notation/durable-docs update @notation/docs`, type check with `pnpm --filter @notation/durable-docs exec tsc --noEmit` and rebuild the site with the same revision.
 2. Release the matching TypeScript runtime and conformance package together. Build the WebAssembly bridge against that runtime. The published v0.12.0 runtime predates the lease checks. For remote storage, update the state Worker in place before connecting Blood. Preserve its Durable Object binding, deployment ID and credentials. The native client requires the `delivery-leases` capability. The v0.12.0 greeting lacks it.
 3. Give Blood consumers a published Git revision containing the workspace and all its packages. Use the same revision for every Durable dependency. Commit each application’s generated `package.lock`.
-4. Run a staging deployment before claiming production Cloudflare support. Deployed resource limits, JSPI and network behavior remain unverified. Blood is pre-alpha. Its TLS implementation has not been audited as part of this work.
+4. Run a staging deployment before claiming production Cloudflare support. The deployed benchmark exercised JavaScript Promise Integration with `inDispatcher`. Test your own activity calls, payload sizes and concurrency against deployed limits. Blood is pre-alpha. Its TLS implementation has not been audited as part of this work.
 
 Keep a backup and rehearse the cutover on a copy. Stop the original dispatcher or give the workers disjoint workflow filters while only some workflows have moved. To go back, run the matching TypeScript code against the same state. The TypeScript code must understand any new records written after the cutover.
