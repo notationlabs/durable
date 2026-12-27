@@ -92,11 +92,11 @@ fn sorted_keys(h: std.sync.Shared<std.sync.Mutex<History>>) -> str {
 
 @derive(Workflow)
 fn two_of(a: str, b: str) -> str needs { Step, Lab, Branches } fails { LabFailure, WorkflowCancelled, Stopped } {
-    let (x, y) = Step.all2("both", { => task(a)? }, { => task(b)? })?
+    let (x, y) = Step.all("both", { => task(a)? }, { => task(b)? })?
     "$x $y"
 }
 
-test "all2 makes both calls at the same time and returns both values" {
+test "all makes both calls at the same time and returns both values" {
     let h = std.sync.Shared.new_mutex<History>(History.new())
     defer std.sync.Shared.release_mutex(move h)
     provide { std.sys.Clock.Live, std.tasks.PoolTasks, History.Store(h.share()), Step.Live, Branches.Live, Lab.Fake(2) } {
@@ -146,7 +146,7 @@ test "the step and the delivery limit how many calls run at the same time" {
 
 @derive(Workflow)
 fn retries(_p: ()) -> str needs { Step, Lab, Branches } fails { LabFailure, AllBranchesFailed, WorkflowCancelled, Stopped } {
-    let won = Step.race2("race", { => task("busy")? }, { => Step.delay("limit", 250)? })?
+    let won = Step.race("race", { => task("busy")? }, { => Step.delay("limit", 250)? })?
     if won is .First(_) { "answered" } else { "too late" }
 }
 
@@ -187,7 +187,7 @@ fn mixes(_p: ()) -> str needs { Step, Lab, Branches } fails { LabFailure, AllBra
             Step.race_of("race", names) { name => task(name)? }?.index
         },
         { =>
-            try { Step.all2("pair", { => task("bad-2")? }, { => task("slow-p")? })?.0 } catch {
+            try { Step.all("pair", { => task("bad-2")? }, { => task("slow-p")? })?.0 } catch {
                 LabFailure.Broke { message } => "caught ${message}",
                 _ => ?,
             }
@@ -357,7 +357,7 @@ fn message(kind: str, key: str) -> str needs { Step, Mailbox } fails { WorkflowC
 
 @derive(Workflow)
 fn waits_for(kind: str) -> str needs { Step, Mailbox, Branches } fails { AllBranchesFailed, WorkflowCancelled, Stopped } {
-    match Step.race2("race", { => Step.delay("deadline", 100)? }, { => message(kind, "message")? })? {
+    match Step.race("race", { => Step.delay("deadline", 100)? }, { => message(kind, "message")? })? {
         .First(_) => "too late",
         .Second(text) => text,
     }
@@ -409,7 +409,7 @@ test "shutdown during a graph call hands over before the dependent node" {
 
 @derive(Workflow)
 priv fn both_messages(_p: ()) needs { Step, Mailbox, Branches } fails { WorkflowCancelled, Stopped } {
-    let _ = Step.all2("messages", { => message("store", "first")? }, { => message("join", "second")? })?
+    let _ = Step.all("messages", { => message("store", "first")? }, { => message("join", "second")? })?
 }
 
 test "a handover at the start of every delivery still reaches both waits" {
@@ -457,7 +457,7 @@ test "a recorded race restores the losing branch up to its held step" {
 
 @derive(Workflow)
 priv fn over_deadline(_p: ()) -> str needs { Step, Lab, Branches } fails { LabFailure, AllBranchesFailed, WorkflowCancelled, Stopped } {
-    match Step.race2("race", { => Step.delay("timer", 10)? }, { =>
+    match Step.race("race", { => Step.delay("timer", 10)? }, { =>
         let _ = task("begin")?
         task("never")?
     })? {

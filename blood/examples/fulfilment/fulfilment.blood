@@ -106,7 +106,7 @@ priv fn fulfil_paid(
     durable.Children,
 } fails { durable.AllBranchesFailed, durable.EffectError, durable.ChildError, durable.WorkflowCancelled, durable.Stopped } {
     durable.Step.run_unit("reserve") { Warehouse.reserve(order) }?
-    let first = durable.Step.race2(
+    let first = durable.Step.race(
         "payment-or-timeout",
         { => durable.Step.store<Payment>(order).when("paid") { p => p.paid }? },
         { => durable.Step.delay("payment-timeout", 30 * MINUTE)? },
@@ -115,7 +115,7 @@ priv fn fulfil_paid(
         durable.Step.run_unit("release") { Warehouse.release(order) }?
         return .None
     }
-    let (tracking, _) = durable.Step.all2(
+    let (tracking, _) = durable.Step.all(
         "send",
         { => deliver_parcel.call("deliver", deliver_parcel.child(order))? },
         { =>

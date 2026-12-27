@@ -9,7 +9,7 @@ namespace durable
 @derive(Workflow)
 priv fn two_waits(deadline: u64, enough: u64) -> str needs { Step, StoreSteps, Branches } fails { AllBranchesFailed, WorkflowCancelled, Stopped } {
     let desk = Step.store<Desk>("7")
-    let won = Step.race2(
+    let won = Step.race(
         "first",
         { => desk.when_by("many", .After(deadline)) { d => d.inbox.len() > 5 }? },
         { => desk.when("enough") { d => d.inbox.len() >= enough }? },
@@ -35,7 +35,7 @@ test "a deadline in a branch can pass first" {
 @derive(Workflow)
 priv fn waits_or_gives_up(_p: ()) -> bool needs { Step, StoreSteps, Branches } fails { AllBranchesFailed, WorkflowCancelled, Stopped } {
     let desk = Step.store<Desk>("7")
-    let won = Step.race2("message", { => Step.delay("give-up", 100)? }, { => desk.when("wait") { d => !d.inbox.is_empty() }? })?
+    let won = Step.race("message", { => Step.delay("give-up", 100)? }, { => desk.when("wait") { d => !d.inbox.is_empty() }? })?
     won is .Second(_)
 }
 
@@ -53,7 +53,7 @@ test "a wait for a store that is over wins against a delay that is over" {
 @derive(Workflow)
 priv fn answers_itself(_p: ()) needs { Step, StoreSteps, Branches } fails { WorkflowCancelled, Stopped } {
     let desk = Step.store<Desk>("7")
-    let _ = Step.all2(
+    let _ = Step.all(
         "both",
         { => desk.when("wait") { d => !d.inbox.is_empty() }? },
         { =>
@@ -74,7 +74,7 @@ test "a branch wakes another branch that waits for the store" {
 @derive(Workflow)
 priv fn takes_two(_p: ()) needs { Step, StoreSteps, Branches } fails { AllBranchesFailed, WorkflowCancelled, Stopped } {
     let desk = Step.store<Desk>("7")
-    let _ = Step.race2("take", { => desk.take("a") { mut d => pop_message(mut d) }? }, { => desk.take("b") { mut d => pop_message(mut d) }? })?
+    let _ = Step.race("take", { => desk.take("a") { mut d => pop_message(mut d) }? }, { => desk.take("b") { mut d => pop_message(mut d) }? })?
 }
 
 test "the checker finds a message that a losing branch takes" {
@@ -96,7 +96,7 @@ priv fn errand(_p: ()) -> u64 needs { Step } fails { WorkflowCancelled, Stopped 
 /// Gives a child some time. The child goes on after that.
 @derive(Workflow)
 priv fn sends_out(_p: ()) -> Option<u64> needs { Step, Children, Branches } fails { ChildError, AllBranchesFailed, WorkflowCancelled, Stopped } {
-    match Step.race2("back", { => errand.call("errand", errand.child(()))? }, { => Step.delay("late", 100)? })? {
+    match Step.race("back", { => errand.call("errand", errand.child(()))? }, { => Step.delay("late", 100)? })? {
         .First(n) => .Some(n),
         .Second(_) => .None,
     }

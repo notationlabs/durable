@@ -27,7 +27,7 @@ fn release(card: str) needs { Step, Bank } fails { WorkflowCancelled, Stopped } 
 
 @derive(Workflow)
 fn pays_first(_p: ()) needs { Step, Branches, Bank } fails { Refused, AllBranchesFailed, WorkflowCancelled, Stopped } {
-    let _ = Step.race2("pay", { => pay("a")? }, { => pay("b")? })?
+    let _ = Step.race("pay", { => pay("a")? }, { => pay("b")? })?
 }
 
 test "the checker finds a race that pays twice" {
@@ -53,7 +53,7 @@ test "the checker finds a race that pays twice" {
 
 @derive(Workflow)
 fn pays_in_time(_p: ()) -> bool needs { Step, Branches, Bank } fails { Refused, AllBranchesFailed, WorkflowCancelled, Stopped } {
-    match Step.race2("pay", { => pay("a")? }, { => Step.delay("too-late", 1_000)? })? {
+    match Step.race("pay", { => pay("a")? }, { => Step.delay("too-late", 1_000)? })? {
         .First(_) => true,
         .Second(_) => false,
     }
@@ -80,7 +80,7 @@ test "the checker lets a deadline pass while the worker is gone" {
 fn holds_both(_p: ()) needs { Step, Branches, Bank } fails { Refused, WorkflowCancelled, Stopped } {
     let is_held = false
     try {
-        let _ = Step.all2("hold", { =>
+        let _ = Step.all("hold", { =>
             hold("a")?
             is_held = true
         }, { => pay("b")? })?
@@ -113,10 +113,10 @@ test "the checker tries a branch that is still running when another one fails" {
 @derive(Workflow)
 fn holds_safely(_p: ()) needs { Step, Branches, Bank } fails { Refused, WorkflowCancelled, Stopped } {
     try {
-        let _ = Step.all2("hold", { => hold("a")? }, { => hold("b")? })?
+        let _ = Step.all("hold", { => hold("a")? }, { => hold("b")? })?
     } catch {
         Refused {} => {
-            let _ = Step.all2("release", { => release("a")? }, { => release("b")? })?
+            let _ = Step.all("release", { => release("a")? }, { => release("b")? })?
             fail Refused {}
         },
         _ => ?,
@@ -133,11 +133,11 @@ test "the checker proves a rule for every order, crash and cancellation" {
 
 @derive(Workflow)
 fn nests(_p: ()) -> u64 needs { Step, Branches, Bank } fails { Refused, AllBranchesFailed, WorkflowCancelled, Stopped } {
-    let (_, first) = Step.all2(
+    let (_, first) = Step.all(
         "both",
-        { => let _ = Step.all2("pays", { => pay("a")? }, { => pay("b")? })? },
+        { => let _ = Step.all("pays", { => pay("a")? }, { => pay("b")? })? },
         { =>
-            match Step.race2("waits", { => Step.delay("short", 50)? }, { => Step.delay("long", 100)? })? {
+            match Step.race("waits", { => Step.delay("short", 50)? }, { => Step.delay("long", 100)? })? {
                 .First(_) => 1u64,
                 .Second(_) => 2u64,
             }
@@ -181,7 +181,7 @@ test "the checker follows a graph" {
 
 @derive(Workflow)
 fn pays_shorter(_p: ()) needs { Step, Branches, Bank } fails { Refused, AllBranchesFailed, WorkflowCancelled, Stopped } {
-    let _ = Step.race2("pay", { => pay("a")? }, { => pay("c")? })?
+    let _ = Step.race("pay", { => pay("a")? }, { => pay("c")? })?
 }
 
 test "a deploy that changes a branch is found" {
@@ -196,10 +196,10 @@ test "a deploy that changes a branch is found" {
 @derive(Workflow)
 fn releases_both(_p: ()) needs { Step, Branches, Bank } fails { WorkflowCancelled, Stopped } {
     try {
-        let _ = Step.race2("hold", { => hold("a")? }, { => hold("b")? })?
+        let _ = Step.race("hold", { => hold("a")? }, { => hold("b")? })?
     } catch {
         AllBranchesFailed { .. } => {
-            let _ = Step.all2("release", { => release("a")? }, { => release("b")? })?
+            let _ = Step.all("release", { => release("a")? }, { => release("b")? })?
         },
         Refused {} => return,
         _ => ?,
@@ -217,10 +217,10 @@ test "a step with branches can follow a race that failed" {
 @derive(Workflow)
 fn releases_after_cancel(_p: ()) needs { Step, Branches, Bank } fails { WorkflowCancelled, Stopped } {
     try {
-        let _ = Step.all2("wait", { => Step.delay("long", 1_000)? }, { => Step.delay("longer", 2_000)? })?
+        let _ = Step.all("wait", { => Step.delay("long", 1_000)? }, { => Step.delay("longer", 2_000)? })?
     } catch {
         WorkflowCancelled { reason, source } => {
-            let _ = Step.all2("release", { => release("a")? }, { => release("b")? })?
+            let _ = Step.all("release", { => release("a")? }, { => release("b")? })?
             fail WorkflowCancelled { reason, source }
         },
         _ => ?,

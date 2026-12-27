@@ -6,7 +6,7 @@ const MINUTE: u64 = 60_000
 pub fn parallel_fulfilment(
     order_id: str,
 ) needs { Warehouse, Courier, durable.Step, durable.Branches } fails { durable.WorkflowCancelled, durable.Stopped } {
-    let _ = durable.Step.all2(
+    let _ = durable.Step.all(
         "fulfill",
         { =>
             durable.Step.delay("wait-warehouse", 10 * MINUTE) catch {

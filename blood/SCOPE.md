@@ -119,7 +119,7 @@ let (in_stock, fraud, shipping) = durable.Step.all3(
 )?
 ```
 
-`durable.Step.race2` returns the branch that finishes first, and `durable.Step.graph` runs nodes that depend on each other. The calls are made at the same time, on threads. A workflow with branches lists `durable.Branches` in `needs`, and its services are declared with `pub shareable service`.
+`durable.Step.race` returns the branch that finishes first, and `durable.Step.graph` runs nodes that depend on each other. The calls are made at the same time, on threads. A workflow with branches lists `durable.Branches` in `needs`, and its services are declared with `pub shareable service`.
 
 The derive writes `place_order.Route`, a layer that adds the workflow to a worker, `place_order.trigger`, which starts it, and `place_order.run`, which runs it in the checker. It refuses a workflow that needs a host service:
 

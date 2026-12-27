@@ -64,7 +64,7 @@ fn is_known(path: Path, key: str) -> bool {
 
 @derive(Workflow)
 fn both(_p: ()) needs { Step, Branches, Deed } fails { WorkflowCancelled, Stopped } {
-    let _ = Step.all2("both", { => guarded("a", 10)? }, { => guarded("b", 20)? })?
+    let _ = Step.all("both", { => guarded("a", 10)? }, { => guarded("b", 20)? })?
     act("after")?
 }
 
@@ -89,7 +89,7 @@ test "every branch cleans up after a cancellation, also when a worker dies" {
 @derive(Workflow)
 fn swallows_it(fails_later: bool) -> str needs { Step, Branches, Deed } fails { Declined, WorkflowCancelled, Stopped } {
     let caught = false
-    let _ = Step.all2(
+    let _ = Step.all(
         "both",
         { =>
             Step.delay("first", 10) catch {
@@ -123,7 +123,7 @@ test "a step with branches raises the cancellation, whatever its branches make o
 
 @derive(Workflow)
 fn first_of_two(_p: ()) -> str needs { Step, Branches, Deed } fails { AllBranchesFailed, WorkflowCancelled, Stopped } {
-    let won = Step.race2("race", { => guarded("a", 10)? }, { => guarded("b", 20)? })?
+    let won = Step.race("race", { => guarded("a", 10)? }, { => guarded("b", 20)? })?
     guarded("c", 10)?
     if won is .First(_) { "a" } else { "b" }
 }
@@ -191,10 +191,10 @@ test "a cancelled graph starts no more nodes, and those that run clean up" {
 
 @derive(Workflow)
 fn nested_cleanup(_p: ()) needs { Step, Branches, Deed } fails { AllBranchesFailed, WorkflowCancelled, Stopped } {
-    let _ = Step.all2(
+    let _ = Step.all(
         "both",
         { =>
-            try { let _ = Step.race2("pair", { => guarded("a", 10)? }, { => guarded("b", 20)? })? } catch {
+            try { let _ = Step.race("pair", { => guarded("a", 10)? }, { => guarded("b", 20)? })? } catch {
                 WorkflowCancelled { reason, source } => {
                     act("undo pair")?
                     fail WorkflowCancelled { reason, source }
@@ -228,7 +228,7 @@ test "a cancellation reaches the branches of a step in a branch" {
 fn asks_why(_p: ()) -> str needs { Step, Branches } fails { Declined, WorkflowCancelled, Stopped } {
     let inside = "nothing"
     try {
-        let _ = Step.all2(
+        let _ = Step.all(
             "both",
             { =>
                 Step.delay("short", 10) catch {
@@ -268,12 +268,12 @@ test "the reason is known in the branch and after it, on every replay" {
 @derive(Workflow)
 fn cleans_up_in_parallel(_p: ()) needs { Step, Branches, Deed } fails { AllBranchesFailed, WorkflowCancelled, Stopped } {
     try {
-        let _ = Step.all2(
+        let _ = Step.all(
             "both",
             { =>
                 Step.delay("short", 10) catch {
                     WorkflowCancelled { reason, source } => {
-                        let _ = Step.all2("inside", { => guarded("x", 5)? }, { => act("undo inside")? })?
+                        let _ = Step.all("inside", { => guarded("x", 5)? }, { => act("undo inside")? })?
                         fail WorkflowCancelled { reason, source }
                     },
                     _ => ?,
@@ -283,7 +283,7 @@ fn cleans_up_in_parallel(_p: ()) needs { Step, Branches, Deed } fails { AllBranc
         )?
     } catch {
         WorkflowCancelled { reason, source } => {
-            let won = Step.race2("outside", { => Step.delay("soon", 1)? }, { => Step.delay("later", 50)? })?
+            let won = Step.race("outside", { => Step.delay("soon", 1)? }, { => Step.delay("later", 50)? })?
             if won is .First(_) { act("undo outside")? }
             fail WorkflowCancelled { reason, source }
         },

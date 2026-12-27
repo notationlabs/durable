@@ -4,12 +4,12 @@
 
 `durable.Step.graph` runs [branches](./concurrent-steps.md#branches) as a graph, in which each branch starts as soon as the branches it depends on have returned. Like the combinators on [Concurrent Steps](./concurrent-steps.md), it runs its branches within a single [delivery]{term}.
 
-`all2` starts every branch at once, so a branch that needs another branch's result has to wait for a second `all2`. That second `all2` waits for every branch of the first one, including branches it does not need.
+`all` starts every branch at once, so a branch that needs another branch's result has to wait for a second `all`. That second `all` waits for every branch of the first one, including branches it does not need.
 
-For example, a deploy creates a queue, a CDN and a function that needs the queue's ID. The CDN takes several minutes to become ready. With one `all2` per level, the function waits for the CDN:
+For example, a deploy creates a queue, a CDN and a function that needs the queue's ID. The CDN takes several minutes to become ready. With one `all` per level, the function waits for the CDN:
 
 ```text [Timeline of the deploy]
-all2 per level                 graph
+all per level                  graph
 cdn   ████████████████████     cdn   ████████████████████
 queue ██                       queue ██
 fn                        ██   fn      ██    <- starts when queue returns
@@ -131,7 +131,7 @@ The `resources` list must be in dependency order. `graph_of` returns the values 
 
 ## Failure and concurrency
 
-A graph fails fast in the same way as `all2`:
+A graph fails fast in the same way as `all`:
 
 - **First failure** – The graph raises the first failure a node raises, unchanged, and records the rejection under `key`.
 - **Nodes not started** – A node that has not started when another node fails runs no steps, in this delivery or on replay. This includes every dependent of the failed node.
@@ -152,7 +152,7 @@ When an execution is [cancelled](./cancellation.md), every running node receives
 
 ## Rules for replay
 
-A graph records only its outcome under `key`, like `all2`. On every delivery, Durable runs the closure again and replays each started node through its recorded steps to rebuild the node's value. The rules below follow from that.
+A graph records only its outcome under `key`, like `all`. On every delivery, Durable runs the closure again and replays each started node through its recorded steps to rebuild the node's value. The rules below follow from that.
 
 **Rule 1: Nodes created in a loop need their own step keys.** Step keys are not scoped by node. Give each step a key that includes the node, such as `"create:${job.id}"` in `deploy_all`.
 

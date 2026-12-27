@@ -56,9 +56,9 @@ Add `durable.Branches` to `needs` and use shareable services for concurrent work
 
 | Call | Returns |
 | --- | --- |
-| `Step.all2`, `all3`, `all4` | A tuple of branch results in argument order |
+| `Step.all`, `all3`, `all4` | A tuple of branch results in argument order |
 | `Step.all_of` | A vector in input order |
-| `Step.race2`, `race3` | `First2` or `First3` identifying the winning branch |
+| `Step.race`, `race3` | `First` or `First3` identifying the winning branch |
 | `Step.race_of` | `Winner` with `index` and `value` |
 | `Step.graph` | The result built with typed nodes and `Graph.get` |
 | `Step.graph_of` | A vector of results in the order of the `Job` list |

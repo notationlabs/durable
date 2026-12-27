@@ -105,7 +105,7 @@ impl Sample for AllBranchesFailed {
 /// Runs both branches at the same time and returns what they returned.
 ///
 /// ```blood
-/// let (in_stock, score) = durable.Step.all2(
+/// let (in_stock, score) = durable.Step.all(
 ///     "checks",
 ///     { => durable.Step.run("stock") { Warehouse.has(item) }? },
 ///     { => durable.Step.run("fraud") { Fraud.score(card) }? },
@@ -116,7 +116,7 @@ impl Sample for AllBranchesFailed {
 ///
 /// If a branch fails, the others start no more steps, and the step raises the failure. A
 /// step that is running then is still recorded before the workflow goes on.
-pub fn Step.all2<A, B>(
+pub fn Step.all<A, B>(
     key: str,
     a: () -> A from {} fails E,
     b: () -> B from {} fails E,
@@ -130,7 +130,7 @@ pub fn Step.all2<A, B>(
     (present(move va)?, present(move vb)?)
 }
 
-/// [[durable.Step.all2]] for three branches.
+/// [[durable.Step.all]] for three branches.
 pub fn Step.all3<A, B, C>(
     key: str,
     a: () -> A from {} fails E,
@@ -151,7 +151,7 @@ pub fn Step.all3<A, B, C>(
     (present(move va)?, present(move vb)?, present(move vc)?)
 }
 
-/// [[durable.Step.all2]] for four branches.
+/// [[durable.Step.all]] for four branches.
 pub fn Step.all4<A, B, C, D>(
     key: str,
     a: () -> A from {} fails E,
@@ -205,7 +205,7 @@ priv fn collected<R>(move found: Vec<Option<R>>) -> Vec<R> fails { Stopped } {
 
 /// The branch of a race that returned first, with its value.
 @derive(Eq)
-pub enum First2<A, B> {
+pub enum First<A, B> {
     First(A)
     Second(B)
 }
@@ -228,7 +228,7 @@ pub struct Winner<R> {
 /// that.
 ///
 /// ```blood
-/// let first = durable.Step.race2(
+/// let first = durable.Step.race(
 ///     "answer",
 ///     { => durable.Step.run("ask") { Desk.ask(question) }? },
 ///     { => durable.Step.delay("too-late", 60_000)? },
@@ -240,19 +240,19 @@ pub struct Winner<R> {
 ///
 /// A losing branch replays up to the step where it stopped. Use the winner's result
 /// to decide what to do next.
-pub fn Step.race2<A, B>(
+pub fn Step.race<A, B>(
     key: str,
     a: () -> A from {} fails E,
     b: () -> B from {} fails E,
-) -> First2<A, B> needs { Step, Branches } fails { E, AllBranchesFailed, WorkflowCancelled, Stopped } {
-    let won: Option<First2<A, B>> = .None
+) -> First<A, B> needs { Step, Branches } fails { E, AllBranchesFailed, WorkflowCancelled, Stopped } {
+    let won: Option<First<A, B>> = .None
     run_race(key, 2) { i =>
         if i == 0 { won = .Some(.First(a()?)) } else { won = .Some(.Second(b()?)) }
     }?
     present(move won)?
 }
 
-/// [[durable.Step.race2]] for three branches.
+/// [[durable.Step.race]] for three branches.
 pub fn Step.race3<A, B, C>(
     key: str,
     a: () -> A from {} fails E,
