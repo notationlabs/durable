@@ -1,4 +1,4 @@
-namespace durable_host
+namespace durable.host
 
 test "SIGTERM and SIGINT request shutdown and restore the default signal action" {
     provide { std.sys.Signals.Test } {

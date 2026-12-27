@@ -30,7 +30,7 @@ pub fn main() -> u8 {
 
 fn work(path: str, ms: i64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { durable.Infrastructure } {
     provide {
-        durable_sqlite.File(path, .{}),
+        durable.sqlite.File(path, .{}),
         durable.Clock.System,
         durable.Stored,
         Stops,
@@ -53,7 +53,7 @@ fn report(message: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln(m
 fn run(args: Vec<str>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { durable.Infrastructure, durable.TriggerError, durable.ExecutionPruned } {
     let time_at: u64 = if args[0] == "deliver" || args[0] == "claim" { 3 } else { 2 }
     let now = std.num.parse_u64(args[time_at]) ?? fail durable.Infrastructure { message: "NOW has to be a number" }
-    provide { durable_sqlite.File(args[1], .{}), At(now), durable.Stored } {
+    provide { durable.sqlite.File(args[1], .{}), At(now), durable.Stored } {
         match args[0] {
             "trigger" | "repeat" => {
                 let trigger = match args[3] {

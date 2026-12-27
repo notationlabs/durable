@@ -6,7 +6,7 @@ Use `durable.Executions` in a function that can run against different backends. 
 
 | Source of state | Provide |
 | :--- | :--- |
-| A local file | `durable_sqlite.File(path, .{})`, then `durable.Client` |
+| A local file | `durable.sqlite.File(path, .{})`, then `durable.Client` |
 | A Cloudflare Durable Object | `durable_remote.Connect(options)`, then `durable_remote.Client` |
 | A server exposing the execution routes | `http.Client` and `durable_http.Remote(client)` |
 

@@ -72,9 +72,9 @@ This function needs a package of its own. The linker option `--allow-undefined` 
 Package {
     name: "signup_worker"
     deps: [
-        Dep { name: "durable", caps: [.Clock, .Random, .Scheduler] }
-        Dep { name: "durable_cloudflare", caps: [.Clock, .Random, .Scheduler], allow_ffi: true }
-        Dep { name: "signup", caps: [.Clock, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "durable", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "durable_cloudflare", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "signup", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
     ]
     ffi: Ffi {
         symbols: ["durable_deliver"]

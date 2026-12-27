@@ -66,7 +66,7 @@ priv fn follows(target: str) -> str needs { Step, Children } fails { WorkflowCan
 }
 
 /// A worker on a database in memory, with a clock that the test moves.
-priv bundle PackWorker = { durable_sqlite.Memory, durable_db.Over, TestWorker, packs.Route, follows.Route }
+priv bundle PackWorker = { durable.sqlite.Memory, durable.db.Over, TestWorker, packs.Route, follows.Route }
 
 priv fn trigger_as(id: str, workflow_id: str, params: str) needs { Executions } fails { TriggerError, Infrastructure } {
     let _ = Executions.trigger(Trigger { workflow_id: workflow_id.clone(), params: params.clone(), execution_id: .Some(id.clone()) })?
@@ -125,7 +125,7 @@ test "the checker tries a target that was pruned, but not after a wait for it" {
 }
 
 test "a late delivery of a pruned execution doesn't begin again" {
-    provide { durable_sqlite.Memory, Clock.Manual, Random.Sequence, Stored } {
+    provide { durable.sqlite.Memory, Clock.Manual, Random.Sequence, Stored } {
         trigger_as("x", "packs", packs.params())?
         let lease = Leases.claim_due(.{})?.deliveries[0].lease.clone()
         let record = StepRecord { key: "1", kind: .Some("run"), attempt: 0, done: true, response: result_response("1") }
@@ -206,7 +206,7 @@ priv const CROWD: u64 = 60
 
 /// Triggers and ends `CROWD` executions with a step each.
 priv fn fill(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { TriggerError, LeaseLost, Infrastructure } {
-    provide { durable_sqlite.File(path, .{}), Clock.System, Stored } {
+    provide { durable.sqlite.File(path, .{}), Clock.System, Stored } {
         for i in 0..CROWD {
             trigger_as("x$i", "packs", packs.params())?
         }
@@ -220,7 +220,7 @@ priv fn fill(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fail
 /// Prunes until there is nothing left, and answers with the number of executions.
 priv fn prune_file(path: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Infrastructure } {
     try {
-        provide { durable_sqlite.File(path, .{ busy_ms: 30_000 }), Clock.System, Stored } {
+        provide { durable.sqlite.File(path, .{ busy_ms: 30_000 }), Clock.System, Stored } {
             let count: u64 = 0
             loop {
                 let result = Pruning.prune(keep_none(), 7)?
@@ -253,7 +253,7 @@ test "several connections prune each execution once" {
             total += n
         }
         assert total == CROWD
-        provide { durable_sqlite.File(path, .{}), Clock.System, Stored, durable_db.Over } {
+        provide { durable.sqlite.File(path, .{}), Clock.System, Stored, durable.db.Over } {
             assert Executions.list_pruned(.{ limit: 1_000 })?.executions.len() == CROWD
             assert sql"SELECT count(*) FROM step_responses".scalar<i64>()? == 0
         }
@@ -266,13 +266,13 @@ priv fn work_on_packs(path: str, options: DispatcherOptions) -> bool needs { std
 }
 
 priv fn serve_packs(worker: Dispatcher, path: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log, Shutdown } fails { Infrastructure } {
-    provide { durable_sqlite.File(path, .{}), Worker, packs.Route } { worker.run()? }
+    provide { durable.sqlite.File(path, .{}), Worker, packs.Route } { worker.run()? }
 }
 
 /// Whether the execution is pruned within a minute.
 priv fn see_it_pruned(path: str, id: str) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     try {
-        provide { durable_sqlite.File(path, .{}), Clock.System, Stored } {
+        provide { durable.sqlite.File(path, .{}), Clock.System, Stored } {
             trigger_as(id, "packs", packs.params())?
             for _ in 0..6_000 {
                 if result_of(id)?.starts_with("pruned") {
@@ -296,7 +296,7 @@ test "a dispatcher prunes in the background, also what its filter leaves out" {
         fill(path)?
         let options = DispatcherOptions { concurrency: 1, filter: .{ execution_ids: .Some(["late"]) }, retain: .Some(keep_none()), prune_ms: 20 }
         assert race { see_it_pruned(path, "late"), work_on_packs(path, options) }
-        provide { durable_sqlite.File(path, .{}), Clock.System, Stored } {
+        provide { durable.sqlite.File(path, .{}), Clock.System, Stored } {
             assert Executions.list(.{})?.executions.is_empty()
         }
     }

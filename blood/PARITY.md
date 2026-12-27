@@ -37,7 +37,7 @@ Start with [Moving from TypeScript](docs/core/moving-from-typescript.md). A runn
 | Step keys | The same keys | Works. An empty or repeated key fails the execution |
 | `requireStepKeys`, `STEP_KEY_REQUIRED` | Every step has a key | Not needed. An execution with steps without a key can't go on in Blood |
 | The workflow function runs once in each delivery | With branches it runs several times, also on threads | Different. A line that it logs outside a step can appear more often |
-| An error that is not caught fails the execution | A typed failure ends the execution | Different. A native trap ends the process. `durable_host.Processes` isolates the delivery and leaves its lease to expire. Set a delivery limit to bound repeated crashes |
+| An error that is not caught fails the execution | A typed failure ends the execution | Different. A native trap ends the process. `durable.host.Processes` isolates the delivery and leaves its lease to expire. Set a delivery limit to bound repeated crashes |
 | Times with a fraction of a millisecond | Whole milliseconds | Different. A stored timestamp is rounded up. A wait or retry may finish less than a millisecond later |
 | The SQLite file | The same tables and records | Works in both directions for these steps, and for stores, effects and children, also in branches. See `probes/interop` |
 | `handOverAfter` of the Cloudflare runtime | The same option of `WorkflowService` and `workflowQueueConsumer` | Works on Cloudflare. In a native program, a delivery runs until the workflow waits or ends |
@@ -119,21 +119,21 @@ The Blood version of `chargeOrder` is in `examples/charge`.
 
 | TypeScript | Blood | Status |
 |---|---|---|
-| `SqliteRuntime` | The layers `durable_sqlite.File(path, .{})` and `durable.Stored` | Works, also with several processes on the same file |
-| `createSqliteDb({ path, wal })` | `durable_sqlite.File(path, .{ busy_ms })` | Different. The path is required. The file uses WAL and is checked on open. Concurrent transactions on a connection can share one commit. [SQLite](docs/reference/sqlite.md) describes the guarantee |
-| `BunSqliteDriver`, `NodeSqliteDriver`, `SqliteDriver` | The service `durable_db.Connection` | Works |
+| `SqliteRuntime` | The layers `durable.sqlite.File(path, .{})` and `durable.Stored` | Works, also with several processes on the same file |
+| `createSqliteDb({ path, wal })` | `durable.sqlite.File(path, .{ busy_ms })` | Different. The path is required. The file uses WAL and is checked on open. Concurrent transactions on a connection can share one commit. [SQLite](docs/reference/sqlite.md) describes the guarantee |
+| `BunSqliteDriver`, `NodeSqliteDriver`, `SqliteDriver` | The service `durable.db.Connection` | Works |
 | `clock` | The service `durable.Clock` | Works |
 | `Runtime` and its clients, for a runtime of your own | The services `Executions`, `Leases`, `Heap`, `Pruning`, `Stores`, `StoreSteps`, `Effects`, `EffectSteps` and `Children` | Different. See `docs/authoring/runtimes.md`. The clients don't have the same functions |
 | `InfrastructureError`, `LeaseLostError` | `durable.Infrastructure`, `durable.LeaseLost` | Works. `Infrastructure` has only a message, and `LeaseLost` has no fields |
-| `MemoryRuntime` | The layers `durable_sqlite.Memory` and `durable.Stored` | Works. Threads can share it |
-| The runtime, `createLocalSdk`, the dispatcher and the worker file of a program | `durable.work`, with the bundles `durable.Worker`, `durable.Client` and `durable_host.Serving` | Works |
+| `MemoryRuntime` | The layers `durable.sqlite.Memory` and `durable.Stored` | Works. Threads can share it |
+| The runtime, `createLocalSdk`, the dispatcher and the worker file of a program | `durable.work`, with the bundles `durable.Worker`, `durable.Client` and `durable.host.Serving` | Works |
 | `createTestSdk` | The bundle `durable.TestWorker` | Different. No dispatcher starts, so the test calls `durable.dispatch_due`. The clock starts at 0 and moves only when the test moves it |
 | `ExecutionDispatcher` | `durable.work` or `Dispatcher.new(options)` and `serve` | Works. Polls for due work, renews held leases and responds to storage wakeups. `dispatch_due` runs due work serially and renews leases when at least two task carriers are available |
 | `concurrency`, `pollInterval`, `leaseDuration`, `renewInterval`, `maxExpiredDeliveries`, `filter` | The same options in `DispatcherOptions` | Works. A filter with an empty list of workflows is refused. In TypeScript it claims nothing |
-| `dispatcher.stop()` | `durable.Shutdown`, which `durable_host.with_signals` connects to SIGTERM and SIGINT through `durable_host.Signals` | Works. It ends a delivery before its next call, and TypeScript waits for the whole delivery |
-| `abortGracePeriod` | `durable_host.ProcessOptions.abort_grace_ms` | Works for isolated deliveries. After lease loss the parent sends SIGTERM and ends the child when its grace period runs out. A zero grace period ends it immediately. A thread cannot interrupt an arbitrary blocking call |
+| `dispatcher.stop()` | `durable.Shutdown`, which `durable.host.with_signals` connects to SIGTERM and SIGINT through `durable.host.Signals` | Works. It ends a delivery before its next call, and TypeScript waits for the whole delivery |
+| `abortGracePeriod` | `durable.host.ProcessOptions.abort_grace_ms` | Works for isolated deliveries. After lease loss the parent sends SIGTERM and ends the child when its grace period runs out. A zero grace period ends it immediately. A thread cannot interrupt an arbitrary blocking call |
 | `keepAlive`, `tick`, `drain`, `settled` | `Dispatcher.manual`, `serve`, `tick`, `drain`, `settled`, `active_deliveries` and `stop` | Works. The task scope controls the lifetime. See [Workers and dispatchers](docs/reference/worker.md) |
-| Worker processes, `createWorkflowInvoker`, `listen` | `durable_host.Processes` and `durable_host.listen` | Works. A new child runs each delivery. The parent claims, renews and acknowledges it. See [examples/isolated](examples/isolated) |
+| Worker processes, `createWorkflowInvoker`, `listen` | `durable.host.Processes` and `durable.host.listen` | Works. A new child runs each delivery. The parent claims, renews and acknowledges it. See [examples/isolated](examples/isolated) |
 | `trigger`, `idempotent` | `durable.Executions.trigger(..)` | Works, with the same error codes |
 | `poll`, `wait` | `durable.Executions.poll(id)`, `durable.wait(id, timeout_ms)` | Works |
 | `pollInterval` and `invoker` of `createLocalSdk` | `durable.wait(id, timeout_ms, poll_ms)` and `durable.Executions.Notified(dispatcher.notifications())` | Works. The default interval is 25 ms. A notification prompts an earlier read |

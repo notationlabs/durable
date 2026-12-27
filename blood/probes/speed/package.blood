@@ -3,9 +3,7 @@ Package {
     name: "speed"
     entry: "speed.main"
     deps: [
-        Dep { name: "durable", caps: [.Clock, .Random, .Scheduler] }
-        Dep { name: "durable_db", caps: [.Clock] }
-        Dep { name: "durable_sqlite", caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio] }
+        Dep { name: "durable", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
     ]

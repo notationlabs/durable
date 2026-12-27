@@ -28,7 +28,7 @@ Runs a delivery for the dispatcher. A Blood worker can run it in the same proces
 
 ## Runtime
 
-Durable's [storage layer](./authoring/runtimes.md) for executions, step results and stores. In Blood, it is a set of layers, such as `durable_sqlite.File` and `durable.Stored`.
+Durable's [storage layer](./authoring/runtimes.md) for executions, step results and stores. In Blood, it is a set of layers, such as `durable.sqlite.File` and `durable.Stored`.
 
 ## Terminal status
 

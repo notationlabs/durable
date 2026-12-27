@@ -47,7 +47,7 @@ pub fn main() fails {
     durable.TriggerError,
     durable_http.RequestError,
 } {
-    provide { std.sys.SystemEnv, durable_host.Live, http.DnsLookup, http.ClientFetch(.{}) } {
+    provide { std.sys.SystemEnv, durable.host.Live, http.DnsLookup, http.ClientFetch(.{}) } {
         let token = std.os.env("SESSION_TOKEN") ?? fail durable.Infrastructure { message: "set SESSION_TOKEN" }
         let client = client_for_user(URL, token)
         let args = std.os.args()
@@ -81,7 +81,7 @@ Creating a client performs no network requests. The functions that send requests
 
 | Layer | What it does |
 | :--- | :--- |
-| `durable_host.Live` | Provides the network, the clock and the certificates that the computer trusts |
+| `durable.host.Live` | Provides the network, the clock and the certificates that the computer trusts |
 | `http.DnsLookup` | Finds the address of a host name |
 | `http.ClientFetch(.{})` | Sends the requests |
 

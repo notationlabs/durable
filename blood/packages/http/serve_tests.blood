@@ -9,13 +9,13 @@ priv layer StopsSoon(polls: u64): durable.Shutdown {
 }
 
 test "the server stops with the program" {
-    provide { std.sys.Host, std.Log.Null, durable_sqlite.Memory, durable.Client, Trigger.Admit, Observation.Open, StopsSoon(3) } {
+    provide { std.sys.Host, std.Log.Null, durable.sqlite.Memory, durable.Client, Trigger.Admit, Observation.Open, StopsSoon(3) } {
         serve(.{}, http.ServerConfig { port: 0 })?
     }
 }
 
 test "the server says which option is wrong" {
-    provide { std.sys.Host, std.Log.Null, durable_sqlite.Memory, durable.Client, Trigger.Admit, Observation.Open, StopsSoon(3) } {
+    provide { std.sys.Host, std.Log.Null, durable.sqlite.Memory, durable.Client, Trigger.Admit, Observation.Open, StopsSoon(3) } {
         assert (try serve(.{ max_wait: 0 }, http.ServerConfig { port: 0 })) is .Err(e) && e.message.contains("max_wait")
         assert (try serve(.{ base_path: "/{" }, http.ServerConfig { port: 0 })) is .Err(e) && e.message.starts_with("base_path can't be used")
     }
@@ -61,7 +61,7 @@ test "a server that stops answers the waits that are open" {
 }
 
 test "an address that is in use is named, with the reason" {
-    provide { std.sys.Host, std.Log.Null, durable_sqlite.Memory, durable.Client, Trigger.Admit, Observation.Open, StopsSoon(3) } {
+    provide { std.sys.Host, std.Log.Null, durable.sqlite.Memory, durable.Client, Trigger.Admit, Observation.Open, StopsSoon(3) } {
         let message = ""
         serve_with_port(.{}, http.ServerConfig {}) { port =>
             if (try serve(.{}, http.ServerConfig { port })) is .Err(e) {

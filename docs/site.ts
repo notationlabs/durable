@@ -148,8 +148,8 @@ export default {
           icon: "cpu",
           links: [
             { label: "@notation/durable/http", labelByLanguage: { blood: "durable_http" }, slug: "reference/http" },
-            { label: "@notation/durable/worker", labelByLanguage: { blood: "durable_host" }, slug: "reference/worker" },
-            { label: "@notation/durable/sqlite", labelByLanguage: { blood: "durable_sqlite" }, slug: "reference/sqlite" },
+            { label: "@notation/durable/worker", labelByLanguage: { blood: "durable.host" }, slug: "reference/worker" },
+            { label: "@notation/durable/sqlite", labelByLanguage: { blood: "durable.sqlite" }, slug: "reference/sqlite" },
             { label: "@notation/durable/cloudflare", labelByLanguage: { blood: "durable_cloudflare" }, slug: "reference/cloudflare" },
             { label: "@notation/durable/remote", labelByLanguage: { blood: "durable_remote" }, slug: "reference/remote" },
             { label: "@notation/durable/runtime", labelByLanguage: { blood: "Runtime Services" }, slug: "reference/runtime" },

@@ -65,7 +65,7 @@ async function interrupt(job) {
         const fields = stat.slice(stat.lastIndexOf(")") + 2).trim().split(" ");
         if (fields[0] === "Z") {
           // Field 3 is the state and field 52 is the wait status.
-          assert.equal(Number(fields[52 - 3]), 75 << 8, "expected durable_host.ORPHANED");
+          assert.equal(Number(fields[52 - 3]), 75 << 8, "expected durable.host.ORPHANED");
           return;
         }
       } catch (err) {

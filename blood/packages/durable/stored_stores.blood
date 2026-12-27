@@ -4,38 +4,38 @@ namespace durable
 // packages/sqlite-runtime/src/sqlite-store.ts.
 
 /// Keeps stores next to the executions of `Stored`, for the code around the workflows.
-pub layer Stores.Stored: Stores needs { durable_db.Connection, Clock, std.sys.Random } fails { Infrastructure } {
+pub layer Stores.Stored: Stores needs { durable.db.Connection, Clock, std.sys.Random } fails { Infrastructure } {
     // A change of a store wakes executions, so it needs their tables too.
     let _ready: bool = prepare_tables()?
 
     fn read(key: StoreKey) -> Option<StoredState> fails { Infrastructure } {
-        provide { durable_db.Over } { read_store(key)? }
+        provide { durable.db.Over } { read_store(key)? }
     }
     fn new_instance() -> str fails { Infrastructure } { random_id()? }
     fn create(key: StoreKey, first: StoredState) -> StoredState fails { Infrastructure } {
-        provide { durable_db.Over } { create_store(key, first)? }
+        provide { durable.db.Over } { create_store(key, first)? }
     }
     fn write(key: StoreKey, seen: StoredState, change: StoreChange) -> bool fails { Infrastructure } {
-        provide { durable_db.Over } { write_store(key, seen, change)? }
+        provide { durable.db.Over } { write_store(key, seen, change)? }
     }
     fn ids(name: str) -> Vec<str> fails { Infrastructure } {
-        provide { durable_db.Over } { store_ids(name)? }
+        provide { durable.db.Over } { store_ids(name)? }
     }
     fn remove(key: StoreKey) fails { Infrastructure } {
-        provide { durable_db.Over } { remove_store(key)? }
+        provide { durable.db.Over } { remove_store(key)? }
     }
 }
 
 /// The same stores, for the steps of a workflow.
-pub layer StoreSteps.Stored: StoreSteps needs { durable_db.Connection, Clock, std.sys.Random } fails { Infrastructure } {
+pub layer StoreSteps.Stored: StoreSteps needs { durable.db.Connection, Clock, std.sys.Random } fails { Infrastructure } {
     let _ready: bool = prepare_tables()?
 
     fn read(key: StoreKey) -> Option<StoredState> fails { Infrastructure } {
-        provide { durable_db.Over } { read_store(key)? }
+        provide { durable.db.Over } { read_store(key)? }
     }
     fn new_instance() -> str fails { Infrastructure } { random_id()? }
     fn create(lease: Lease, key: StoreKey, first: StoredState) -> StoredState fails { LeaseLost, Infrastructure } {
-        provide { durable_db.Over } {
+        provide { durable.db.Over } {
             try {
                 sql.tx_write { tx =>
                     let _ = load_lease_step(tx, lease)?
@@ -48,15 +48,15 @@ pub layer StoreSteps.Stored: StoreSteps needs { durable_db.Connection, Clock, st
         }
     }
     fn receipt(key: StoreKey, execution_id: str, step_key: str) -> Option<str> fails { Infrastructure } {
-        provide { durable_db.Over } {
+        provide { durable.db.Over } {
             try { receipt_query(key, execution_id, step_key).query_opt<ReceiptRow>()? } catch { e => fail storage_failed(e) }
         }.map { move row => row.result.clone() }
     }
     fn read_with_receipt(key: StoreKey, execution_id: str, step_key: str) -> (Option<str>, Option<StoredState>) fails { Infrastructure } {
-        provide { durable_db.Over } { read_store_with_receipt(key, execution_id, step_key)? }
+        provide { durable.db.Over } { read_store_with_receipt(key, execution_id, step_key)? }
     }
     fn write(step: StepWrite, workflow_id: str, key: StoreKey, seen: StoredState, change: StoreChange, receipt: Option<str>) -> bool fails { LeaseLost, Infrastructure } {
-        provide { durable_db.Over } { write_store_step(step, workflow_id, key, seen, change, receipt)? }
+        provide { durable.db.Over } { write_store_step(step, workflow_id, key, seen, change, receipt)? }
     }
 }
 

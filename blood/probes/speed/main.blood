@@ -159,7 +159,7 @@ priv layer CountCommits(tally: std.sync.Mutex<Tally>): durable.Leases needs { du
 priv fn serve(
     dispatcher: durable.Dispatcher,
     tally: std.sync.Mutex<Tally>,
-) needs { durable_db.Connection, std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.Log } fails { durable.Infrastructure } {
+) needs { durable.db.Connection, std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.Log } fails { durable.Infrastructure } {
     provide {
         durable.Shutdown.Never,
         durable.Clock.System,
@@ -183,7 +183,7 @@ priv fn serve_alone(
     dispatcher: durable.Dispatcher,
     tally: std.sync.Mutex<Tally>,
 ) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { durable.Infrastructure } {
-    provide { durable_sqlite.File(file, .{}) } { serve(dispatcher, tally)? }
+    provide { durable.sqlite.File(file, .{}) } { serve(dispatcher, tally)? }
 }
 
 priv fn serve_all(
@@ -194,7 +194,7 @@ priv fn serve_all(
 ) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
     try {
         if shares {
-            provide { durable_sqlite.File(file, .{}) } {
+            provide { durable.sqlite.File(file, .{}) } {
                 let _ = std.tasks.all_n(dispatcher.tasks(), dispatcher.tasks()) { _ => try serve(dispatcher, tally) }?
             }
         } else {
@@ -226,7 +226,7 @@ priv fn trigger_all(
     count: u64,
     writers: u64,
 ) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { durable.Infrastructure, durable.TriggerError } {
-    provide { durable_sqlite.File(file, .{}), durable.Clock.System, durable.Stored } {
+    provide { durable.sqlite.File(file, .{}), durable.Clock.System, durable.Stored } {
         let began = std.sys.Clock.now()
         if writers == 1 {
             for _ in 0..count {
@@ -297,7 +297,7 @@ priv fn fill(file: str, count: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.R
     let rows: Vec<u64> = [i for i in 0..count]
     let steps: Vec<u64> = [i for i in 0..count * 3]
     let waiting: Vec<u64> = [i for i in 0..((count + 9) / 10)]
-    provide { durable_sqlite.File(file, .{}), durable.Clock.System, durable.Stored, durable_db.Over } {
+    provide { durable.sqlite.File(file, .{}), durable.Clock.System, durable.Stored, durable.db.Over } {
         let _ = sql.insert_many("executions", ["execution_id", "workflow_id", "params", "context", "status", "outcome", "admitted_at", "updated_at"], rows.view_of()) { i, mut v =>
             for x in [sql.Val.Text("old-$i"), .Text("chain"), .Text("{\"steps\":3}"), .Text("[]"), .Text("completed"), .Text("3"), .Int(1), .Int(2)] {
                 v.push(x.clone())
@@ -329,7 +329,7 @@ priv fn fill(file: str, count: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.R
 /// Writes one row in each transaction. This is as fast as the storage lets anything be
 /// that commits each step.
 priv fn commit_ms(file: str, count: u64) -> f64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, durable.Infrastructure } {
-    provide { durable_sqlite.File(file, .{}), durable_db.Over } {
+    provide { durable.sqlite.File(file, .{}), durable.db.Over } {
         sql.exec_script("CREATE TABLE commits (n INTEGER PRIMARY KEY, text TEXT)")?
         let began = std.sys.Clock.now()
         for i in 0..count {
@@ -343,7 +343,7 @@ priv fn commit_ms(file: str, count: u64) -> f64 needs { std.sys.Fs, std.sys.Cloc
 
 priv fn open_ms(file: str) -> f64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, durable.Infrastructure } {
     let began = std.sys.Clock.now()
-    provide { durable_sqlite.File(file, .{}), durable_db.Over } {
+    provide { durable.sqlite.File(file, .{}), durable.db.Over } {
         let _ = sql"SELECT 1".scalar<i64>()?
         ms_of(std.sys.Clock.now() - began)
     }

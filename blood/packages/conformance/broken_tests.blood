@@ -53,7 +53,7 @@ priv fn titles(suite: Suite) -> Vec<str> {
 priv fn found_in_forgiving(part: u64) -> Vec<str> needs { std.sys.Host } fails { durable.Infrastructure } {
     let suite = executions(.{ restarts: false, part, parts: 2 })
     while suite.next() is .Some(_) {
-        provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything, Forgiving, Echoing } {
+        provide { durable.sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything, Forgiving, Echoing } {
             provide { Peer.Outer } { suite.run_executions() }
         }
     }
@@ -86,7 +86,7 @@ test "the suite finds a storage that loses what it stored" {
     provide { std.sys.Host } {
         let suite = replay(.{})
         while suite.next() is .Some(_) {
-            provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything } {
+            provide { durable.sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything } {
                 provide { Peer.Outer } { suite.run_replay() }
             }
         }
@@ -95,9 +95,9 @@ test "the suite finds a storage that loses what it stored" {
 }
 
 /// Forgets who still needs an execution, because it clears the waits before it prunes.
-priv layer Hasty: durable.Pruning needs { durable.Pruning, durable_db.Connection } {
+priv layer Hasty: durable.Pruning needs { durable.Pruning, durable.db.Connection } {
     fn prune(retain: durable.Retention, limit: u64) -> durable.PruneResult fails { durable.Infrastructure } {
-        durable_db.Connection.exec_script("DELETE FROM join_waiters; DELETE FROM store_waiters; DELETE FROM effect_waiters;") catch { e => fail durable.storage_failed(e) }
+        durable.db.Connection.exec_script("DELETE FROM join_waiters; DELETE FROM store_waiters; DELETE FROM effect_waiters;") catch { e => fail durable.storage_failed(e) }
         durable.Pruning.prune(retain, limit)?
     }
 }
@@ -115,7 +115,7 @@ test "the suite finds a storage that prunes what is still needed" {
         let suite = retention(.{ restarts: false })
         while suite.next() is .Some(_) {
             provide {
-                durable_sqlite.Memory,
+                durable.sqlite.Memory,
                 durable.Clock.Manual,
                 std.Log.Null,
                 Everything,
@@ -143,7 +143,7 @@ test "a case that didn't run is broken" {
 
 test "a contest finds a storage that leases an execution twice" {
     provide { std.sys.Host } {
-        provide { durable_sqlite.Memory, durable.Clock.System, durable.Stored, durable.Children.Stored, Doubling } {
+        provide { durable.sqlite.Memory, durable.Clock.System, durable.Stored, durable.Children.Stored, Doubling } {
             let contest = Contest.new(1)
             contest.enter()
             assert !Contest.broken(move contest).is_empty()
@@ -220,7 +220,7 @@ test "the suite finds a storage that changes a store that the caller hasn't seen
     provide { std.sys.Host } {
         let suite = stores(.{ restarts: false })
         while suite.next() is .Some(_) {
-            provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything, Careless } {
+            provide { durable.sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything, Careless } {
                 provide { Peer.Outer } { suite.run_stores() }
             }
         }
@@ -236,7 +236,7 @@ test "the suite finds a storage without receipts, and one that keeps the waits o
     provide { std.sys.Host } {
         let suite = stores(.{ restarts: false })
         while suite.next() is .Some(_) {
-            provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything, Untidy, Piecemeal } {
+            provide { durable.sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything, Untidy, Piecemeal } {
                 provide { Peer.Outer } { suite.run_stores() }
             }
         }
@@ -251,7 +251,7 @@ test "the suite finds a storage that stores cancelled steps one after the other"
     provide { std.sys.Host } {
         let suite = cancellation(.{ restarts: false })
         while suite.next() is .Some(_) {
-            provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything, Piecemeal } {
+            provide { durable.sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything, Piecemeal } {
                 provide { Peer.Outer } { suite.run_cancellation() }
             }
         }
@@ -263,7 +263,7 @@ test "the suite finds a storage that forgets who watches an effect" {
     provide { std.sys.Host } {
         let suite = effects(.{ restarts: false })
         while suite.next() is .Some(_) {
-            provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything, Forgetful } {
+            provide { durable.sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything, Forgetful } {
                 provide { Peer.Outer } { suite.run_effects() }
             }
         }
@@ -293,7 +293,7 @@ test "the suite finds a storage that keeps a join after its step" {
     provide { std.sys.Host } {
         let suite = children(.{ restarts: false })
         while suite.next() is .Some(_) {
-            provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything, Muddled } {
+            provide { durable.sqlite.Memory, durable.Clock.Manual, std.Log.Null, Everything, Muddled } {
                 provide { Peer.Outer } { suite.run_children() }
             }
         }
@@ -308,7 +308,7 @@ test "the suite finds a storage that doesn't force a cancellation, and one that 
     provide { std.sys.Host } {
         let suite = cancellation(.{ restarts: false })
         while suite.next() is .Some(_) {
-            provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, durable.Stored, durable.Stores.Stored, durable.StoreSteps.Stored, durable.Effects.Stored, durable.EffectSteps.Stored, durable.Children.Stored, SqlWakes, Faultless, Gentle } {
+            provide { durable.sqlite.Memory, durable.Clock.Manual, std.Log.Null, durable.Stored, durable.Stores.Stored, durable.StoreSteps.Stored, durable.Effects.Stored, durable.EffectSteps.Stored, durable.Children.Stored, SqlWakes, Faultless, Gentle } {
                 provide { Peer.Outer } { suite.run_cancellation() }
             }
         }
@@ -338,7 +338,7 @@ test "the suite finds a storage that doesn't force a cancellation, and one that 
 
 test "a contest finds a storage that forgets who watches an effect" {
     provide { std.sys.Host } {
-        provide { durable_sqlite.Memory, durable.Clock.System, std.Log.Null, Everything, Forgetful } {
+        provide { durable.sqlite.Memory, durable.Clock.System, std.Log.Null, Everything, Forgetful } {
             let contest = StateContest.new(1)
             contest.enter()
             assert !StateContest.broken(move contest).is_empty()

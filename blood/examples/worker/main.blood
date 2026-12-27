@@ -19,21 +19,21 @@ priv layer Warehouse.Slow: Warehouse needs { std.sys.Clock, std.sys.Stdio } {
 }
 
 /// Runs the workflow on one thread.
-priv fn serve(worker: durable.Dispatcher) needs { durable_db.Connection, durable_host.Live, durable.Shutdown } fails { durable.Infrastructure } {
+priv fn serve(worker: durable.Dispatcher) needs { durable.db.Connection, durable.host.Live, durable.Shutdown } fails { durable.Infrastructure } {
     provide { durable.Worker, Warehouse.Slow, ship.Route } {
         worker.run()?
     }
 }
 
 /// Triggers the order, unless an earlier process did, and waits for its end.
-priv fn follow(order: str) needs { durable_db.Connection, durable_host.Live } fails { durable.NotCompleted, durable.Infrastructure } {
+priv fn follow(order: str) needs { durable.db.Connection, durable.host.Live } fails { durable.NotCompleted, durable.Infrastructure } {
     let outcome = provide { durable.Client } {
         durable.completed_outcome(ship.trigger(order, 5).once(order))?
     }
     std.sys.Stdio.eprintln("shipped ${durable.completed_value<str>(outcome)?}")
 }
 
-priv fn run(order: str) needs { durable_db.Connection, durable_host.Live, durable.Shutdown } fails { durable.Infrastructure } {
+priv fn run(order: str) needs { durable.db.Connection, durable.host.Live, durable.Shutdown } fails { durable.Infrastructure } {
     // The lease is short so a restart can pick up a crashed worker's orders quickly.
     race {
         follow(order) catch {
@@ -45,14 +45,14 @@ priv fn run(order: str) needs { durable_db.Connection, durable_host.Live, durabl
 }
 
 pub fn main() fails { durable.Infrastructure } {
-    provide { std.sys.SystemEnv, durable_host.Serving } {
+    provide { std.sys.SystemEnv, durable.host.Serving } {
         let args = std.os.args()
         if args.len() != 2 {
             fail durable.Infrastructure { message: "usage: ship FILE ORDER" }
         }
-        provide { durable_sqlite.File(args[0], .{}) } {
-            let result = durable_host.with_signals() { move stop =>
-                provide { durable_host.Signals(move stop) } { try run(args[1]) }
+        provide { durable.sqlite.File(args[0], .{}) } {
+            let result = durable.host.with_signals() { move stop =>
+                provide { durable.host.Signals(move stop) } { try run(args[1]) }
             }?
             result?
         }

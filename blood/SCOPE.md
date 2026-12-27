@@ -9,8 +9,8 @@ A workflow is a function whose activities run inside keyed steps. A checker expl
 | Folder | Contents |
 |---|---|
 | `packages/durable` | The derives, the steps, the runtime and the checker |
-| `packages/db`, `packages/sqlite` | The connection that threads share, and SQLite behind it |
-| `packages/host` | Threads, worker processes, signals and logging to stderr |
+| `packages/durable/db`, `packages/durable/sqlite` | The connection that threads share, and SQLite behind it |
+| `packages/durable/host` | Threads, worker processes, signals and logging to stderr |
 | `packages/http` | The HTTP routes and client |
 | `packages/remote` | A native client for a Cloudflare runtime object |
 | `packages/cloudflare` | The WebAssembly runner and TypeScript bridge |
@@ -244,7 +244,7 @@ The following components implement that model.
 |---|---|
 | Heap | `Heap`, a service over SQLite in a file or in memory, with the tables and records of TypeScript |
 | Leases and fencing tokens | with the same protocol |
-| Dispatcher | `durable.work` runs it on several threads. With `durable_host.with_signals`, it hands executions over after `SIGTERM` |
+| Dispatcher | `durable.work` runs it on several threads. With `durable.host.with_signals`, it hands executions over after `SIGTERM` |
 | `step.delay`, `when`, `take` | `Step.delay`, and the operations of a store |
 | `step.all`, `step.race`, `step.dag` | in `branches.blood` |
 | `step.effect` | `Step.effect`, in `effect.blood` |

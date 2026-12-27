@@ -10,7 +10,7 @@ priv layer Reports.Fake: Reports {
 }
 
 priv bundle Runtime = {
-    durable_sqlite.Memory,
+    durable.sqlite.Memory,
     durable.TestWorker,
     Reports.Fake,
     export_report.Route,
@@ -68,7 +68,7 @@ test "a wait ends when the export has" {
         std.tasks.PoolTasks,
         std.Log.Null,
         durable.Random.Sequence,
-        durable_sqlite.Memory,
+        durable.sqlite.Memory,
         durable.Clock.Manual,
         durable.Stored,
         durable.Step.Live,
@@ -97,7 +97,7 @@ test "one call starts an export, waits for it, and returns its URL or its failur
 
 priv fn follow(file: str, account_id: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     try {
-        provide { durable_sqlite.File(file, .{}), durable.Client } { run_export(account_id, "2026-11")? }
+        provide { durable.sqlite.File(file, .{}), durable.Client } { run_export(account_id, "2026-11")? }
     } catch {
         QuotaExceeded { limit } => "more than $limit",
         durable.NotCompleted { message } | durable.Infrastructure { message } => message.clone(),
@@ -112,5 +112,5 @@ priv fn work_until_cancelled(file: str) -> str needs { Machine } {
 priv bundle Machine = { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, durable.Shutdown.Never }
 
 priv fn serve(worker: durable.Dispatcher, file: str) needs { Machine } fails { durable.Infrastructure } {
-    provide { durable_sqlite.File(file, .{}), durable.Worker, Reports.Fake, export_report.Route } { worker.run()? }
+    provide { durable.sqlite.File(file, .{}), durable.Worker, Reports.Fake, export_report.Route } { worker.run()? }
 }

@@ -26,7 +26,7 @@ pub fn post_message(
 `durable.Stores.store<T>(id)` returns a handle bound to a store type and ID. The bundle `durable.Client` implements `durable.Stores` over the database of your worker, so store commits and execution wakes share the same atomic write:
 
 ```blood [server/main.blood]
-provide { durable_sqlite.File(file, .{}), durable.Client } { approval.approve(id)? }
+provide { durable.sqlite.File(file, .{}), durable.Client } { approval.approve(id)? }
 ```
 
 Unlike the handles in a workflow, these handles take no step keys and record no steps:

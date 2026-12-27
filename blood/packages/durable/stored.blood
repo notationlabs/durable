@@ -4,64 +4,64 @@ namespace durable
 /// database can be a file that several processes share.
 ///
 /// Another part of Durable that has tables of its own is another layer over the
-/// same `durable_db.Connection`. `sql.Db` isn't shareable, and a workflow with
+/// same `durable.db.Connection`. `sql.Db` isn't shareable, and a workflow with
 /// branches uses the layer from several threads, so each operation provides `Over`.
 /// The other layer uses the functions in schema.blood to change an execution in
 /// the same transaction as its own tables.
-pub layer Stored: Executions, Leases, Heap, Pruning needs { durable_db.Connection, Clock, std.sys.Random } fails { Infrastructure } {
+pub layer Stored: Executions, Leases, Heap, Pruning needs { durable.db.Connection, Clock, std.sys.Random } fails { Infrastructure } {
     let _ready: bool = prepare_tables()?
     let saw_unreadable: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
 
     fn trigger(trigger: Trigger) -> TriggerAck fails { TriggerError, Infrastructure } {
-        provide { durable_db.Over } { store_trigger(trigger)? }
+        provide { durable.db.Over } { store_trigger(trigger)? }
     }
     fn poll(execution_id: str) -> Option<Execution> fails { ExecutionPruned, Infrastructure } {
-        provide { durable_db.Over } { read_execution(execution_id)? }
+        provide { durable.db.Over } { read_execution(execution_id)? }
     }
     fn poll_ended(execution_id: str, _timeout_ms: Option<u64>) -> Option<Execution> fails { ExecutionPruned, Infrastructure } {
-        provide { durable_db.Over } { read_execution(execution_id)? }
+        provide { durable.db.Over } { read_execution(execution_id)? }
     }
     fn list(request: ListRequest) -> ExecutionPage fails { ListRequestError, Infrastructure } {
-        provide { durable_db.Over } { read_page(request)? }
+        provide { durable.db.Over } { read_page(request)? }
     }
     fn list_pruned(request: PrunedRequest) -> PrunedPage fails { ListRequestError, Infrastructure } {
-        provide { durable_db.Over } { read_pruned_page(request)? }
+        provide { durable.db.Over } { read_pruned_page(request)? }
     }
     fn clear_divergence(execution_id: str) -> Option<bool> fails { Infrastructure } {
-        provide { durable_db.Over } { store_cleared(execution_id)? }
+        provide { durable.db.Over } { store_cleared(execution_id)? }
     }
     fn cancel(execution_id: str, options: CancelOptions) -> Option<Execution> fails { ExecutionPruned, Infrastructure } {
-        provide { durable_db.Over } { store_cancellation(execution_id, options)? }
+        provide { durable.db.Over } { store_cancellation(execution_id, options)? }
     }
 
     fn claim_due(request: ClaimRequest) -> Claimed fails { Infrastructure } {
-        provide { durable_db.Over } { store_claims(request, saw_unreadable)? }
+        provide { durable.db.Over } { store_claims(request, saw_unreadable)? }
     }
     fn renew(lease: Lease, lease_ms: u64) -> Lease fails { LeaseLost, Infrastructure } {
-        provide { durable_db.Over } { store_renewal(lease, lease_ms)? }
+        provide { durable.db.Over } { store_renewal(lease, lease_ms)? }
     }
     fn release(lease: Lease) fails { LeaseLost, Infrastructure } {
-        provide { durable_db.Over } { store_release(lease)? }
+        provide { durable.db.Over } { store_release(lease)? }
     }
     fn acknowledge(lease: Lease, outcome: RunOutcome) fails { LeaseLost, Infrastructure } {
-        provide { durable_db.Over } { store_outcome(lease, outcome)? }
+        provide { durable.db.Over } { store_outcome(lease, outcome)? }
     }
 
     fn read_steps(execution_id: str, lease: Option<Lease>) -> Recorded fails { LeaseLost, Infrastructure } {
-        provide { durable_db.Over } { read_latest_steps(execution_id, lease)? }
+        provide { durable.db.Over } { read_latest_steps(execution_id, lease)? }
     }
     fn write_step(lease: Lease, record: StepRecord, workflow_version: u64) -> StepRecord fails { LeaseLost, Infrastructure } {
-        provide { durable_db.Over } { store_step(lease, record, workflow_version)? }
+        provide { durable.db.Over } { store_step(lease, record, workflow_version)? }
     }
     fn write_decision(lease: Lease, record: StepRecord, workflow_version: u64, held: Vec<str>) -> StepRecord fails { LeaseLost, Infrastructure } {
-        provide { durable_db.Over } { store_decision(lease, record, workflow_version, held)? }
+        provide { durable.db.Over } { store_decision(lease, record, workflow_version, held)? }
     }
     fn write_cancellation(lease: Lease, records: Vec<StepRecord>, workflow_version: u64) -> Vec<StepRecord> fails { LeaseLost, Infrastructure } {
-        provide { durable_db.Over } { store_received(lease, records, workflow_version)? }
+        provide { durable.db.Over } { store_received(lease, records, workflow_version)? }
     }
 
     fn prune(retain: Retention, limit: u64) -> PruneResult fails { Infrastructure } {
-        provide { durable_db.Over } { prune_stored(retain, limit)? }
+        provide { durable.db.Over } { prune_stored(retain, limit)? }
     }
 }
 

@@ -11,7 +11,7 @@ The runtime is the set of services a client, dispatcher and workflow share. Prov
 | `Client` | `Clock.System`, `Stored`, `Stores.Stored` and `Effects.Stored` |
 | `Worker` | Clock and storage, step execution, handover, logging and an empty router |
 | `TestWorker` | In-memory test services with a manual clock, deterministic random source and local storage layers |
-| `Stored` | `Executions`, `Leases`, `Heap` and `Pruning` over a `durable_db.Connection` |
+| `Stored` | `Executions`, `Leases`, `Heap` and `Pruning` over a `durable.db.Connection` |
 
 Provide [a SQLite connection](./sqlite.md) outside these bundles. Add the activity layers and routes used by the workflow. Provide `Branches.Live` or `Branches.Limited` for parallel branches. For a [remote runtime](./remote.md), use `durable_remote.Client` and `durable_remote.Steps`.
 

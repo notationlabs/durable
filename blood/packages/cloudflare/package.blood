@@ -3,7 +3,7 @@
 Package {
     name: "durable_cloudflare"
     version: "0.1.0"
-    deps: [Dep { name: "durable", caps: [.Clock, .Random, .Scheduler] }]
+    deps: [Dep { name: "durable", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }]
     ffi: Ffi {
         symbols: [
             "durable_answer"

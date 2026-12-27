@@ -12,16 +12,16 @@ bundle MyRuntime = {
     MyFaults,
 }
 
-layer MyWakes: durable_conformance.Wakes needs { durable_db.Connection, durable.Clock } {
+layer MyWakes: durable_conformance.Wakes needs { durable.db.Connection, durable.Clock } {
     fn request_wake(execution_id: str, at: u64) -> bool fails { durable.Infrastructure } {
         let now = durable.Clock.now()
-        provide { durable_db.Over } {
+        provide { durable.db.Over } {
             try { sql.tx_write { tx => durable.wake_execution(tx, execution_id, at, now)? }? } catch { e => fail durable.storage_failed(e) }
         }
     }
 }
 
-layer MyFaults: durable_conformance.Faults needs { durable_db.Connection } {
+layer MyFaults: durable_conformance.Faults needs { durable.db.Connection } {
     fn inject(fault: durable_conformance.Fault) fails { durable.Infrastructure } {
         let places: Vec<str> = match fault {
             .Execution(id) => ["UPDATE ON executions WHEN NEW.execution_id = '$id'"],
@@ -37,8 +37,8 @@ layer MyFaults: durable_conformance.Faults needs { durable_db.Connection } {
     }
 }
 
-fn run_script(script: str) needs { durable_db.Connection } fails { durable.Infrastructure } {
-    durable_db.Connection.exec_script(script) catch { e => fail durable.storage_failed(e) }
+fn run_script(script: str) needs { durable.db.Connection } fails { durable.Infrastructure } {
+    durable.db.Connection.exec_script(script) catch { e => fail durable.storage_failed(e) }
 }
 
 test "my runtime keeps the guarantees for stores" {
@@ -49,8 +49,8 @@ test "my runtime keeps the guarantees for stores" {
         let suite = durable_conformance.stores(.{})
         while suite.next() is .Some(n) {
             let file = std.path.join(dir.path(), "$n.db")
-            provide { durable_sqlite.File(file, .{}), durable.Clock.Manual, std.Log.Null, MyRuntime, durable_conformance.Peer.Outer } {
-                provide { durable_sqlite.File(file, .{}), MyRuntime } { suite.run_stores() }
+            provide { durable.sqlite.File(file, .{}), durable.Clock.Manual, std.Log.Null, MyRuntime, durable_conformance.Peer.Outer } {
+                provide { durable.sqlite.File(file, .{}), MyRuntime } { suite.run_stores() }
             }
         }
         suite.check()
@@ -61,7 +61,7 @@ test "my runtime in memory keeps the guarantees for effects" {
     provide { std.sys.Host } {
         let suite = durable_conformance.effects(.{ restarts: false })
         while suite.next() is .Some(_) {
-            provide { durable_sqlite.Memory, durable.Clock.Manual, std.Log.Null, MyRuntime } {
+            provide { durable.sqlite.Memory, durable.Clock.Manual, std.Log.Null, MyRuntime } {
                 provide { durable_conformance.Peer.Outer } { suite.run_effects() }
             }
         }
@@ -70,7 +70,7 @@ test "my runtime in memory keeps the guarantees for effects" {
 }
 
 fn enter(file: str, contest: durable_conformance.Contest) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { durable.Infrastructure } {
-    provide { durable_sqlite.File(file, .{}), durable.Clock.System, durable.Stored, durable.Children.Stored } { contest.enter() }
+    provide { durable.sqlite.File(file, .{}), durable.Clock.System, durable.Stored, durable.Children.Stored } { contest.enter() }
 }
 
 test "my runtime shares out the work between connections" {

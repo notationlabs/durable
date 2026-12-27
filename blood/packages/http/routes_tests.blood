@@ -125,7 +125,7 @@ priv fn enter(mut s: WatchState, call: str) fails { durable.Infrastructure } {
 }
 
 /// The storage that programs use, in memory.
-pub bundle Storage = { durable_sqlite.Memory, durable.Clock.Manual, durable.Stored, durable.Children.Stored, Watched }
+pub bundle Storage = { durable.sqlite.Memory, durable.Clock.Manual, durable.Stored, durable.Children.Stored, Watched }
 
 priv const EXECUTION_ROUTES: [str; 3] = ["poll", "wait", "events"]
 
@@ -458,8 +458,8 @@ test "the options are checked, and base_path comes before every route" {
     }
 }
 
-priv fn break_row(id: str) needs { durable_db.Connection } fails { sql.Error } {
-    provide { durable_db.Over } { let _ = sql"UPDATE executions SET due_at = 'soon' WHERE execution_id = $id".exec()? }
+priv fn break_row(id: str) needs { durable.db.Connection } fails { sql.Error } {
+    provide { durable.db.Over } { let _ = sql"UPDATE executions SET due_at = 'soon' WHERE execution_id = $id".exec()? }
 }
 
 test "/list names the executions that can't be read" {

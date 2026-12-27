@@ -16,13 +16,13 @@ const rev = git("rev-parse", "HEAD");
 const source = (file) => git("show", rev + ":blood/" + file);
 const local = 'url: ' + JSON.stringify(pathToFileURL(root).href) + ', rev: "' + rev + '"';
 const published = 'url: "https://github.com/notationlabs/durable.git", branch: "main"';
-function localManifest(path) {
+function localManifest(path, packages) {
   const manifest = source(path).replaceAll(published, local);
-  assert.equal(manifest.split(local).length - 1, 3);
+  assert.equal(manifest.split(local).length - 1, packages);
   return manifest;
 }
 
-const manifest = localManifest("docs/standalone/package.blood");
+const manifest = localManifest("docs/standalone/package.blood", 1);
 const temp = mkdtempSync(join(tmpdir(), "durable-git-"));
 const dir = join(temp, "local");
 const options = {
@@ -41,14 +41,13 @@ function install(contents, names, cwd = dir) {
   }
 }
 
-const native = ["durable", "durable_db", "durable_host", "durable_sqlite"];
 try {
   mkdirSync(dir);
   console.log("Installing Durable from local Git revision", rev);
   for (const file of ["email.blood", "main.blood", "onboarding.blood"]) {
     writeFileSync(join(dir, file), source("docs/code/quickstart/" + file) + "\n");
   }
-  install(manifest, native);
+  install(manifest, ["durable"]);
   const program = join(dir, "quickstart");
   execFileSync("blood", ["build", "quickstart.main", "-o", program], options);
   const result = spawnSync(program, [], { cwd: dir, timeout: 60_000, killSignal: "SIGKILL", encoding: "utf8" });
@@ -58,16 +57,11 @@ try {
   assert.equal(result.stdout + result.stderr, expected);
   console.log("Standalone quickstart matched the documented output");
 
+  const caps = "[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]";
   const extra = ["http", "remote", "cloudflare", "conformance"];
   const deps = extra.map((name) => {
-    const caps = {
-      cloudflare: ".Clock, .Random, .Scheduler",
-      conformance: ".Clock, .Random, .Scheduler, .Stdio",
-      http: ".Clock, .Fs, .Net, .Process, .Random, .Scheduler",
-      remote: ".Clock, .Fs, .Net, .Process, .Random, .Scheduler",
-    }[name];
     const ffi = name === "cloudflare" ? ", allow_ffi: true" : "";
-    return `        Dep { name: "durable_${name}", source: .Git { ${local}, path: "blood/packages/${name}" }, caps: [${caps}]${ffi} }`;
+    return `        Dep { name: "durable_${name}", source: .Git { ${local}, path: "blood/packages/${name}" }, caps: ${caps}${ffi} }`;
   });
   deps.push('        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }');
   const grants = git("show", rev + ":workspace.blood").match(/^\s*Grant \{[^\n]*\}/gm);
@@ -75,17 +69,17 @@ try {
   const all = manifest
     .replace("deps: [", "deps: [\n" + deps.join("\n"))
     .replace("grants: [", "grants: [\n" + grants.join("\n"));
-  install(all, [...native, ...extra.map((name) => "durable_" + name)]);
+  install(all, ["durable", ...extra.map((name) => "durable_" + name)]);
   execFileSync("blood", ["check", "--all-errors"], options);
-  console.log("Verified all eight Durable packages outside the workspace");
+  console.log("Verified all five Durable packages outside the workspace");
 
   const worker = join(temp, "worker");
   mkdirSync(worker);
   writeFileSync(join(worker, "main.blood"), source("examples/coordinated/main.blood") + "\n");
-  const remote = localManifest("docs/standalone/coordinated/package.blood");
-  install(remote, ["durable", "durable_db", "durable_host", "durable_remote"], worker);
+  const remote = localManifest("docs/standalone/coordinated/package.blood", 2);
+  install(remote, ["durable", "durable_remote"], worker);
   execFileSync("blood", ["build", "coordinated.main", "-o", join(worker, "coordinated")], { ...options, cwd: worker });
-  console.log("Built the standalone remote worker without a SQLite adapter");
+  console.log("Built the standalone remote worker from two Durable packages");
 } finally {
   rmSync(temp, { recursive: true, force: true });
 }

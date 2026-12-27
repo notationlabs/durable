@@ -1,4 +1,4 @@
 Package {
     name: "stability"
-    deps: [Dep { name: "durable", caps: [.Clock, .Random, .Scheduler] }]
+    deps: [Dep { name: "durable", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }]
 }
