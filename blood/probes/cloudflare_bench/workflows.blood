@@ -1,0 +1,96 @@
+namespace cloudflare_bench
+
+@derive(Eq, durable.Failure)
+struct HostError { message: str }
+
+@derive(std.Json)
+struct Mark {
+    bench: str
+    run: str
+    label: str
+}
+
+fn report(bench: str, run: str, label: str) needs { durable_cloudflare.Js } fails { HostError } {
+    let stamp = Mark { bench: bench.clone(), run: run.clone(), label: label.clone() }
+    durable_cloudflare.Js.run("mark", stamp) catch {
+        durable.Thrown { message, .. } => fail HostError { message },
+    }
+}
+
+fn mark(bench: str, run: str, label: str) needs { durable.Step, durable_cloudflare.Js } fails { HostError, durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.try_run_unit(label, HostError.raise) { try report(bench, run, label) }?
+}
+
+@derive(durable.Workflow)
+fn start(bench: str, run: str) needs { durable.Step, durable_cloudflare.Js } fails { HostError, durable.WorkflowCancelled, durable.Stopped } {
+    mark(bench, run, "start")?
+}
+
+@derive(durable.Workflow)
+fn chain(bench: str, run: str) needs { durable.Step, durable_cloudflare.Js } fails { HostError, durable.WorkflowCancelled, durable.Stopped } {
+    mark(bench, run, "a")?
+    for i in 0..100 {
+        let _ = durable.Step.run("s$i") { i }?
+    }
+    mark(bench, run, "b")?
+}
+
+@derive(durable.Workflow)
+fn payload(bench: str, run: str) needs { durable.Step, durable_cloudflare.Js } fails { HostError, durable.WorkflowCancelled, durable.Stopped } {
+    mark(bench, run, "a")?
+    for i in 0..20 {
+        let _ = durable.Step.run("s$i") { std.text.repeat("x", 100_000) }?
+    }
+    mark(bench, run, "b")?
+}
+
+@derive(durable.Workflow)
+fn sleep(bench: str, run: str) needs { durable.Step, durable_cloudflare.Js } fails { HostError, durable.WorkflowCancelled, durable.Stopped } {
+    for i in 0..5 {
+        mark(bench, run, "t$i")?
+        durable.Step.delay("d$i", 1_000)?
+    }
+    mark(bench, run, "t5")?
+}
+
+fn pause(i: u64) -> u64 needs { durable_cloudflare.Js } fails { HostError } {
+    durable_cloudflare.Js.run<u64>("sleep", 100) catch {
+        durable.Thrown { message, .. } => fail HostError { message },
+    }
+    i
+}
+
+@derive(durable.Workflow)
+fn fanout(bench: str, run: str) needs { durable.Step, durable.Branches, durable_cloudflare.Js } fails { HostError, durable.WorkflowCancelled, durable.Stopped } {
+    mark(bench, run, "a")?
+    let items: Vec<u64> = [i for i in 0..20]
+    let _ = durable.Step.all_of("fan", items) { i =>
+        durable.Step.try_run("f$i", HostError.raise) { try pause(i) }?
+    }?
+    mark(bench, run, "b")?
+}
+
+@derive(durable.Workflow, durable.Child)
+fn child(index: u64) -> u64 needs { durable.Step } fails { durable.WorkflowCancelled, durable.Stopped } {
+    durable.Step.run("double") { index * 2 }?
+}
+
+@derive(durable.Workflow)
+fn children(bench: str, run: str) needs { durable.Step, durable.Branches, durable.Children, durable_cloudflare.Js } fails { HostError, durable.ChildError, durable.WorkflowCancelled, durable.Stopped } {
+    mark(bench, run, "a")?
+    let indices: Vec<u64> = [i for i in 0..5]
+    let _ = durable.Step.all_of("join", indices) { i =>
+        child.call("child-$i", child.child(i))?
+    }?
+    mark(bench, run, "b")?
+}
+
+@export("durable_deliver")
+pub fn deliver() {
+    provide {
+        durable_cloudflare.Worker,
+        start.Route, chain.Route, payload.Route, sleep.Route, fanout.Route, child.Route, children.Route,
+    } {
+        durable_cloudflare.serve()
+    }
+}

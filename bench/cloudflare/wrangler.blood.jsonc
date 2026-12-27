@@ -1,0 +1,22 @@
+{
+  "name": "durable-blood-bench",
+  "main": "blood.ts",
+  "compatibility_date": "2026-10-15",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "preview_urls": false,
+  "alias": { "@notation/durable/runtime": "../../packages/durable/dist/runtime.js" },
+  "durable_objects": {
+    "bindings": [
+      { "name": "BENCH", "class_name": "Bench" },
+      { "name": "INLINE", "class_name": "BloodDispatcher" },
+      { "name": "LEDGER", "class_name": "Ledger" }
+    ]
+  },
+  "workflows": [
+    { "name": "durable-blood-bench-native", "binding": "NATIVE", "class_name": "NativeWorkflow" }
+  ],
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["Bench", "BloodDispatcher", "Ledger"] }
+  ]
+}
