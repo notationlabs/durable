@@ -1,5 +1,6 @@
 import {
   InfrastructureError,
+  WORKFLOW_RESULT_STEP_KEY,
   decodeThrownValue,
   diffStorePaths,
   durableValueCodec,
@@ -210,6 +211,15 @@ export class Runtime {
 
   async #writeStep(record: StepRecord, version: number, held: string[] = []) {
     this.#assertRunning();
+    // As in TypeScript, the outcome is the only copy of the result if the runtime allows it
+    // and an earlier record has stored the workflow version.
+    if (
+      record.key === WORKFLOW_RESULT_STEP_KEY &&
+      this.#params.storesResultWithOutcome &&
+      this.#version !== undefined
+    ) {
+      return this.#wrote(record, version);
+    }
     const written = await this.#params.heapClient.writeStep({
       lease: this.#params.lease,
       stepKey: record.key,

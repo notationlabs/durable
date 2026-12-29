@@ -493,7 +493,12 @@ function read(path: string, inOrder: boolean): string[] {
   const db = createSqliteDb({ path });
   const lines: string[] = [];
   for (const [table, order] of TABLES) {
-    for (const row of db.query<any>(`SELECT * FROM ${table} ORDER BY ${order}`).all() as any[]) {
+    for (const found of db.query<any>(`SELECT * FROM ${table} ORDER BY ${order}`).all() as any[]) {
+      // The scenes look for these columns in this order. A Durable Object has another one.
+      const { execution_id, workflow_id, params, context, status, outcome, ...rest } = found;
+      const row = table === "executions"
+        ? { execution_id, workflow_id, params, context, status, outcome, ...rest }
+        : found;
       // Blood can't see which parts of a state a closure reads, so it waits for all of it.
       delete row.read_paths;
       for (const key of Object.keys(row)) row[key] = withoutWhy(withoutStack(row[key]));

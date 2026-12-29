@@ -6,7 +6,7 @@ On every delivery, Notation Durable opens the workflow generator from the beginn
 
 `WorkflowRunner.run` resolves the registered generator for the delivery event, invokes it with the active lease, abort signal, and runtime clients, and advances the outer iterator:
 
-- **Completed return** – When the generator returns, the driver persists a `WorkflowResult` under the reserved result key and the runner resolves as completed. If the runtime sets `storesResultWithOutcome`, as in a Durable Object, the driver skips this record when the execution has another step record. The acknowledgement then stores the only copy of the result.
+- **Completed return** – When the generator returns, the driver persists a `WorkflowResult` under the reserved result key and the runner resolves as completed. If the runtime sets `storesResultWithOutcome`, as in a Durable Object, the driver skips this record when the execution has another step record. The acknowledgement then stores the only copy of the result. The Blood host does the same. If the process stops before the acknowledgement, the next delivery replays the recorded steps and returns again.
 - **Thrown error** – Uncaught errors settle as failed, or as cancelled when the delivery carried a cancellation request and threw `WorkflowCancelledError`. Rejected `InfrastructureError` values escape instead of returning an outcome so the lease stays unacknowledged.
 - **Suspended wait** – When the generator yields a delay, effect wait, store wait, or join wait response, the runner maps it to a suspended outcome with its wake timestamp.
 
