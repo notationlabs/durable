@@ -1,7 +1,7 @@
 /// The workflow runtime, with its SQLite storage and the services of the computer.
 Package {
     name: "durable"
-    version: "0.13.0"
+    version: "0.14.0"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
