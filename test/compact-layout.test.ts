@@ -29,30 +29,6 @@ test("a new Durable Object database gets the compact layout, and keeps it when i
   expect(indexes(db)).toEqual(created);
 });
 
-test("a database from an earlier version moves to the compact indexes and keeps its data", async () => {
-  const fake = createFakeStorage();
-  // A driver without `singleOwner` uses the layout of version 0.12.
-  const earlier = new SqliteRuntime(fake.db);
-  for (let i = 0; i < 40; i++) await admit(earlier, `e${i}`);
-  const [lease] = await earlier.executions.claimDue({ limit: 1, duration: 1_000 });
-  const step = { stepAttempt: 0, done: true, stepResponseJson: "1", workflowVersion: 3 };
-  await earlier.heap.writeStep({ lease, stepKey: "s", ...step });
-
-  const runtime = new SqliteRuntime(createObjectDb(fake.storage));
-  const fresh = createFakeStorage();
-  new SqliteRuntime(createObjectDb(fresh.storage));
-  // The earlier table of receipts keeps its key, so it keeps its index.
-  expect(indexes(fake.db)).toEqual(
-    [...indexes(fresh.db), "idx_store_applied_steps_execution"].sort()
-  );
-  expect(fake.db.query(`SELECT COUNT(*) AS n FROM executions WHERE cold = 1`).get()).toEqual({ n: 8 });
-  // The delivery that was running when the version changed can finish.
-  await runtime.heap.writeStep({ lease, stepKey: "t", ...step });
-  const history = await runtime.heap.readHistory({ executionId: lease!.executionId, lease });
-  expect(history).toMatchObject({ workflowVersion: 3, stepKeys: ["s", "t"] });
-  expect((await runtime.executions.claimDue({ limit: 40, duration: 1_000 })).length).toBe(39);
-});
-
 test("the workflow version is readable from the first step record on, and outlives the step records", async () => {
   const { storage, db } = createFakeStorage();
   const runtime = new SqliteRuntime(createObjectDb(storage));
@@ -107,14 +83,7 @@ test("a list by terminal status and a list by workflow use an index", async () =
 // Applies the same random operations to both layouts, with enough executions
 // to move many open ones out of the window of the newest 32, and compares what
 // each layout answers after every operation.
-//
-// With `moves`, the compact side starts as a database of an earlier version. It
-// then moves between that version and this one, like a deploy that is rolled
-// back and repeated.
-test.each([
-  [1, false], [2, false], [3, false], [4, false], [5, false], [6, false],
-  [7, true], [8, true], [9, true], [10, true], [11, true], [12, true],
-])("both layouts give the same schedule and lists (seed %i, moves %s)", async (seed, moves) => {
+test.each([1, 2, 3, 4, 5, 6])("both layouts give the same schedule and lists (seed %i)", async (seed) => {
   let random = seed * 7919;
   const next = (n: number) => {
     random = (random * 48271) % 2147483647;
@@ -124,7 +93,7 @@ test.each([
   const clock = () => now;
   const compact = createFakeStorage();
   const standard = createFakeStorage();
-  let a = new SqliteRuntime(moves ? compact.db : createObjectDb(compact.storage), { clock });
+  const a = new SqliteRuntime(createObjectDb(compact.storage), { clock });
   const b = new SqliteRuntime(standard.db, { clock });
   const both = async <T>(fn: (runtime: SqliteRuntime) => T | Promise<T>) => {
     const [x, y] = [await fn(a), await fn(b)];
@@ -137,10 +106,6 @@ test.each([
 
   for (let i = 0; i < 400; i++) {
     now += next(50);
-    if (moves && i % 80 === 79) {
-      const earlier = i % 160 === 159;
-      a = new SqliteRuntime(earlier ? compact.db : createObjectDb(compact.storage), { clock });
-    }
     const operation = next(10);
     const id = `e${next(Math.max(1, admitted))}`;
     if (operation < 4) {

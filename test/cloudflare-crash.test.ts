@@ -1,6 +1,6 @@
 import pino from "pino";
 import { afterEach, expect, test, vi } from "vitest";
-import { createDispatcherObject, type DurableObjectStorageLike } from "@durable/cloudflare";
+import { createDispatcherObject, createSqliteDb, type DurableObjectStorageLike } from "@durable/cloudflare";
 import type { ExecutionLease, WorkflowRouter } from "@durable/core";
 import { createLocalSdk, defineStore, workflow } from "@durable/sdk";
 import { SqliteRuntime } from "@durable/sqlite-runtime";
@@ -464,13 +464,13 @@ test.each([false, true])("cancellation and cleanup survive a reset (force=%s)", 
   });
 });
 
-test("an upgraded dispatcher replays unversioned history in the original rowid table", async () => {
+test("a dispatcher replays history in a rowid table that version 0.13 migrated", async () => {
   clock();
   const fake = createFakeStorage();
-  // The shared layout predates the compact dispatcher. Older step records
-  // have neither a kind nor a workflow version.
-  const legacy = new SqliteRuntime(fake.db);
-  await legacy.executions.admit({
+  // The migration kept the table of step records, whose records can have neither
+  // a kind nor a workflow version. It stored version 1 on the execution.
+  const migrated = new SqliteRuntime(createSqliteDb(fake.storage));
+  await migrated.executions.admit({
     executionId: "old", workflowId: "old", params: {}, context: new Map(),
   });
   fake.db.run(`
@@ -481,6 +481,7 @@ test("an upgraded dispatcher replays unversioned history in the original rowid t
       PRIMARY KEY (execution_id, step_key, step_attempt)
     );
     INSERT INTO step_responses VALUES ('old', 'saved', 0, 1, '{"type":"step-result","result":42}');
+    UPDATE executions SET workflow_version = 1;
   `);
   await fake.storage.setAlarm(START);
   const workflows = () => ({
