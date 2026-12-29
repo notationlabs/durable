@@ -218,94 +218,35 @@ export class ExecutionsDao {
   }
 
   /**
-   * Moves a Durable Object database from the layout of version 0.12 and
-   * earlier to the compact layout. A later release removes this method.
-   *
-   * It copies no table. Each finished execution costs one row written, for its
-   * entry in the index on the terminal status. The method runs again if an
-   * earlier version has used the database since, such as after a deploy was
-   * rolled back. That version creates its indexes again, and inserts
-   * executions without marking the ones that leave the window as cold.
+   * Refuses a Durable Object database that version 0.12 or earlier was the
+   * last to open. That layout has no `cold` column, or has executions outside
+   * the window that are not marked `cold`, so their wakes would be missed.
+   * Only version 0.13 moves such a database to the compact layout.
    */
-  private migrateStandardLayout() {
-    const columns = this.columnNames("executions");
-    if (columns.length === 0) return;
-    // Every earlier version creates these names. SQLite skips the creation if a
-    // table of the application already has an index with the name, so the check
-    // accepts any table and any case.
-    const earlier = this.db
-      .query(
-        `SELECT 1 FROM sqlite_master WHERE type = 'index' AND name COLLATE NOCASE IN
-           ('idx_executions_status', 'idx_executions_next_claim_at', 'idx_executions_parent')`
+  private refuseStandardLayout() {
+    const { tables, cold, earlier } = this.db
+      .query<{ tables: number; cold: number; earlier: number }>(
+        `SELECT
+           (SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'executions') AS tables,
+           (SELECT COUNT(*) FROM pragma_table_info('executions') WHERE name = 'cold') AS cold,
+           (SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND (
+             (tbl_name = 'executions' AND name IN
+               ('idx_executions_status', 'idx_executions_next_claim_at', 'idx_executions_parent'))
+             OR (tbl_name = 'stores' AND name = 'idx_stores_store_id')
+           )) AS earlier`
       )
-      .get();
-    if (columns.includes("cold") && !earlier) return;
-    runTransaction(this.db, () => {
-      addMissingColumns(this.db, "executions", [...ADDED_COLUMNS, "cold INTEGER NOT NULL DEFAULT 0"]);
-      this.db.run(`
-        UPDATE executions SET cold = 1
-        WHERE cold = 0 AND ${OPEN} AND rowid <= (
-          SELECT rowid FROM executions ORDER BY rowid DESC LIMIT 1 OFFSET ${WINDOW}
-        );
-      `);
-      // Before version 0.12, steps were recorded without a workflow version. The
-      // driver runs such an execution as version 1. Store that version now, or
-      // each step write would search all of the steps for a version.
-      if (this.columnNames("step_responses").length > 0) {
-        addMissingColumns(this.db, "step_responses", ["workflow_version INTEGER"]);
-        this.db.run(`
-          UPDATE executions SET workflow_version = COALESCE(${STEP_WORKFLOW_VERSION}, 1)
-          WHERE workflow_version IS NULL AND ${OPEN} AND EXISTS (
-            SELECT 1 FROM step_responses AS step
-            WHERE step.execution_id = executions.execution_id
-          );
-        `);
-      }
-      this.dropIndex("executions", "idx_executions_next_claim_at");
-      this.dropIndex("executions", "idx_executions_parent");
-      this.dropIndex("executions", "idx_executions_unpruned_terminal");
-      this.dropIndex("executions", "idx_executions_status");
-      this.dropIndex("stores", "idx_stores_store_id");
-      // The two layouts have different keys for the receipts of store steps.
-      // A table from an earlier version keeps its key, so it needs this index
-      // to find the receipts of an execution. Version 0.12 added the index.
-      const [firstKey] = this.db
-        .query<{ name: string }>(
-          `SELECT name FROM pragma_table_info('store_applied_steps') WHERE pk = 1`
-        )
-        .all();
-      if (firstKey?.name === "store_name") {
-        this.db.run(`
-          CREATE INDEX IF NOT EXISTS idx_store_applied_steps_execution
-          ON store_applied_steps(execution_id)
-        `);
-      } else {
-        this.dropIndex("store_applied_steps", "idx_store_applied_steps_execution");
-      }
-    });
-  }
-
-  // The application can have an index with this name on a table of its own, so
-  // this drops the index only if it belongs to `table`.
-  private dropIndex(table: string, name: string) {
-    const index = this.db
-      .query(
-        `SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = $name AND tbl_name = $table`
-      )
-      .get({ $name: name, $table: table });
-    if (index) this.db.run(`DROP INDEX ${name}`);
-  }
-
-  private columnNames(table: string) {
-    return this.db
-      .query<{ name: string }>(`PRAGMA table_info(${table})`)
-      .all()
-      .map((column) => column.name);
+      .get()!;
+    if (Number(tables) === 0 || (Number(cold) > 0 && Number(earlier) === 0)) return;
+    throw new Error(
+      "@notation/durable 0.12 or earlier last opened the database of this Durable Object. " +
+        "Deploy version 0.13, which migrates the database when the object starts, " +
+        "and let the object start before you deploy this version again."
+    );
   }
 
   setupDb() {
     if (this.compact) {
-      this.migrateStandardLayout();
+      this.refuseStandardLayout();
       this.setupCompactDb();
       this.setupAddedColumns();
       return;

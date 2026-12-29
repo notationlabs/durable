@@ -72,13 +72,11 @@ Cloudflare bills each row and each index entry that a statement writes. A driver
 | Attached children are found through `start_requests` | The parent index is not needed |
 | `stores` and `store_applied_steps` have a single key each | Their secondary indexes are not needed |
 
-### Migration from version 0.12 and earlier
+### Databases from version 0.12 and earlier
 
-When a Durable Object opens a database that has the standard layout, `ExecutionsDao` moves it to the compact layout in one transaction. It adds the missing columns, sets `cold` on the open executions outside the window, and replaces the indexes. It copies no table, so `stores` and `store_applied_steps` keep their earlier keys. The migration writes one row for each finished execution. A database from before version 0.12 also gets the index on `store_applied_steps(execution_id)`, which costs one row for each receipt, and version 1 is stored on its open executions that have steps. If the database also prunes, the first prune writes the retention index again, which costs another row for each.
+Version 0.13 moved Durable Object databases from the standard layout to the compact layout. Later versions do not have this migration. If version 0.12 or earlier was the last version to open the database, `ExecutionsDao` throws an error when the object starts, and leaves the executions as they were. Deploy version 0.13, let the object start, and then deploy the later version again.
 
-If an earlier version opens the database after a rollback, it creates its own indexes again and does not set `cold`. The migration runs again when a current version next opens the database. While the earlier version runs, it cannot see the workflow version of an execution that is still in its first delivery, and treats it as version 1.
-
-A later release removes the migration. A Durable Object must have been opened by a version with the migration before it is moved to that release.
+A migrated database keeps the earlier keys of `stores` and `store_applied_steps`, and the index on `store_applied_steps(execution_id)`.
 
 ## Cursor pagination & `VACUUM` caveat
 
