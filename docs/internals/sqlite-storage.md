@@ -59,6 +59,27 @@ Each DAO and `SqliteStoreClient` creates its tables and indexes idempotently at 
 
 Waiters in `store_waiters` and `effect_waiters` are deleted when their step records a finished result or the execution is force-cancelled, whereas `join_waiters`, `effects`, and `effect_conflicts` remain after target completion so joiners and conflict inspections can still read them.
 
+## Compact layout in Durable Objects
+
+Cloudflare bills each row and each index entry that a statement writes. A driver with `singleOwner` set, such as the Durable Object driver, therefore uses a compact layout. A file that other processes can open keeps the standard layout.
+
+| Difference | Reason |
+| :--- | :--- |
+| `next_claim_at` is indexed only for rows with `cold = 1` | Schedule queries read the newest 32 rows directly. An insert sets `cold` on the row that leaves this window if the execution is still open |
+| `status` is indexed only for terminal rows and for cold open rows | An execution that ends quickly writes one status entry |
+| `updated_at` is indexed at the first prune | Only a database that prunes needs the index |
+| `workflow_version` is stored on each step record until the execution row is next written | The first step needs no second write |
+| Attached children are found through `start_requests` | The parent index is not needed |
+| `stores` and `store_applied_steps` have a single key each | Their secondary indexes are not needed |
+
+### Migration from version 0.12 and earlier
+
+When a Durable Object opens a database that has the standard layout, `ExecutionsDao` moves it to the compact layout in one transaction. It adds the missing columns, sets `cold` on the open executions outside the window, and replaces the indexes. It copies no table, so `stores` and `store_applied_steps` keep their earlier keys. The migration writes one row for each finished execution. A database from before version 0.12 also gets the index on `store_applied_steps(execution_id)`, which costs one row for each receipt, and version 1 is stored on its open executions that have steps. If the database also prunes, the first prune writes the retention index again, which costs another row for each.
+
+If an earlier version opens the database after a rollback, it creates its own indexes again and does not set `cold`. The migration runs again when a current version next opens the database. While the earlier version runs, it cannot see the workflow version of an execution that is still in its first delivery, and treats it as version 1.
+
+A later release removes the migration. A Durable Object must have been opened by a version with the migration before it is moved to that release.
+
 ## Cursor pagination & `VACUUM` caveat
 
 Claim queries use the partial index on `next_claim_at` to fetch due executions first, applying any caller ID filter through `json_each`.

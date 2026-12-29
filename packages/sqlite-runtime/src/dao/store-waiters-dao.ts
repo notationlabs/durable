@@ -52,7 +52,10 @@ export class StoreWaitersDao {
          DO UPDATE SET
            workflow_id = excluded.workflow_id,
            since_version = excluded.since_version,
-           read_paths = excluded.read_paths`
+           read_paths = excluded.read_paths
+         WHERE workflow_id != excluded.workflow_id
+           OR since_version != excluded.since_version
+           OR read_paths != excluded.read_paths`
       )
       .run({
         $workflowId: waiter.workflowId,

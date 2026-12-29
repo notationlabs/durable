@@ -177,6 +177,8 @@ function createHost(
         logger.error({ err }, "Failed to set the alarm after a slot was freed");
       }
     },
+    // The pump keeps the object in memory while the delivery runs.
+    onStarted: () => start(),
   });
   const httpRoutes = createRoutes({
     basePath: options.basePath,

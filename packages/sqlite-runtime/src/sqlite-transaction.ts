@@ -43,3 +43,14 @@ export function addMissingColumns(db: SqliteDriver, table: string, columns: read
     }
   });
 }
+
+/**
+ * Whether the runtime's tables have the compact layout, which leaves out the
+ * indexes and copies that few queries need. Cloudflare bills each row and each
+ * index entry that a statement writes. A file that several processes can open
+ * keeps the standard layout, because an earlier version or a Blood process may
+ * use the file at the same time.
+ */
+export function usesCompactLayout(db: SqliteDriver): boolean {
+  return db.singleOwner ?? false;
+}

@@ -23,6 +23,7 @@ export type SqliteRuntimeOptions = RuntimeOptions;
 export class SqliteRuntime extends Runtime {
   readonly clock: () => number;
   readonly requireStepKeys: boolean;
+  readonly storesResultWithOutcome: boolean;
   readonly retain?: RetentionOptions;
   readonly executions: SqliteExecutionClient;
   readonly effects: SqliteEffectClient;
@@ -35,6 +36,7 @@ export class SqliteRuntime extends Runtime {
     // Read Date.now lazily so fake timers installed later still apply.
     this.clock = options.clock ?? (() => Date.now());
     this.requireStepKeys = options.requireStepKeys ?? false;
+    this.storesResultWithOutcome = db.singleOwner ?? false;
     this.retain = validateRetentionOptions(options.retain);
     this.executions = new SqliteExecutionClient(db, { clock: this.clock });
     this.heap = new SqliteHeapClient(db, { clock: this.clock });

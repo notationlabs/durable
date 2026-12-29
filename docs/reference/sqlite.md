@@ -145,6 +145,7 @@ export interface SqliteStatement<Row> {
 }
 
 export interface SqliteDriver {
+  readonly singleOwner?: boolean;
   run(sql: string): void;
   query<Row>(sql: string): SqliteStatement<Row>;
   transaction?<R>(fn: () => R): R;
@@ -153,6 +154,8 @@ export interface SqliteDriver {
 ```
 
 `transaction` is optional; drivers without it wrap writes in SQL immediate transactions through `run`. Databases that reject explicit transaction statements – such as the [Durable Object driver](./cloudflare.md) – implement `transaction` instead, committing when `fn` returns and rolling back when it throws.
+
+Set `singleOwner` to `true` only if no other process can open the database, as in a Durable Object. The runtime then uses a table layout that writes fewer rows.
 
 `@notation/durable/sqlite/bun` and `@notation/durable/sqlite/node` also export their concrete driver classes:
 

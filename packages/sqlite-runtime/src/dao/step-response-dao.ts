@@ -1,5 +1,5 @@
 import type { SqliteDriver } from "../sqlite-driver";
-import { addMissingColumns } from "../sqlite-transaction";
+import { addMissingColumns, usesCompactLayout } from "../sqlite-transaction";
 
 class StepReponseRow {
   execution_id!: string;
@@ -12,9 +12,12 @@ class StepReponseRow {
 
 export class StepResponsesDao {
   private db: SqliteDriver;
+  /** Whether each step record also holds the workflow version of its execution. */
+  readonly storesVersion: boolean;
 
   constructor(db: SqliteDriver) {
     this.db = db;
+    this.storesVersion = usesCompactLayout(db);
     this.setupDb();
   }
 
@@ -36,6 +39,9 @@ export class StepResponsesDao {
     // Rows from before `step_kind` have no kind, so a delivery does not
     // compare their kind on replay.
     addMissingColumns(this.db, "step_responses", ["step_kind TEXT"]);
+    if (this.storesVersion) {
+      addMissingColumns(this.db, "step_responses", ["workflow_version INTEGER"]);
+    }
   }
 
   listStepKeys(executionId: string) {
@@ -114,11 +120,13 @@ export class StepResponsesDao {
     stepAttempt: number,
     stepDone: boolean,
     stepResponseJson: string,
-    stepKind: string | null
+    stepKind: string | null,
+    workflowVersion?: number
   ) {
+    const versioned = workflowVersion !== undefined;
     const query = this.db.query(
-      `INSERT INTO step_responses (execution_id, step_key, step_attempt, step_done, step_response, step_kind)
-        VALUES ($executionId, $stepKey, $stepAttempt, $stepDone, $stepResponse, $stepKind)`
+      `INSERT INTO step_responses (execution_id, step_key, step_attempt, step_done, step_response, step_kind${versioned ? ", workflow_version" : ""})
+        VALUES ($executionId, $stepKey, $stepAttempt, $stepDone, $stepResponse, $stepKind${versioned ? ", $workflowVersion" : ""})`
     );
 
     query.run({
@@ -128,6 +136,7 @@ export class StepResponsesDao {
       $stepDone: stepDone,
       $stepResponse: stepResponseJson,
       $stepKind: stepKind,
+      ...(versioned ? { $workflowVersion: workflowVersion } : {}),
     });
   }
 }

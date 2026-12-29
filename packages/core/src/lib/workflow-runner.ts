@@ -145,6 +145,7 @@ export class WorkflowRunner<
       signal,
       ...(cancellation ? { cancellation } : {}),
       requireStepKeys: this.runtime.requireStepKeys,
+      storesResultWithOutcome: this.runtime.storesResultWithOutcome,
       ...(deadline !== undefined ? { deadline } : {}),
       heapClient: heap,
       storeClient: this.runtime.stores,
