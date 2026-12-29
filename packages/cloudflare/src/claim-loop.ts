@@ -150,8 +150,10 @@ export function createClaimLoop(params: {
   emitter: EventEmitter;
   routes: Route[];
   onSlotFreed: () => void;
+  /** Called when an execution was claimed as it was admitted, and its delivery has started. */
+  onStarted: () => void;
 }) {
-  const { runtime, logger, emitter, onSlotFreed } = params;
+  const { runtime, logger, emitter, onSlotFreed, onStarted } = params;
   const { executions } = runtime;
   const held = new Map<string, Held>();
   // The pending `start` promises of the deliveries in the dispatcher's
@@ -327,6 +329,10 @@ export function createClaimLoop(params: {
     });
   }
 
+  // The last claim time read for each route. A write that only records a step
+  // does not change the schedule, so the dispatcher does not read it again.
+  const claimTimes = new Map<ConnectedRoute, { version: number; at: number | null }>();
+
   // The earliest time that `route` can claim. A route outside the dispatcher
   // that has no free slot can claim only when one of its leases ends. Nothing
   // is written when a lease expires, so this time comes from `held`.
@@ -341,7 +347,12 @@ export function createClaimLoop(params: {
       }
       return earliest;
     }
-    return executions.nextClaimAt(route.workflowIds && { workflowIds: route.workflowIds });
+    const version = executions.scheduleVersion;
+    const known = claimTimes.get(route);
+    if (known?.version === version) return known.at;
+    const at = executions.nextClaimAt(route.workflowIds && { workflowIds: route.workflowIds });
+    claimTimes.set(route, { version, at });
+    return at;
   };
 
   const toDelivery = (record: ExecutionRecord, lease: ExecutionLease, slot?: number): Delivery => ({
@@ -394,6 +405,40 @@ export function createClaimLoop(params: {
     }
   };
 
+  // Counts a claimed lease against `route` and starts its delivery.
+  const launch = (route: ConnectedRoute, lease: ExecutionLease, slot?: number) => {
+    held.set(lease.executionId, {
+      token: lease.token,
+      expiresAt: lease.expiresAt,
+      route,
+      slot,
+      duration: route.limits.leaseDuration,
+    });
+    const task: Promise<void> = dispatch(route, lease, slot);
+    // `dispatch` catches its errors, so the task can float. In a Durable
+    // Object, `ctx.waitUntil` would make no difference.
+    if (route.started.outlivesDispatcher) return;
+    const tracked = task.finally(() => {
+      local.delete(tracked);
+    });
+    local.add(tracked);
+  };
+
+  // Only a route in the dispatcher's isolate can claim an execution as it is
+  // admitted. A route outside it must start its deliveries from the alarm.
+  executions.claimOnInsert = ({ workflowId }) => {
+    const route = routeFor(workflowId);
+    if (!route || outlives(route) || route.started.usesSlots || freeSlots(route) <= 0) return;
+    return {
+      duration: route.limits.leaseDuration,
+      workflowIds: route.workflowIds,
+      onClaimed: (lease) => {
+        launch(route, lease);
+        onStarted();
+      },
+    };
+  };
+
   // Claims what is due for `route`. A destination with `usesSlots` gets no
   // slot number that is in `stopped`.
   const claim = async (route: ConnectedRoute, stopped: ReadonlySet<number>) => {
@@ -416,24 +461,7 @@ export function createClaimLoop(params: {
     } finally {
       route.claiming -= slots;
     }
-    leases.forEach((lease, index) => {
-      const slot = numbers?.[index];
-      held.set(lease.executionId, {
-        token: lease.token,
-        expiresAt: lease.expiresAt,
-        route,
-        slot,
-        duration: route.limits.leaseDuration,
-      });
-      const task: Promise<void> = dispatch(route, lease, slot);
-      // `dispatch` catches its errors, so the task can float. In a Durable
-      // Object, `ctx.waitUntil` would make no difference.
-      if (route.started.outlivesDispatcher) return;
-      const tracked = task.finally(() => {
-        local.delete(tracked);
-      });
-      local.add(tracked);
-    });
+    leases.forEach((lease, index) => launch(route, lease, numbers?.[index]));
     return leases.length;
   };
 

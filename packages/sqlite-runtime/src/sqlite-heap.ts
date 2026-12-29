@@ -113,15 +113,24 @@ export class SqliteHeapClient implements HeapClient {
         return { status: "lost" as const };
       }
 
+      const versioned = recordWorkflowVersion(state, params.workflowVersion);
+      const { storesVersion } = this.stepResponsesDao;
+      // If the version is the only change to the execution's row, the new step
+      // record is the only place that stores it. That saves a row written.
+      const versionOnStep =
+        storesVersion &&
+        versioned !== state &&
+        (!done || recordExecutionProgress(state) === state);
       const { record, inserted } = this.insert(
         executionId,
         stepKey,
         stepAttempt,
         done,
         stepResponseJson,
-        params.stepKind
+        params.stepKind,
+        storesVersion ? (versioned.workflowVersion ?? undefined) : undefined
       );
-      const withVersion = recordWorkflowVersion(state, params.workflowVersion);
+      const withVersion = versionOnStep && inserted ? state : versioned;
       // Only a done record counts as progress, because every delivery that
       // reaches an unfinished wait writes a new not-done record. A waiter is
       // deleted with the write that records its step's result. Unfinished
@@ -205,7 +214,8 @@ export class SqliteHeapClient implements HeapClient {
     stepAttempt: number,
     done: boolean,
     stepResponseJson: string,
-    stepKind: string | undefined
+    stepKind: string | undefined,
+    workflowVersion?: number
   ): { record: HeapRecord; inserted: boolean } {
     const existing = this.read(executionId, stepKey, stepAttempt);
     if (existing) return { record: existing, inserted: false };
@@ -215,7 +225,8 @@ export class SqliteHeapClient implements HeapClient {
       stepAttempt,
       done,
       stepResponseJson,
-      stepKind ?? null
+      stepKind ?? null,
+      workflowVersion
     );
     return {
       record: {

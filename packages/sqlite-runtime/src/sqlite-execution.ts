@@ -55,6 +55,7 @@ import { EffectWaitersDao } from "./dao/effect-waiters-dao";
 import { ExecutionsDao } from "./dao/executions-dao";
 import { JoinWaitersDao } from "./dao/join-waiters-dao";
 import { StartRequestsDao } from "./dao/start-requests-dao";
+import { StepResponsesDao } from "./dao/step-response-dao";
 import { StoreWaitersDao } from "./dao/store-waiters-dao";
 import type { SqliteDriver } from "./sqlite-driver";
 import { runTransaction } from "./sqlite-transaction";
@@ -72,6 +73,15 @@ export type SqliteExecutionClientOptions = {
  */
 export type LeaseStatus = "current" | "lost" | "cancelled";
 
+/** The lease that a host gives to a new execution. */
+export type ClaimOnInsert = {
+  duration: number;
+  /** Limits the check for older due executions to these workflows. */
+  workflowIds?: readonly string[];
+  /** Called in the same turn as the commit, and only if the claim commits. */
+  onClaimed(lease: ExecutionLease): void;
+};
+
 /**
  * Execution records in the `executions` table. Every operation loads a row,
  * applies a pure transition from the core package and writes it back inside one
@@ -87,10 +97,22 @@ export class SqliteExecutionClient implements ExecutionClient {
   private effectWaitersDao: EffectWaitersDao;
   private clock: () => number;
 
+  /**
+   * Set by a host that can start a delivery as soon as it admits an
+   * execution. Returns the lease to give to `state`, or undefined if the host
+   * has no free slot for it. The insert then also claims the execution, which
+   * saves the write of a separate claim. An execution is claimed this way only
+   * if no other execution is due before it.
+   */
+  claimOnInsert: ((state: ExecutionState) => ClaimOnInsert | undefined) | undefined;
+
   constructor(db: SqliteDriver, options: SqliteExecutionClientOptions = {}) {
     this.db = db;
     this.executionsDao = new ExecutionsDao(db);
     this.startRequestsDao = new StartRequestsDao(db);
+    // The compact layout reads the workflow version from the step records, so
+    // their table must exist even if no heap client is created.
+    new StepResponsesDao(db);
     this.joinWaitersDao = new JoinWaitersDao(db);
     this.storeWaitersDao = new StoreWaitersDao(db);
     this.effectWaitersDao = new EffectWaitersDao(db);
@@ -110,7 +132,7 @@ export class SqliteExecutionClient implements ExecutionClient {
       };
     }
 
-    return runTransaction(this.db, () => {
+    return this.inserting((insert) => {
       const state = createExecutionState({
         executionId: prepared.executionId,
         workflowId: request.workflowId,
@@ -121,7 +143,7 @@ export class SqliteExecutionClient implements ExecutionClient {
       // together. The insert and the read of an existing record share the
       // transaction, so of two concurrent idempotent admissions one is
       // accepted and the other sees its record.
-      if (!this.executionsDao.insertState(state)) {
+      if (!insert(state)) {
         return matchExecutionAdmission(
           this.executionsDao.getState(prepared.executionId)!,
           prepared
@@ -139,7 +161,7 @@ export class SqliteExecutionClient implements ExecutionClient {
     // The lookup, the target and the start request share one IMMEDIATE
     // transaction, so concurrent starts with one request ID serialize and a
     // new start commits all-or-nothing.
-    return runTransaction(this.db, () => {
+    return this.inserting((insert) => {
       const caller = this.executionsDao.getState(start.callerExecutionId);
       assertStartCaller(caller, start.callerExecutionId, request.lease);
       const recorded = this.startRequestsDao.get(
@@ -149,7 +171,7 @@ export class SqliteExecutionClient implements ExecutionClient {
       if (recorded) return matchStartRequest(recorded, start);
 
       let created = createStartedExecution({ start, caller, now: this.clock() });
-      while (!this.executionsDao.insertState(created.target)) {
+      while (!insert(created.target)) {
         created = createStartedExecution({ start, caller, now: this.clock() });
       }
       this.startRequestsDao.insert(created.startRequest);
@@ -158,6 +180,32 @@ export class SqliteExecutionClient implements ExecutionClient {
         executionId: created.target.executionId,
       };
     });
+  }
+
+  /**
+   * Runs `fn` in one transaction. The `insert` that `fn` receives adds a new
+   * execution, and claims it if `claimOnInsert` allows that. It returns false
+   * if the execution ID is already in use.
+   */
+  private inserting<R>(fn: (insert: (state: ExecutionState) => boolean) => R): R {
+    let claimed: (() => void) | undefined;
+    const result = runTransaction(this.db, () =>
+      fn((state) => {
+        const now = this.clock();
+        const claim = isExecutionClaimable(state, now) ? this.claimOnInsert?.(state) : undefined;
+        const earliest = claim ? this.executionsDao.getEarliestClaimAt(claim.workflowIds) : null;
+        if (!claim || (earliest !== null && earliest <= now)) {
+          return this.executionsDao.insertState(state);
+        }
+        const { duration } = claim;
+        const { state: next, lease } = claimExecution(state, { now, duration });
+        if (!this.executionsDao.insertState(next, { slot: null, duration })) return false;
+        claimed = () => claim.onClaimed(lease!);
+        return true;
+      })
+    );
+    claimed?.();
+    return result;
   }
 
   async get(executionId: string): Promise<ExecutionRecord | PrunedExecutionRecord | undefined> {
@@ -414,6 +462,15 @@ export class SqliteExecutionClient implements ExecutionClient {
   nextClaimAt(filter?: { workflowIds?: readonly string[] }): number | null {
     if (filter?.workflowIds?.length === 0) return null;
     return this.executionsDao.getEarliestClaimAt(filter?.workflowIds);
+  }
+
+  /**
+   * Changes after each write through this database connection that can change
+   * the result of `nextClaimAt`. A host that is the only writer can keep the
+   * result until this value changes.
+   */
+  get scheduleVersion(): number {
+    return this.executionsDao.scheduleVersion;
   }
 
   /**

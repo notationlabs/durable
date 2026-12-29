@@ -28,6 +28,8 @@ export type WorkflowGeneratorParams<
   cancellation?: ExecutionCancellation;
   /** Whether a keyless step without a record is rejected. */
   requireStepKeys?: boolean;
+  /** As in `Runtime.storesResultWithOutcome`. */
+  storesResultWithOutcome?: boolean;
   /** The delivery's hand-over time, from `DeliveryOptions`. */
   deadline?: number;
   heapClient: HeapClient;

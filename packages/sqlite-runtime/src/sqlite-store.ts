@@ -2,7 +2,7 @@ import { v7 as uuidv7 } from "uuid";
 import { StoreWaitersDao } from "./dao/store-waiters-dao";
 import type { SqliteDriver } from "./sqlite-driver";
 import { SqliteExecutionClient } from "./sqlite-execution";
-import { runTransaction } from "./sqlite-transaction";
+import { runTransaction, usesCompactLayout } from "./sqlite-transaction";
 import {
   cloneStoreState,
   CasStoreClient,
@@ -155,11 +155,14 @@ export class SqliteStoreClient extends CasStoreClient {
           .query(
             `UPDATE stores
              SET version = $version, state = $state
-             WHERE instance_id = $instanceId AND version = $expectedVersion`
+             WHERE store_name = $storeName AND store_id = $storeId
+               AND instance_id = $instanceId AND version = $expectedVersion`
           )
           .run({
             $instanceId: mutation.expected.instanceId,
             $expectedVersion: mutation.expected.version,
+            $storeName: mutation.definition.name,
+            $storeId: mutation.id,
             $version: version,
             $state: encodeStoreValue(mutation.nextState),
           });
@@ -255,8 +258,8 @@ export class SqliteStoreClient extends CasStoreClient {
 
       this.wakeAndDeleteStoreWaiters(deletion.definition.name, deletion.id);
       this.db
-        .query(`DELETE FROM stores WHERE instance_id = $instanceId`)
-        .run({ $instanceId: row.instance_id });
+        .query(`DELETE FROM stores WHERE store_name = $storeName AND store_id = $storeId`)
+        .run({ $storeName: deletion.definition.name, $storeId: deletion.id });
       if (deletion.stepId) {
         this.insertAppliedStepRow({
           storeName: deletion.definition.name,
@@ -289,7 +292,20 @@ export class SqliteStoreClient extends CasStoreClient {
       }
       this.storeWaitersDao.deleteStoreIdWaiters(executionId);
       this.db
-        .query(`DELETE FROM stores WHERE store_id = $storeId`)
+        .query(
+          // The list of names lets SQLite use the key (store_name, store_id)
+          // where there is no index on `store_id`. The recursion reads one row
+          // for each name.
+          `WITH RECURSIVE names(name) AS (
+             SELECT MIN(store_name) FROM stores
+             UNION ALL
+             SELECT (SELECT MIN(store_name) FROM stores WHERE store_name > names.name)
+             FROM names WHERE names.name IS NOT NULL
+           )
+           DELETE FROM stores
+           WHERE store_name IN (SELECT name FROM names WHERE name IS NOT NULL)
+             AND store_id = $storeId`
+        )
         .run({ $storeId: executionId });
     });
   }
@@ -297,13 +313,13 @@ export class SqliteStoreClient extends CasStoreClient {
   async registerWaiter(waiter: StoreWaiter): Promise<void> {
     runTransaction(this.db, () => {
       this.checkLease(waiter.lease, waiter.executionId);
-      this.storeWaitersDao.upsertWaiter(waiter);
 
       // Lost-wakeup guard: if an update committed between the caller's
       // getStore and this registration, the version has already advanced
       // past sinceVersion and no future update is guaranteed. Request an
       // immediate wake – the replay re-evaluates the selector, so a
-      // spurious wake is safe.
+      // spurious wake is safe. The replay registers the waiter if the
+      // selector still does not match.
       const row = this.getStoreRow(waiter.storeName, waiter.storeId);
       if (
         !row ||
@@ -311,7 +327,9 @@ export class SqliteStoreClient extends CasStoreClient {
         row.version > waiter.sinceVersion
       ) {
         this.executions.wakeInTransaction(waiter.executionId);
+        return;
       }
+      this.storeWaitersDao.upsertWaiter(waiter);
     });
   }
 
@@ -343,6 +361,22 @@ export class SqliteStoreClient extends CasStoreClient {
   private setupDb() {
     this.createStoresTable();
 
+    if (usesCompactLayout(this.db)) {
+      // The key starts with the execution, so it also finds the receipts that
+      // `deleteExecutionData` deletes, without a second index.
+      this.db.run(`
+        CREATE TABLE IF NOT EXISTS store_applied_steps (
+          store_name TEXT NOT NULL,
+          store_id TEXT NOT NULL,
+          execution_id TEXT NOT NULL,
+          step_key TEXT NOT NULL,
+          result TEXT NOT NULL,
+          PRIMARY KEY (execution_id, step_key, store_name, store_id)
+        ) WITHOUT ROWID;
+      `);
+      return;
+    }
+
     this.db.run(`
       CREATE TABLE IF NOT EXISTS store_applied_steps (
         store_name TEXT NOT NULL,
@@ -359,6 +393,19 @@ export class SqliteStoreClient extends CasStoreClient {
   }
 
   private createStoresTable() {
+    if (usesCompactLayout(this.db)) {
+      this.db.run(`
+        CREATE TABLE IF NOT EXISTS stores (
+          instance_id TEXT NOT NULL,
+          store_name TEXT NOT NULL,
+          store_id TEXT NOT NULL,
+          version INTEGER NOT NULL,
+          state TEXT NOT NULL,
+          PRIMARY KEY (store_name, store_id)
+        ) WITHOUT ROWID
+      `);
+      return;
+    }
     this.db.run(`
       CREATE TABLE IF NOT EXISTS stores (
         instance_id TEXT PRIMARY KEY,

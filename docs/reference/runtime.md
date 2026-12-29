@@ -25,6 +25,7 @@ export abstract class Runtime {
   abstract readonly joins: JoinClient;
   abstract readonly stores: StoreClient;
   declare readonly wakes?: RuntimeWakes;
+  readonly storesResultWithOutcome?: boolean;
   readStepRecords?(executionId: string): Promise<StepRecordCopy>;
   prune(options?: { limit?: number }): Promise<PruneResult>;
 }
@@ -47,6 +48,7 @@ export type StepRecordCopy = ReadonlyMap<string, HeapRecord | null>;
 | `joins` | Child and sibling workflow join waiter registration |
 | `stores` | Versioned durable state stores and store waiters |
 | `wakes` | Optional. Calls each listener when an execution may have become due, with the execution's ID when it is known. `subscribe` returns a function that removes the listener |
+| `storesResultWithOutcome` | Optional. If `true`, a delivery does not write a step record for the result of a workflow that has other step records. The acknowledgement then stores the only copy. The Durable Object runtime sets it |
 | `readStepRecords` | Optional. Returns the latest record of each step of an execution, by step key. A `null` record was left out, and a read of that step goes to `heap` |
 | `retain` | Optional. Validated retention policy. Without it, `prune` only finishes cleanups that are already pending |
 | `prune` | Runs one pruning pass: tombstones expired executions under `retain`, then cleans pending tombstones |

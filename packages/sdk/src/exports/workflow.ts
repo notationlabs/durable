@@ -148,6 +148,7 @@ function createWorkflowGenerator<
     signal,
     cancellation,
     requireStepKeys = false,
+    storesResultWithOutcome = false,
     deadline,
     heapClient,
     storeClient,
@@ -167,6 +168,8 @@ function createWorkflowGenerator<
     const history = await infrastructure(() => heapClient.readHistory({ executionId, lease }));
     const unconsumedSteps = new Set(history.stepKeys);
     const recordedVersion = history.workflowVersion;
+    // The first record of an execution stores its workflow version.
+    let versionStored = recordedVersion !== undefined;
     // An execution with history but no recorded version was first delivered
     // before versions were recorded, by code that declared none.
     const workflowVersion = recordedVersion ?? (unconsumedSteps.size > 0 ? 1 : declaredVersion);
@@ -277,6 +280,7 @@ function createWorkflowGenerator<
           new StepConflictError(executionId, params.stepKey)
         );
       }
+      versionStored = true;
     }
 
     /**
@@ -334,6 +338,7 @@ function createWorkflowGenerator<
           throw new InfrastructureError(new StepConflictError(executionId, step.stepKey));
         }
       });
+      versionStored = true;
       return (decodeStepRecord(thrown) as StepCancelled).err;
     }
 
@@ -1118,7 +1123,9 @@ function createWorkflowGenerator<
       // The workflow result is encoded on every delivery, so that an invalid
       // result fails the same way whether or not it is already recorded.
       const record = encodeStepRecord(new WorkflowResult(value), stepKey);
-      if (!cached) {
+      // An acknowledgement does not store the workflow version, so a workflow
+      // without any step still writes a record for its result.
+      if (!cached && !(storesResultWithOutcome && versionStored)) {
         await writeStep({ stepKey, stepAttempt: 0, done: true, stepResponseJson: record.json });
       }
       // Only an invalid workflow result is recorded as a step error under

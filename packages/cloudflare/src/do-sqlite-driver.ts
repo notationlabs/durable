@@ -46,6 +46,7 @@ export class DurableObjectSqliteDriver implements SqliteDriver {
    * a transaction. It runs before the caller's next `await`.
    */
   onCommit: (() => void) | undefined;
+  readonly singleOwner = true;
   private depth = 0;
 
   constructor(private readonly storage: DurableObjectStorageLike) {}

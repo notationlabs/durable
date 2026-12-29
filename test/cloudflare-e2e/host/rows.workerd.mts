@@ -34,33 +34,32 @@ function createSdk() {
 // Cloudflare bills one millionth of a dollar for each row written. A change
 // that raises one of these counts makes an execution cost more.
 
-test("an execution with one step writes 13 rows and the alarm once", async () => {
-  // 5 for the execution and its four index entries, 2 for the claim, 1 for
-  // the recorded workflow version, 1 for the step record, 1 for the
-  // workflow's result, 2 for the outcome and 1 for the unpruned-terminal
-  // index entry.
+test("an execution with one step writes 6 rows and the alarm once", async () => {
+  // 3 for the execution, which is inserted already claimed, and its entries in
+  // the indexes on the execution ID and the workflow ID. 1 for the step record,
+  // which also stores the workflow version. 2 for the outcome and its entry in
+  // the index on the terminal status.
   expect(await rowsWritten({ workflowId: "steps", params: { steps: 1 } })).toEqual({
-    rows: 13,
+    rows: 6,
     alarmWrites: 1,
   });
 });
 
 test("each further step writes one row", async () => {
   expect(await rowsWritten({ workflowId: "steps", params: { steps: 21 } })).toEqual({
-    rows: 33,
+    rows: 26,
     alarmWrites: 1,
   });
 });
 
-test("each delay writes 7 rows and the alarm twice", async () => {
+test("each delay writes 5 rows and the alarm twice", async () => {
   const one = await rowsWritten({ workflowId: "delays", params: { delays: 1 } });
   const four = await rowsWritten({ workflowId: "delays", params: { delays: 4 } });
-  // Each delay after the first writes 7 rows: 2 when the delivery suspends,
-  // 2 for the claim when the alarm fires, 2 for the two records of the delay,
-  // and 1 for the step. It writes the alarm twice: once for the end of the
-  // delay, and once for the end of the lease after the alarm has fired. The
-  // first delay writes one more row, for the status index.
-  expect((four.rows - one.rows) / 3).toBe(7);
+  // Each delay writes 5 rows: 1 when the delivery suspends, 1 for the claim
+  // when the alarm fires, 2 for the two records of the delay, and 1 for the
+  // step. It writes the alarm twice: once for the end of the delay, and once
+  // for the end of the lease after the alarm has fired.
+  expect((four.rows - one.rows) / 3).toBe(5);
   expect((four.alarmWrites - one.alarmWrites) / 3).toBe(2);
-  expect(one).toEqual({ rows: 20, alarmWrites: 3 });
+  expect(one).toEqual({ rows: 10, alarmWrites: 3 });
 });

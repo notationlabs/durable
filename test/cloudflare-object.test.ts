@@ -81,12 +81,13 @@ test("executions that finish within a lease of the first write the alarm once", 
 
   const first = await sdk.trigger({ workflowId: "workflow", params: { n: 1 } });
   expect(await first.waitForResult()).toBe(2);
-  // The admission writes the alarm once, one lease duration after the
-  // admission. That alarm also covers the lease that follows, and it is not
-  // deleted.
+  // The admission also claims the execution, and writes the alarm once. The
+  // alarm is set to the time when the execution can be claimed again if its
+  // delivery dies. That is the end of the lease plus the redelivery delay.
+  // The alarm is not deleted.
   expect(writes).toEqual({ set: 1, deleted: 0 });
   expect(fake.alarmAt).toBeGreaterThan(Date.now() + 55_000);
-  expect(fake.alarmAt).toBeLessThanOrEqual(Date.now() + 60_000);
+  expect(fake.alarmAt).toBeLessThanOrEqual(Date.now() + 61_000);
 
   const second = await sdk.trigger({ workflowId: "workflow", params: { n: 2 } });
   expect(await second.waitForResult()).toBe(4);
