@@ -527,14 +527,18 @@ export function isLeaseCurrent(state: ExecutionState, lease: ExecutionLease) {
 
 const LOST: LeaseLost = { status: "lost" };
 
-/** Returns null when the execution is terminal and the wake is ignored. */
+/**
+ * Returns null when the execution is terminal and the wake is ignored. Returns
+ * `state` itself when the execution is already due at or before `wakeAt`.
+ */
 export function requestExecutionWake(
   state: ExecutionState,
   wakeAt: number,
   now: number
 ): ExecutionState | null {
   if (isTerminalExecutionStatus(state.status)) return null;
-  return { ...state, dueAt: earliest(state.dueAt, wakeAt), updatedAt: now };
+  const dueAt = earliest(state.dueAt, wakeAt);
+  return dueAt === state.dueAt ? state : { ...state, dueAt, updatedAt: now };
 }
 
 /**

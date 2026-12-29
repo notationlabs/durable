@@ -34,5 +34,11 @@ export interface SqliteDriver {
    * `BEGIN IMMEDIATE`, `COMMIT` and `ROLLBACK` through `run`.
    */
   transaction?<R>(fn: () => R): R;
+  /**
+   * True if no other process, and no other implementation of the runtime, can
+   * open the database. A new database then gets a layout that writes fewer
+   * rows. A database that already has the runtime's tables keeps its layout.
+   */
+  readonly singleOwner?: boolean;
   close(): void;
 }

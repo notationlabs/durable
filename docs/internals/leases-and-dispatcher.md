@@ -19,6 +19,8 @@ When the runtime has `wakes`, the dispatcher claims when the runtime tells it th
 - Each execution has at most one of these timers. A new wake time replaces the timer, and a new delivery of the execution removes it.
 - The poll remains as a fallback, for a wake that was lost and for an expired lease. `pollInterval` then defaults to `5_000` ms.
 
+In a Durable Object, a new execution is inserted already claimed when its workflow runs in the dispatcher's isolate, a slot is free and no other execution is due. This saves the write of a separate claim.
+
 | Execution state | Claim eligibility |
 | :--- | :--- |
 | Terminal | Never claimed again |

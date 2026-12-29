@@ -66,6 +66,14 @@ export abstract class Runtime {
   abstract readonly clock: () => number;
   /** As in `RuntimeOptions.requireStepKeys`. */
   readonly requireStepKeys: boolean = false;
+
+  /**
+   * True if the acknowledgement of a completed delivery is the only record of
+   * the workflow's result. The delivery then writes no step record for the
+   * result. If the delivery stops before the acknowledgement, the next
+   * delivery replays the recorded steps and returns the result again.
+   */
+  readonly storesResultWithOutcome?: boolean;
   abstract readonly executions: ExecutionClient;
   abstract readonly effects: EffectClient;
   abstract readonly heap: HeapClient;

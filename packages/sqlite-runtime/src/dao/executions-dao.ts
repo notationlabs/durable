@@ -6,9 +6,9 @@ import type {
   RetentionOptions,
   SequencedExecutionState,
 } from "@durable/core";
-import { LeaseLostError, nextClaimAt } from "@durable/core";
+import { LeaseLostError, isTerminalExecutionStatus, nextClaimAt } from "@durable/core";
 import type { SqliteDriver, SqliteParameters } from "../sqlite-driver";
-import { runTransaction } from "../sqlite-transaction";
+import { addMissingColumns, runTransaction, usesCompactLayout } from "../sqlite-transaction";
 
 class ExecutionRow {
   execution_id!: string;
@@ -36,6 +36,8 @@ class ExecutionRow {
   cancellation_requested_at!: number | null;
   cancellation_delivered_at!: number | null;
   workflow_version!: number | null;
+  /** Only in the compact layout, and only when `workflow_version` is null. */
+  step_workflow_version?: number | null;
   divergence_code!: string | null;
   divergence_step_key!: string | null;
   divergence_message!: string | null;
@@ -44,6 +46,76 @@ class ExecutionRow {
   prune_cleanup_pending!: number;
   prune_execution_stores!: number;
 }
+
+const UNPRUNED_TERMINAL =
+  "pruned_at IS NULL AND status IN ('completed', 'failed', 'cancelled')";
+
+/**
+ * The number of newest executions that the compact layout reads without an
+ * index. An execution that is still open when it leaves this window is marked
+ * `cold`, and only a cold execution has entries in the indexes on open
+ * executions. So an execution that ends soon after its admission never writes
+ * those entries. A larger window saves writes when more executions are open at
+ * once, but every read of the schedule reads the whole window.
+ */
+const WINDOW = 32;
+
+const OPEN = "status IN ('admitted', 'suspended')";
+
+// The columns of `executions` that were added after its first version.
+const ADDED_COLUMNS = [
+  "expired_delivery_count INTEGER NOT NULL DEFAULT 0",
+  "parent_detached INTEGER NOT NULL DEFAULT 0",
+  "cancellation_reason TEXT",
+  "cancellation_source TEXT",
+  "cancellation_forced INTEGER",
+  "cancellation_requested_at INTEGER",
+  "cancellation_delivered_at INTEGER",
+  "begun_lease_token INTEGER",
+  "lease_slot INTEGER",
+  "lease_duration INTEGER",
+  "workflow_version INTEGER",
+  "divergence_code TEXT",
+  "divergence_step_key TEXT",
+  "divergence_message TEXT",
+  "divergence_detected_at INTEGER",
+  "pruned_at INTEGER",
+  "prune_cleanup_pending INTEGER NOT NULL DEFAULT 0",
+  "prune_execution_stores INTEGER NOT NULL DEFAULT 0",
+];
+
+const SCHEDULE_COLUMNS = `execution_id, workflow_id, next_claim_at, lease_token,
+  lease_expires_at, lease_slot, lease_duration`;
+
+// The executions with a claim time that match `condition`, in the compact
+// layout. `page` orders and limits the read of the cold executions, of which
+// there can be many. The window is always read whole.
+const scheduled = (condition: string, page = "") => `(
+  SELECT * FROM (
+    SELECT ${SCHEDULE_COLUMNS} FROM executions
+    WHERE cold = 1 AND next_claim_at IS NOT NULL AND ${condition} ${page}
+  )
+  UNION ALL
+  SELECT ${SCHEDULE_COLUMNS}
+  FROM (SELECT * FROM executions ORDER BY rowid DESC LIMIT ${WINDOW})
+  WHERE cold = 0 AND next_claim_at IS NOT NULL AND ${condition}
+)`;
+
+// Counts the writes that can change when an execution is due, for each
+// database. The clients of a runtime each have their own DAO.
+const scheduleVersions = new WeakMap<SqliteDriver, { value: number }>();
+
+// In the compact layout, the step records of an execution hold the workflow
+// version until the execution's row is next written. Every record holds it, so
+// this reads one record. The outcome of an execution writes its row, so only an
+// open execution needs this lookup.
+const STEP_WORKFLOW_VERSION = `CASE WHEN executions.${OPEN} THEN (
+  SELECT step.workflow_version FROM step_responses AS step
+  WHERE step.execution_id = executions.execution_id AND step.workflow_version IS NOT NULL
+  LIMIT 1
+) END`;
+const COMPACT_COLUMNS = `executions.*, CASE WHEN executions.workflow_version IS NULL
+  THEN ${STEP_WORKFLOW_VERSION} END AS step_workflow_version`;
 
 class PendingPruneRow {
   execution_id!: string;
@@ -71,13 +143,173 @@ class ExecutionIdRow {
  */
 export class ExecutionsDao {
   private db: SqliteDriver;
+  private compact: boolean;
+  /** The columns that `toState` reads. */
+  private columns: string;
+  private schedule: { value: number };
 
   constructor(db: SqliteDriver) {
     this.db = db;
+    this.compact = usesCompactLayout(db);
+    this.columns = this.compact ? COMPACT_COLUMNS : "executions.*";
+    let schedule = scheduleVersions.get(db);
+    if (!schedule) scheduleVersions.set(db, (schedule = { value: 0 }));
+    this.schedule = schedule;
     this.setupDb();
   }
 
+  /** Changes after each write that can change when an execution is due. */
+  get scheduleVersion() {
+    return this.schedule.value;
+  }
+
+  // `cold` is 1 for an open execution that has left the window. The columns
+  // that schedule queries read come before `params`, `context` and `outcome`,
+  // so SQLite does not have to read past long values to reach them.
+  private setupCompactDb() {
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS executions (
+        execution_id TEXT PRIMARY KEY,
+        workflow_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        cold INTEGER NOT NULL DEFAULT 0,
+        next_claim_at INTEGER,
+        due_at INTEGER,
+        claimed_due_at INTEGER,
+        lease_token INTEGER NOT NULL DEFAULT 0,
+        lease_expires_at INTEGER,
+        begun_lease_token INTEGER,
+        lease_slot INTEGER,
+        lease_duration INTEGER,
+        unacknowledged_delivery_count INTEGER NOT NULL DEFAULT 0,
+        expired_delivery_count INTEGER NOT NULL DEFAULT 0,
+        redeliver_at INTEGER,
+        admitted_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        workflow_version INTEGER,
+        pruned_at INTEGER,
+        prune_cleanup_pending INTEGER NOT NULL DEFAULT 0,
+        prune_execution_stores INTEGER NOT NULL DEFAULT 0,
+        cancellation_forced INTEGER,
+        cancellation_requested_at INTEGER,
+        cancellation_delivered_at INTEGER,
+        divergence_detected_at INTEGER,
+        divergence_code TEXT,
+        parent_detached INTEGER NOT NULL DEFAULT 0,
+        parent_execution_id TEXT,
+        parent_step_key TEXT,
+        cancellation_reason TEXT,
+        cancellation_source TEXT,
+        divergence_step_key TEXT,
+        divergence_message TEXT,
+        params TEXT NOT NULL,
+        context TEXT NOT NULL,
+        outcome TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_executions_cold_next_claim_at
+      ON executions(next_claim_at, execution_id) WHERE cold = 1 AND next_claim_at IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_executions_cold_open
+      ON executions(status) WHERE cold = 1 AND ${OPEN};
+      CREATE INDEX IF NOT EXISTS idx_executions_workflow_id
+      ON executions(workflow_id);
+      CREATE INDEX IF NOT EXISTS idx_executions_terminal_status
+      ON executions(status) WHERE ${UNPRUNED_TERMINAL};
+    `);
+  }
+
+  /**
+   * Moves a Durable Object database from the layout of version 0.12 and
+   * earlier to the compact layout. A later release removes this method.
+   *
+   * It copies no table. Each finished execution costs one row written, for its
+   * entry in the index on the terminal status. The method runs again if an
+   * earlier version has used the database since, such as after a deploy was
+   * rolled back. That version creates its indexes again, and inserts
+   * executions without marking the ones that leave the window as cold.
+   */
+  private migrateStandardLayout() {
+    const columns = this.columnNames("executions");
+    if (columns.length === 0) return;
+    // Every earlier version creates these names. SQLite skips the creation if a
+    // table of the application already has an index with the name, so the check
+    // accepts any table and any case.
+    const earlier = this.db
+      .query(
+        `SELECT 1 FROM sqlite_master WHERE type = 'index' AND name COLLATE NOCASE IN
+           ('idx_executions_status', 'idx_executions_next_claim_at', 'idx_executions_parent')`
+      )
+      .get();
+    if (columns.includes("cold") && !earlier) return;
+    runTransaction(this.db, () => {
+      addMissingColumns(this.db, "executions", [...ADDED_COLUMNS, "cold INTEGER NOT NULL DEFAULT 0"]);
+      this.db.run(`
+        UPDATE executions SET cold = 1
+        WHERE cold = 0 AND ${OPEN} AND rowid <= (
+          SELECT rowid FROM executions ORDER BY rowid DESC LIMIT 1 OFFSET ${WINDOW}
+        );
+      `);
+      // Before version 0.12, steps were recorded without a workflow version. The
+      // driver runs such an execution as version 1. Store that version now, or
+      // each step write would search all of the steps for a version.
+      if (this.columnNames("step_responses").length > 0) {
+        addMissingColumns(this.db, "step_responses", ["workflow_version INTEGER"]);
+        this.db.run(`
+          UPDATE executions SET workflow_version = COALESCE(${STEP_WORKFLOW_VERSION}, 1)
+          WHERE workflow_version IS NULL AND ${OPEN} AND EXISTS (
+            SELECT 1 FROM step_responses AS step
+            WHERE step.execution_id = executions.execution_id
+          );
+        `);
+      }
+      this.dropIndex("executions", "idx_executions_next_claim_at");
+      this.dropIndex("executions", "idx_executions_parent");
+      this.dropIndex("executions", "idx_executions_unpruned_terminal");
+      this.dropIndex("executions", "idx_executions_status");
+      this.dropIndex("stores", "idx_stores_store_id");
+      // The two layouts have different keys for the receipts of store steps.
+      // A table from an earlier version keeps its key, so it needs this index
+      // to find the receipts of an execution. Version 0.12 added the index.
+      const [firstKey] = this.db
+        .query<{ name: string }>(
+          `SELECT name FROM pragma_table_info('store_applied_steps') WHERE pk = 1`
+        )
+        .all();
+      if (firstKey?.name === "store_name") {
+        this.db.run(`
+          CREATE INDEX IF NOT EXISTS idx_store_applied_steps_execution
+          ON store_applied_steps(execution_id)
+        `);
+      } else {
+        this.dropIndex("store_applied_steps", "idx_store_applied_steps_execution");
+      }
+    });
+  }
+
+  // The application can have an index with this name on a table of its own, so
+  // this drops the index only if it belongs to `table`.
+  private dropIndex(table: string, name: string) {
+    const index = this.db
+      .query(
+        `SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = $name AND tbl_name = $table`
+      )
+      .get({ $name: name, $table: table });
+    if (index) this.db.run(`DROP INDEX ${name}`);
+  }
+
+  private columnNames(table: string) {
+    return this.db
+      .query<{ name: string }>(`PRAGMA table_info(${table})`)
+      .all()
+      .map((column) => column.name);
+  }
+
   setupDb() {
+    if (this.compact) {
+      this.migrateStandardLayout();
+      this.setupCompactDb();
+      this.setupAddedColumns();
+      return;
+    }
     this.db.run(`
       CREATE TABLE IF NOT EXISTS executions (
         execution_id TEXT PRIMARY KEY,
@@ -121,46 +353,14 @@ export class ExecutionsDao {
    * event and no outcome, and fails to decode it.
    */
   private setupAddedColumns() {
-    const columns = [
-      "expired_delivery_count INTEGER NOT NULL DEFAULT 0",
-      "parent_detached INTEGER NOT NULL DEFAULT 0",
-      "cancellation_reason TEXT",
-      "cancellation_source TEXT",
-      "cancellation_forced INTEGER",
-      "cancellation_requested_at INTEGER",
-      "cancellation_delivered_at INTEGER",
-      "begun_lease_token INTEGER",
-      "lease_slot INTEGER",
-      "lease_duration INTEGER",
-      "workflow_version INTEGER",
-      "divergence_code TEXT",
-      "divergence_step_key TEXT",
-      "divergence_message TEXT",
-      "divergence_detected_at INTEGER",
-      "pruned_at INTEGER",
-      "prune_cleanup_pending INTEGER NOT NULL DEFAULT 0",
-      "prune_execution_stores INTEGER NOT NULL DEFAULT 0",
-    ];
-    const missing = () => {
-      const existing = new Set(
-        this.db
-          .query<{ name: string }>(`PRAGMA table_info(executions)`)
-          .all()
-          .map((column) => column.name)
-      );
-      return columns.filter((column) => !existing.has(column.split(" ")[0]));
-    };
-    if (missing().length > 0) {
-      runTransaction(this.db, () => {
-        for (const column of missing()) {
-          this.db.run(`ALTER TABLE executions ADD COLUMN ${column}`);
-        }
-      });
+    addMissingColumns(this.db, "executions", ADDED_COLUMNS);
+    if (!this.compact) {
+      this.db.run(`
+        CREATE INDEX IF NOT EXISTS idx_executions_parent
+        ON executions(parent_execution_id) WHERE parent_execution_id IS NOT NULL;
+      `);
+      this.setupRetentionIndex();
     }
-    this.db.run(`
-      CREATE INDEX IF NOT EXISTS idx_executions_parent
-      ON executions(parent_execution_id) WHERE parent_execution_id IS NOT NULL;
-    `);
     // Operators list diverged executions after each deploy, and few rows
     // have a divergence.
     this.db.run(`
@@ -168,18 +368,24 @@ export class ExecutionsDao {
       ON executions(divergence_code) WHERE divergence_code IS NOT NULL;
     `);
     this.db.run(`
-      CREATE INDEX IF NOT EXISTS idx_executions_unpruned_terminal
-      ON executions(updated_at)
-      WHERE pruned_at IS NULL AND status IN ('completed', 'failed', 'cancelled');
       CREATE INDEX IF NOT EXISTS idx_executions_prune_cleanup_pending
       ON executions(prune_cleanup_pending) WHERE prune_cleanup_pending = 1;
+    `);
+  }
+
+  private setupRetentionIndex() {
+    this.db.run(`
+      CREATE INDEX IF NOT EXISTS idx_executions_unpruned_terminal
+      ON executions(updated_at) WHERE ${UNPRUNED_TERMINAL};
     `);
   }
 
   getWorkflowVersion(executionId: string, lease?: ExecutionLease): number | undefined {
     const row = this.db
       .query<Pick<ExecutionRow, "workflow_version" | "lease_token" | "lease_expires_at">>(
-        `SELECT workflow_version, lease_token, lease_expires_at FROM executions WHERE execution_id = $executionId`
+        `SELECT ${this.compact ? `COALESCE(workflow_version, ${STEP_WORKFLOW_VERSION}) AS ` : ""}workflow_version,
+           lease_token, lease_expires_at
+         FROM executions WHERE execution_id = $executionId`
       )
       .get({ $executionId: executionId });
     if (
@@ -196,7 +402,7 @@ export class ExecutionsDao {
   getState(executionId: string): ExecutionState | undefined {
     const row = this.db
       .query<ExecutionRow>(
-        `SELECT * FROM executions WHERE execution_id = $executionId`
+        `SELECT ${this.columns} FROM executions WHERE execution_id = $executionId`
       )
       .get({ $executionId: executionId });
     return row ? toState(row) : undefined;
@@ -204,11 +410,20 @@ export class ExecutionsDao {
 
   /** The children of an execution that are not detached, in admission order. */
   getAttachedChildStates(parentExecutionId: string): ExecutionState[] {
+    // A start writes the child and its start request together, so the compact
+    // layout finds the children through the requests and has no parent index.
     return this.db
       .query<ExecutionRow>(
-        `SELECT * FROM executions
-         WHERE parent_execution_id = $parentExecutionId AND parent_detached = 0
-         ORDER BY rowid`
+        this.compact
+          ? `SELECT ${this.columns} FROM start_requests AS request
+             JOIN executions ON executions.execution_id = request.execution_id
+             WHERE request.caller_execution_id = $parentExecutionId
+               AND executions.parent_execution_id = $parentExecutionId
+               AND executions.parent_detached = 0
+             ORDER BY executions.rowid`
+          : `SELECT ${this.columns} FROM executions
+             WHERE parent_execution_id = $parentExecutionId AND parent_detached = 0
+             ORDER BY rowid`
       )
       .all({ $parentExecutionId: parentExecutionId })
       .map(toState);
@@ -228,16 +443,18 @@ export class ExecutionsDao {
   ) {
     const direction = order === "latest" ? "DESC" : "ASC";
     const { executionIds, workflowIds } = filter;
+    const due = `next_claim_at <= $now
+      AND ($executionIds IS NULL
+        OR execution_id IN (SELECT value FROM json_each($executionIds)))
+      AND ($workflowIds IS NULL
+        OR +workflow_id IN (SELECT value FROM json_each($workflowIds)))`;
+    const page = `ORDER BY next_claim_at ${direction}, execution_id ${direction} LIMIT $limit`;
     return this.db
       .query<ExecutionIdRow>(
-        `SELECT execution_id FROM executions
-         WHERE next_claim_at IS NOT NULL AND next_claim_at <= $now
-           AND ($executionIds IS NULL
-             OR execution_id IN (SELECT value FROM json_each($executionIds)))
-           AND ($workflowIds IS NULL
-             OR +workflow_id IN (SELECT value FROM json_each($workflowIds)))
-         ORDER BY next_claim_at ${direction}, execution_id ${direction}
-         LIMIT $limit`
+        `SELECT execution_id
+         FROM ${this.compact ? scheduled(due, page) : "executions"}
+         WHERE next_claim_at IS NOT NULL AND ${due}
+         ${page}`
       )
       .all({
         $now: now,
@@ -257,6 +474,8 @@ export class ExecutionsDao {
   getExpiredIds(retain: RetentionOptions, now: number, limit: number): string[] {
     const cutoffs = retentionCutoffs(retain, now);
     if (cutoffs.latest === null) return [];
+    // In the compact layout, only a database that prunes pays for this index.
+    if (this.compact) this.setupRetentionIndex();
     return this.db
       .query<ExecutionIdRow>(
         `SELECT execution_id FROM executions AS e
@@ -328,7 +547,7 @@ export class ExecutionsDao {
       >(
         `SELECT execution_id, workflow_id, lease_token, lease_expires_at, lease_slot,
            lease_duration
-         FROM executions
+         FROM ${this.compact ? scheduled("lease_expires_at > $now") : "executions"}
          WHERE next_claim_at IS NOT NULL AND lease_expires_at > $now`
       )
       .all({ $now: now })
@@ -383,6 +602,27 @@ export class ExecutionsDao {
    * finished executions, so it would be slower.
    */
   getEarliestClaimAt(workflowIds?: readonly string[]): number | null {
+    if (this.compact) {
+      const filter = workflowIds
+        ? "+workflow_id IN (SELECT value FROM json_each($workflowIds))"
+        : "TRUE";
+      const row = this.db
+        .query<{ next_claim_at: number | null }>(
+          `SELECT MIN(next_claim_at) AS next_claim_at FROM (
+             SELECT * FROM (
+               SELECT next_claim_at FROM executions
+               WHERE cold = 1 AND next_claim_at IS NOT NULL AND ${filter}
+               ORDER BY next_claim_at LIMIT 1
+             )
+             UNION ALL
+             SELECT next_claim_at
+             FROM (SELECT * FROM executions ORDER BY rowid DESC LIMIT ${WINDOW})
+             WHERE cold = 0 AND next_claim_at IS NOT NULL AND ${filter}
+           )`
+        )
+        .get(workflowIds ? { $workflowIds: JSON.stringify(workflowIds) } : undefined);
+      return row?.next_claim_at == null ? null : Number(row.next_claim_at);
+    }
     const row = workflowIds
       ? this.db
           .query<{ next_claim_at: number | null }>(
@@ -414,6 +654,7 @@ export class ExecutionsDao {
     now: number
   ): SequencedExecutionState[] {
     const conditions: string[] = [];
+    let openPage = false;
     const bindings: SqliteParameters = { $limit: request.limit + 1 };
     if (request.workflowId !== undefined) {
       conditions.push("workflow_id = $workflowId");
@@ -436,20 +677,44 @@ export class ExecutionsDao {
         conditions.push(
           "status = $status AND (lease_expires_at IS NULL OR lease_expires_at <= $now)"
         );
+        // SQLite uses a partial index only if the query repeats its condition.
+        if (this.compact && isTerminalExecutionStatus(request.status)) {
+          conditions.push(UNPRUNED_TERMINAL);
+        }
         bindings.$status = request.status;
         bindings.$now = now;
       }
+    }
+    if (
+      this.compact &&
+      (request.status === "running" ||
+        request.status === "admitted" ||
+        request.status === "suspended")
+    ) {
+      openPage = true;
     }
     if (request.diverged !== undefined) {
       conditions.push(
         request.diverged ? "divergence_code IS NOT NULL" : "divergence_code IS NULL"
       );
     }
+    if (openPage) {
+      // The page is in the window or in the first matching cold executions.
+      conditions.push(`rowid IN (
+        SELECT * FROM (SELECT rowid FROM executions ORDER BY rowid DESC LIMIT ${WINDOW})
+        UNION ALL
+        SELECT * FROM (
+          SELECT rowid FROM executions
+          WHERE cold = 1 AND ${OPEN} AND ${conditions.join(" AND ")}
+          ORDER BY rowid DESC LIMIT $limit
+        )
+      )`);
+    }
     return this.db
       .query<SequencedExecutionRow>(
         // Without table statistics, the planner scans in rowid order for
         // the ORDER BY and LIMIT instead of using the divergence index.
-        `SELECT *, rowid AS sequence FROM executions
+        `SELECT ${this.columns}, rowid AS sequence FROM executions
          ${request.diverged === true ? "INDEXED BY idx_executions_diverged" : ""}
          ${conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : ""}
          ORDER BY rowid DESC
@@ -462,8 +727,11 @@ export class ExecutionsDao {
       }));
   }
 
-  /** Returns false when the execution ID is already in use. */
-  insertState(state: ExecutionState): boolean {
+  /**
+   * Returns false when the execution ID is already in use. `claim` describes
+   * the lease of a state that is inserted already claimed.
+   */
+  insertState(state: ExecutionState, claim?: { slot: number | null; duration: number }): boolean {
     const result = this.db
       .query(
         `INSERT INTO executions (
@@ -475,7 +743,8 @@ export class ExecutionsDao {
            cancellation_forced, cancellation_requested_at,
            cancellation_delivered_at, workflow_version, divergence_code,
            divergence_step_key, divergence_message, divergence_detected_at,
-           pruned_at, prune_cleanup_pending, prune_execution_stores
+           pruned_at, prune_cleanup_pending, prune_execution_stores,
+           lease_slot, lease_duration
          ) VALUES (
            $executionId, $workflowId, $params, $context, $status, $outcome,
            $admittedAt, $updatedAt, $dueAt, $claimedDueAt, $leaseToken,
@@ -485,7 +754,8 @@ export class ExecutionsDao {
            $cancellationForced, $cancellationRequestedAt,
            $cancellationDeliveredAt, $workflowVersion, $divergenceCode,
            $divergenceStepKey, $divergenceMessage, $divergenceDetectedAt,
-           $prunedAt, $pruneCleanupPending, $pruneExecutionStores
+           $prunedAt, $pruneCleanupPending, $pruneExecutionStores,
+           $leaseSlot, $leaseDuration
          )
          ON CONFLICT(execution_id) DO NOTHING`
       )
@@ -494,8 +764,28 @@ export class ExecutionsDao {
         $parentExecutionId: state.parent?.executionId ?? null,
         $parentStepKey: state.parent?.stepKey ?? null,
         $parentDetached: state.parent?.detached ? 1 : 0,
+        $leaseSlot: claim?.slot ?? null,
+        $leaseDuration: claim?.duration ?? null,
       });
-    return Number(result.changes) === 1;
+    if (Number(result.changes) !== 1) return false;
+    this.schedule.value++;
+    if (this.compact) this.markCold();
+    return true;
+  }
+
+  /**
+   * Marks the execution that the last insert moved out of the window, if it is
+   * still open. Every insert calls this and rows are never deleted, so no
+   * execution leaves the window unchecked.
+   */
+  private markCold() {
+    this.db
+      .query(
+        `UPDATE executions SET cold = 1
+         WHERE rowid = (SELECT rowid FROM executions ORDER BY rowid DESC LIMIT 1 OFFSET ${WINDOW})
+           AND cold = 0 AND ${OPEN}`
+      )
+      .run();
   }
 
   /**
@@ -551,6 +841,13 @@ export class ExecutionsDao {
       columns.push("lease_slot = $leaseSlot", "lease_duration = $leaseDuration");
     }
     if (columns.length === 0) return;
+    if ("$nextClaimAt" in bindings) this.schedule.value++;
+    // The version can be on a step record only. Pruning deletes those records,
+    // so copy the version when the row is written anyway.
+    if (this.compact && after.workflowVersion !== null && !bindings.$workflowVersion) {
+      bindings.$workflowVersion = after.workflowVersion;
+      columns.push("workflow_version = COALESCE(workflow_version, $workflowVersion)");
+    }
     this.db
       .query(
         `UPDATE executions SET ${columns.join(", ")}
@@ -595,7 +892,7 @@ function toState(row: ExecutionRow): ExecutionState {
             deliveredAt: toNumberOrNull(row.cancellation_delivered_at),
           }
         : null,
-    workflowVersion: toNumberOrNull(row.workflow_version),
+    workflowVersion: toNumberOrNull(row.workflow_version ?? row.step_workflow_version ?? null),
     divergence:
       row.divergence_code !== null
         ? {
