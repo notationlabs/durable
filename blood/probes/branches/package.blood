@@ -1,5 +1,6 @@
 Package {
     name: "branches_probe"
+    version: "0.1.0"
     entry: "branches_probe.main"
     deps: [Dep { name: "durable", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }]
 }

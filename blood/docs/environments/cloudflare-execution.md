@@ -71,11 +71,13 @@ This function needs a package of its own. The linker option `--allow-undefined` 
 ```blood [worker/package.blood]
 Package {
     name: "signup_worker"
+    version: "0.1.0"
     deps: [
         Dep { name: "durable", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "durable_cloudflare", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "signup", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
     ]
+    // The Worker calls this exported function to run a delivery.
     ffi: Ffi {
         symbols: ["durable_deliver"]
         common: Link { ld_flags: ["--allow-undefined"] }

@@ -4,6 +4,7 @@ Package {
     name: "durable_cloudflare"
     version: "0.12.1"
     deps: [Dep { name: "durable", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }]
+    // The Worker provides these functions to the WebAssembly module. See `worker/instance.ts`.
     ffi: Ffi {
         symbols: [
             "durable_answer"

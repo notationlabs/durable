@@ -49,6 +49,7 @@ Copy `main.blood` from `blood/examples/coordinated` into a new directory. This p
 ```blood [standalone/coordinated/package.blood]
 Package {
     name: "coordinated"
+    version: "0.1.0"
     entry: "coordinated.main"
     deps: [
         Dep {

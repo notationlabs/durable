@@ -1,6 +1,7 @@
 /// Measures how fast the runtime is on a file.
 Package {
     name: "speed"
+    version: "0.1.0"
     entry: "speed.main"
     deps: [
         Dep { name: "durable", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }

@@ -1,5 +1,6 @@
 Package {
     name: "errors_and_retries"
+    version: "0.1.0"
     deps: [
         Dep { name: "contact", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "durable", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }

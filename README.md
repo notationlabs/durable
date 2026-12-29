@@ -64,6 +64,10 @@ See [Moving to Blood](https://notation.dev/durable/core/moving-to-blood) for wha
 
 Please open an issue to discuss a significant change before you submit a pull request. See [CONTRIBUTING.md](CONTRIBUTING.md) for the repository layout, the development commands and releases.
 
+## Security
+
+See [SECURITY.md](SECURITY.md) to report a vulnerability.
+
 ## License
 
-MIT
+[MIT](LICENSE)

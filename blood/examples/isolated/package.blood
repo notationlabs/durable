@@ -1,5 +1,6 @@
 Package {
     name: "isolated"
+    version: "0.1.0"
     deps: [
         Dep { name: "durable", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
     ]
