@@ -1,4 +1,5 @@
 Workspace {
+    toolchain: "0.0.23"
     members: ["blood/packages/*", "blood/examples/*", "blood/examples/signup/workflows", "blood/examples/signup/worker", "blood/docs/code/*", "blood/probes/*"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }

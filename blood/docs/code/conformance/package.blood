@@ -1,6 +1,7 @@
 /// The examples of the page about the conformance suites.
 Package {
     name: "conformance_page"
+    version: "0.1.0"
     test_caps: [.Clock, .Env, .Fs, .Random, .Scheduler]
     test_deps: [
         Dep { name: "durable", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }

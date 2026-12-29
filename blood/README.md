@@ -30,6 +30,12 @@ The [quickstart](docs/core/quickstart.md) prints two emails three seconds apart 
 | A native dispatcher backed by a Cloudflare object | [coordinated](examples/coordinated) |
 | Blood workflows inside a Worker | [signup](examples/signup) |
 
+## Child processes and native code
+
+`durable.host.Processes` starts a child process for each delivery. The child has the same access to the computer as the user who runs the parent. Your program sets the path and the arguments of the child in `ProcessOptions`. Do not build them from untrusted input. The delivery is sent to the child on stdin, so workflow parameters are never part of the command. The process is only started if you provide this layer.
+
+`durable_cloudflare` needs `allow_ffi: true`, because a WebAssembly module can only call the Worker through imported functions. The other packages do not declare native functions.
+
 ## Check a release locally
 
 The cutover example installs the published TypeScript v0.12.0 package. The rest of the cross-language checks use TypeScript from the same checkout. Use the repository’s pnpm version, Node with `node:sqlite`, Bun, npm and the `sqlite3` command. The Cloudflare checks run local workerd processes. We used Clang and `wasm-ld` 19.1.7 on Linux. Set `BLOOD_CC` and `BLOOD_WASM_LD` if the compiler and linker are outside your search path.

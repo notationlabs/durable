@@ -11,6 +11,7 @@ Create a folder for the project, and add this `package.blood`:
 ```blood [standalone/package.blood]
 Package {
     name: "quickstart"
+    version: "0.1.0"
     deps: [
         Dep {
             name: "durable"

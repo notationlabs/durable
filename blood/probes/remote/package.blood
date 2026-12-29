@@ -1,6 +1,7 @@
 /// Runs native workflows against a TypeScript RuntimeObject in local workerd.
 Package {
     name: "remote_probe"
+    version: "0.1.0"
     deps: [
         Dep { name: "coordinated", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "durable", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }

@@ -1,6 +1,7 @@
 /// The Blood side of interop.ts, which runs executions in turns with TypeScript.
 Package {
     name: "interop"
+    version: "0.1.0"
     entry: "interop.main"
     deps: [
         Dep { name: "durable", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }

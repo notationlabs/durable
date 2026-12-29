@@ -1,5 +1,6 @@
 Package {
     name: "coordinated"
+    version: "0.1.0"
     entry: "coordinated.main"
     deps: [
         Dep { name: "durable", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }

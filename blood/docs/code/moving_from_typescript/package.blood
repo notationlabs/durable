@@ -1,5 +1,6 @@
 Package {
     name: "moving_from_typescript"
+    version: "0.1.0"
     test_caps: [.Env, .Fs]
     deps: [
         Dep { name: "durable", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
