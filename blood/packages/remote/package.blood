@@ -1,7 +1,7 @@
 /// Runs native workflows against a Cloudflare RuntimeObject over WebSocket.
 Package {
     name: "durable_remote"
-    version: "0.13.0"
+    version: "0.14.0"
     deps: [
         Dep { name: "durable", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
