@@ -1,5 +1,7 @@
 # Notation Durable
 
+[![BloodPkg](https://bloodpkg.org/badge/notationlabs/durable.svg)](https://bloodpkg.org/pkg/notationlabs/durable/)
+
 Durable workflows and shared state for TypeScript and [Blood](blood/README.md).
 
 - Run on a local SQLite file or a Cloudflare Durable Object — no separate server or queue
