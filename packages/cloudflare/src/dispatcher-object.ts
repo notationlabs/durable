@@ -98,8 +98,8 @@ const MAX_ALARM_RETRY_DELAY = 60_000;
  * dispatcher back, and Cloudflare fails a call when its chain of calls is
  * about 15 calls deep. If the dispatcher started a delivery while it handled
  * a call from another delivery, the new delivery would join that call's
- * chain. Each delivery started this way would make the chain two calls
- * deeper. Cloudflare also adds every call that the object makes to the
+ * chain. Each delivery started this way would make the chain
+ * several calls deeper. Cloudflare also adds every call that the object makes to the
  * newest request that is still open in the object, whichever code makes the
  * call. So the alarm handler claims and calls `start` in its first turn,
  * before it waits for any I/O, and it does not claim for these routes again.
@@ -535,7 +535,16 @@ export function DispatcherObject<Router extends WorkflowRouter>(
       return this.durable.fetch(request);
     }
 
-    alarm() {
+    async alarm() {
+      try {
+        this.durable;
+      } catch (err) {
+        // For example, the Worker lacks a binding. Cloudflare drops an alarm
+        // after six retries, and then nothing would run the due executions
+        // after the Worker is fixed. A new alarm is not dropped.
+        await this.ctx.storage.setAlarm(Date.now() + MAX_ALARM_RETRY_DELAY);
+        throw err;
+      }
       return this.durable.alarm();
     }
 

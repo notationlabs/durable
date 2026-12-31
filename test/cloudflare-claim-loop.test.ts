@@ -787,3 +787,16 @@ test("the map needs an entry for every workflow of the router, of that workflow"
   // @ts-expect-error `toService` takes no `leaseDuration`.
   toService(() => ({ durableStartDelivery: async () => {} }), { leaseDuration: 1 });
 });
+
+test("an alarm that fails because the Worker lacks a binding is set again", async () => {
+  const fake = createFakeStorage();
+  const id = { toString: () => "dispatcher" };
+  const Dispatcher = DispatcherObject({ workflows: toQueue((env) => env.QUEUE) });
+  const broken = new Dispatcher({ id, storage: fake.storage, waitUntil() {} }, {});
+
+  const before = Date.now();
+  await expect(broken.alarm()).rejects.toThrow("The Queue binding of toQueue is missing");
+
+  expect(fake.alarmAt).toBeGreaterThan(before);
+  fake.close();
+});

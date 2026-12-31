@@ -298,11 +298,11 @@ Deliveries from one dispatcher to one service Worker share an isolate thread and
 
 A delivery of `toDurableObject` or `toService` runs outside the dispatcher, and calls it to save steps and to report the outcome. The dispatcher sends a new `DispatcherConnection` with each delivery for these calls, so the class or Worker that runs the delivery needs no binding to the dispatcher.
 
-The connection reaches only the dispatcher that sent it. It has only the methods that a delivery needs, so workflow code cannot call the dispatcher's `fetch`, `alarm` or your own RPC methods through it. Every call counts for the delivery that the connection came with, whichever lease the caller sends.
+The connection reaches only the dispatcher that sent it. It has only the methods that a delivery needs, so workflow code cannot call the dispatcher's `fetch`, `alarm` or your own RPC methods through it. It always uses the lease of the delivery that it came with, whichever lease the caller sends. So the code cannot report an outcome for another delivery, or renew its lease.
 
-Workflow code that you do not trust can still use everything that a workflow can use in that dispatcher. It can read and write every store, start any workflow and join any execution. Give such code a dispatcher of its own.
+Workflow code that you do not trust can still use everything that a workflow can use in that dispatcher. It can read and write every store, start any workflow and join any execution. Except for step calls, the dispatcher does not check which execution such a call names, so the code can also save a store update as a step of another execution. Give such code a dispatcher of its own.
 
-Each call through the connection counts as a subrequest of the delivery. On the Workers Free plan, a delivery can make 50 of them. A delivery that needs more stops without a report, and the execution continues in a new delivery after the lease expires. Lease renewals count too, so with the default `leaseDuration`, a step of `toDurableObject` that runs for longer than about 16 minutes never finishes on the Free plan.
+Each call through the connection counts as a subrequest of the delivery. On the Workers Free plan, a delivery can make 50 of them. A delivery that needs more stops without a report. After its lease expires, a new delivery continues from the last finished step, so a single step that needs more than 50 calls never finishes. Lease renewals count too, so with the default `leaseDuration`, a step of `toDurableObject` that runs for longer than about 16 minutes never finishes on the Free plan.
 
 ### Queue consumer
 

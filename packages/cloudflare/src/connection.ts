@@ -9,6 +9,11 @@ import type {
 import type { RuntimeCall } from "./remote-runtime";
 import type { DurableObjectNamespaceLike, DurableObjectStateLike } from "./storage";
 
+/**
+ * A connection keeps its props when the dispatcher's Worker is deployed
+ * again, and the new version of `DispatcherConnection` reads them. So a
+ * change to these props stops the deliveries that are in flight.
+ */
 type ConnectionProps = {
   /** The ID of the dispatcher's Durable Object. */
   id: string;
