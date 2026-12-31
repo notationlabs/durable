@@ -66,7 +66,7 @@ export class ToService extends observed(DispatcherObject<Router>({
 })) {}
 
 // Runs each delivery in a new isolate, which has no bindings and no network.
-// A Worker from `LOADER.load` would stop when the dispatcher is reset.
+// In local workerd, a Worker from `LOADER.load` stops when the dispatcher is reset.
 export class ToLoader extends observed(DispatcherObject<Router>({
   ...options,
   workflows: toService(

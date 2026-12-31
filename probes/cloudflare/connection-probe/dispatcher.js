@@ -100,7 +100,7 @@ export default {
     const object = env.DISPATCHER.getByName(q.object ?? "probe");
     try {
       if (url.pathname === "/start") {
-        const started = await object.start(q.run, q.kind, { calls: Number(q.calls), every: Number(q.every), direct: q.direct === "1", session: q.session === "1", load: q.load === "1" });
+        const started = await object.start(q.run, q.kind, { calls: Number(q.calls), every: Number(q.every), parallel: Number(q.parallel || 1), direct: q.direct === "1", session: q.session === "1", load: q.load === "1" });
         return Response.json({ started });
       }
       if (url.pathname === "/reset") {

@@ -281,7 +281,7 @@ export class Dispatcher extends DispatcherObject<Router>({
 
 `worker.js` exports a `WorkflowService` class called `Workflows`. The isolate has no bindings and no network access, apart from the connection to its dispatcher.
 
-- **Use `LOADER.get` with a new ID.** The new ID gives each delivery a new isolate, which takes time to start. A Worker from `LOADER.load` stops when the dispatcher is reset, so its delivery is lost and runs again after the lease expires.
+- **Use `LOADER.get` with a new ID.** The new ID gives each delivery a new isolate, which takes time to start. In local development, a Worker from `LOADER.load` stops when the dispatcher is reset, so its delivery is lost and runs again after the lease expires.
 - **Return the Worker synchronously.** The dispatcher must start every delivery before it waits for any I/O.
 
 #### Service limits and hand-over
@@ -305,7 +305,7 @@ Workflow code that you do not trust can still use everything that a workflow can
 - **Give it a dispatcher of its own**, for example one for each customer.
 - **Run it in an isolate of its own**, such as [a new isolate for each delivery](#a-worker-for-each-delivery). A `WorkflowService` Worker and a `WorkflowObject` instance run many deliveries one after another. Code that runs there can change globals or classes, and so take the connection of a later delivery.
 
-Each call through the connection counts as a subrequest of the delivery. On the Workers Free plan, a delivery can make 50 subrequests, and the `fetch` calls of its steps count towards the same limit. A delivery that needs more stops without a report. After its lease expires, a new delivery continues from the last finished step, so a single step that needs more than 50 subrequests never finishes. Lease renewals count too, so with the default `leaseDuration`, a step of `toDurableObject` that runs for longer than about 16 minutes never finishes on the Free plan.
+Each call through the connection counts as a subrequest of the delivery. On the Workers Paid plan, a delivery can make 10,000 subrequests by default. On the Workers Free plan, a delivery can make 50 subrequests, and the `fetch` calls of its steps count towards the same limit. A delivery that needs more stops without a report. After its lease expires, a new delivery continues from the last finished step, so a single step that needs more than 50 subrequests never finishes. Lease renewals count too, so with the default `leaseDuration`, a step of `toDurableObject` that runs for longer than about 16 minutes never finishes on the Free plan.
 
 ### Queue consumer
 

@@ -75,7 +75,7 @@ export type ServiceDelivery = {
  * )
  * ```
  *
- * Do not use `LOADER.load` for this. A Worker from `LOADER.load` stops when
+ * Do not use `LOADER.load` for this. In local development, its Worker stops when
  * the dispatcher is reset, and the delivery stops with it.
  */
 export function toService<Router extends WorkflowRouter = WorkflowRouter>(
