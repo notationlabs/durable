@@ -305,7 +305,7 @@ Workflow code that you do not trust can still use everything that a workflow can
 - **Give it a dispatcher of its own**, for example one for each customer.
 - **Run it in an isolate of its own**, such as [a new isolate for each delivery](#a-worker-for-each-delivery). A `WorkflowService` Worker and a `WorkflowObject` instance run many deliveries one after another. Code that runs there can change globals or classes, and so take the connection of a later delivery.
 
-Each call through the connection counts as a subrequest of the delivery. On the Workers Free plan, a delivery can make 50 of them. A delivery that needs more stops without a report. After its lease expires, a new delivery continues from the last finished step, so a single step that needs more than 50 calls never finishes. Lease renewals count too, so with the default `leaseDuration`, a step of `toDurableObject` that runs for longer than about 16 minutes never finishes on the Free plan.
+Each call through the connection counts as a subrequest of the delivery. On the Workers Free plan, a delivery can make 50 subrequests, and the `fetch` calls of its steps count towards the same limit. A delivery that needs more stops without a report. After its lease expires, a new delivery continues from the last finished step, so a single step that needs more than 50 subrequests never finishes. Lease renewals count too, so with the default `leaseDuration`, a step of `toDurableObject` that runs for longer than about 16 minutes never finishes on the Free plan.
 
 ### Queue consumer
 
