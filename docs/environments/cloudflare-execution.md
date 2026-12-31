@@ -130,7 +130,7 @@ The destinations differ in these ways:
 
 | | `inDispatcher` | `toDurableObject` | `toService` | `toQueue` |
 | :--- | :--- | :--- | :--- | :--- |
-| Longest step | No fixed limit | No fixed limit | 30 s | 15 min |
+| Longest step | No fixed limit | No fixed limit, or about 16 min on the [Free plan](#the-connection-to-the-dispatcher) | 30 s | 15 min |
 | Billed while a step waits | :yes[Yes]{red} | :yes[Yes]{red} | :no[No]{green} | :no[No]{green} |
 | CPU limit stops | Dispatcher and all its deliveries | One delivery | One delivery | One batch |
 | Extra setup | None | 1 Durable Object class | 1 Worker | 1 Worker, 1 Queue |
@@ -281,7 +281,7 @@ export class Dispatcher extends DispatcherObject<Router>({
 
 `worker.js` exports a `WorkflowService` class called `Workflows`. The isolate has no bindings and no network access, apart from the connection to its dispatcher.
 
-- **Use `LOADER.get` with a new ID.** A Worker from `LOADER.load` stops when the dispatcher is reset, so its delivery is lost and runs again after the lease expires.
+- **Use `LOADER.get` with a new ID.** The new ID gives each delivery a new isolate, which takes time to start. A Worker from `LOADER.load` stops when the dispatcher is reset, so its delivery is lost and runs again after the lease expires.
 - **Return the Worker synchronously.** The dispatcher must start every delivery before it waits for any I/O.
 
 #### Service limits and hand-over

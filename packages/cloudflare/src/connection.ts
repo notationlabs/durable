@@ -32,50 +32,51 @@ type ConnectionProps = {
  * keeps working after the dispatcher is reset.
  */
 export class DispatcherConnection extends WorkerEntrypoint implements DeliveryConnection {
-  // Gets a new stub for each call, because a stub stays broken after its object is reset.
-  #dispatcher(): DispatcherDeliveryMethods {
-    const { id } = this.#props();
-    for (const namespace of namespacesOf(this.ctx.exports)) {
-      try {
-        return namespace.get(namespace.idFromString(id)) as DispatcherDeliveryMethods;
-      } catch {
-        // `idFromString` throws for the ID of another class.
-      }
-    }
-    throw new Error("The dispatcher's class is not exported from the main module of its Worker");
+  // Makes a new stub for each call, because a stub stays broken after its
+  // object is reset. Of the lease that the delivery sent, it keeps only the
+  // protocol version.
+  #target(sent: DeliveryLease): { dispatcher: DispatcherDeliveryMethods; lease: DeliveryLease } {
+    const { id, lease } = (this.ctx.props ?? {}) as Partial<ConnectionProps>;
+    if (!id || !lease) throw new Error("Only a dispatcher can make a DispatcherConnection");
+    return {
+      dispatcher: getDispatcher(this.ctx.exports, id),
+      lease: { ...lease, protocol: sent?.protocol },
+    };
   }
 
-  #props(): ConnectionProps {
-    const props = this.ctx.props as Partial<ConnectionProps> | undefined;
-    if (!props?.id || !props.lease) {
-      throw new Error("Only a dispatcher can make a DispatcherConnection");
-    }
-    return props as ConnectionProps;
+  durableDeliveryCall(sent: DeliveryLease, ...args: Parameters<RuntimeCall>) {
+    const { dispatcher, lease } = this.#target(sent);
+    return dispatcher.durableDeliveryCall(lease, ...args);
   }
 
-  // Keeps only the protocol version of the lease that the delivery sent.
-  #lease(sent: DeliveryLease): DeliveryLease {
-    return { ...this.#props().lease, protocol: sent?.protocol };
+  durableRenewDelivery(sent: DeliveryLease) {
+    const { dispatcher, lease } = this.#target(sent);
+    return dispatcher.durableRenewDelivery(lease);
   }
 
-  durableDeliveryCall(lease: DeliveryLease, ...args: Parameters<RuntimeCall>) {
-    return this.#dispatcher().durableDeliveryCall(this.#lease(lease), ...args);
-  }
-
-  durableRenewDelivery(lease: DeliveryLease) {
-    return this.#dispatcher().durableRenewDelivery(this.#lease(lease));
-  }
-
-  durableReportDelivery(lease: DeliveryLease, reply: DeliveryReply) {
-    return this.#dispatcher().durableReportDelivery(this.#lease(lease), reply);
+  durableReportDelivery(sent: DeliveryLease, reply: DeliveryReply) {
+    const { dispatcher, lease } = this.#target(sent);
+    return dispatcher.durableReportDelivery(lease, reply);
   }
 }
 
-/** Returns the Durable Object namespaces in `ctx.exports`. */
-function namespacesOf(exports: object = {}): DurableObjectNamespaceLike[] {
-  // A service stub answers to every method name, so look at the prototype,
-  // which has only the real methods.
-  return Object.values(exports).filter((value) => "idFromString" in Object.getPrototypeOf(value));
+/** Finds the namespace of the dispatcher's class in `ctx.exports`, and returns a stub of the object. */
+function getDispatcher(exports: object = {}, id: string): DispatcherDeliveryMethods {
+  for (const value of Object.values(exports)) {
+    // A service stub answers to every method name, so look at the prototype,
+    // which has only the real methods.
+    if (!("idFromString" in Object.getPrototypeOf(value))) continue;
+    const namespace = value as DurableObjectNamespaceLike;
+    let objectId: unknown;
+    try {
+      objectId = namespace.idFromString(id);
+    } catch {
+      // The ID belongs to another class.
+      continue;
+    }
+    return namespace.get(objectId) as DispatcherDeliveryMethods;
+  }
+  throw new Error("The dispatcher's class is not exported from the main module of its Worker");
 }
 
 /**
@@ -89,7 +90,7 @@ export function createConnections(
   const { DispatcherConnection: connect } = (ctx.exports ?? {}) as {
     DispatcherConnection?: (options: { props: ConnectionProps }) => DeliveryConnection;
   };
-  if (!connect) {
+  if (typeof connect !== "function") {
     throw new TypeError(
       "The dispatcher's Worker does not export DispatcherConnection. Add " +
         '`export { DispatcherConnection } from "@notation/durable/cloudflare"` to its main ' +
