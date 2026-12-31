@@ -1,4 +1,5 @@
 import { execFile, execFileSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
 import { promisify } from "node:util";
 import {
   COST_SCENARIOS,
@@ -50,6 +51,11 @@ const SCRIPTS: Partial<Record<SystemName, string>> = {
   service: "durable-bench-service",
   queue: "durable-bench-queue",
 };
+// The dispatchers' Worker script. A call from a `toDurableObject` or
+// `toService` delivery to its dispatcher goes through a `DispatcherConnection`,
+// which runs in this script and is billed for its CPU time.
+const MAIN_SCRIPT = "durable-bench";
+const CONNECTED: readonly SystemName[] = ["object", "service"];
 // Cloudflare bills the duration of an object as 128 MB, whatever memory the
 // object uses.
 const OBJECT_GB = 0.128;
@@ -87,6 +93,8 @@ type ObjectUsage = {
   /** Invocations of a stateless Worker that Cloudflare bills as a request. */
   workerRequests: number;
   workerCpuMs: number;
+  /** The part of `workerCpuMs` that the `DispatcherConnection` calls used. */
+  connectionCpuMs: number;
   queueMessages: number;
 };
 
@@ -138,7 +146,8 @@ function objectUsage(
   usage: Usage & { remote: Remote },
   executions: number,
   system: SystemName,
-  cpuMs: number
+  cpuMs: number,
+  connectionCpuMs: number
 ): ObjectUsage {
   const per = (value: number) => value / executions;
   const { remote } = usage;
@@ -160,7 +169,8 @@ function objectUsage(
     unsettled: per(usage.unsettled.lost + usage.unsettled.expired),
     objectSeconds: object ? per(remote.deliveryMs) / 1000 : 0,
     workerRequests: system === "queue" ? per(remote.invocations) : 0,
-    workerCpuMs: per(cpuMs),
+    workerCpuMs: per(cpuMs + connectionCpuMs),
+    connectionCpuMs: per(connectionCpuMs),
     queueMessages: system === "queue" ? per(usage.started) : 0,
   };
 }
@@ -184,12 +194,18 @@ function analytics(query: string): Record<string, any>[] {
   account ??=
     process.env.CLOUDFLARE_ACCOUNT_ID ??
     JSON.parse(execFileSync("cf", ["auth", "whoami"], { encoding: "utf8" })).accounts[0].id;
-  const out = execFileSync(
-    "cf",
-    ["analytics", "sql", "post", "--query", query, "--scope-account-tag", account!],
-    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
-  );
-  return JSON.parse(out).data;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const out = execFileSync(
+        "cf",
+        ["analytics", "sql", "post", "--query", query, "--scope-account-tag", account!],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
+      );
+      return JSON.parse(out).data;
+    } catch (err) {
+      if (attempt === 4) throw err;
+    }
+  }
 }
 
 // The CPU time that Cloudflare recorded for the instances, in milliseconds.
@@ -251,24 +267,32 @@ for (const name of requested) {
 }
 const chosen = requested.length ? requested : [...COST_SCENARIOS];
 
-// `COST_SYSTEMS=inline,queue` runs some systems only.
+// `COST_SYSTEMS=inline,queue` runs some systems only. `COST_JSON=<path>` also
+// writes the unrounded figures to a file.
 const systems = (process.env.COST_SYSTEMS?.split(",") ?? [...SYSTEMS]) as SystemName[];
 const durables = systems.filter((system) => system !== "native");
 const possible = (scenario: Scenario, system: SystemName) => !IMPOSSIBLE[system]?.includes(scenario);
 
 // The analytics can record an invocation with the script name
 // `__unknown__`, so a script is also found by the version IDs in
-// `BENCH_VERSIONS`, such as `service:<version id>,queue:<version id>`.
+// `BENCH_VERSIONS`, such as `main:<version id>,service:<version id>`.
 const versions = Object.fromEntries(
   (process.env.BENCH_VERSIONS?.split(",") ?? []).map((entry) => entry.split(":"))
-) as Partial<Record<SystemName, string>>;
+) as Partial<Record<SystemName | "main", string>>;
 
-// The CPU time of a delivery Worker script between two times, in milliseconds.
-function scriptCpu(system: SystemName, from: number, to: number) {
+// The mean CPU time of one call to a Worker script between two times, in
+// milliseconds. The dataset is sampled, and over a short time its sum can be
+// many times too high. The mean is stable, so the caller multiplies it by
+// the number of calls that the bench counted. In the main script, only the
+// calls to `DispatcherConnection` are RPC calls to a Worker. The dataset does
+// not include calls to Durable Objects.
+function cpuPerCall(script: SystemName | "main", from: number, to: number) {
   const iso = (t: number) => new Date(t).toISOString();
-  const version = versions[system] ? ` OR scriptVersion = '${versions[system]}'` : "";
+  const name = script === "main" ? MAIN_SCRIPT : SCRIPTS[script];
+  const version = versions[script] ? ` OR scriptVersion = '${versions[script]}'` : "";
+  const type = script === "main" ? " AND invocationType = 'rpc'" : "";
   const [row] = analytics(
-    `SELECT sum(cpuTimeUs * sampleInterval) AS cpuUs FROM events.workersInvocations WHERE (scriptName = '${SCRIPTS[system]}'${version}) AND timestamp >= '${iso(from)}' AND timestamp <= '${iso(to)}' LIMIT 1`
+    `SELECT sum(cpuTimeUs * sampleInterval) / sum(sampleInterval) AS cpuUs FROM events.workersInvocations WHERE (scriptName = '${name}'${version})${type} AND timestamp >= '${iso(from)}' AND timestamp <= '${iso(to)}' LIMIT 1`
   );
   return Number(row?.cpuUs ?? 0) / 1000;
 }
@@ -301,23 +325,37 @@ allInstances.forEach((id, i) => steps.set(id, counted[i]));
 // Events reach the analytics over many minutes, so the CPU time is read
 // until two reads in a row agree.
 const cpuMs: Record<string, number> = {};
+const connectionCpuMs: Record<string, number> = {};
 let previous = "";
-const needsAnalytics = allInstances.length > 0 || durables.some((system) => SCRIPTS[system]);
+const connected = systems.some((system) => CONNECTED.includes(system));
+const firstPass = Math.min(...Object.values(passes).map((pass) => pass.from));
+const needsAnalytics = allInstances.length > 0 || connected || durables.some((system) => SCRIPTS[system]);
 for (let attempt = 0; needsAnalytics; attempt++) {
   await sleep(attempt ? 30_000 : 60_000);
   for (const [scenario, { instances }] of Object.entries(natives)) cpuMs[scenario] = cpuTime(instances);
+  // Every call to `DispatcherConnection` does the same work, so its mean is
+  // taken over all of the passes.
+  const connectionCpu = connected ? cpuPerCall("main", firstPass, Date.now()) : 0;
   for (const [key, pass] of Object.entries(passes)) {
     const system = key.split("/")[1] as SystemName;
-    if (SCRIPTS[system]) cpuMs[key] = scriptCpu(system, pass.from, pass.to + 10_000);
+    const { remote, deliveryCalls } = pass.usage;
+    if (SCRIPTS[system]) {
+      const calls = system === "queue" ? remote.invocations : remote.deliveries;
+      cpuMs[key] = calls * cpuPerCall(system, pass.from, pass.to + 10_000);
+    }
+    if (CONNECTED.includes(system)) connectionCpuMs[key] = deliveryCalls * connectionCpu;
   }
-  const read = JSON.stringify(cpuMs);
+  const read = JSON.stringify([cpuMs, connectionCpuMs]);
   // The analytics of a Worker can lag by many minutes. A script that ran
-  // always has some CPU time, so a value of 0 means that the events have not
-  // arrived yet.
+  // always has some CPU time, so a value of 0 usually means that the events
+  // have not arrived yet.
   const arrived = Object.entries(cpuMs).every(([key, ms]) => !key.includes("/") || ms > 0);
-  if ((read === previous && arrived) || attempt === 60) break;
+  if ((read === previous && arrived) || attempt === 10) break;
   previous = read;
 }
+// Sampling can also leave out every call of a pass with few calls.
+const unrecorded = Object.entries(cpuMs).filter(([key, ms]) => key.includes("/") && !ms).map(([key]) => key);
+if (unrecorded.length) console.error(`No CPU time was recorded for the Worker in: ${unrecorded.join(", ")}`);
 const native: Record<string, NativeUsage> = {};
 for (const [scenario, { executions, instances }] of Object.entries(natives)) {
   native[scenario] = {
@@ -328,7 +366,11 @@ for (const [scenario, { executions, instances }] of Object.entries(natives)) {
 }
 const objects: Record<string, ObjectUsage> = {};
 for (const [key, pass] of Object.entries(passes)) {
-  objects[key] = objectUsage(pass.usage, pass.executions, key.split("/")[1] as SystemName, cpuMs[key] ?? 0);
+  objects[key] = objectUsage(pass.usage, pass.executions, key.split("/")[1] as SystemName, cpuMs[key] ?? 0, connectionCpuMs[key] ?? 0);
+}
+if (process.env.COST_JSON) {
+  const rows = Object.entries(objects).map(([key, usage]) => ({ key, cost: objectCost(usage) * 1e6, ...usage }));
+  writeFileSync(process.env.COST_JSON, JSON.stringify(rows, null, 1));
 }
 
 const dollars = (value: number) =>
@@ -379,6 +421,7 @@ const objectUnits = (system: SystemName) =>
       "of it, `WorkflowObject` instances",
       "Worker requests",
       "Worker CPU",
+      "of it, `DispatcherConnection`",
       "Queue messages",
       "Leases lost or expired",
     ],
@@ -396,6 +439,7 @@ const objectUnits = (system: SystemName) =>
           duration(usage.objectSeconds),
           number(usage.workerRequests),
           `${number(usage.workerCpuMs)} ms`,
+          `${number(usage.connectionCpuMs)} ms`,
           number(usage.queueMessages),
           number(usage.unsettled),
         ];
@@ -426,7 +470,11 @@ const notes = [
   `**Durable Objects** – A request to an object costs ${dollars(price.objectRequest * million)} per million, a row written ${dollars(price.rowWritten * million)} per million, a row read ${dollars(price.rowRead * million)} per million, and a second of an object's duration ${secondCost} per million. The dispatcher counts them itself: its trigger requests, alarms, RPC calls, the calls from deliveries outside it, the rows that each SQL cursor reports, and the time it has a request, an alarm, a call or a \`waitUntil\` promise in progress. A call to \`setAlarm\` or \`deleteAlarm\` counts as a row written. Each call from a delivery to the dispatcher is a billed request, because each RPC call on a Durable Object stub is its own RPC session.`,
   `**\`toDurableObject\`** – Each delivery is one more request, to the \`WorkflowObject\` instance that runs it, and that instance is billed for the delivery's wall time. Each instance reports that time to a \`Ledger\` object after its delivery has ended. The bench adds this report; the design does not make it. A lease that ends without a report, lost or expired, is one more request: the dispatcher calls \`durableStopDelivery\` on its instance.`,
   `**\`toService\`** – Cloudflare does not bill a call through a service binding as a request ("Requests made from your Worker to another worker via a Service Binding do not incur additional request fees"). The delivery Worker's CPU time comes from Cloudflare's analytics for the script, at ${dollars(price.workerCpuMs * million)} per million milliseconds. If Cloudflare did bill each delivery as a Worker request, each figure would be ${dollars(price.workerRequest * million)} higher.`,
+  `**\`DispatcherConnection\`** – With \`toDurableObject\` and \`toService\`, each call from a delivery to its dispatcher goes through this entrypoint in the dispatcher's Worker. Cloudflare does not bill the call as a Worker request, but it bills the CPU time, which comes from Cloudflare's analytics.`,
   `**\`toQueue\`** – Each message is ${QUEUE_OPERATIONS_PER_MESSAGE} operations at ${dollars(price.queueOperation * million)} per million. Cloudflare's pricing pages do not say whether a consumer's invocation is a billed Worker request, so each invocation is counted as one, at ${dollars(price.workerRequest * million)} per million. The consumer's CPU time comes from Cloudflare's analytics for the script.`,
+  ...(unrecorded.length
+    ? [`**Missing CPU time** – The analytics had no CPU time for the delivery Worker in ${unrecorded.map((key) => `\`${key}\``).join(", ")}. The figures leave it out.`]
+    : []),
   `**Where Durable's cost comes from** – Where no step waits, rows written are ${share(false, rowsShare)} of a Durable figure and duration is ${share(false, durationShare)}. Where a step waits, duration is ${share(true, durationShare)}. Duration is an estimate: it leaves out the time a response waits for storage to confirm a write.`,
   `**Not counted** – A request that reads an execution's status or waits for its result is one more request to the dispatcher, and the dispatcher is billed for the time a wait stays open. Reading the status of a Cloudflare Workflows instance is not billed. Storage is not counted.`,
 ];
