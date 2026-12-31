@@ -59,6 +59,8 @@ Reading `durable` for the first time initializes the SQLite tables and validates
 
 The generated class reserves four RPC methods for remote deliveries: `durableBeginDelivery`, `durableDeliveryCall`, `durableRenewDelivery`, and `durableReportDelivery`. Do not define subclass methods with those names.
 
+A remote delivery can read and write only the steps of its own execution. The dispatcher refuses a step call about another execution. It takes the execution from the lease that the delivery sends, and a lease is not a secret. So this does not protect the dispatcher from code that you do not trust. Such code can send the lease of another delivery, and it can use every store.
+
 Remote destinations start only from `alarm` in its first turn so chains of calls do not hit Cloudflare's subrequest depth limit. `inDispatcher` deliveries start in the same turn as a write.
 
 ## Destination limits

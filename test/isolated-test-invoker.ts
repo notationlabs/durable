@@ -18,6 +18,7 @@ import {
   type DispatcherDeliveryMethods,
 } from "../packages/cloudflare/src/remote-delivery";
 import {
+  DELIVERY_METHODS,
   collectSteps,
   decodeError,
   encodeError,
@@ -83,7 +84,6 @@ export function createWorkflowInvoker(params: {
     : "cache" in heap
       ? (executionId: string) => memorySteps(heap as MemoryHeap, executionId)
       : undefined;
-  const call = serveRuntime(runtime);
   return {
     workflowEndEmitter: new EventEmitter(),
     deliver: (event, { lease, signal, cancellation }) =>
@@ -102,6 +102,7 @@ export function createWorkflowInvoker(params: {
           },
           async durableDeliveryCall(_, client, method, args) {
             if (signal.aborted) return lost();
+            const call = serveRuntime(runtime, DELIVERY_METHODS, lease.executionId);
             const reply = await call(client, method, structuredClone(args));
             return structuredClone({ ...reply, lease: "current" as const });
           },

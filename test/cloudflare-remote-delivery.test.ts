@@ -261,6 +261,54 @@ test("the replies to a delivery whose lease another claim took say lost", async 
   expect(ran).toEqual(["wait", "wait", "after"]);
 }, 10_000);
 
+test("a delivery cannot read or write the steps of another execution", async () => {
+  const started: Delivery[] = [];
+  const { object, sdk } = createDispatcher({
+    connect: () => ({
+      outlivesDispatcher: true,
+      async start(delivery) {
+        started.push(delivery);
+      },
+    }),
+  });
+  const { deliveries, runtime } = object.host.durable;
+  await sdk.trigger({ workflowId: "gated" });
+  await sdk.trigger({ workflowId: "gated" });
+  await expect.poll(() => started.length).toBe(2);
+  const [{ lease: own }, { lease: other }] = started;
+  const call = (client: "heap" | "joins", method: string, request: object) => {
+    const encoding = durableValueCodec.encode([request]);
+    if (encoding.status === "invalid") throw new Error(encoding.message);
+    return deliveries.durableDeliveryCall(sent(own), client, method, encoding.canonical);
+  };
+  const record = { stepKey: "wait", stepAttempt: 0, stepResponseJson: '"written"' };
+  await runtime.heap.writeStep({ ...record, lease: other, stepAttempt: 1, done: false });
+  const before = new Map(runtime.heap.readSteps(other.executionId));
+
+  const { executionId } = other;
+  for (const [method, request] of [
+    ["readStep", { executionId, stepKey: "wait" }],
+    ["readHistory", { executionId }],
+    ["readHistory", { executionId, lease: own }],
+    ["writeStep", { ...record, lease: other, done: true }],
+    ["writeStep", { ...record, lease: other, executionId: own.executionId, done: true }],
+    ["recordCancellation", { lease: other, steps: [record] }],
+    ["readStep", { stepKey: "wait" }],
+  ] as const) {
+    const reply = await call("heap", method, request);
+    expect(reply, method).toMatchObject({ ok: false, infrastructure: false, lease: "current" });
+    expect(reply.ok || reply.error).toContain(`cannot call \\"heap.${method}\\" for the steps of another execution`);
+  }
+  expect(new Map(runtime.heap.readSteps(executionId))).toEqual(before);
+
+  // Its own steps, and waiting for the other execution, still work.
+  expect(await call("heap", "writeStep", { ...record, lease: own, done: true })).toMatchObject({ ok: true });
+  expect(await call("heap", "readStep", { executionId: own.executionId, stepKey: "wait" })).toMatchObject({ ok: true });
+  expect(
+    await call("joins", "join", { targetExecutionId: executionId, executionId: own.executionId, stepKey: "join" })
+  ).toMatchObject({ ok: true });
+});
+
 test("a delivery reports after its renewal in flight has replied, so the renewal does not stop it", async () => {
   closeGate();
   let renewing = false;
