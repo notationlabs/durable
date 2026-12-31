@@ -18,6 +18,7 @@ import type { ClaimLoop } from "./claim-loop";
 import type { Delivery, DeliveryReport } from "./destination";
 import type { DurableObjectNamespaceLike } from "./storage";
 import {
+  DELIVERY_METHODS,
   RemoteRuntime,
   collectSteps,
   decodeError,
@@ -182,7 +183,8 @@ export interface DispatcherDeliveryMethods {
   durableBeginDelivery(lease: DeliveryLease): Promise<StartDeliveryRequest | null>;
   /**
    * Runs one runtime call of the delivery, such as a step write, on the
-   * dispatcher's runtime. The call runs only if `lease` is current.
+   * dispatcher's runtime. The call runs only if `lease` is current. A call
+   * that reads or writes steps runs only for the execution of `lease`.
    */
   durableDeliveryCall(
     lease: DeliveryLease,
@@ -225,7 +227,6 @@ export function serveDeliveries(
   dispatcherId: string,
   loop: Pick<ClaimLoop, "begin" | "renew" | "settle" | "leaseStatus" | "refuse">
 ): DispatcherDeliveryMethods {
-  const call = serveRuntime(runtime);
   // Returns the lease without the protocol version. If the version is not
   // this dispatcher's version, refuses the lease and throws. Set `begin` for
   // the call that begins the delivery.
@@ -255,6 +256,7 @@ export function serveDeliveries(
         const error = new InfrastructureError(new LeaseLostError(lease.executionId));
         return { ok: false, ...encodeError(error), lease: status };
       }
+      const call = serveRuntime(runtime, DELIVERY_METHODS, lease.executionId);
       return { ...(await call(client, method, args)), lease: status };
     },
     durableRenewDelivery: async (sent) => loop.renew(await accept(sent)),

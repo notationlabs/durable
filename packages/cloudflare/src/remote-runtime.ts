@@ -149,11 +149,14 @@ function decode(canonical: string, what: string): unknown {
 /**
  * Returns a `RuntimeCall` that runs each call on `runtime`. A `RemoteRuntime`
  * in another isolate sends its calls to this function. `methods` lists the
- * methods that the call may run.
+ * methods that the call may run. For a delivery, `executionId` is the
+ * execution of its lease. A call then rejects if it reads or writes the steps
+ * of another execution.
  */
 export function serveRuntime(
   runtime: Runtime,
-  methods: RuntimeMethods = DELIVERY_METHODS
+  methods: RuntimeMethods = DELIVERY_METHODS,
+  executionId?: string
 ): RuntimeCall {
   return async (client, method, args) => {
     try {
@@ -174,6 +177,9 @@ export function serveRuntime(
         (...args: unknown[]) => unknown
       >;
       const decoded = decode(args, `The call to ${name}`) as unknown[];
+      if (executionId !== undefined && client === "heap") {
+        assertOwnSteps(name, decoded[0] as HeapRequest, executionId);
+      }
       // The `onDeliveryLimit` callback cannot be sent. The caller sends
       // `true` in its place, and the reply carries the events.
       const limited: { executionId: string; deliveries: number }[] = [];
@@ -190,6 +196,19 @@ export function serveRuntime(
       return { ok: false, ...encodeError(err) };
     }
   };
+}
+
+// A read names its execution, and a write names it in its lease. The lease of a
+// write is checked too, because it can differ from the lease that the call was
+// sent with.
+type HeapRequest = { executionId?: string; lease?: { executionId?: string } } | undefined;
+
+function assertOwnSteps(name: string, request: HeapRequest, executionId: string) {
+  const named = [request?.executionId, request?.lease?.executionId].filter((id) => id !== undefined);
+  if (named.length > 0 && named.every((id) => id === executionId)) return;
+  throw new Error(
+    `The delivery of execution "${executionId}" cannot call "${name}" for the steps of another execution`
+  );
 }
 
 type ClaimRequest = { onDeliveryLimit?: unknown } | undefined;
