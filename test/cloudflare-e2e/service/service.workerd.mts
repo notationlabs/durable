@@ -11,7 +11,8 @@ type Namespace = {
 };
 
 // The dispatcher runs in the script under test. Each delivery runs in the
-// second script, which calls the dispatcher back through its own binding.
+// second script, which calls the dispatcher back through the connection that
+// comes with the delivery.
 const namespace = (env as unknown as { DISPATCHER: Namespace }).DISPATCHER;
 
 function createDispatcher(id = namespace.newUniqueId()) {

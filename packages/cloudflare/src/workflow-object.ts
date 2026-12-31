@@ -19,7 +19,7 @@ export const DELIVERY_STOPPED = "The delivery was stopped";
 export interface WorkflowObjectMethods {
   /**
    * Starts the delivery and returns without waiting for it. The delivery
-   * reports its outcome to the dispatcher.
+   * reports its outcome through `dispatcher`.
    */
   durableStartDelivery(request: StartDeliveryRequest, dispatcher: DeliveryConnection): Promise<void>;
   /**
@@ -42,6 +42,9 @@ export interface WorkflowObjectMethods {
  * export class Dispatcher extends DispatcherObject<Router>({
  *   workflows: toDurableObject((env) => env.WORKFLOW_DO),
  * }) {}
+ *
+ * // Each delivery calls the dispatcher through this class.
+ * export { DispatcherConnection } from "@notation/durable/cloudflare";
  * ```
  *
  * The dispatcher keeps a pool of instances. Each instance is named after the

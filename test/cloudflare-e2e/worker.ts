@@ -292,9 +292,9 @@ export class InlineWorkflows extends createClass("INLINE") {}
 export class LimitedWorkflows extends createClass("LIMITED", { maxExpiredDeliveries: 3 }) {}
 export class InlineLimitedWorkflows extends createClass("INLINE_LIMITED", { maxExpiredDeliveries: 3 }) {}
 
-// Runs the deliveries of a dispatcher class.
-// The steps read their instance from the async context. This class does not
-// use its own storage.
+// Returns a class that runs the deliveries of a dispatcher class. The steps
+// read their instance from the async context. The class does not use its own
+// storage.
 function createDeliveryClass() {
   const Base = WorkflowObject({ router, logger: logger as never });
   const start = Base.prototype.durableStartDelivery;

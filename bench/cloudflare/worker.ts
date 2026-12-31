@@ -269,7 +269,8 @@ export class ObjectDispatcher extends counting(
 
 export class ServiceDispatcher extends counting(
   DispatcherObject<Router>({
-    // Tells the service which `Ledger` to report to.
+    // Adds the dispatcher's ID to the start request, so that the service knows
+    // which `Ledger` to report to.
     workflows: countStarts(
       toService<Router>((env, { ctx }) => ({
         durableStartDelivery: (request, dispatcher) =>

@@ -35,7 +35,11 @@ type Runner = {
   aborted?: string;
 };
 
-/** Clones what crosses `dispatcher`, as between isolates. Runs `check` before each call. */
+/**
+ * Wraps `dispatcher` so that the arguments and the result of each call are
+ * cloned, as they are between isolates. Runs `check` before each call. If
+ * `check` throws, the call rejects.
+ */
 function cloning(dispatcher: DeliveryConnection, check = () => {}): DeliveryConnection {
   const call =
     (method: keyof DeliveryConnection) =>

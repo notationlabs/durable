@@ -102,9 +102,7 @@ export function checkStartProtocol(
   throw error;
 }
 
-/**
- * The dispatcher sends this request to start a delivery outside its isolate.
- */
+/** The dispatcher sends this request to start a delivery outside its isolate. */
 export type StartDeliveryRequest = {
   /** The dispatcher's `DELIVERY_PROTOCOL`. */
   protocol: number;
@@ -137,7 +135,8 @@ export type DeliveryReply =
 export interface DeliveryStarter {
   /**
    * Starts the delivery and returns without waiting for it. The delivery
-   * reports its outcome with `dispatcher.durableReportDelivery`.
+   * calls its dispatcher through `dispatcher`, and reports its outcome with
+   * `dispatcher.durableReportDelivery`.
    */
   durableStartDelivery(request: StartDeliveryRequest, dispatcher: DeliveryConnection): Promise<void>;
 }
@@ -192,7 +191,10 @@ export interface DispatcherDeliveryMethods {
   durableReportDelivery(lease: DeliveryLease, reply: DeliveryReply): Promise<void>;
 }
 
-/** What a delivery needs from its dispatcher after it has begun. */
+/**
+ * The methods that a delivery calls after it has begun. `toDurableObject` and
+ * `toService` send a `DispatcherConnection`, which has only these methods.
+ */
 export type DeliveryConnection = Omit<DispatcherDeliveryMethods, "durableBeginDelivery">;
 
 /**
@@ -289,9 +291,11 @@ export function serveDeliveries(
  * If `request.renewEvery` is set, the delivery renews its lease at that
  * interval.
  *
- * `dispatcher` is called before each call to the dispatcher. It must return a
- * stub that works after the dispatcher has been reset. A stub from a
- * namespace does not, so it must be a new stub each time.
+ * The delivery gets the dispatcher from `options.dispatcher` again for each
+ * call, so that it can still call a dispatcher that has been reset. A stub
+ * from a Durable Object namespace stays broken after a reset, so return a new
+ * stub each time. A `DispatcherConnection` keeps working, so the same one can
+ * be returned each time.
  *
  * The returned promise resolves after the report and never rejects. If the
  * report fails, the lease expires, and the dispatcher delivers the execution

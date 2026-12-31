@@ -82,7 +82,7 @@ export class ToLoader extends observed(DispatcherObject<Router>({
   ),
 })) {}
 
-// `steps` runs in an entrypoint that misuses its connection.
+// Runs the workflow `steps` in `Forger`, an entrypoint that misuses its connection.
 export class ToForger extends observed(DispatcherObject<Router>({
   ...options,
   workflows: toService(

@@ -186,7 +186,11 @@ export function createFakeStorage() {
 
 export type FakeStorage = ReturnType<typeof createFakeStorage>;
 
-/** The namespace of the class of a `createFakeObject`, as `ctx.exports` has it. */
+/**
+ * Simulates the namespace in `ctx.exports` of the class that
+ * `createFakeObject` runs. It is a class because `DispatcherConnection` looks
+ * for `idFromString` on the prototype.
+ */
 class FakeNamespace {
   constructor(private readonly host: () => unknown) {}
   idFromString(id: string) {

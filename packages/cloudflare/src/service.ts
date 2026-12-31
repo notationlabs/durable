@@ -40,7 +40,7 @@ const SERVICE_DELIVERY_LIMIT_HINT =
   "Cloudflare stops a service delivery after 30 s, so a step that runs for longer never " +
   "finishes. Give the workflow another destination, such as toQueue or toDurableObject";
 
-/** The delivery that `toService` is about to start. */
+/** Describes the delivery that `toService` is about to start. */
 export type ServiceDelivery = {
   /** The `ctx` of the dispatcher's Durable Object. */
   ctx: any;
@@ -60,10 +60,14 @@ export type ServiceDelivery = {
  * export class Dispatcher extends DispatcherObject<Router>({
  *   workflows: toService((env) => env.WORKFLOW_SERVICE),
  * }) {}
+ *
+ * // Each delivery calls the dispatcher through this class.
+ * export { DispatcherConnection } from "@notation/durable/cloudflare";
  * ```
  *
- * `binding` is called for each delivery, so it can choose another Worker for
- * each one, such as a new isolate from a Worker Loader:
+ * `binding` is called for each delivery, so it can choose a different Worker
+ * for each one. For example, a Worker Loader can run each delivery in a new
+ * isolate:
  *
  * ```ts
  * toService((env, { ctx }) =>
@@ -71,13 +75,15 @@ export type ServiceDelivery = {
  * )
  * ```
  *
- * Do not use `LOADER.load` for this. Its Worker stops when the dispatcher is
- * reset, and the delivery stops with it.
+ * Do not use `LOADER.load` for this. A Worker from `LOADER.load` stops when
+ * the dispatcher is reset, and the delivery stops with it.
  */
 export function toService<Router extends WorkflowRouter = WorkflowRouter>(
-  // Returns the service binding of a delivery. `env` is the dispatcher's. It
-  // cannot be async, because every delivery must start in the first turn of
-  // the dispatcher's alarm.
+  /**
+   * Returns the service binding that starts `delivery`. `env` is the
+   * dispatcher's `env`. The function must not be async, because the dispatcher
+   * must start every delivery before it waits for any I/O.
+   */
   binding: (env: any, delivery: ServiceDelivery) => DeliveryStarter,
   limits?: Omit<DestinationLimits, "leaseDuration">
 ): WorkflowDestination<Router> {

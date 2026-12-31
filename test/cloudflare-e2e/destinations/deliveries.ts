@@ -6,15 +6,18 @@ import { router } from "./workflows";
 
 const silent = { info() {}, warn() {}, error() {} } as unknown as Logger;
 
-// The second Worker script. It runs the deliveries of `ToService`.
+// The second Worker script. This class runs the deliveries of `ToService`, and
+// those of `ToForger` that `Forger` does not run. `ToLoader` loads the same
+// code into a new isolate for each delivery.
 export class Workflows extends WorkflowService({
   router,
   logger: silent,
 }) {}
 
 /**
- * Tries to use its connection for more than its own delivery. It reports what
- * each attempt returned, under the lease of the execution `victim`.
+ * Tries to use its connection for more than its own delivery. The result that
+ * it reports says what happened to each attempt. It sends the report with the
+ * lease of the execution `victim`, which the connection must ignore.
  */
 export class Forger extends WorkerEntrypoint {
   async durableStartDelivery(request: { lease: { token: number } }, dispatcher: any) {

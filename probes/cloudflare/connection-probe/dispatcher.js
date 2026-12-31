@@ -1,7 +1,7 @@
 import { DurableObject, RpcTarget, WorkerEntrypoint } from "cloudflare:workers";
 import loaded from "./loaded.txt";
 
-/** What `Connection.open` returns. Calls on it stay in the call that opened it. */
+/** `Connection.open` returns this. The calls on it run in the `Connection` invocation that opened it. */
 class Session extends RpcTarget {
   #save;
   constructor(save) {
@@ -25,6 +25,7 @@ export class Connection extends WorkerEntrypoint {
   }
 }
 
+/** Lets `names` show what `idFromString` does with the ID of another class. */
 export class Other extends DurableObject {}
 
 export class Dispatcher extends DurableObject {
@@ -72,7 +73,7 @@ export class Dispatcher extends DurableObject {
       .toArray();
   }
 
-  /** What `ctx.exports` shows to the dispatcher about its own export. */
+  /** Lists `ctx.exports`, and says for each export whether its `idFromString` accepts this object's ID. */
   names() {
     const { exports } = this.ctx;
     const id = this.ctx.id.toString();

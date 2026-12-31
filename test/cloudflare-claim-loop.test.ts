@@ -739,7 +739,7 @@ test("a destination throws a TypeError when its binding is missing or has no met
   expect(() => toQueue(wrong).connect(context)).toThrow(
     "The Queue binding of toQueue is missing or has no send method"
   );
-  // `toService` reads its binding for each delivery.
+  // `toService` reads its binding for each delivery, so `start` rejects instead of `connect`.
   const delivery = { event: { workflowId: "workflow", executionId: "execution" } } as never;
   for (const binding of [missing, wrong]) {
     await expect(toService(binding).connect(context).start(delivery)).rejects.toThrow(

@@ -10,9 +10,10 @@ import type { RuntimeCall } from "./remote-runtime";
 import type { DurableObjectNamespaceLike, DurableObjectStateLike } from "./storage";
 
 /**
- * A connection keeps its props when the dispatcher's Worker is deployed
- * again, and the new version of `DispatcherConnection` reads them. So a
- * change to these props stops the deliveries that are in flight.
+ * What a dispatcher puts in each connection. If the dispatcher's Worker is
+ * deployed during a delivery, the new version of `DispatcherConnection` reads
+ * the props that the old version wrote. So a change to the shape of these
+ * props stops the deliveries that are in flight.
  */
 type ConnectionProps = {
   /** The ID of the dispatcher's Durable Object. */
@@ -23,8 +24,9 @@ type ConnectionProps = {
 
 /**
  * The connection from a delivery to its dispatcher. The main module of the
- * dispatcher's Worker must export this class under its own name, if a
- * workflow uses `toDurableObject` or `toService`:
+ * dispatcher's Worker must export this class under its own name if a workflow
+ * uses `toDurableObject` or `toService`. The Worker also needs a
+ * compatibility date of 2025-11-17 or later:
  *
  * ```ts
  * export { DispatcherConnection } from "@notation/durable/cloudflare";
@@ -32,14 +34,16 @@ type ConnectionProps = {
  *
  * The dispatcher sends a new connection with each delivery. The connection
  * calls only the dispatcher that sent it, and only for the lease of that
- * delivery. The code of the delivery cannot read or change this, because
- * Cloudflare keeps the connection's `props` out of its reach. A connection
- * keeps working after the dispatcher is reset.
+ * delivery. The code of the delivery cannot read or change the dispatcher's
+ * ID or the lease in the connection. A connection keeps working after the
+ * dispatcher is reset.
  */
 export class DispatcherConnection extends WorkerEntrypoint implements DeliveryConnection {
-  // Makes a new stub for each call, because a stub stays broken after its
-  // object is reset. Of the lease that the delivery sent, it keeps only the
-  // protocol version.
+  // Returns the dispatcher and the lease to call it with. Call this for each
+  // call to the dispatcher, because a stub stays broken after its object is
+  // reset. The lease comes from the props, so that a delivery cannot use the
+  // lease of another delivery. Only the protocol version comes from `sent`, so
+  // that the dispatcher can refuse a delivery with a different version.
   #target(sent: DeliveryLease): { dispatcher: DispatcherDeliveryMethods; lease: DeliveryLease } {
     const { id, lease } = (this.ctx.props ?? {}) as Partial<ConnectionProps>;
     if (!id || !lease) throw new Error("Only a dispatcher can make a DispatcherConnection");
@@ -65,18 +69,23 @@ export class DispatcherConnection extends WorkerEntrypoint implements DeliveryCo
   }
 }
 
-/** Finds the namespace of the dispatcher's class in `ctx.exports`, and returns a stub of the object. */
+/**
+ * Returns a new stub of the dispatcher with this `id`. `exports` is the
+ * `ctx.exports` of the dispatcher's Worker. The name of the dispatcher's class
+ * is not known here, so this tries the namespace of each exported class.
+ */
 function getDispatcher(exports: object = {}, id: string): DispatcherDeliveryMethods {
   for (const value of Object.values(exports)) {
-    // A service stub answers to every method name, so look at the prototype,
-    // which has only the real methods.
+    // Skip the exports that are not Durable Object namespaces. A service stub
+    // appears to have a method of every name, so `in` on the stub is always
+    // true. Its prototype has only the real methods.
     if (!("idFromString" in Object.getPrototypeOf(value))) continue;
     const namespace = value as DurableObjectNamespaceLike;
     let objectId: unknown;
     try {
       objectId = namespace.idFromString(id);
     } catch {
-      // The ID belongs to another class.
+      // `idFromString` throws if the ID belongs to another class.
       continue;
     }
     return namespace.get(objectId) as DispatcherDeliveryMethods;
@@ -85,7 +94,8 @@ function getDispatcher(exports: object = {}, id: string): DispatcherDeliveryMeth
 }
 
 /**
- * Returns a function that makes the connection of each delivery. Throws a
+ * Returns a function that makes the connection for the delivery under
+ * `lease`. `ctx` is the state of the dispatcher's Durable Object. Throws a
  * `TypeError` if the dispatcher's Worker does not export
  * `DispatcherConnection`.
  */

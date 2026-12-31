@@ -69,7 +69,8 @@ describe.each(destinations)("%s", (name, binding) => {
     });
   });
 
-  // The workflow counts its attempts in memory, which the isolates of a Worker Loader do not share.
+  // The workflow counts its attempts in memory. With a Worker Loader, each
+  // delivery has a new isolate, so the count would start again.
   test.skipIf(binding === "TO_LOADER")("a step that throws RetryableError runs again until it succeeds", async () => {
     const sdk = createDispatcher();
 
@@ -199,7 +200,8 @@ test("a delivery cannot use its connection for anything but its own delivery", a
   const victim = await sdk.trigger({ workflowId: "hold", executionId: "victim", params: { ms: 500 } });
   const forger = await sdk.trigger({ workflowId: "steps", params: { n: 4 } });
 
-  // The forger reported under the lease of `victim`, and the connection used the forger's own.
+  // The forger sent its report with the lease of `victim`. The connection
+  // replaced it with the forger's own lease, so the forger gets the result.
   expect(await forger.waitForResult()).toEqual({
     secret: "refused",
     reset: "refused",

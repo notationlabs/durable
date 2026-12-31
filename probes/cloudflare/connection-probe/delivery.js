@@ -3,8 +3,9 @@ import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
- * Saves a row for each call. A call that fails is tried once more, and saves a negative number. With `direct`, the
- * calls go to the object through a namespace binding, as a comparison.
+ * Makes `calls` calls to the dispatcher, which saves a row for each. A call that fails is tried once more with its
+ * number negated, so that the rows show the failure. With `direct`, the calls go to the object through a namespace
+ * binding, as a comparison.
  */
 async function deliver({ calls, every, direct, session, env }, connection) {
   if (direct) connection = { save: (call) => env.DISPATCHER.get(env.DISPATCHER.idFromString(direct.id)).save(direct.run, call) };
