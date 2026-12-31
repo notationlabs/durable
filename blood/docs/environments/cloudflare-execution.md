@@ -259,11 +259,10 @@ The router works in every [destination](../../../docs/environments/cloudflare-ex
 ```ts
 export class Workflows extends WorkflowService({
   router: bloodWorkflows(module, { functions: { sendEmail } }),
-  dispatcher: (env) => env.DISPATCHER_DO,
 }) {}
 ```
 
-`WorkflowObject` and `workflowQueueConsumer` take the router in the same way. Hand-over, lease renewal, forced cancellation, `concurrency` and `maxExpiredDeliveries` work as they do for TypeScript workflows.
+`WorkflowObject` and `workflowQueueConsumer` take the router in the same way. The consumer also needs [`dispatcher`](../../../docs/reference/cloudflare.md#workflowqueueconsumer). Hand-over, lease renewal, forced cancellation, `concurrency` and `maxExpiredDeliveries` work as they do for TypeScript workflows.
 
 ## Branches
 

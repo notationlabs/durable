@@ -159,10 +159,10 @@ export class Dispatcher extends DispatcherObject<Router>({
   workflows: toDurableObject((env) => env.WORKFLOW_DO),
 }) {}
 
-export class Workflows extends WorkflowObject({
-  router,
-  dispatcher: (env) => env.DISPATCHER_DO,
-}) {}
+export class Workflows extends WorkflowObject({ router }) {}
+
+// Each delivery calls the dispatcher through this class.
+export { DispatcherConnection } from "@notation/durable/cloudflare";
 
 export default {
   fetch: (request, env) => env.DISPATCHER_DO.getByName("default").fetch(request),
@@ -205,6 +205,9 @@ export class Dispatcher extends DispatcherObject<Router>({
   workflows: toService((env) => env.WORKFLOW_SERVICE),
 }) {}
 
+// Each delivery calls the dispatcher through this class.
+export { DispatcherConnection } from "@notation/durable/cloudflare";
+
 export default {
   fetch: (request, env) => env.DISPATCHER_DO.getByName("default").fetch(request),
 } satisfies ExportedHandler<Env>;
@@ -230,10 +233,7 @@ export default {
 import { WorkflowService } from "@notation/durable/cloudflare";
 import { router } from "@my-app/workflows/router";
 
-export class Workflows extends WorkflowService({
-  router,
-  dispatcher: (env) => env.DISPATCHER_DO,
-}) {}
+export class Workflows extends WorkflowService({ router }) {}
 
 export default { fetch: () => new Response(null, { status: 404 }) };
 ```
@@ -243,10 +243,7 @@ export default { fetch: () => new Response(null, { status: 404 }) };
   "name": "my-app-deliveries",
   "main": "src/worker.ts",
   "compatibility_date": "2026-10-15",
-  "compatibility_flags": ["nodejs_compat"],
-  "durable_objects": {
-    "bindings": [{ "name": "DISPATCHER_DO", "class_name": "Dispatcher", "script_name": "my-app" }]
-  }
+  "compatibility_flags": ["nodejs_compat"]
 }
 ```
 
@@ -254,19 +251,38 @@ export default { fetch: () => new Response(null, { status: 404 }) };
 
 #### First deploy
 
-On a fresh account, Cloudflare rejects deploying either Worker first because each references the other. Break the cycle once by deploying a minimal placeholder under the delivery Worker's name before deploying both Workers:
-
-```ts [placeholder.ts]
-export default { fetch: () => new Response(null, { status: 404 }) };
-```
+The dispatcher's service binding names the delivery Worker, so deploy the delivery Worker first:
 
 ```sh [Terminal]
-npx wrangler deploy placeholder.ts --name my-app-deliveries --compatibility-date 2026-10-15
-(cd dispatcher && npx wrangler deploy)
 (cd deliveries && npx wrangler deploy)
+(cd dispatcher && npx wrangler deploy)
 ```
 
-Subsequent deploys work in any order without the placeholder. After a deploy, new service entrypoint methods can take up to a minute to propagate; any delivery that fails to start during propagation is retried automatically.
+Subsequent deploys work in any order. After a deploy, new service entrypoint methods can take up to a minute to propagate; any delivery that fails to start during propagation is retried automatically.
+
+#### A Worker for each delivery
+
+`toService` calls its function for every delivery. The second argument has the dispatcher's `ctx`, the `workflowId` and the `executionId`, so the function can choose where the delivery runs. For example, a [Worker Loader](https://developers.cloudflare.com/dynamic-workers/) can run each delivery in a new isolate, with code that the dispatcher has stored:
+
+```ts [dispatcher/src/worker.ts]
+export class Dispatcher extends DispatcherObject<Router>({
+  workflows: toService((env, { ctx }) => {
+    const worker = env.LOADER.get(crypto.randomUUID(), () => ({
+      compatibilityDate: "2026-10-15",
+      compatibilityFlags: ["nodejs_compat"],
+      mainModule: "worker.js",
+      modules: ctx.storage.kv.get("modules"),
+      globalOutbound: null,
+    }));
+    return worker.getEntrypoint("Workflows");
+  }),
+}) {}
+```
+
+`worker.js` exports a `WorkflowService` class called `Workflows`. The isolate has no bindings and no network access, apart from the connection to its dispatcher.
+
+- **Use `LOADER.get` with a new ID.** A Worker from `LOADER.load` stops when the dispatcher is reset, so its delivery is lost and runs again after the lease expires.
+- **Return the Worker synchronously.** The dispatcher must start every delivery before it waits for any I/O.
 
 #### Service limits and hand-over
 
@@ -277,6 +293,16 @@ Cloudflare stops a service delivery 30 s after startup. By default, `WorkflowSer
 - **Steps over 30 s** – Never finish on `toService`. After 3 expired deliveries by default, the execution fails with `DeliveryLimitError`.
 
 Deliveries from one dispatcher to one service Worker share an isolate thread and a pool of 8 concurrent outbound requests. Move workflows that make many concurrent slow requests to another Worker, another destination, or multiple dispatchers.
+
+### The connection to the dispatcher
+
+A delivery of `toDurableObject` or `toService` runs outside the dispatcher, and calls it to save steps and to report the outcome. The dispatcher sends a new `DispatcherConnection` with each delivery for these calls, so the class or Worker that runs the delivery needs no binding to the dispatcher.
+
+The connection reaches only the dispatcher that sent it. It has only the methods that a delivery needs, so workflow code cannot call the dispatcher's `fetch`, `alarm` or your own RPC methods through it. Every call counts for the delivery that the connection came with, whichever lease the caller sends.
+
+Workflow code that you do not trust can still use everything that a workflow can use in that dispatcher. It can read and write every store, start any workflow and join any execution. Give such code a dispatcher of its own.
+
+Each call through the connection counts as a subrequest of the delivery. On the Workers Free plan, a delivery can make 50 of them. A delivery that needs more stops without a report, and the execution continues in a new delivery after the lease expires. Lease renewals count too, so with the default `leaseDuration`, a step of `toDurableObject` that runs for longer than about 16 minutes never finishes on the Free plan.
 
 ### Queue consumer
 
@@ -389,10 +415,9 @@ export class Dispatcher extends DispatcherObject<Router>({
   },
 }) {}
 
-export class Workflows extends WorkflowObject({
-  router: { settleInvoice },
-  dispatcher: (env) => env.DISPATCHER_DO,
-}) {}
+export class Workflows extends WorkflowObject({ router: { settleInvoice } }) {}
+
+export { DispatcherConnection } from "@notation/durable/cloudflare";
 ```
 
 Each delivery Worker bundles only the workflows it runs. Triggering a workflow omitted from the map fails with `INVALID_EXECUTION_EVENT` on HTTP and local SDK calls, or `WorkflowStartError` with code `INVALID_START_PARAMETERS` from `step.start`. Separate map entries enforce independent limits, while entries sharing the same destination object share its limits.
@@ -537,4 +562,4 @@ One dispatcher stores all of its executions in a single SQLite Durable Object:
 | Concurrent deliveries | Configured `concurrency` per destination, defaulting to 10 |
 | Durable Object storage | 10 GB per SQLite-backed Durable Object |
 
-To scale throughput or storage beyond one dispatcher, shard across multiple named dispatchers, such as one per tenant, using `env.DISPATCHER_DO.getByName(tenantId)`. Every remote delivery carries its dispatcher's ID, so a single `WorkflowService` Worker or Queue consumer serves any number of dispatchers. Child workflows, joins, stores, and `/list` operate within a single dispatcher and do not cross dispatcher boundaries.
+To scale throughput or storage beyond one dispatcher, shard across multiple named dispatchers, such as one per tenant, using `env.DISPATCHER_DO.getByName(tenantId)`. Every remote delivery carries its dispatcher's ID or a connection to it, so a single `WorkflowService` Worker or Queue consumer serves any number of dispatchers. Child workflows, joins, stores, and `/list` operate within a single dispatcher and do not cross dispatcher boundaries.

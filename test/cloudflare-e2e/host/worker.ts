@@ -12,6 +12,8 @@ import {
 import type { DeliveryMessage, QueueLike } from "../../../packages/cloudflare/src/queue";
 import { createLocalSdk, createWorkflow } from "@durable/sdk";
 
+export { DispatcherConnection } from "@durable/cloudflare";
+
 // The pool runs this module in the same isolate as the test files, so the
 // tests can read these counters directly.
 export const live = { running: 0, peak: 0 };
@@ -210,7 +212,6 @@ export class IsolatedWorkflows extends DispatcherObject({
 
 const WorkflowObjectBase = WorkflowObject({
   router,
-  dispatcher: (env) => env.ISOLATED,
   logger: silent,
 });
 
@@ -222,9 +223,9 @@ export class IsolatedDeliveries extends WorkflowObjectBase {
     isolated.constructed++;
   }
 
-  durableStartDelivery(request: Parameters<InstanceType<typeof WorkflowObjectBase>["durableStartDelivery"]>[0]) {
+  durableStartDelivery(...args: Parameters<InstanceType<typeof WorkflowObjectBase>["durableStartDelivery"]>) {
     this.started++;
-    return super.durableStartDelivery(request);
+    return super.durableStartDelivery(...args);
   }
 
   deliveries() {

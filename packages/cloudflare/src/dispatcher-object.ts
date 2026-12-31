@@ -390,7 +390,7 @@ function createHost(
     invoker,
 
     /** Serves the calls of the deliveries that run outside the dispatcher. */
-    deliveries: serveDeliveries(runtime, ctx.id.toString(), loop),
+    deliveries: serveDeliveries(runtime, loop),
 
     /** Serves the trigger, poll, wait, list, events and cancel routes. */
     async fetch(request: Request): Promise<Response> {

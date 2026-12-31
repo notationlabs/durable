@@ -1,0 +1,16 @@
+{
+  "name": "connection-probe-dispatcher",
+  "main": "dispatcher.js",
+  "compatibility_date": "2026-10-15",
+  "workers_dev": true,
+  "observability": { "enabled": true },
+  "worker_loaders": [{ "binding": "LOADER" }],
+  "services": [{ "binding": "DELIVERY", "service": "connection-probe-delivery", "entrypoint": "Delivery" }],
+  "durable_objects": {
+    "bindings": [
+      { "name": "DISPATCHER", "class_name": "Dispatcher" },
+      { "name": "OBJECTS", "class_name": "Objects", "script_name": "connection-probe-delivery" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Dispatcher", "Other"] }]
+}

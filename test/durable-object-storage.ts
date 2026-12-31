@@ -1,3 +1,4 @@
+import { DispatcherConnection } from "@durable/cloudflare";
 import type {
   DurableObjectStateLike,
   DurableObjectStorageLike,
@@ -185,6 +186,17 @@ export function createFakeStorage() {
 
 export type FakeStorage = ReturnType<typeof createFakeStorage>;
 
+/** The namespace of the class of a `createFakeObject`, as `ctx.exports` has it. */
+class FakeNamespace {
+  constructor(private readonly host: () => unknown) {}
+  idFromString(id: string) {
+    return id;
+  }
+  get() {
+    return this.host();
+  }
+}
+
 /**
  * Simulates the Cloudflare runtime around one object. It calls `alarm` when
  * the alarm time arrives, one call at a time. `restart` builds the object
@@ -213,10 +225,16 @@ export function createFakeObject<Host extends { alarm(): Promise<void> }>(
   const alarms: number[] = [];
   const failures: unknown[] = [];
   let dropped = 0;
+  const exports = {
+    DispatcherConnection: ({ props }: { props: unknown }) =>
+      new DispatcherConnection({ waitUntil() {}, exports, props }, {}),
+    Dispatcher: new FakeNamespace(() => host),
+  };
   const ctx: DurableObjectStateLike = {
     id: { toString: () => "dispatcher" },
     storage: fake.storage,
     waitUntil() {},
+    exports,
   };
   let host = create(ctx);
 

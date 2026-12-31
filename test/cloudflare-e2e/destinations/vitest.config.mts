@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { build } from "esbuild";
@@ -5,10 +6,7 @@ import { defineConfig } from "vitest/config";
 
 const file = (path: string) => fileURLToPath(new URL(path, import.meta.url));
 
-// The plugin names the script under test after the project. A binding in
-// the second script uses this name to reach the script under test.
 const NAME = "destinations";
-const SCRIPT_UNDER_TEST = `vitest-plugin-runner-${NAME}`;
 
 export default defineConfig({
   plugins: [
@@ -29,6 +27,11 @@ export default defineConfig({
       return {
         wrangler: { configPath: "./wrangler.jsonc" },
         miniflare: {
+          // `ToLoader` gives this code to its Worker Loader.
+          bindings: { DELIVERIES_CODE: await readFile(deliveries, "utf8") },
+          serviceBindings: {
+            FORGER: { name: "durable-destinations-deliveries", entrypoint: "Forger" },
+          },
           workers: [
             {
               name: "durable-destinations-deliveries",
@@ -36,9 +39,6 @@ export default defineConfig({
               scriptPath: deliveries,
               compatibilityDate: "2026-10-15",
               compatibilityFlags: ["nodejs_compat"],
-              durableObjects: {
-                DISPATCHER: { className: "ToService", scriptName: SCRIPT_UNDER_TEST },
-              },
             },
           ],
         },
@@ -50,5 +50,7 @@ export default defineConfig({
     // These files do not end in .test.ts and are .mts files, so that the root
     // vitest run and `tsc -p test` do not pick them up.
     include: ["*.workerd.mts"],
+    // The pool reports the error of `ctx.abort` a second time, after the test has caught it.
+    onUnhandledError: (error) => error.message !== "reset by the test",
   },
 });

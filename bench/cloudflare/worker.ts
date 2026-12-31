@@ -31,6 +31,7 @@ import {
 } from "./shared";
 
 export { NativeWorkflow };
+export { DispatcherConnection } from "../../packages/durable/dist/cloudflare.js";
 
 type DispatcherStub = {
   fetch(input: string, init?: RequestInit): Promise<Response>;
@@ -268,7 +269,13 @@ export class ObjectDispatcher extends counting(
 
 export class ServiceDispatcher extends counting(
   DispatcherObject<Router>({
-    workflows: countStarts(toService<Router>((env) => env.WORKFLOW_SERVICE)),
+    // Tells the service which `Ledger` to report to.
+    workflows: countStarts(
+      toService<Router>((env, { ctx }) => ({
+        durableStartDelivery: (request, dispatcher) =>
+          env.WORKFLOW_SERVICE.durableStartDelivery({ ...request, ledger: ctx.id.toString() }, dispatcher),
+      }))
+    ),
     basePath,
   })
 ) {}
@@ -281,12 +288,14 @@ export class QueueDispatcher extends counting(
 ) {}
 
 // Report the wall time of each delivery to the dispatcher's `Ledger`.
-export class Workflows extends WorkflowObject({ router, dispatcher: (env) => env.OBJECT }) {
-  async durableStartDelivery(request: Parameters<InstanceType<ReturnType<typeof WorkflowObject>>["durableStartDelivery"]>[0]) {
+export class Workflows extends WorkflowObject({ router }) {
+  async durableStartDelivery(...args: Parameters<InstanceType<ReturnType<typeof WorkflowObject>>["durableStartDelivery"]>) {
     const ctx = this.ctx;
-    this.ctx = recording(ctx, (this.env as Env).LEDGER, request.dispatcherId);
+    // The instance is named `<dispatcher ID>/<slot>`.
+    const [dispatcherId] = (ctx.id as { name?: string }).name!.split("/");
+    this.ctx = recording(ctx, (this.env as Env).LEDGER, dispatcherId!);
     try {
-      return await super.durableStartDelivery(request);
+      return await super.durableStartDelivery(...args);
     } finally {
       this.ctx = ctx;
     }

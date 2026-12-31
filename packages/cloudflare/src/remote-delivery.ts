@@ -16,7 +16,6 @@ import {
 import type { LeaseStatus, SqliteRuntime } from "@durable/sqlite-runtime";
 import type { ClaimLoop } from "./claim-loop";
 import type { Delivery, DeliveryReport } from "./destination";
-import type { DurableObjectNamespaceLike } from "./storage";
 import {
   DELIVERY_METHODS,
   RemoteRuntime,
@@ -56,7 +55,7 @@ import {
  * - The message of a `DeliveryProtocolError` starts with
  *   "Delivery protocol mismatch:".
  */
-export const DELIVERY_PROTOCOL = 1;
+export const DELIVERY_PROTOCOL = 2;
 
 /**
  * Thrown when the dispatcher and a delivery use different versions of the
@@ -105,7 +104,6 @@ export function checkStartProtocol(
 
 /**
  * The dispatcher sends this request to start a delivery outside its isolate.
- * The delivery then calls the dispatcher through `DispatcherDeliveryMethods`.
  */
 export type StartDeliveryRequest = {
   /** The dispatcher's `DELIVERY_PROTOCOL`. */
@@ -125,12 +123,6 @@ export type StartDeliveryRequest = {
    * @default the delivery does not renew its lease
    */
   renewEvery?: number;
-  /**
-   * The ID of the dispatcher's Durable Object. The delivery calls the
-   * dispatcher with this ID, so one delivery Worker can serve many
-   * dispatchers.
-   */
-  dispatcherId: string;
 };
 
 /**
@@ -145,9 +137,9 @@ export type DeliveryReply =
 export interface DeliveryStarter {
   /**
    * Starts the delivery and returns without waiting for it. The delivery
-   * reports its outcome with `durableReportDelivery`.
+   * reports its outcome with `dispatcher.durableReportDelivery`.
    */
-  durableStartDelivery(request: StartDeliveryRequest): Promise<void>;
+  durableStartDelivery(request: StartDeliveryRequest, dispatcher: DeliveryConnection): Promise<void>;
 }
 
 /**
@@ -200,6 +192,9 @@ export interface DispatcherDeliveryMethods {
   durableReportDelivery(lease: DeliveryLease, reply: DeliveryReply): Promise<void>;
 }
 
+/** What a delivery needs from its dispatcher after it has begun. */
+export type DeliveryConnection = Omit<DispatcherDeliveryMethods, "durableBeginDelivery">;
+
 /**
  * Builds the request that starts `delivery` outside the dispatcher, with the
  * execution's step records. Call it while the delivery's lease is held, and
@@ -208,12 +203,10 @@ export interface DispatcherDeliveryMethods {
  */
 export function createStartRequest(
   runtime: SqliteRuntime,
-  dispatcherId: string,
   { event, lease, cancellation }: Delivery
 ): StartDeliveryRequest {
   return {
     protocol: DELIVERY_PROTOCOL,
-    dispatcherId,
     event: { ...event, ...encodeExecutionEvent(event) },
     lease,
     ...(cancellation ? { cancellation } : {}),
@@ -224,7 +217,6 @@ export function createStartRequest(
 /** Implements `DispatcherDeliveryMethods` for the dispatcher. */
 export function serveDeliveries(
   runtime: SqliteRuntime,
-  dispatcherId: string,
   loop: Pick<ClaimLoop, "begin" | "renew" | "settle" | "leaseStatus" | "refuse">
 ): DispatcherDeliveryMethods {
   // Returns the lease without the protocol version. If the version is not
@@ -245,7 +237,7 @@ export function serveDeliveries(
       const begun = await loop.begin(lease);
       if (!begun) return null;
       return {
-        ...createStartRequest(runtime, dispatcherId, begun.delivery),
+        ...createStartRequest(runtime, begun.delivery),
         renewEvery: begun.leaseDuration / 3,
       };
     },
@@ -297,9 +289,9 @@ export function serveDeliveries(
  * If `request.renewEvery` is set, the delivery renews its lease at that
  * interval.
  *
- * `namespace` is the namespace of the dispatcher's class. The delivery gets
- * a new stub of the dispatcher for each call, because a stub stays broken
- * after its object is reset.
+ * `dispatcher` is called before each call to the dispatcher. It must return a
+ * stub that works after the dispatcher has been reset. A stub from a
+ * namespace does not, so it must be a new stub each time.
  *
  * The returned promise resolves after the report and never rejects. If the
  * report fails, the lease expires, and the dispatcher delivers the execution
@@ -309,7 +301,7 @@ export async function runRemoteDelivery(
   request: StartDeliveryRequest,
   options: {
     router: WorkflowRouter;
-    namespace: DurableObjectNamespaceLike;
+    dispatcher: () => DeliveryConnection;
     logger: Logger;
     /**
      * How long the delivery runs before it hands over, in milliseconds.
@@ -338,9 +330,7 @@ export async function runRemoteDelivery(
 ): Promise<void> {
   const { event, lease, cancellation } = request;
   const sent: DeliveryLease = { ...lease, protocol: DELIVERY_PROTOCOL };
-  const { namespace, logger, handOverAfter } = options;
-  const dispatcher = () =>
-    namespace.get(namespace.idFromString(request.dispatcherId)) as DispatcherDeliveryMethods;
+  const { dispatcher, logger, handOverAfter } = options;
   const clock = options.clock ?? Date.now;
   const deadline = handOverAfter === undefined ? undefined : clock() + handOverAfter;
   const controller = new AbortController();

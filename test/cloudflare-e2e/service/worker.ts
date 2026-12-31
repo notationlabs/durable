@@ -2,6 +2,8 @@ import type { Logger } from "pino";
 import { DispatcherObject, toService } from "@durable/cloudflare";
 import type { Router } from "./workflows";
 
+export { DispatcherConnection } from "@durable/cloudflare";
+
 const silent = { info() {}, warn() {}, error() {} } as unknown as Logger;
 
 // The script under test has no workflow code. It imports only the type of

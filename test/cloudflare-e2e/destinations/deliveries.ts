@@ -1,16 +1,48 @@
+import { WorkerEntrypoint } from "cloudflare:workers";
 import type { Logger } from "pino";
-import { WorkflowService } from "@durable/cloudflare";
+import { DELIVERY_PROTOCOL, WorkflowService } from "@durable/cloudflare";
+import { encodeWorkflowRunOutcome } from "@durable/core";
 import { router } from "./workflows";
 
 const silent = { info() {}, warn() {}, error() {} } as unknown as Logger;
 
-// The second Worker script. It runs the deliveries of `ToService`. Its
-// binding DISPATCHER points at `ToService` in the script under test.
+// The second Worker script. It runs the deliveries of `ToService`.
 export class Workflows extends WorkflowService({
   router,
-  dispatcher: (env) => env.DISPATCHER,
   logger: silent,
 }) {}
+
+/**
+ * Tries to use its connection for more than its own delivery. It reports what
+ * each attempt returned, under the lease of the execution `victim`.
+ */
+export class Forger extends WorkerEntrypoint {
+  async durableStartDelivery(request: { lease: { token: number } }, dispatcher: any) {
+    const forged = { ...request.lease, executionId: "victim", protocol: DELIVERY_PROTOCOL };
+    const attempts: Record<string, () => unknown> = {
+      secret: () => dispatcher.secret(),
+      reset: () => dispatcher.reset(),
+      alarm: () => dispatcher.alarm(),
+      fetch: async () => (await dispatcher.fetch("http://dispatcher/durable/list", { method: "POST" })).status,
+      begin: () => dispatcher.durableBeginDelivery(forged),
+      env: () => dispatcher.env,
+      props: () => dispatcher.ctx.props,
+      otherProps: () => dispatcher({ props: { id: "0".repeat(64), lease: forged } }),
+    };
+    const results: Record<string, string> = {};
+    for (const [name, attempt] of Object.entries(attempts)) {
+      try {
+        results[name] = `returned ${JSON.stringify(await attempt())}`;
+      } catch (err) {
+        results[name] = "refused";
+      }
+    }
+    await dispatcher.durableReportDelivery(forged, {
+      status: "outcome",
+      outcome: encodeWorkflowRunOutcome({ status: "completed", result: results }),
+    });
+  }
+}
 
 export default {
   fetch() {

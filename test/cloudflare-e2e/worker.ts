@@ -10,6 +10,8 @@ import type { MiddlewareFunction } from "../../packages/durable/dist/runtime.js"
 import { padding } from "./padding";
 import { createTables, isolateId, live, router, scope, type Recorder, type Scope } from "./workflows";
 
+export { DispatcherConnection } from "../../packages/durable/dist/cloudflare.js";
+
 type Storage = {
   sql: {
     exec(query: string, ...bindings: unknown[]): { toArray(): any[]; rowsWritten?: number };
@@ -28,6 +30,7 @@ type State = {
   waitUntil(promise: Promise<unknown>): void;
   abort(reason?: string): void;
   id: Scope["id"];
+  exports?: object;
 };
 type Stub = { fetch(request: Request | string, init?: RequestInit): Promise<Response> };
 type Namespace = {
@@ -133,6 +136,7 @@ function countRows(ctx: State, counter: { rows: number }): State {
     },
     waitUntil: (promise) => ctx.waitUntil(promise),
     abort: (reason) => ctx.abort(reason),
+    exports: ctx.exports,
     id: ctx.id,
   };
 }
@@ -288,15 +292,11 @@ export class InlineWorkflows extends createClass("INLINE") {}
 export class LimitedWorkflows extends createClass("LIMITED", { maxExpiredDeliveries: 3 }) {}
 export class InlineLimitedWorkflows extends createClass("INLINE_LIMITED", { maxExpiredDeliveries: 3 }) {}
 
-// Runs the deliveries of the dispatcher class that is bound as `binding`.
+// Runs the deliveries of a dispatcher class.
 // The steps read their instance from the async context. This class does not
 // use its own storage.
-function createDeliveryClass(binding: Binding) {
-  const Base = WorkflowObject({
-    router,
-    dispatcher: (env) => env[binding],
-    logger: logger as never,
-  });
+function createDeliveryClass() {
+  const Base = WorkflowObject({ router, logger: logger as never });
   const start = Base.prototype.durableStartDelivery;
   return class extends Base {
     private instance = crypto.randomUUID().slice(0, 8);
@@ -309,8 +309,8 @@ function createDeliveryClass(binding: Binding) {
   };
 }
 
-export class WorkflowDeliveries extends createDeliveryClass("WORKFLOWS") {}
-export class LimitedWorkflowDeliveries extends createDeliveryClass("LIMITED") {}
+export class WorkflowDeliveries extends createDeliveryClass() {}
+export class LimitedWorkflowDeliveries extends createDeliveryClass() {}
 
 function attempt(fn: () => unknown) {
   try {

@@ -139,6 +139,17 @@ const hold = createWorkflow(async function* (step, event: { params: { ms: number
   });
 });
 
+// Resolves with true if the same delivery ran both steps.
+const twoSteps = createWorkflow(async function* (step) {
+  const delivery = Math.random();
+  const first = yield* step.run("first", async () => {
+    await sleep(700);
+    return delivery;
+  });
+  const second = yield* step.run("second", () => delivery);
+  return first === second;
+});
+
 export const router = {
   steps,
   values,
@@ -153,6 +164,7 @@ export const router = {
   parallel,
   cancellable,
   hold,
+  twoSteps,
 };
 export type Router = typeof router;
 

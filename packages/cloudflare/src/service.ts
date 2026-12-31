@@ -1,16 +1,18 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import type { Logger } from "pino";
 import type { WorkflowRouter } from "@durable/core";
+import { createConnections } from "./connection";
 import type { DestinationLimits, WorkflowDestination } from "./destination";
 import { consoleLogger } from "./logger";
 import {
   checkStartProtocol,
   createStartRequest,
   runRemoteDelivery,
+  type DeliveryConnection,
   type DeliveryStarter,
   type StartDeliveryRequest,
 } from "./remote-delivery";
-import { requireBinding, type DurableObjectNamespaceLike } from "./storage";
+import { requireBinding } from "./storage";
 
 /**
  * The lease duration of a service delivery, in milliseconds. The lease is
@@ -38,6 +40,14 @@ const SERVICE_DELIVERY_LIMIT_HINT =
   "Cloudflare stops a service delivery after 30 s, so a step that runs for longer never " +
   "finishes. Give the workflow another destination, such as toQueue or toDurableObject";
 
+/** The delivery that `toService` is about to start. */
+export type ServiceDelivery = {
+  /** The `ctx` of the dispatcher's Durable Object. */
+  ctx: any;
+  workflowId: string;
+  executionId: string;
+};
+
 /**
  * Runs each delivery in a stateless Worker, through a service binding to a
  * `WorkflowService` entrypoint. The dispatcher calls the entrypoint once to
@@ -51,10 +61,24 @@ const SERVICE_DELIVERY_LIMIT_HINT =
  *   workflows: toService((env) => env.WORKFLOW_SERVICE),
  * }) {}
  * ```
+ *
+ * `binding` is called for each delivery, so it can choose another Worker for
+ * each one, such as a new isolate from a Worker Loader:
+ *
+ * ```ts
+ * toService((env, { ctx }) =>
+ *   env.LOADER.get(crypto.randomUUID(), () => codeFrom(ctx.storage)).getEntrypoint("Workflows")
+ * )
+ * ```
+ *
+ * Do not use `LOADER.load` for this. Its Worker stops when the dispatcher is
+ * reset, and the delivery stops with it.
  */
 export function toService<Router extends WorkflowRouter = WorkflowRouter>(
-  // Returns the service binding from the dispatcher's `env`.
-  binding: (env: any) => DeliveryStarter,
+  // Returns the service binding of a delivery. `env` is the dispatcher's. It
+  // cannot be async, because every delivery must start in the first turn of
+  // the dispatcher's alarm.
+  binding: (env: any, delivery: ServiceDelivery) => DeliveryStarter,
   limits?: Omit<DestinationLimits, "leaseDuration">
 ): WorkflowDestination<Router> {
   return {
@@ -65,17 +89,20 @@ export function toService<Router extends WorkflowRouter = WorkflowRouter>(
     },
     deliveryLimitHint: SERVICE_DELIVERY_LIMIT_HINT,
     connect(dispatcher) {
-      const dispatcherId = dispatcher.ctx.id.toString();
-      const service = requireBinding(
-        binding(dispatcher.env),
-        "durableStartDelivery",
-        "The service binding of toService"
-      );
+      const { ctx, env, runtime } = dispatcher;
+      const connectionFor = createConnections(ctx);
       return {
         outlivesDispatcher: true,
         async start(delivery) {
+          const { workflowId, executionId } = delivery.event;
+          const service = requireBinding(
+            binding(env, { ctx, workflowId, executionId }),
+            "durableStartDelivery",
+            "The service binding of toService"
+          );
           await service.durableStartDelivery(
-            createStartRequest(dispatcher.runtime, dispatcherId, delivery)
+            createStartRequest(runtime, delivery),
+            connectionFor(delivery.lease)
           );
         },
       };
@@ -85,11 +112,6 @@ export function toService<Router extends WorkflowRouter = WorkflowRouter>(
 
 export type WorkflowServiceOptions<Router extends WorkflowRouter> = {
   router: Router;
-  /**
-   * Returns the namespace of the dispatcher's Durable Object class from this
-   * Worker's `env`. The binding names the dispatcher's script with `script_name`.
-   */
-  dispatcher: (env: any) => DurableObjectNamespaceLike;
   /**
    * How long a delivery runs before it hands over, in milliseconds. At the
    * next step boundary after this time, the delivery ends as suspended until
@@ -112,11 +134,11 @@ export type WorkflowServiceClass = new (ctx: any, env: any) => WorkerEntrypoint 
  * binding names:
  *
  * ```ts
- * export class Workflows extends WorkflowService({
- *   router,
- *   dispatcher: (env) => env.DISPATCHER_DO,
- * }) {}
+ * export class Workflows extends WorkflowService({ router }) {}
  * ```
+ *
+ * The dispatcher sends a connection to itself with each delivery, so this
+ * Worker needs no binding to the dispatcher.
  *
  * Each delivery keeps running after the call that started it has returned.
  * Cloudflare stops the delivery 30 s after that. A stopped delivery reports
@@ -142,17 +164,12 @@ export function WorkflowService<Router extends WorkflowRouter>(
   }
 
   class WorkflowService extends WorkerEntrypoint implements DeliveryStarter {
-    async durableStartDelivery(request: StartDeliveryRequest) {
-      const namespace = requireBinding(
-        options.dispatcher(this.env),
-        "idFromString",
-        "The dispatcher namespace of WorkflowService"
-      );
+    async durableStartDelivery(request: StartDeliveryRequest, dispatcher: DeliveryConnection) {
       checkStartProtocol(request, logger);
       this.ctx.waitUntil(
         runRemoteDelivery(request, {
           router: options.router,
-          namespace,
+          dispatcher: () => dispatcher,
           logger,
           handOverAfter,
         })

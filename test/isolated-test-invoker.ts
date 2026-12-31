@@ -15,7 +15,7 @@ import {
   DELIVERY_PROTOCOL,
   runRemoteDelivery,
   type DeliveryReply,
-  type DispatcherDeliveryMethods,
+  type DeliveryConnection,
 } from "../packages/cloudflare/src/remote-delivery";
 import {
   DELIVERY_METHODS,
@@ -96,10 +96,7 @@ export function createWorkflowInvoker(params: {
           ...encodeError(new InfrastructureError(new LeaseLostError(lease.executionId))),
           lease: "lost" as const,
         });
-        const dispatcher: DispatcherDeliveryMethods = {
-          async durableBeginDelivery() {
-            return null;
-          },
+        const dispatcher: DeliveryConnection = {
           async durableDeliveryCall(_, client, method, args) {
             if (signal.aborted) return lost();
             const call = serveRuntime(runtime, DELIVERY_METHODS, lease.executionId);
@@ -122,7 +119,6 @@ export function createWorkflowInvoker(params: {
         };
         const request = structuredClone({
           protocol: DELIVERY_PROTOCOL,
-          dispatcherId: "dispatcher",
           event: { ...event, ...encodeExecutionEvent(event) },
           lease,
           ...(cancellation ? { cancellation } : {}),
@@ -132,7 +128,7 @@ export function createWorkflowInvoker(params: {
           router,
           logger,
           clock: runtime.clock,
-          namespace: { idFromString: (id) => id, idFromName: (name) => name, get: () => dispatcher },
+          dispatcher: () => dispatcher,
         });
       }),
   };

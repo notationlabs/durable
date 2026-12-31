@@ -4,19 +4,20 @@ import { createHttpSdkFactory } from "@durable/sdk";
 import { CONCURRENCY, type Router } from "./workflows";
 import { alarmRuns } from "./worker";
 
-type Stub = { fetch(request: Request): Promise<Response> };
+type Stub = { fetch(request: Request): Promise<Response>; reset(): Promise<void> };
 type Namespace = { newUniqueId(): unknown; get(id: unknown): Stub };
 
 // Run the same tests against a dispatcher of each destination. Together, the
 // tests make every kind of call that workflow code makes to the runtime:
 // steps, retries, delays, children and joins, stores, effects, branches and
-// cancellation. For the three destinations that run deliveries outside the
+// cancellation. For the destinations that run deliveries outside the
 // dispatcher, each call goes over workerd's RPC, and the delivery receives
 // the step records when it starts.
 const destinations = [
   ["inDispatcher", "IN_DISPATCHER"],
   ["toDurableObject", "TO_DURABLE_OBJECT"],
   ["toService", "TO_SERVICE"],
+  ["toService with a Worker Loader", "TO_LOADER"],
   ["toQueue", "TO_QUEUE"],
 ] as const;
 
@@ -68,7 +69,8 @@ describe.each(destinations)("%s", (name, binding) => {
     });
   });
 
-  test("a step that throws RetryableError runs again until it succeeds", async () => {
+  // The workflow counts its attempts in memory, which the isolates of a Worker Loader do not share.
+  test.skipIf(binding === "TO_LOADER")("a step that throws RetryableError runs again until it succeeds", async () => {
     const sdk = createDispatcher();
 
     const execution = await sdk.trigger({ workflowId: "retried" });
@@ -161,6 +163,18 @@ describe.each(destinations)("%s", (name, binding) => {
     expect(alarmRuns.get(id.toString())).toBeGreaterThanOrEqual(2);
   });
 
+  test.skipIf(name === "inDispatcher")("a delivery saves its results after its dispatcher is reset", async () => {
+    const sdk = createDispatcher();
+
+    const execution = await sdk.trigger({ workflowId: "twoSteps" });
+    await expect.poll(() => statusOf(sdk, execution.executionId)).toBe("running");
+    // The delivery needs a moment to begin. Its first step then waits for 700 ms.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    await expect(namespace.get(id).reset()).rejects.toThrow("reset by the test");
+
+    expect(await execution.waitForResult()).toBe(true);
+  });
+
   test("more executions than the concurrency all finish", async () => {
     const sdk = createDispatcher();
 
@@ -172,4 +186,29 @@ describe.each(destinations)("%s", (name, binding) => {
       Array(8).fill("held")
     );
   });
+});
+
+test("a delivery cannot use its connection for anything but its own delivery", async () => {
+  const namespace = (env as unknown as Record<string, Namespace>).TO_FORGER;
+  const id = namespace.newUniqueId();
+  const sdk = createHttpSdkFactory<Router>()({
+    url: "http://dispatcher/durable",
+    fetch: (input, init) => namespace.get(id).fetch(new Request(input, init)),
+  });
+
+  const victim = await sdk.trigger({ workflowId: "hold", executionId: "victim", params: { ms: 500 } });
+  const forger = await sdk.trigger({ workflowId: "steps", params: { n: 4 } });
+
+  // The forger reported under the lease of `victim`, and the connection used the forger's own.
+  expect(await forger.waitForResult()).toEqual({
+    secret: "refused",
+    reset: "refused",
+    alarm: "refused",
+    fetch: "refused",
+    begin: "refused",
+    env: "refused",
+    props: "refused",
+    otherProps: "refused",
+  });
+  expect(await victim.waitForResult()).toBe("held");
 });

@@ -9,6 +9,8 @@ import {
 } from "@notation/durable/cloudflare";
 import { router } from "./router";
 
+export { DispatcherConnection } from "@notation/durable/cloudflare";
+
 const readRecords = (object: any, executionId: string) =>
   object.ctx.storage.sql
     .exec("SELECT step_key, step_kind, step_attempt, step_response FROM step_responses WHERE execution_id = ? AND step_done = 1", executionId)

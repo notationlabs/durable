@@ -22,6 +22,15 @@ export interface DurableObjectStateLike {
   id: { toString(): string; jurisdiction?: string };
   /** Called to stop a delivery that this instance runs for a dispatcher. */
   abort?(reason?: string): void;
+  /** The exports of the Worker's main module, as bindings. */
+  readonly exports?: object;
+}
+
+/** The part of a `WorkerEntrypoint`'s `ctx` that this package uses. */
+export interface EntrypointContextLike {
+  waitUntil(promise: Promise<unknown>): void;
+  readonly exports?: object;
+  readonly props?: unknown;
 }
 
 /** The part of a Durable Object namespace that the destinations and the delivery classes use. */

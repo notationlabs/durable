@@ -34,6 +34,11 @@ The probes are not part of `pok test` or CI. To run a probe, you need a Cloudfla
 
 `rollback-probe/RESULTS.md` says how to deploy and run it.
 
+`connection-probe` ran on 2026-12-31. It observes:
+
+- That a stub from `ctx.exports`, which a Durable Object passes to another Worker, still works after the object is reset or its Worker is deployed again.
+- How many calls an invocation can make through such a stub on the Workers Free plan.
+
 The raw output of `ws-probe` was not kept either, but `ws-probe/RESULTS.md` holds its numbers. Deploy it with `wrangler deploy --var KEY:<key>`, and put `<account-id>` in `gql.sh`.
 
 ## Before you deploy

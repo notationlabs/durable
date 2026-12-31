@@ -7,7 +7,6 @@
   "workers_dev": false,
   "durable_objects": {
     "bindings": [
-      { "name": "SERVICE", "class_name": "ServiceDispatcher", "script_name": "durable-bench" },
       { "name": "LEDGER", "class_name": "Ledger", "script_name": "durable-bench" },
       { "name": "BENCH", "class_name": "Bench", "script_name": "durable-bench" }
     ]

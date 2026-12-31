@@ -55,13 +55,25 @@ When `workflows` is a map, triggering an unmapped workflow returns `400 INVALID_
 | `fetch` | Serves the Durable [HTTP routes](./http.md) and returns `404` or `405` otherwise |
 | `alarm` | Claims due executions and starts [deliveries]{term} on the object's alarm |
 
-Reading `durable` for the first time initializes the SQLite tables and validates destination bindings, throwing `TypeError` if a required binding is missing. `DispatcherObject` throws `RangeError` when any destination limit is out of range.
+Reading `durable` for the first time initializes the SQLite tables and validates destination bindings, throwing `TypeError` if a required binding is missing. The binding of `toService` is an exception, because it is read for each delivery. `DispatcherObject` throws `RangeError` when any destination limit is out of range.
 
 The generated class reserves four RPC methods for remote deliveries: `durableBeginDelivery`, `durableDeliveryCall`, `durableRenewDelivery`, and `durableReportDelivery`. Do not define subclass methods with those names.
 
-A remote delivery can read and write only the steps of its own execution. The dispatcher refuses a step call about another execution. It takes the execution from the lease that the delivery sends, and a lease is not a secret. So this does not protect the dispatcher from code that you do not trust. Such code can send the lease of another delivery, and it can use every store.
+A remote delivery can read and write only the steps of its own execution. The dispatcher refuses a step call about another execution. A delivery of `toDurableObject` or `toService` cannot send the lease of another delivery, because its [`DispatcherConnection`](#dispatcherconnection) always uses its own. A Queue consumer has a binding to the namespace of the dispatcher, so it can call every dispatcher with any lease. Every delivery can use every store of its dispatcher.
 
 Remote destinations start only from `alarm` in its first turn so chains of calls do not hit Cloudflare's subrequest depth limit. `inDispatcher` deliveries start in the same turn as a write.
+
+## DispatcherConnection
+
+The `WorkerEntrypoint` class through which a delivery of [`toDurableObject`](#todurableobject) or [`toService`](#toservice) calls its dispatcher. Export it from the main module of the dispatcher's Worker, under this name:
+
+```ts [src/worker.ts]
+export { DispatcherConnection } from "@notation/durable/cloudflare";
+```
+
+The dispatcher makes a connection for each delivery from [`ctx.exports`](https://developers.cloudflare.com/workers/runtime-apis/context/#exports), which needs a compatibility date of 2025-11-17 or later. The connection calls only that dispatcher, only under the lease of that delivery, and only to use the runtime, to renew the lease and to report the outcome. It works after the dispatcher has been reset.
+
+If the Worker does not export the class, the first read of `durable` throws `TypeError`. `inDispatcher` and `toQueue` do not use it.
 
 ## Destination limits
 
@@ -130,7 +142,6 @@ Returns the Durable Object class that executes `toDurableObject` deliveries:
 ```ts [@notation/durable/cloudflare]
 export function WorkflowObject<Router extends WorkflowRouter>(options: {
   router: Router;
-  dispatcher: (env: any) => DurableObjectNamespaceLike;
   logger?: Logger;
 }): new (ctx: any, env: any) => DurableObject & WorkflowObjectMethods;
 ```
@@ -138,12 +149,11 @@ export function WorkflowObject<Router extends WorkflowRouter>(options: {
 | Option | Description |
 | :--- | :--- |
 | `router` | Workflow router executed by this Durable Object |
-| `dispatcher` | Function returning the dispatcher namespace from `env` |
 | `logger` | Pino-compatible logger |
 
 `logger` defaults to a `console` logger. Instances store no local state and run deliveries under `ctx.waitUntil` with no `handOverAfter` cap.
 
-The class defines `durableStartDelivery(request)` and `durableStopDelivery(lease)`. Do not override those method names. `durableStartDelivery` throws `TypeError` when `dispatcher` returns no namespace and [`DeliveryProtocolError`](#deliveryprotocolerror) on protocol mismatch.
+The class defines `durableStartDelivery(request, dispatcher)` and `durableStopDelivery(lease)`. Do not override those method names. `durableStartDelivery` throws [`DeliveryProtocolError`](#deliveryprotocolerror) on protocol mismatch.
 
 ## toService
 
@@ -151,12 +161,18 @@ Runs each delivery in a stateless Worker exporting [`WorkflowService`](#workflow
 
 ```ts [@notation/durable/cloudflare]
 export function toService<Router extends WorkflowRouter>(
-  binding: (env: any) => DeliveryStarter,
+  binding: (env: any, delivery: ServiceDelivery) => DeliveryStarter,
   limits?: Omit<DestinationLimits, "leaseDuration">
 ): WorkflowDestination<Router>;
+
+export type ServiceDelivery = {
+  ctx: any;
+  workflowId: string;
+  executionId: string;
+};
 ```
 
-`binding` returns the service binding from the dispatcher's `env`. `DeliveryStarter` requires `durableStartDelivery(request)`.
+`binding` returns the service binding for one delivery. `env` and `ctx` are those of the dispatcher. `toService` calls `binding` for each delivery, so it can [choose another Worker for each one](../environments/cloudflare-execution.md#a-worker-for-each-delivery). It must return synchronously. If it returns no binding, the delivery fails to start with a `TypeError` in the log, and the dispatcher tries again later.
 
 - **Fixed lease** – Leases last 35,000 ms without renewal because Cloudflare stops service deliveries after 30 s.
 - **Default expiry cap** – `maxExpiredDeliveries` defaults to 3 so steps exceeding 30 s fail with a `DeliveryLimitError` recommending `toQueue` or `toDurableObject`.
@@ -169,7 +185,6 @@ Returns the `WorkerEntrypoint` class that executes `toService` deliveries:
 ```ts [@notation/durable/cloudflare]
 export function WorkflowService<Router extends WorkflowRouter>(options: {
   router: Router;
-  dispatcher: (env: any) => DurableObjectNamespaceLike;
   handOverAfter?: number;
   logger?: Logger;
 }): new (ctx: any, env: any) => WorkerEntrypoint & DeliveryStarter;
@@ -178,13 +193,12 @@ export function WorkflowService<Router extends WorkflowRouter>(options: {
 | Option | Description |
 | :--- | :--- |
 | `router` | Workflow router executed by this Worker |
-| `dispatcher` | Function returning the dispatcher namespace from `env` |
 | `handOverAfter` | Milliseconds before handing over at the next step boundary |
 | `logger` | Pino-compatible logger |
 
 `handOverAfter` defaults to 15,000 ms and must be between 0 and 30,000 (exclusive), or `WorkflowService` throws `RangeError`. `logger` defaults to a console logger.
 
-The class defines `durableStartDelivery`, which schedules execution under `ctx.waitUntil` and returns immediately. It throws `TypeError` when `dispatcher` returns no namespace and [`DeliveryProtocolError`](#deliveryprotocolerror) on protocol mismatch. One service Worker can serve any number of dispatchers.
+The class defines `durableStartDelivery`, which schedules execution under `ctx.waitUntil` and returns immediately. It throws [`DeliveryProtocolError`](#deliveryprotocolerror) on protocol mismatch. One service Worker can serve any number of dispatchers.
 
 ## toQueue
 
