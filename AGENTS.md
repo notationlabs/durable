@@ -25,7 +25,7 @@ If the publish fails, fix the cause and run step 4 again. It skips the versions 
 
 GitHub only publishes stable versions. Ask the user to publish an alpha with `pnpm exec pok publish --local`.
 
-npm can't trust GitHub to publish a package that doesn't exist yet. For a new package, ask the user to run `pnpm exec pok publish --local` once, and then `pnpm exec pok trust --only <name>`. Both need their npm login.
+npm can't trust GitHub to publish a package that doesn't exist yet. For a new package, ask the user to run `pnpm exec pok publish --local` once, and then `pnpm exec pok setup-publishing --only <name>`. Both need their npm login.
 
 ## Update the Notation dependencies
 
