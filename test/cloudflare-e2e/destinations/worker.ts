@@ -7,6 +7,8 @@ import {
   toQueue,
   toService,
   workflowQueueConsumer,
+  type DispatcherObjectClass,
+  type DurableObjectStateLike,
 } from "@durable/cloudflare";
 import { CONCURRENCY, router, type Router } from "./workflows";
 
@@ -14,62 +16,85 @@ const silent = { info() {}, warn() {}, error() {} } as unknown as Logger;
 const options = { logger: silent, basePath: "/durable" } as const;
 const limits = { concurrency: CONCURRENCY };
 
+export { DispatcherConnection } from "@durable/cloudflare";
+
 // The number of alarm handler runs, keyed by dispatcher ID. The pool runs
 // this module in the same isolate as the test file, so the test can read
 // this map directly.
 export const alarmRuns = new Map<string, number>();
 
-const countAlarm = (ctx: { id: { toString(): string } }) => {
-  const id = ctx.id.toString();
-  alarmRuns.set(id, (alarmRuns.get(id) ?? 0) + 1);
-};
+/** Counts the alarms of a dispatcher class, and lets a test reset the object. */
+function observed<Class extends new (...args: any[]) => InstanceType<DispatcherObjectClass<Router>>>(
+  Dispatcher: Class
+) {
+  return class extends Dispatcher {
+    alarm() {
+      const id = (this.ctx as DurableObjectStateLike).id.toString();
+      alarmRuns.set(id, (alarmRuns.get(id) ?? 0) + 1);
+      return super.alarm();
+    }
 
-export class InDispatcher extends DispatcherObject<Router>({
+    reset() {
+      (this.ctx as DurableObjectStateLike).abort!("reset by the test");
+    }
+
+    secret() {
+      return "a method of the dispatcher's own class";
+    }
+  };
+}
+
+export class InDispatcher extends observed(DispatcherObject<Router>({
   ...options,
   workflows: inDispatcher(router, limits),
-}) {
-  alarm() {
-    countAlarm(this.ctx);
-    return super.alarm();
-  }
-}
+})) {}
 
-export class ToDurableObject extends DispatcherObject<Router>({
+export class ToDurableObject extends observed(DispatcherObject<Router>({
   ...options,
   workflows: toDurableObject((env) => env.DELIVERY_OBJECTS, limits),
-}) {
-  alarm() {
-    countAlarm(this.ctx);
-    return super.alarm();
-  }
-}
+})) {}
 
 export class DeliveryObjects extends WorkflowObject({
   router,
-  dispatcher: (env) => env.TO_DURABLE_OBJECT,
   logger: silent,
 }) {}
 
 // The deliveries of `ToService` run in the second script, deliveries.ts.
-export class ToService extends DispatcherObject<Router>({
+export class ToService extends observed(DispatcherObject<Router>({
   ...options,
   workflows: toService((env) => env.WORKFLOW_SERVICE, limits),
-}) {
-  alarm() {
-    countAlarm(this.ctx);
-    return super.alarm();
-  }
-}
+})) {}
 
-export class ToQueue extends DispatcherObject<Router>({
+// Runs each delivery in a new isolate, which has no bindings and no network.
+// In local workerd, a Worker from `LOADER.load` stops when the dispatcher is reset.
+export class ToLoader extends observed(DispatcherObject<Router>({
+  ...options,
+  workflows: toService(
+    (env) =>
+      env.LOADER.get(crypto.randomUUID(), () => ({
+        compatibilityDate: "2026-10-15",
+        compatibilityFlags: ["nodejs_compat"],
+        mainModule: "deliveries.js",
+        modules: { "deliveries.js": env.DELIVERIES_CODE },
+        globalOutbound: null,
+      })).getEntrypoint("Workflows"),
+    limits
+  ),
+})) {}
+
+// Runs the workflow `steps` in `Forger`, an entrypoint that misuses its connection.
+export class ToForger extends observed(DispatcherObject<Router>({
+  ...options,
+  workflows: toService(
+    (env, { workflowId }) => (workflowId === "steps" ? env.FORGER : env.WORKFLOW_SERVICE),
+    limits
+  ),
+})) {}
+
+export class ToQueue extends observed(DispatcherObject<Router>({
   ...options,
   workflows: toQueue((env) => env.WORKFLOW_QUEUE, limits),
-}) {
-  alarm() {
-    countAlarm(this.ctx);
-    return super.alarm();
-  }
-}
+})) {}
 
 export default {
   fetch() {

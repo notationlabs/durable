@@ -98,7 +98,7 @@ const MAX_ALARM_RETRY_DELAY = 60_000;
  * dispatcher back, and Cloudflare fails a call when its chain of calls is
  * about 15 calls deep. If the dispatcher started a delivery while it handled
  * a call from another delivery, the new delivery would join that call's
- * chain. Each delivery started this way would make the chain two calls
+ * chain. Each delivery started this way would make the chain several calls
  * deeper. Cloudflare also adds every call that the object makes to the
  * newest request that is still open in the object, whichever code makes the
  * call. So the alarm handler claims and calls `start` in its first turn,
@@ -390,7 +390,7 @@ function createHost(
     invoker,
 
     /** Serves the calls of the deliveries that run outside the dispatcher. */
-    deliveries: serveDeliveries(runtime, ctx.id.toString(), loop),
+    deliveries: serveDeliveries(runtime, loop),
 
     /** Serves the trigger, poll, wait, list, events and cancel routes. */
     async fetch(request: Request): Promise<Response> {
@@ -535,7 +535,18 @@ export function DispatcherObject<Router extends WorkflowRouter>(
       return this.durable.fetch(request);
     }
 
-    alarm() {
+    async alarm() {
+      try {
+        this.durable;
+      } catch (err) {
+        // The first read of `durable` builds the host. This throws, for
+        // example, when the Worker lacks a binding. Cloudflare retries a
+        // rejected alarm six times and then drops it, so the due executions
+        // would stay stuck after the Worker is fixed. A new alarm starts the
+        // retry count again.
+        await this.ctx.storage.setAlarm(Date.now() + MAX_ALARM_RETRY_DELAY);
+        throw err;
+      }
       return this.durable.alarm();
     }
 

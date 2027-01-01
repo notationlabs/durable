@@ -28,7 +28,7 @@ export type { DeliveryReport };
 
 /** Passed to `WorkflowDestination.connect`. */
 export interface DispatcherContext {
-  /** The dispatcher's Durable Object state: its ID, storage and `waitUntil`. */
+  /** The dispatcher's Durable Object state, such as its ID, storage and exports. */
   readonly ctx: DurableObjectStateLike;
   /** The `env` of the dispatcher's Durable Object, which holds the bindings. */
   readonly env: unknown;

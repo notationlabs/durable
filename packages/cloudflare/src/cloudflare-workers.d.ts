@@ -9,8 +9,8 @@ declare module "cloudflare:workers" {
   }
 
   export abstract class WorkerEntrypoint<Env = unknown> {
-    protected ctx: { waitUntil(promise: Promise<unknown>): void };
+    protected ctx: import("./storage").EntrypointContextLike;
     protected env: Env;
-    constructor(ctx: { waitUntil(promise: Promise<unknown>): void }, env: Env);
+    constructor(ctx: import("./storage").EntrypointContextLike, env: Env);
   }
 }

@@ -5,10 +5,7 @@ import { defineConfig } from "vitest/config";
 
 const file = (path: string) => fileURLToPath(new URL(path, import.meta.url));
 
-// The plugin names the script under test after the project. A binding in
-// the second script uses this name to reach the script under test.
 const NAME = "service";
-const SCRIPT_UNDER_TEST = `vitest-plugin-runner-${NAME}`;
 
 export default defineConfig({
   plugins: [
@@ -36,9 +33,6 @@ export default defineConfig({
               scriptPath: deliveries,
               compatibilityDate: "2026-10-15",
               compatibilityFlags: ["nodejs_compat"],
-              durableObjects: {
-                DISPATCHER: { className: "Dispatcher", scriptName: SCRIPT_UNDER_TEST },
-              },
             },
           ],
         },

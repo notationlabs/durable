@@ -24,6 +24,7 @@ import type { Delivery } from "../packages/cloudflare/src/destination";
 import {
   createStartRequest,
   runRemoteDelivery,
+  type DeliveryConnection,
   type DispatcherDeliveryMethods,
   type StartDeliveryRequest,
 } from "../packages/cloudflare/src/remote-delivery";
@@ -125,13 +126,12 @@ function inProcessService(
         async start(delivery) {
           started.push(delivery);
           const request = {
-            ...createStartRequest(dispatcher.runtime, dispatcher.ctx.id.toString(), delivery),
+            ...createStartRequest(dispatcher.runtime, delivery),
             renewEvery: options.renewEvery,
           };
           const protocol = options.protocolOf?.(started.length - 1) ?? DELIVERY_PROTOCOL;
           const as = (lease: ExecutionLease) => ({ ...lease, protocol });
-          const stub = (): DispatcherDeliveryMethods => ({
-            durableBeginDelivery: (lease) => methods().durableBeginDelivery(as(lease)),
+          const connection: DeliveryConnection = {
             durableDeliveryCall: (lease, ...args) => methods().durableDeliveryCall(as(lease), ...args),
             async durableRenewDelivery(lease) {
               await options.beforeRenew?.();
@@ -141,12 +141,12 @@ function inProcessService(
               reports.push(lease);
               return methods().durableReportDelivery(as(lease), reply);
             },
-          });
+          };
           void runRemoteDelivery(request, {
             router,
             logger,
             handOverAfter: options.handOverAfter,
-            namespace: { idFromString: (id) => id, idFromName: (name) => name, get: stub },
+            dispatcher: () => connection,
             onStopped: () => stopped++,
           });
         },
@@ -460,28 +460,20 @@ test("WorkflowService and WorkflowObject refuse a start with another protocol ve
   let waited = 0;
   const aborts: unknown[] = [];
   const ctx = { waitUntil: () => void waited++, abort: (reason: unknown) => void aborts.push(reason) };
-  const env = {
-    DISPATCHER_DO: {
-      idFromString: (id: string) => id,
-      idFromName: (name: string) => name,
-      get: () => {
-        throw new Error("A refused start calls nothing");
-      },
-    },
-  };
-  const options = { router, dispatcher: (env: any) => env.DISPATCHER_DO, logger: log };
+  // A refused start makes no calls, so the connection has no methods.
+  const connection = {} as DeliveryConnection;
+  const options = { router, logger: log };
   const request: StartDeliveryRequest = {
     protocol: OTHER_PROTOCOL,
-    dispatcherId: "dispatcher",
     event: { workflowId: "gated", executionId: "refused", params: "[]", context: "{}" },
     lease: { executionId: "refused", token: 1, expiresAt: Date.now() + 10_000 },
   };
   const message = `the dispatcher uses version ${OTHER_PROTOCOL}, and the delivery uses version ${DELIVERY_PROTOCOL}`;
 
   const Service = WorkflowService(options);
-  await expect(new Service(ctx, env).durableStartDelivery(request)).rejects.toThrow(message);
+  await expect(new Service(ctx, {}).durableStartDelivery(request, connection)).rejects.toThrow(message);
   const Workflows = WorkflowObject(options);
-  await expect(new Workflows(ctx, env).durableStartDelivery(request)).rejects.toThrow(message);
+  await expect(new Workflows(ctx, {}).durableStartDelivery(request, connection)).rejects.toThrow(message);
 
   expect(waited).toBe(0);
   expect(aborts).toEqual([]);

@@ -1,12 +1,14 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Logger } from "pino";
 import type { ExecutionLease, WorkflowRouter } from "@durable/core";
+import { createConnections } from "./connection";
 import type { DestinationLimits, WorkflowDestination } from "./destination";
 import { consoleLogger } from "./logger";
 import {
   checkStartProtocol,
   createStartRequest,
   runRemoteDelivery,
+  type DeliveryConnection,
   type StartDeliveryRequest,
 } from "./remote-delivery";
 import { requireBinding, type DurableObjectNamespaceLike } from "./storage";
@@ -17,9 +19,9 @@ export const DELIVERY_STOPPED = "The delivery was stopped";
 export interface WorkflowObjectMethods {
   /**
    * Starts the delivery and returns without waiting for it. The delivery
-   * reports its outcome to the dispatcher.
+   * reports its outcome through `dispatcher`.
    */
-  durableStartDelivery(request: StartDeliveryRequest): Promise<void>;
+  durableStartDelivery(request: StartDeliveryRequest, dispatcher: DeliveryConnection): Promise<void>;
   /**
    * Stops the current delivery if it runs under `lease`, and otherwise does
    * nothing. To stop the delivery, the instance aborts. This stops the
@@ -40,6 +42,9 @@ export interface WorkflowObjectMethods {
  * export class Dispatcher extends DispatcherObject<Router>({
  *   workflows: toDurableObject((env) => env.WORKFLOW_DO),
  * }) {}
+ *
+ * // Each delivery calls the dispatcher through this class.
+ * export { DispatcherConnection } from "@notation/durable/cloudflare";
  * ```
  *
  * The dispatcher keeps a pool of instances. Each instance is named after the
@@ -76,6 +81,7 @@ export function toDurableObject<Router extends WorkflowRouter = WorkflowRouter>(
     connect(dispatcher) {
       const { id } = dispatcher.ctx;
       const dispatcherId = id.toString();
+      const connectionFor = createConnections(dispatcher.ctx);
       let namespace = requireBinding(
         binding(dispatcher.env),
         "idFromName",
@@ -93,10 +99,13 @@ export function toDurableObject<Router extends WorkflowRouter = WorkflowRouter>(
         outlivesDispatcher: true,
         usesSlots: true,
         async start(delivery) {
-          await instance(delivery.slot!).durableStartDelivery({
-            ...createStartRequest(dispatcher.runtime, dispatcherId, delivery),
-            renewEvery: dispatcher.leaseDuration / 3,
-          });
+          await instance(delivery.slot!).durableStartDelivery(
+            {
+              ...createStartRequest(dispatcher.runtime, delivery),
+              renewEvery: dispatcher.leaseDuration / 3,
+            },
+            connectionFor(delivery.lease)
+          );
         },
         ended(lease, reason, slot) {
           if (reason === "settled" || slot === undefined) return;
@@ -112,8 +121,6 @@ export function toDurableObject<Router extends WorkflowRouter = WorkflowRouter>(
 
 export type WorkflowObjectOptions<Router extends WorkflowRouter> = {
   router: Router;
-  /** Returns the namespace of the dispatcher's Durable Object class from this object's `env`. */
-  dispatcher: (env: any) => DurableObjectNamespaceLike;
   /** @default a logger that writes to `console` */
   logger?: Logger;
 };
@@ -126,10 +133,7 @@ export type WorkflowObjectClass = new (ctx: any, env: any) => DurableObject & Wo
  * binding names:
  *
  * ```ts
- * export class Workflows extends WorkflowObject({
- *   router,
- *   dispatcher: (env) => env.DISPATCHER_DO,
- * }) {}
+ * export class Workflows extends WorkflowObject({ router }) {}
  * ```
  *
  * An instance stores nothing: every step result goes to the dispatcher. The
@@ -156,12 +160,7 @@ export function WorkflowObject<Router extends WorkflowRouter>(
   class WorkflowObject extends DurableObject implements WorkflowObjectMethods {
     #current: { lease: ExecutionLease; stop: AbortController } | undefined;
 
-    async durableStartDelivery(request: StartDeliveryRequest) {
-      const namespace = requireBinding(
-        options.dispatcher(this.env),
-        "idFromString",
-        "The dispatcher namespace of WorkflowObject"
-      );
+    async durableStartDelivery(request: StartDeliveryRequest, dispatcher: DeliveryConnection) {
       // Check the protocol before aborting the current delivery, so that a
       // refused start leaves the current delivery running.
       checkStartProtocol(request, logger);
@@ -173,7 +172,7 @@ export function WorkflowObject<Router extends WorkflowRouter>(
       this.ctx.waitUntil(
         runRemoteDelivery(request, {
           router: options.router,
-          namespace,
+          dispatcher: () => dispatcher,
           logger,
           signal: current.stop.signal,
           onStopped: () => {

@@ -17,9 +17,11 @@ export {
   type WorkflowDestination,
   type WorkflowDestinations,
 } from "./destination";
+export { DispatcherConnection } from "./connection";
 export {
   WorkflowService,
   toService,
+  type ServiceDelivery,
   type WorkflowServiceClass,
   type WorkflowServiceOptions,
 } from "./service";

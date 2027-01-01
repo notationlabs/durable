@@ -4,15 +4,15 @@ import { recording } from "./remote";
 import type { Ledger, Namespace } from "./shared";
 
 type Env = { LEDGER: Namespace<Ledger> };
-const Base = WorkflowService({ router, dispatcher: (env) => env.SERVICE });
-type Request = Parameters<InstanceType<typeof Base>["durableStartDelivery"]>[0];
+const Base = WorkflowService({ router });
+type Start = Parameters<InstanceType<typeof Base>["durableStartDelivery"]>;
 
 export class Workflows extends Base {
-  async durableStartDelivery(request: Request) {
+  async durableStartDelivery(request: Start[0] & { ledger: string }, dispatcher: Start[1]) {
     const ctx = this.ctx;
-    this.ctx = recording(ctx, (this.env as Env).LEDGER, request.dispatcherId);
+    this.ctx = recording(ctx, (this.env as Env).LEDGER, request.ledger);
     try {
-      return await super.durableStartDelivery(request);
+      return await super.durableStartDelivery(request, dispatcher);
     } finally {
       this.ctx = ctx;
     }

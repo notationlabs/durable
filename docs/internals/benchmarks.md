@@ -17,6 +17,7 @@ Notation Durable includes two measurement tools: the Cloudflare benchmark in `be
 | `queue.ts` | Separate Queue consumer Worker script |
 | `run.ts` | Runs scenarios and prints median and p90 Markdown tables |
 | `cost.ts` | Estimates Cloudflare billing per million executions |
+| `compare.ts` | Compares the times of two deployed versions of the library |
 | `load.ts` | Sends an execution burst through the `Bench` Durable Object |
 
 Build the workspace first with `pok build`. Because the main and service Workers bind each other, deploy a placeholder for `durable-bench-service` and create the delivery queue in the dispatcher's jurisdiction first, then tear down all deployed resources afterward:
@@ -46,6 +47,8 @@ pnpm exec wrangler queues delete durable-bench-deliveries
 pnpm exec wrangler workflows delete durable-bench-native
 ```
 
+To compare two versions of the library, deploy each one under its own Worker names, and set `BEFORE_URL` and `AFTER_URL` for `compare.ts`. It takes turns between the versions, and prints the change with a 95% interval.
+
 Set `BENCH_REPEAT` to multiply measurements per scenario, `BENCH_OBJECTS` to shard across multiple object sets, or `COST_SYSTEMS` (such as `inline,queue`) to restrict `cost.ts` to specific destinations.
 
 ### Scenarios and measurement
@@ -69,7 +72,7 @@ A single `Bench` Durable Object drives every measurement and acts as the sole cl
 
 - **Dispatchers** – Count requests, remote delivery calls, SQLite rows read and written, alarm writes, and active wall duration.
 - **External deliveries** – Report `WorkflowObject` wall time and Queue invocations/messages to a `Ledger` Durable Object.
-- **Cloudflare analytics** – Supplies CPU time for service and Queue Workers, and sampled step/CPU counts for Cloudflare Workflows via the signed-in `cf` CLI.
+- **Cloudflare analytics** – Supplies the mean CPU time of a call to the service and Queue Workers and to `DispatcherConnection` in the dispatchers' Worker, which `cost.ts` multiplies by the number of calls, and sampled step/CPU counts for Cloudflare Workflows via the signed-in `cf` CLI.
 
 ## Load suite
 

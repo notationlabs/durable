@@ -709,7 +709,7 @@ test("toService has a lease of 35 s and three expired deliveries by default", ()
 });
 
 test("WorkflowService rejects a handOverAfter of 30 s or more", () => {
-  const options = { router: { workflow }, dispatcher: () => ({}) as never };
+  const options = { router: { workflow } };
   expect(() => WorkflowService({ ...options, handOverAfter: 29_999 })).not.toThrow();
   expect(() => WorkflowService({ ...options, handOverAfter: 30_000 })).toThrow(RangeError);
   expect(() => WorkflowService({ ...options, handOverAfter: -1 })).toThrow(RangeError);
@@ -722,31 +722,55 @@ test("workflowQueueConsumer rejects a handOverAfter of 15 minutes or more", () =
   expect(() => workflowQueueConsumer({ ...options, handOverAfter: -1 })).toThrow(RangeError);
 });
 
-test("a destination throws a TypeError when its binding is missing or has no method", () => {
+test("a destination throws a TypeError when its binding is missing or has no method", async () => {
   const context = {
-    ctx: { id: { toString: () => "dispatcher" } },
+    ctx: {
+      id: { toString: () => "dispatcher" },
+      exports: { DispatcherConnection: () => ({}) },
+    },
     env: { WRONG: {} },
   } as unknown as DispatcherContext;
   const missing = (env: any) => env.MISSING;
   const wrong = (env: any) => env.WRONG;
-  for (const destination of [toService, toQueue, toDurableObject]) {
+  for (const destination of [toQueue, toDurableObject]) {
     expect(() => destination(missing).connect(context)).toThrow(TypeError);
     expect(() => destination(wrong).connect(context)).toThrow(TypeError);
   }
   expect(() => toQueue(wrong).connect(context)).toThrow(
     "The Queue binding of toQueue is missing or has no send method"
   );
+  // `toService` reads its binding for each delivery, so `start` rejects instead of `connect`.
+  const delivery = { event: { workflowId: "workflow", executionId: "execution" } } as never;
+  for (const binding of [missing, wrong]) {
+    await expect(toService(binding).connect(context).start(delivery)).rejects.toThrow(
+      "The service binding of toService is missing or has no durableStartDelivery method"
+    );
+  }
 });
 
-test("a delivery class throws a TypeError when the dispatcher namespace is missing", async () => {
-  const request = {} as never;
-  const ctx = { waitUntil() {} };
-  const options = { router: { workflow }, dispatcher: (env: any) => env.MISSING };
-  const Service = WorkflowService(options);
-  await expect(new Service(ctx, {}).durableStartDelivery(request)).rejects.toThrow(TypeError);
-  const Workflows = WorkflowObject(options);
-  await expect(new Workflows(ctx, {}).durableStartDelivery(request)).rejects.toThrow(TypeError);
-  const consume = workflowQueueConsumer(options);
+test("a destination that needs DispatcherConnection throws when the Worker does not export it", () => {
+  const namespace = { idFromName: (name: string) => name, idFromString: (id: string) => id, get() {} };
+  const destinations = [
+    toService(() => ({ durableStartDelivery: async () => {} })),
+    toDurableObject(() => namespace),
+  ];
+  for (const exports of [undefined, {}]) {
+    const context = {
+      ctx: { id: { toString: () => "dispatcher" }, exports },
+    } as unknown as DispatcherContext;
+    for (const destination of destinations) {
+      expect(() => destination.connect(context)).toThrow(
+        "The dispatcher's Worker does not export DispatcherConnection"
+      );
+    }
+  }
+});
+
+test("workflowQueueConsumer throws a TypeError when the dispatcher namespace is missing", async () => {
+  const consume = workflowQueueConsumer({
+    router: { workflow },
+    dispatcher: (env: any) => env.MISSING,
+  });
   await expect(consume({ messages: [] }, {})).rejects.toThrow(
     "The dispatcher namespace of workflowQueueConsumer is missing or has no idFromString method"
   );
@@ -762,4 +786,17 @@ test("the map needs an entry for every workflow of the router, of that workflow"
   options({ first: inDispatcher({ second: workflow }), second: toQueue(queue), third: toQueue(queue) });
   // @ts-expect-error `toService` takes no `leaseDuration`.
   toService(() => ({ durableStartDelivery: async () => {} }), { leaseDuration: 1 });
+});
+
+test("an alarm that fails because the Worker lacks a binding is set again", async () => {
+  const fake = createFakeStorage();
+  const id = { toString: () => "dispatcher" };
+  const Dispatcher = DispatcherObject({ workflows: toQueue((env) => env.QUEUE) });
+  const broken = new Dispatcher({ id, storage: fake.storage, waitUntil() {} }, {});
+
+  const before = Date.now();
+  await expect(broken.alarm()).rejects.toThrow("The Queue binding of toQueue is missing");
+
+  expect(fake.alarmAt).toBeGreaterThan(before);
+  fake.close();
 });

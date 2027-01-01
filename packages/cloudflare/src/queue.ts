@@ -126,15 +126,14 @@ export function workflowQueueConsumer<Env = any>(options: {
   }
 
   const run = async (body: DeliveryMessage, namespace: DurableObjectNamespaceLike) => {
-    const dispatcher = namespace.get(
-      namespace.idFromString(body.dispatcherId)
-    ) as DispatcherDeliveryMethods;
-    const request = await dispatcher.durableBeginDelivery({
+    const dispatcher = () =>
+      namespace.get(namespace.idFromString(body.dispatcherId)) as DispatcherDeliveryMethods;
+    const request = await dispatcher().durableBeginDelivery({
       ...body.lease,
       protocol: DELIVERY_PROTOCOL,
     });
     if (request) {
-      await runRemoteDelivery(request, { router: options.router, namespace, logger, handOverAfter });
+      await runRemoteDelivery(request, { router: options.router, dispatcher, logger, handOverAfter });
     }
   };
 

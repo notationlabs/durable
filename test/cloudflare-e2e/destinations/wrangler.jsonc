@@ -9,12 +9,15 @@
       { "name": "TO_DURABLE_OBJECT", "class_name": "ToDurableObject" },
       { "name": "DELIVERY_OBJECTS", "class_name": "DeliveryObjects" },
       { "name": "TO_SERVICE", "class_name": "ToService" },
+      { "name": "TO_LOADER", "class_name": "ToLoader" },
+      { "name": "TO_FORGER", "class_name": "ToForger" },
       { "name": "TO_QUEUE", "class_name": "ToQueue" }
     ]
   },
   "services": [
     { "binding": "WORKFLOW_SERVICE", "service": "durable-destinations-deliveries", "entrypoint": "Workflows" }
   ],
+  "worker_loaders": [{ "binding": "LOADER" }],
   "queues": {
     "producers": [{ "binding": "WORKFLOW_QUEUE", "queue": "durable-destinations-deliveries" }],
     "consumers": [
@@ -24,7 +27,7 @@
   "migrations": [
     {
       "tag": "v1",
-      "new_sqlite_classes": ["InDispatcher", "ToDurableObject", "DeliveryObjects", "ToService", "ToQueue"]
+      "new_sqlite_classes": ["InDispatcher", "ToDurableObject", "DeliveryObjects", "ToService", "ToLoader", "ToForger", "ToQueue"]
     }
   ]
 }

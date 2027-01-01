@@ -1,0 +1,23 @@
+import { WorkerEntrypoint } from "cloudflare:workers";
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+export class Delivery extends WorkerEntrypoint {
+  start({ calls, every, parallel }, connection) {
+    const save = async (call) => {
+      try { await connection.save(call); } catch (err) {
+        console.log(JSON.stringify({ call, err: String(err) }));
+        if (/subrequests/i.test(String(err))) return false;
+        await sleep(50);
+        try { await connection.save(-call); } catch {}
+      }
+      return true;
+    };
+    this.ctx.waitUntil((async () => {
+      for (let call = 0; call < calls; call += parallel) {
+        const batch = Array.from({ length: Math.min(parallel, calls - call) }, (_, i) => save(call + i));
+        if ((await Promise.all(batch)).includes(false)) return;
+        if (every) await sleep(every);
+      }
+    })());
+  }
+}
+export default { fetch: () => new Response(null, { status: 404 }) };

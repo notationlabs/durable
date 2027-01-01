@@ -5,10 +5,10 @@ import { join } from "node:path";
 import { bundle, here, start } from "./build.mjs";
 
 const wasm = { "probe.wasm": join(here, "probe.wasm") };
-const objects = (scriptName) =>
+const objects = () =>
   Object.fromEntries(
     [["TO_SERVICE", "ToService"], ["TO_OBJECT", "ToObject"], ["TO_QUEUE", "ToQueue"]].map(
-      ([binding, className]) => [binding, { className, useSQLite: true, scriptName }]
+      ([binding, className]) => [binding, { className, useSQLite: true }]
     )
   );
 
@@ -21,7 +21,7 @@ export async function run(only) {
         modules: await bundle("dispatcher.ts", wasm),
         durableObjects: {
           INSIDE: { className: "Inside", useSQLite: true },
-          ...objects(undefined),
+          ...objects(),
           OBJECTS: { className: "Objects", useSQLite: true, scriptName: "deliveries" },
         },
         serviceBindings: { SERVICE: { name: "deliveries", entrypoint: "Service" } },
@@ -31,7 +31,7 @@ export async function run(only) {
         name: "deliveries",
         modules: await bundle("deliveries.ts", wasm),
         durableObjects: {
-          ...objects("dispatcher"),
+          TO_QUEUE: { className: "ToQueue", useSQLite: true, scriptName: "dispatcher" },
           OBJECTS: { className: "Objects", useSQLite: true },
         },
         queueConsumers: { deliveries: { maxBatchSize: 10, maxBatchTimeout: 0 } },
