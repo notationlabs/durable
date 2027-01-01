@@ -243,6 +243,12 @@ export type StartOptions = {
 export type TimedJoinResult<R> =
   | { status: "completed"; result: R }
   | { status: "timed-out" };
+
+export type WorkflowCall<Result> = {
+  workflowId: string;
+  params?: Record<string, any>;
+  // There is also a type-only property, from which `step.call` infers `Result`.
+};
 ```
 
 | Option | Description |
@@ -252,7 +258,9 @@ export type TimedJoinResult<R> =
 
 Detached mode defaults to false. Altering the target workflow, canonical parameters, or detached mode on an unfinished repeated start throws `WorkflowStartError` (`START_REQUEST_MISMATCH`).
 
-In `step.call`, parameters are required unless undefined is valid for the child's parameters type; untyped calls make parameters optional and default the return type to `DurableValue`.
+In `step.call`, parameters are required unless undefined is valid for the child's parameters type; a call with neither a type argument nor a `WorkflowCall` takes no parameters and returns a `DurableValue`.
+
+A function that returns a `WorkflowCall<Result>` describes a call, and `step.call` infers its return type from the description. See [Describe a call in a library](../core/child-workflows.md#describe-a-call-in-a-library).
 
 When a join carries a deadline, the first waiting attempt persists it and subsequent replays ignore new arguments. The target execution is read before checking the deadline, so already-terminal targets resolve or fail normally even past the timestamp.
 

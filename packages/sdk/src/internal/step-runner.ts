@@ -43,6 +43,7 @@ import {
   WorkflowValueError,
   type WorkflowGenerator,
   type WorkflowGeneratorReturnType,
+  type WorkflowResult,
 } from "@durable/core";
 import { RetryableError } from "../exports/errors";
 import { getCallSite, type CallSite } from "./utils";
@@ -154,13 +155,35 @@ export type TimedJoinResult<R> =
 // `params` is required when the child's params type does not admit undefined.
 type CallTarget<W extends WorkflowGenerator<any, any, any>> = {
   workflowId: string;
+  /** Exists only in the type, so that `step.call` can infer `W`. Do not set it. */
+  // The key is a string because a `unique symbol` key would have a different
+  // type in each installed copy of the package.
+  readonly __child?: W;
 } & (undefined extends EventParamsOf<W>
   ? { params?: EventParamsOf<W> }
   : { params: EventParamsOf<W> });
 
-// The child of a `step.call` without a type argument, which cannot be
-// inferred: it takes no params, and its result is a `DurableValue`, as for an
-// untyped `step.join`.
+/**
+ * Describes a call to a workflow that returns a `Result`. Use it as the
+ * declared return type of a function whose return value is passed to
+ * `step.call`, which then infers the type of its own result.
+ *
+ * TypeScript does not check `Result` or `params` against the workflow that
+ * `workflowId` names, or check that they are durable values.
+ */
+export type WorkflowCall<Result> = CallTarget<DescribedChild<Result>>;
+
+// A `WorkflowGenerator` reduced to the types that `step.call` reads, which are
+// the params and the result. The full type also includes the runtime clients.
+// If those changed between versions, `step.call` could reject a `WorkflowCall`
+// from a library that was built with another version of Durable.
+type DescribedChild<Result> = (params: {
+  event: { params: Record<string, any> | undefined };
+}) => AsyncGenerator<any, WorkflowResult<Result>, any>;
+
+// The child of a `step.call` with neither a type argument nor a
+// `WorkflowCall`. It takes no params, and its result is a `DurableValue`, as
+// for an untyped `step.join`.
 type UntypedChild = WorkflowGenerator<void, DurableValue, any>;
 
 /** A store selector whose result, which the step records, is durable. */
@@ -306,7 +329,8 @@ export function createStepRunner(params: {
    * as `step.start` followed by `step.join`, recorded as one step under
    * `stepKey`. Until the step is recorded, each replay repeats the start,
    * which returns the same child, and joins it. The type parameter `W` types
-   * `params` and the result. It is not checked against `workflowId`.
+   * `params` and the result. It is inferred when `target` is a `WorkflowCall`.
+   * It is not checked against `workflowId`.
    * `options.detached` is as in `step.start`.
    */
   function call<W extends WorkflowGenerator<any, any, any> = UntypedChild>(

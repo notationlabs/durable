@@ -50,6 +50,7 @@ export type {
   StartOptions,
   TimedJoinResult,
   TimedWhenResult,
+  WorkflowCall,
   WorkflowStore,
 } from "./internal/step-runner";
 export type {
