@@ -904,7 +904,7 @@ test("step.call infers its result from a WorkflowCall", () => {
       [{ passed: boolean }, Review<"approved" | "fix">, TimedJoinResult<string>]
     >();
 
-    // @ts-expect-error the description is of a workflow with another result
+    // @ts-expect-error `base` describes a workflow that returns a string, not a number
     yield* step.call<WorkflowGenerator<any, number, any>>("wrong", base());
   });
 });

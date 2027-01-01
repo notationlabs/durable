@@ -247,7 +247,7 @@ export type TimedJoinResult<R> =
 export type WorkflowCall<Result> = {
   workflowId: string;
   params?: Record<string, any>;
-  // and a type-only property that carries `Result`
+  // There is also a type-only property, from which `step.call` infers `Result`.
 };
 ```
 
