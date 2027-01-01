@@ -27,11 +27,11 @@ importers:
         specifier: ^2.31.1
         version: 2.31.1(@types/node@22.20.5)
       '@pokit/core':
-        specifier: ^1.0.3
-        version: 1.0.3
+        specifier: ^1.0.4
+        version: 1.0.4
       '@pokit/terminal':
-        specifier: ^1.0.3
-        version: 1.0.3(@pokit/core@1.0.3)
+        specifier: ^1.0.4
+        version: 1.0.4(@pokit/core@1.0.4)
       '@types/bun':
         specifier: ^1.4.4
         version: 1.4.4
@@ -49,10 +49,10 @@ importers:
         version: 9.3.8(@types/node@22.20.5)
       pok-plugins:
         specifier: github:djgrant/pok-plugins
-        version: https://codeload.github.com/djgrant/pok-plugins/tar.gz/4ef8119dbdbc27342644e2fba0d66017835a217d(@pokit/core@1.0.3)
+        version: https://codeload.github.com/djgrant/pok-plugins/tar.gz/4ef8119dbdbc27342644e2fba0d66017835a217d(@pokit/core@1.0.4)
       pokit:
-        specifier: ^0.5.3
-        version: 0.5.3
+        specifier: ^0.5.4
+        version: 0.5.4
       tsx:
         specifier: ^4.23.15
         version: 4.23.15
@@ -1219,15 +1219,15 @@ packages:
   '@pinojs/redact@0.4.0':
     resolution: {integrity: sha512-k2ENnmBugE/rzQfEcdWHcCY+/FM3VLzH9cYEsbdsoqrvzAKRhUZeRNhAZvB8OitQJ1TBed3yqWtdjzS6wJKBwg==}
 
-  '@pokit/core@1.0.3':
-    resolution: {integrity: sha512-yiWEgI6iVEtgC38/xpWL5NVsZ6cwhDbTgOMFlOMsg9wF6/bp6tbxnGkN1DQ6ZyraDEFH/fnx+sYaa2TJoNwvdg==}
+  '@pokit/core@1.0.4':
+    resolution: {integrity: sha512-qT4eku7n1w9dyK+6OtVUraK0vn0QodqFIPL6xzSqn3v6mhpNS3FV9nzmHu6ub3KLUWxXFUyGBeONAgcF/+uxGg==}
     engines: {bun: '>=1.0.0', node: '>=22.17.0'}
 
-  '@pokit/terminal@1.0.3':
-    resolution: {integrity: sha512-Qux6zvzb072km4QRKMRxmc24LC/ikQXIY1oMPSBQ3oRGvrV4qLNs8liVNLhw3ZeYc+KL0aZOdRZxRFd2viW08A==}
+  '@pokit/terminal@1.0.4':
+    resolution: {integrity: sha512-YRn0ui2FFv1wWOEy/IPUgoDFod/qbuWqovrk2euG+QtI+ycvDlxx9teWceNdJLLm9gkjlajObPfagNhrp+3xoA==}
     engines: {bun: '>=1.0.0'}
     peerDependencies:
-      '@pokit/core': 1.0.3
+      '@pokit/core': 1.0.4
 
   '@poppinss/colors@4.1.6':
     resolution: {integrity: sha512-H9xkIdFswbS8n1d6vmRd8+c10t2Qe+rZITbbDHHkQixH5+2x1FDGmi/0K+WgWiqQFKPSlIYB7jlH6Kpfn6Fleg==}
@@ -3451,8 +3451,8 @@ packages:
     peerDependencies:
       '@pokit/core': '>=0.13.0'
 
-  pokit@0.5.3:
-    resolution: {integrity: sha512-04e299IBf98IGQavmnF7cxJhJWqwjZ1acbzuWwIlzLD7EQir+8zNGBURRqPds8jVKv62QloxZJkp6XtMp81NJw==}
+  pokit@0.5.4:
+    resolution: {integrity: sha512-B/yLdzEibw08STOI3Dg4JPbKA/ngXvDkxhw6MLPGD5ZEnj8MCH71s5uwN/Iafhm8r5A5HDPjFykJKbpqukHfSg==}
     engines: {bun: '>=1.0.0'}
     hasBin: true
 
@@ -5078,13 +5078,13 @@ snapshots:
 
   '@pinojs/redact@0.4.0': {}
 
-  '@pokit/core@1.0.3':
+  '@pokit/core@1.0.4':
     dependencies:
       picomatch: 4.0.7
 
-  '@pokit/terminal@1.0.3(@pokit/core@1.0.3)':
+  '@pokit/terminal@1.0.4(@pokit/core@1.0.4)':
     dependencies:
-      '@pokit/core': 1.0.3
+      '@pokit/core': 1.0.4
       marked: 15.0.12
       picocolors: 1.1.1
 
@@ -7087,15 +7087,15 @@ snapshots:
       exsolve: 1.2.0
       pathe: 2.0.3
 
-  pok-plugins@https://codeload.github.com/djgrant/pok-plugins/tar.gz/4ef8119dbdbc27342644e2fba0d66017835a217d(@pokit/core@1.0.3):
+  pok-plugins@https://codeload.github.com/djgrant/pok-plugins/tar.gz/4ef8119dbdbc27342644e2fba0d66017835a217d(@pokit/core@1.0.4):
     dependencies:
-      '@pokit/core': 1.0.3
+      '@pokit/core': 1.0.4
       bumpp: 10.4.1
       zod: 4.6.7
     transitivePeerDependencies:
       - magicast
 
-  pokit@0.5.3: {}
+  pokit@0.5.4: {}
 
   postcss-load-config@6.0.1(jiti@2.7.0)(postcss@8.5.32)(tsx@4.23.15)(yaml@2.9.1):
     dependencies:
