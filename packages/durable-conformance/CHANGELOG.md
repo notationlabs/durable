@@ -1,5 +1,13 @@
 # @notation/durable-conformance
 
+## 0.16.1
+
+### Patch Changes
+
+- 769b65d: Publish from GitHub Actions, with a provenance statement that links the package to its source commit.
+- Updated dependencies [769b65d]
+  - @notation/durable@0.16.1
+
 ## 0.16.0
 
 ### Patch Changes

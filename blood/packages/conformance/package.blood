@@ -1,7 +1,7 @@
 /// Tests whether a storage keeps the guarantees of Durable.
 Package {
     name: "durable_conformance"
-    version: "0.16.0"
+    version: "0.16.1"
     test_caps: [.Clock, .Env, .Fs, .Random, .Scheduler]
     deps: [Dep { name: "durable", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }]
     test_deps: [

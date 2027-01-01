@@ -1,5 +1,11 @@
 # @notation/durable
 
+## 0.16.1
+
+### Patch Changes
+
+- 769b65d: Publish from GitHub Actions, with a provenance statement that links the package to its source commit.
+
 ## 0.16.0
 
 ### Minor Changes
