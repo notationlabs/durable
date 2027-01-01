@@ -137,7 +137,8 @@ Releases use the pok-plugins `release()` flow configured in `pok.config.ts`.
 - Record a change that should result in a release: `pok changeset`
 - Apply the changesets, commit, tag and push: `pok version` (for an alpha, run `pnpm exec changeset pre enter alpha` first)
 - Package and inspect every publish target without contacting npm: `pok publish --dry-run`
-- Release every version that isn't on npm yet: `pok publish` (installs and rebuilds first)
+- Release every version that isn't on npm yet: `pok publish`. It moves the `release` branch to the current commit of `main`, and waits while GitHub Actions publishes it
+- Release an alpha from your machine: `pok publish --local` (installs and rebuilds first)
 
 Every manifest is versioned in lockstep. Only `@notation/durable` and `@notation/durable-conformance` are published to npm.
 
