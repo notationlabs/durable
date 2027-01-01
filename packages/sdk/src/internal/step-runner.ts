@@ -151,13 +151,12 @@ export type TimedJoinResult<R> =
   | { status: "completed"; result: R }
   | { status: "timed-out" };
 
-// Exists only in types. `step.call` infers its child's type from it.
-declare const child: unique symbol;
-
 // `params` is required when the child's params type does not admit undefined.
 type CallTarget<W extends WorkflowGenerator<any, any, any>> = {
   workflowId: string;
-  readonly [child]?: W;
+  // Never set. `step.call` infers `W` from its type. A `unique symbol` key would
+  // differ between two installed copies of the package.
+  readonly __child?: W;
 } & (undefined extends EventParamsOf<W>
   ? { params?: EventParamsOf<W> }
   : { params: EventParamsOf<W> });
