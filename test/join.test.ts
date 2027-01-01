@@ -10,6 +10,7 @@ import {
   type DurableValue,
   type ExecutionLease,
   type WorkflowEvent,
+  type WorkflowGenerator,
 } from "@durable/core";
 import { MemoryRuntime } from "@durable/test-runtime";
 import { SqliteRuntime } from "@durable/sqlite-runtime";
@@ -19,6 +20,7 @@ import {
   registerErrorClass,
   workflow,
   type TimedJoinResult,
+  type WorkflowCall,
 } from "@durable/sdk";
 import { cleanup, createTestSdk, sdkKinds } from "./observation-harness";
 import { findLiveRecord } from "@durable/runtime-conformance";
@@ -856,5 +858,53 @@ test("step.call checks params and types the result by the child workflow", () =>
     expectTypeOf(joined).toEqualTypeOf<{ tracking: string }>();
     const timedJoin = yield* step.join<string>("join-timed", "ship-42", { deadline: 0 });
     expectTypeOf(timedJoin).toEqualTypeOf<TimedJoinResult<string>>();
+  });
+});
+
+test("step.call infers its result from a WorkflowCall", () => {
+  interface Review<V extends string> {
+    verdict: V;
+  }
+  interface RunOptions {
+    at: string;
+    timeout?: number;
+  }
+  const run = (command: string, options: RunOptions): WorkflowCall<{ passed: boolean }> => ({
+    workflowId: "run",
+    params: { command, ...options },
+  });
+  const review = <V extends string>(verdicts: V[]): WorkflowCall<Review<V>> => ({
+    workflowId: "review",
+    params: { verdicts },
+  });
+  const base = (): WorkflowCall<string> => ({ workflowId: "base" });
+  const merge = (): WorkflowCall<{ status: "merged" } | null> => ({ workflowId: "merge" });
+  const options = (options: RunOptions): WorkflowCall<void> => ({
+    workflowId: "options",
+    params: options,
+  });
+
+  workflow(async function* (step) {
+    const tests = yield* step.call("tests", run("npm test", { at: "abc" }));
+    expectTypeOf(tests).toEqualTypeOf<{ passed: boolean }>();
+    expectTypeOf(yield* step.call("base", base())).toEqualTypeOf<string>();
+    expectTypeOf(yield* step.call("merge", merge())).toEqualTypeOf<{ status: "merged" } | null>();
+    expectTypeOf(yield* step.call("options", options({ at: "abc" }))).toEqualTypeOf<void>();
+    expectTypeOf(yield* step.call("detached", base(), { detached: true })).toEqualTypeOf<string>();
+
+    const timed = yield* step.call("timed", base(), { deadline: 0 });
+    expectTypeOf(timed).toEqualTypeOf<TimedJoinResult<string>>();
+
+    const all = yield* step.all("all", [
+      step.call("all-tests", run("npm test", { at: "abc" })),
+      step.call("all-review", review(["approved", "fix"])),
+      step.call("all-timed", base(), { deadline: 0 }),
+    ]);
+    expectTypeOf(all).toEqualTypeOf<
+      [{ passed: boolean }, Review<"approved" | "fix">, TimedJoinResult<string>]
+    >();
+
+    // @ts-expect-error the description is of a workflow with another result
+    yield* step.call<WorkflowGenerator<any, number, any>>("wrong", base());
   });
 });

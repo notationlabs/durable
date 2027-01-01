@@ -54,6 +54,41 @@ Once the child finishes, the parent wakes, records the result under `stepKey`, a
 
 Omitting `params` differs from passing an empty object. Child parameters must be [durable values](./step-values.md); passing invalid parameters throws `WorkflowStartError` with code `INVALID_START_PARAMETERS`.
 
+### Describe a call in a library
+
+A library can export functions that describe a call to a workflow. The person who writes the parent workflow then passes the description to `step.call`, and does not need to know the workflow ID or the type of the result.
+
+Such a function returns a `WorkflowCall<Result>`, which is an object with the `workflowId` and the `params`:
+
+```ts [src/steps/ship.ts]
+import type { WorkflowCall } from "@notation/durable";
+
+export const ship = (orderId: string): WorkflowCall<{ tracking: string }> => ({
+  workflowId: "ship-order",
+  params: { orderId },
+});
+```
+
+`step.call` infers the type of its result from the description, also in a branch of [`step.all`](./concurrent-steps.md):
+
+```ts [src/workflows/place-orders.ts]
+import { workflow } from "@notation/durable";
+import { ship } from "../steps/ship.ts";
+
+export const placeOrders = workflow(async function* (step) {
+  const shipment = yield* step.call("ship", ship("order-1"));
+  // shipment: { tracking: string }
+
+  const [second, third] = yield* step.all("ship-more", [
+    step.call("ship-2", ship("order-2")),
+    step.call("ship-3", ship("order-3")),
+  ]);
+  return [shipment.tracking, second.tracking, third.tracking];
+});
+```
+
+Declare the return type of the function, because the type of the result exists only in `WorkflowCall`. TypeScript checks neither `Result` nor `params` against the workflow that `workflowId` names.
+
 ## `step.start` and `step.join`
 
 `step.call` combines starting a child and waiting for it under one [step key]{term}. When a parent needs to run other work while the child executes, launch multiple children, or wait on an execution started elsewhere, call `step.start` and `step.join` separately:

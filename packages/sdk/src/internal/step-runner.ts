@@ -151,16 +151,30 @@ export type TimedJoinResult<R> =
   | { status: "completed"; result: R }
   | { status: "timed-out" };
 
+// Exists only in types. `step.call` infers its child's type from it.
+declare const child: unique symbol;
+
 // `params` is required when the child's params type does not admit undefined.
 type CallTarget<W extends WorkflowGenerator<any, any, any>> = {
   workflowId: string;
+  readonly [child]?: W;
 } & (undefined extends EventParamsOf<W>
   ? { params?: EventParamsOf<W> }
   : { params: EventParamsOf<W> });
 
-// The child of a `step.call` without a type argument, which cannot be
-// inferred: it takes no params, and its result is a `DurableValue`, as for an
-// untyped `step.join`.
+/**
+ * Describes a call to a workflow whose result is a `Result`. A function that
+ * returns a `WorkflowCall` lets `step.call` infer the type of its result.
+ * `Result` is not checked against `workflowId`. `params` must be durable
+ * values, which `step.call` checks at run time.
+ */
+export type WorkflowCall<Result> = CallTarget<
+  WorkflowGenerator<Record<string, any> | undefined, Result, any>
+>;
+
+// The child of a `step.call` with neither a type argument nor a
+// `WorkflowCall`: it takes no params, and its result is a `DurableValue`, as
+// for an untyped `step.join`.
 type UntypedChild = WorkflowGenerator<void, DurableValue, any>;
 
 /** A store selector whose result, which the step records, is durable. */
@@ -306,7 +320,8 @@ export function createStepRunner(params: {
    * as `step.start` followed by `step.join`, recorded as one step under
    * `stepKey`. Until the step is recorded, each replay repeats the start,
    * which returns the same child, and joins it. The type parameter `W` types
-   * `params` and the result. It is not checked against `workflowId`.
+   * `params` and the result, and is inferred from a `WorkflowCall`. It is not
+   * checked against `workflowId`.
    * `options.detached` is as in `step.start`.
    */
   function call<W extends WorkflowGenerator<any, any, any> = UntypedChild>(
