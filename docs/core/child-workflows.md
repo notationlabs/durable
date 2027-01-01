@@ -87,7 +87,9 @@ export const placeOrders = workflow(async function* (step) {
 });
 ```
 
-Declare the return type of the function, because the type of the result exists only in `WorkflowCall`. TypeScript checks neither `Result` nor `params` against the workflow that `workflowId` names.
+Declare the return type of the function, because the type of the result exists only in `WorkflowCall`. Without it, `step.call` rejects a description that has `params`, and types the result of any other description as `DurableValue`.
+
+TypeScript checks neither `Result` nor `params` against the workflow that `workflowId` names. Both must be [durable values](./step-values.md), which TypeScript does not check here either.
 
 ## `step.start` and `step.join`
 

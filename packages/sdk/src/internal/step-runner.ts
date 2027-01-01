@@ -43,6 +43,7 @@ import {
   WorkflowValueError,
   type WorkflowGenerator,
   type WorkflowGeneratorReturnType,
+  type WorkflowResult,
 } from "@durable/core";
 import { RetryableError } from "../exports/errors";
 import { getCallSite, type CallSite } from "./utils";
@@ -164,12 +165,17 @@ type CallTarget<W extends WorkflowGenerator<any, any, any>> = {
 /**
  * Describes a call to a workflow whose result is a `Result`. A function that
  * returns a `WorkflowCall` lets `step.call` infer the type of its result.
- * `Result` is not checked against `workflowId`. `params` must be durable
- * values, which `step.call` checks at run time.
+ * `Result` is not checked against `workflowId`. `Result` and `params` must be
+ * durable values, which TypeScript does not check.
  */
-export type WorkflowCall<Result> = CallTarget<
-  WorkflowGenerator<Record<string, any> | undefined, Result, any>
->;
+export type WorkflowCall<Result> = CallTarget<DescribedChild<Result>>;
+
+// The parts of a `WorkflowGenerator` that type a call. The full type includes
+// the runtime clients, so a library built with another version of Durable
+// could return a `WorkflowCall` that `step.call` rejects.
+type DescribedChild<Result> = (params: {
+  event: { params: Record<string, any> | undefined };
+}) => AsyncGenerator<any, WorkflowResult<Result>, any>;
 
 // The child of a `step.call` with neither a type argument nor a
 // `WorkflowCall`: it takes no params, and its result is a `DurableValue`, as
