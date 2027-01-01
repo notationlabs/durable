@@ -1,5 +1,13 @@
 # @notation/durable-conformance
 
+## 0.15.0
+
+### Patch Changes
+
+- Updated dependencies [79ea4f6]
+- Updated dependencies [8852c9b]
+  - @notation/durable@0.15.0
+
 ## 0.14.0
 
 ### Patch Changes

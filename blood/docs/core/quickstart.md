@@ -15,7 +15,7 @@ Package {
     deps: [
         Dep {
             name: "durable"
-            source: .Git { url: "https://github.com/notationlabs/durable.git", tag: "v0.14.0", path: "blood/packages/durable" }
+            source: .Git { url: "https://github.com/notationlabs/durable.git", tag: "v0.15.0", path: "blood/packages/durable" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
     ]
